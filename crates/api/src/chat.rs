@@ -18,6 +18,8 @@ const CONTENT_THINKING: &str = "<|content_thinking|>";
 const END_MESSAGE: &str = "<|end_message|>";
 const END_SAMPLING: &str = "<|content_model_end_sampling|>";
 const INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
+/// Channels the official response template also maps to `content` (tokenizer_config.json).
+const CONTENT_EXTRA: [&str; 2] = ["<|content_tool_error|>", "<|content_invoke_tool_text|>"];
 
 fn effort_text(effort: Option<&Value>) -> Result<String, String> {
     let num = match effort {
@@ -201,6 +203,9 @@ pub struct Specials {
     pub end_message: u32,
     pub end_sampling: u32,
     pub invoke_tool_json: Option<u32>,
+    /// `content_tool_error` and `content_invoke_tool_text` where the tokenizer has them: plain
+    /// content (`content_invoke_tool_text` is never turned into a tool call).
+    pub content_extra: Vec<u32>,
     pub endoftext: u32,
 }
 
@@ -214,6 +219,7 @@ impl Specials {
             end_message: id(END_MESSAGE)?,
             end_sampling: id(END_SAMPLING)?,
             invoke_tool_json: t.token_to_id(INVOKE_TOOL_JSON),
+            content_extra: CONTENT_EXTRA.iter().filter_map(|s| t.token_to_id(s)).collect(),
             endoftext: id("<|endoftext|>")?,
         })
     }
@@ -245,7 +251,7 @@ impl OutputParser {
         let sp = &self.sp;
         let new_part = if tok == sp.content_thinking {
             Some(Part::Reasoning)
-        } else if tok == sp.content_text {
+        } else if tok == sp.content_text || sp.content_extra.contains(&tok) {
             Some(Part::Content)
         } else if Some(tok) == sp.invoke_tool_json {
             Some(Part::ToolCall)
@@ -304,5 +310,35 @@ impl OutputParser {
             }));
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T48: the official response template maps content_tool_error and content_invoke_tool_text to
+    /// content. Needs the Inkling tokenizer: ASTRAL_TEST_TOKENIZER=<tokenizer.json> (skipped otherwise).
+    #[test]
+    fn extra_content_channels() {
+        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let tk = tokenizers::Tokenizer::from_file(&path).unwrap();
+        let sp = Specials::from_tokenizer(&tk).unwrap();
+        assert_eq!(sp.content_extra.len(), 2);
+        let words = tk.encode("hello world", false).unwrap().get_ids().to_vec();
+        let run = |marker: u32| {
+            let mut p = OutputParser::new(sp.clone());
+            for t in [sp.message_model, marker].into_iter().chain(words.iter().copied()).chain([sp.end_message]) {
+                p.push(t, &tk);
+            }
+            let tools = p.tool_calls().len();
+            (p.content, p.reasoning, tools)
+        };
+        for marker in CONTENT_EXTRA {
+            let (c, r, tools) = run(tk.token_to_id(marker).unwrap());
+            assert_eq!((c.as_str(), r.as_str(), tools), ("hello world", "", 0), "{marker}");
+        }
+        assert_eq!(run(sp.content_thinking), (String::new(), "hello world".to_string(), 0));
+        assert_eq!(run(sp.content_text), ("hello world".to_string(), String::new(), 0));
     }
 }

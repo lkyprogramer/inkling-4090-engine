@@ -101,12 +101,28 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// `enable_thinking` (top level, else `chat_template_kwargs`), the boolean switch other servers
+/// accept: `false` means reasoning effort "none" when the request gives no effort (absent or null);
+/// an explicit effort always wins, `true` keeps the default. It must be a boolean or null.
+fn thinking_alias(body: &Value, effort: Option<&Value>) -> std::result::Result<Option<Value>, String> {
+    if !matches!(effort, None | Some(Value::Null)) {
+        return Ok(effort.cloned());
+    }
+    let flag = body.get("enable_thinking").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")));
+    match flag {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => Ok(effort.cloned()),
+        Some(Value::Bool(false)) => Ok(Some(Value::String("none".into()))),
+        Some(v) => Err(format!("enable_thinking must be a boolean, got {v}")),
+    }
+}
+
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
     let text = if chat_req || body.get("messages").is_some() {
         let msgs = body.get("messages").ok_or("missing messages")?;
         let effort = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
-        chat::render(msgs, body.get("tools"), effort)?
+        let effort = thinking_alias(body, effort)?;
+        chat::render(msgs, body.get("tools"), effort.as_ref())?
     } else {
         match body.get("prompt") {
             Some(Value::String(s)) => s.clone(),
@@ -300,4 +316,28 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
     http::respond_json(stream, 200, &resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thinking_alias;
+    use serde_json::{json, Value};
+
+    fn eff(body: Value) -> Result<Option<Value>, String> {
+        let e = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
+        thinking_alias(&body, e)
+    }
+
+    #[test]
+    fn enable_thinking_alias() {
+        assert_eq!(eff(json!({})).unwrap(), None);
+        assert_eq!(eff(json!({"enable_thinking": false})).unwrap(), Some(json!("none")));
+        assert_eq!(eff(json!({"chat_template_kwargs": {"enable_thinking": false}})).unwrap(), Some(json!("none")));
+        assert_eq!(eff(json!({"enable_thinking": true})).unwrap(), None);
+        assert_eq!(eff(json!({"reasoning_effort": "high", "enable_thinking": false})).unwrap(), Some(json!("high")));
+        assert_eq!(eff(json!({"reasoning_effort": "none", "enable_thinking": true})).unwrap(), Some(json!("none")));
+        assert_eq!(eff(json!({"reasoning_effort": null, "enable_thinking": false})).unwrap(), Some(json!("none")));
+        assert_eq!(eff(json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), None);
+        assert!(eff(json!({"enable_thinking": "false"})).is_err());
+    }
 }

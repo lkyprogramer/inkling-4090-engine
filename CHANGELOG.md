@@ -8,6 +8,10 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Added
 
+- FP8 (e4m3) K/V for the 8 global slots of Inkling 2 Mini, one f32 scale per position and KV head (`ASTRAL_KV8=1`; always above 132,096 tokens): contexts up to 205,824 tokens (200K + 1,024). On an RTX 4090: 2 GB less memory and +3% decode at 128K, 200K prompt in 60.9 s and decode at 74.4 tok/s; see [docs/hardware/rtx4090.md](docs/hardware/rtx4090.md#fp8-global-kv).
+- `/v1/chat/completions`: `enable_thinking` (top level or in `chat_template_kwargs`) as in the official template: `false` means `reasoning_effort: "none"` unless an effort is given, other non-boolean values are rejected. The `<|content_tool_error|>` and `<|content_invoke_tool_text|>` channels go to `content`, as in the official response template.
+- `astral generate` reads token ids from `@file` (a 200K-token prompt exceeds the argument limit).
+- `ASTRAL_GEMM_F32=1` (experimental, off): prefill F32 projections as one deterministic GEMM instead of a GEMV per token.
 - DSpark draft K/V: the two sliding-window draft layers keep a ring of `max(window + block, tmax)` rows instead of every position (bit-identical drafts; `ASTRAL_DRAFT_KV_FULL=1` keeps full rows), and `ASTRAL_DRAFT_KV_F16=1` stores the draft K/V in FP16. On an RTX 4090 the largest DSpark context goes from 73,728 to 106,496 tokens (114,688 with FP16).
 - DSpark draft K/V in FP16 by default (`ASTRAL_DRAFT_KV_F32=1` keeps FP32; `ASTRAL_DRAFT_KV_F16` is gone): the largest DSpark context on an RTX 4090 is 114,688 tokens. Identical generated tokens, rounds and acceptance to FP32 after 16K and 100K prompts.
 - `ASTRAL_DUMP_FIRST=<k>` for `dump-logits`: score positions k..n_ctx-2 instead of the second half of each chunk (dense long-document diagnosis).

@@ -159,6 +159,11 @@ impl Config {
         capacity.min(ring as u32)
     }
 
+    /// Whether a slot's K/V cache is KV8 (T44: full-attention layers of a KV8 session).
+    pub fn kv8_slot(&self, slot: usize, kv8: bool) -> bool {
+        kv8 && !self.swa[self.slot_layer(slot)]
+    }
+
     /// Attention-residual bank rows: one per block start over all visits, plus headroom.
     pub(crate) fn bank_rows(&self) -> usize {
         let b = self.attn_res_block.max(1);
@@ -390,6 +395,8 @@ pub const PREFILL_TMAX: usize = 2048;
 /// 0). The attention-residual bank holds `Config::bank_rows` rows of `[tmax][dim]`.
 struct Scratch {
     tmax: usize,
+    /// T44: the full-attention slots' K/V caches are KV8 (see `kv8`).
+    kv8: bool,
     cur: DeviceBuffer<f32>,
     inp_sa: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
@@ -496,6 +503,10 @@ impl DevWork {
 /// the sliding-window slots are rings.
 pub const MAX_CONTEXT: u32 = 128 * 1024 + 1024;
 
+/// T44: largest context with the full-attention KV as e4m3 (16.6 KiB per position): 200 Ki
+/// positions plus room for the reply. A session above [`MAX_CONTEXT`] is always KV8.
+pub const MAX_CONTEXT_KV8: u32 = 200 * 1024 + 1024;
+
 /// Largest pass count `ASTRAL_PASSES` accepts.
 pub const MAX_PASSES: usize = 10;
 
@@ -540,6 +551,10 @@ impl Exec<'_> {
     fn mm_f32(&self, m: &GemvMatrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ntok: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
         if ntok == 1 && !decode_mt() {
             self.gemv.launch(self.st, m, x, 0, y)
+        } else if !small_batch(ntok) && m.ty == GemvType::F32 && m.n_mats == 1 && std::env::var_os("ASTRAL_GEMM_F32").is_some() {
+            // K13 step 0 (ASTRAL_GEMM_F32=1, under test): prefill F32 projections as one
+            // deterministic GEMM instead of a GEMV per token.
+            self.ops.gemm_f32_det(self.st, x, m.k as usize, m, y, ntok as u32)
         } else {
             self.gemv.launch_ids(self.st, m, x, m.k, y, &zero_ids.view(0, ntok)?)
         }
@@ -598,9 +613,10 @@ fn attn_work_len(c: &Config, capacity: u32, tmax: usize) -> usize {
 
 impl Session {
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32) -> Result<Self> {
-        if capacity == 0 || capacity > MAX_CONTEXT {
-            return Err(bad(format!("capacity {capacity} outside 1..={MAX_CONTEXT}")));
+        if capacity == 0 || capacity > MAX_CONTEXT_KV8 {
+            return Err(bad(format!("capacity {capacity} outside 1..={MAX_CONTEXT_KV8} (KV8 above {MAX_CONTEXT})")));
         }
+        let kv8 = kv8() || capacity > MAX_CONTEXT;
         let reg = KernelRegistry::load(ctx)?;
         let c = &w.cfg;
         let tmax = std::env::var("ASTRAL_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_TMAX).clamp(1, PREFILL_TMAX).min(capacity as usize);
@@ -611,8 +627,9 @@ impl Session {
         let mut conv = Vec::with_capacity(slots);
         for slot in 0..slots {
             let rows = c.kv_rows(slot, capacity, tmax) as usize;
-            kc.push(DeviceBuffer::<u16>::zeroed(ctx, rows * kvw)?);
-            vc.push(DeviceBuffer::<u16>::zeroed(ctx, rows * kvw)?);
+            let n = astral_kernels::inkling::kv_cache_len(kvw, c.kv_heads, rows, c.kv8_slot(slot, kv8));
+            kc.push(DeviceBuffer::<u16>::zeroed(ctx, n)?);
+            vc.push(DeviceBuffer::<u16>::zeroed(ctx, n)?);
             conv.push(z(3 * c.conv_channels())?);
         }
         let rank = w.loops.first().map_or(1, |l| l.down[0].n as usize);
@@ -620,6 +637,7 @@ impl Session {
         let max_items = t + c.n_expert + 1;
         let s = Scratch {
             tmax,
+            kv8,
             cur: z(t * d)?,
             inp_sa: z(t * d)?,
             mixed: z(3 * t * d)?,
@@ -1120,10 +1138,13 @@ impl Session {
         }
         let native = self.logits()?;
         let kvw = self.w.cfg.kv_width();
-        let (kc, vc) = (&self.kc, &self.vc);
+        let (kc, vc, kv8s) = (&self.kc, &self.vc, self.s.kv8);
         // Positions lo..lo+n of a slot, through its ring (sliding-window slots) if it has one.
         let kv = |slot: usize, lo: usize, n: usize, is_v: bool| -> Result<Vec<u16>> {
             let b = if is_v { &vc[slot] } else { &kc[slot] };
+            if kv8s {
+                return Err(bad("probe: KV8 caches are not readable as f16 (unset ASTRAL_KV8, capacity <= MAX_CONTEXT)".into()));
+            }
             let rows = b.len() / kvw;
             let (r0, first) = (lo % rows, n.min(rows - lo % rows));
             let mut v = b.to_vec_range(r0 * kvw, first * kvw)?;
@@ -1495,6 +1516,12 @@ fn decode_q8_mma() -> bool {
     std::env::var_os("ASTRAL_DECODE_DP4A").is_none() && std::env::var_os("ASTRAL_SMALL_DP4A").is_none()
 }
 
+/// T44: full-attention layers keep their K/V cache as e4m3 with a scale per (position, kv head)
+/// (`ASTRAL_KV8=1`, and always above [`MAX_CONTEXT`]); sliding-window rings stay f16.
+fn kv8() -> bool {
+    std::env::var_os("ASTRAL_KV8").is_some()
+}
+
 /// K12 / T45 (default; `ASTRAL_DECODE_LEGACY=1` restores the separate decode kernels below):
 /// a decode step runs as a one-row verify pass. Q8_0 products
 /// through the 1-row form of the verify kernel (`launch_q_multi_t`) instead of the tensor-core
@@ -1609,8 +1636,9 @@ fn layer(
     let hoff = hist.as_ref().map(|h| crate::dspark::hist_offsets(h.rows, cfg.kv_width(), cfg.dim));
     let (st, d, du, nt) = (ex.st, cfg.dim, cfg.dim as u32, ntok as u32);
     let (heads, kvh, hd, n_rel) = (cfg.heads as u32, cfg.kv_heads as u32, cfg.head_dim as u32, cfg.n_rel);
-    let rows = (kc.len() / cfg.kv_width()) as u32;
     let kvw = cfg.kv_width();
+    let kv8 = s.kv8 && !l.swa;
+    let rows = (kc.len() / astral_kernels::inkling::kv_cache_len(kvw, cfg.kv_heads, 1, kv8)) as u32;
     let rs = s.tmax * d;
     // Debug taps: decode steps, or (ASTRAL_T45_TAP=1, T45) row 0 of any pass.
     let tap = (ntok == 1 || std::env::var_os("ASTRAL_T45_TAP").is_some()) && s.dbg.is_some() && loop_i.is_none() && ip == tap_layer();
@@ -1853,6 +1881,7 @@ fn layer(
             log_alpha: cfg.log_alpha,
             capacity,
             rows,
+            kv8,
         },
     )?;
     tap!("Qcur", q);
@@ -1870,7 +1899,7 @@ fn layer(
 
     // Attention, output gate, output projection, post conv into the residual stream. The
     // first layer of each block starts a new stream; the old one joins the blocks.
-    let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, n_rel, extent: cfg.rel_extent, window: if l.swa { cfg.n_swa } else { 0 }, capacity, rows };
+    let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, n_rel, extent: cfg.rel_extent, window: if l.swa { cfg.n_swa } else { 0 }, capacity, rows, kv8 };
     use astral_kernels::inkling::ATT_CHUNK;
     let mut gated = false;
     if ntok == 1 && (hd != 128 || n_rel > 32 || std::env::var_os("ASTRAL_ATTN_SIMPLE").is_some()) {

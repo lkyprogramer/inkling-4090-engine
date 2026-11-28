@@ -8,6 +8,7 @@
 // Parameter lists are mirrored by the launchers in crates/kernels/src/inkling.rs.
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 // Programmatic dependent launch: on Hopper every kernel may be launched before its predecessor
 // finishes (overlapping launch latency); griddepcontrol.wait blocks until the predecessor's
@@ -337,6 +338,38 @@ extern "C" __global__ void astral_ink_conv_step(float* __restrict__ x, float* __
 // still reads); full-attention layers have rows = capacity, where this is the identity.
 __device__ __forceinline__ u64 kv_row(unsigned j, unsigned rows) { return (u64)(j < rows ? j : j % rows); }
 
+// T44 KV8 cache (full-attention layers, ASTRAL_KV8=1): the f16 cache buffer holds rows * width
+// e4m3 bytes, then rows * kv_heads f32 scales (amax / 448 of that row's head).
+__device__ __forceinline__ const float* kv8_scales(const __half* c, unsigned rows, unsigned width) {
+    return reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(c) + (u64)rows * width);
+}
+__device__ __forceinline__ float* kv8_scales(__half* c, unsigned rows, unsigned width) {
+    return reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(c) + (u64)rows * width);
+}
+// Four e4m3 (byte i = element i) to f32, through the sm_89 cvt.rn.f16x2.e4m3x2.
+__device__ __forceinline__ float4 e4m3x4(unsigned w) {
+    const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w & 0xffffu), __NV_E4M3)));
+    const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w >> 16), __NV_E4M3)));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+// Max over the whole block (blockDim.x a multiple of 32). All threads get the result.
+__device__ float block_max(float v) {
+    __shared__ float bpart[32];
+    __shared__ float btotal;
+    v = warp_max(v);
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) bpart[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < (blockDim.x >> 5) ? bpart[lane] : -INFINITY;
+        t = warp_max(t);
+        if (lane == 0) btotal = t;
+    }
+    __syncthreads();
+    return btotal;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Append this token's K and V (f32, [kv_heads * hd]) to an f16 cache at position `pos`.
 extern "C" __global__ void astral_ink_kv_append(const float* __restrict__ k, const float* __restrict__ v,
@@ -625,7 +658,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
     const float* __restrict__ kdyn, const float* __restrict__ vdyn, unsigned dyn_heads,
     __half* __restrict__ kc, __half* __restrict__ vc, const int* __restrict__ pos_p,
     unsigned heads, unsigned kv_heads, unsigned hd, unsigned n_rel, float thr_qk, float thr_rel, float eps,
-    unsigned global, float floor_len, float alpha, unsigned capacity, unsigned do_conv, unsigned rows) { PDL_WAIT();
+    unsigned global, float floor_len, float alpha, unsigned capacity, unsigned do_conv, unsigned rows, unsigned kv8) { PDL_WAIT();
     // blockIdx.y = token t at position pos_p[0] + t; buffers are token-major. With do_conv = 0
     // the K/V convs were already applied (astral_ink_conv_seq, prefill) and are skipped.
     const unsigned job = blockIdx.x, t = threadIdx.x, tok = blockIdx.y;
@@ -686,8 +719,25 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
     }
     ss = block_sum(ss);
     const float f = is_v ? rsqrtf(ss / (float)hd + eps) : fminf(fmaxf(thr_qk / (sqrtf(ss) + 1e-6f), 0.0f), 1.0f);
-    const u64 base = kv_row(min((unsigned)posi, capacity - 1u), rows) * width;
+    const u64 prow = kv_row(min((unsigned)posi, capacity - 1u), rows);
+    const u64 base = prow * width;
     __half* cache = is_v ? vc : kc;
+    if (kv8) {
+        // e4m3 with one scale per (row, kv head) = amax / 448: nothing saturates.
+        float amax = 0.0f;
+        for (unsigned i = t, j = 0; i < hd && j < 2; i += blockDim.x, ++j) amax = fmaxf(amax, fabsf(val[j] * f));
+        amax = block_max(amax);
+        const float sc = amax > 0.0f ? amax / 448.0f : 1.0f, inv = 1.0f / sc;
+        unsigned char* b8 = reinterpret_cast<unsigned char*>(cache);
+        for (unsigned i = t, j = 0; i < hd && j < 2; i += blockDim.x, ++j) {
+            const unsigned c = h * hd + i;
+            const float o = val[j] * f;
+            x[c] = o;
+            b8[base + c] = __nv_cvt_float_to_fp8(o * inv, __NV_SATFINITE, __NV_E4M3);
+        }
+        if (t == 0) kv8_scales(cache, rows, width)[prow * kv_heads + h] = sc;
+        return;
+    }
     for (unsigned i = t, j = 0; i < hd && j < 2; i += blockDim.x, ++j) {
         const unsigned c = h * hd + i;
         const float o = val[j] * f;
@@ -942,7 +992,8 @@ extern "C" __global__ void astral_ink_conv_residual(const float* __restrict__ x,
 // into part[h][split] = {m, l, acc[hd]}. Splits past the last position exit at once (the grid
 // is fixed so the launch can live in a CUDA graph). Pass 2 merges the splits and the sink.
 #define ATT_CHUNK 64
-extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
+template <bool KV8>
+__device__ __forceinline__ void attn_split_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
@@ -973,17 +1024,30 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
     for (unsigned j0 = start + warp; j0 < end; j0 += 4u * GK) {
         float sc[GK];
         uint2 vr[GK];
+        float vsc[GK];
 #pragma unroll
         for (unsigned u = 0; u < GK; ++u) {
             const unsigned j = j0 + 4u * u;
             const bool ok = j < end;
             const unsigned jj = ok ? j : j0;
-            const u64 row = kv_row(jj, rows) * width + (u64)kvh * HD;
-            const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
-            vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
-            const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-            const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-            float tt = scale * (qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y);
+            const u64 prow = kv_row(jj, rows);
+            const u64 row = prow * width + (u64)kvh * HD;
+            float4 kf;
+            float ks = scale;
+            if constexpr (KV8) {
+                kf = e4m3x4(reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(kc) + row)[lane]);
+                vr[u].x = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(vc) + row)[lane];
+                const u64 si = prow * kv_heads + kvh;
+                ks *= kv8_scales(kc, rows, width)[si];
+                vsc[u] = kv8_scales(vc, rows, width)[si];
+            } else {
+                const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
+                vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
+                const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                kf = make_float4(k01.x, k01.y, k23.x, k23.y);
+            }
+            float tt = ks * (qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w);
             const unsigned dist = pos - jj;
             if (lane < n_rel && dist < extent) tt = fmaf(rel_bias[(u64)dist * n_rel + lane], rs, tt);
             sc[u] = tt;
@@ -1004,11 +1068,19 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
 #pragma unroll
         for (unsigned u = 0; u < GK; ++u) {
             const float p = expf(sc[u] - mx);
-            const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
-            const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
+            float4 vf;
+            float pv = p;
+            if constexpr (KV8) {
+                vf = e4m3x4(vr[u].x);
+                pv = p * vsc[u];
+            } else {
+                const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
+                const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
+                vf = make_float4(v01.x, v01.y, v23.x, v23.y);
+            }
             l += p;
-            a0 = fmaf(p, v01.x, a0); a1 = fmaf(p, v01.y, a1);
-            a2 = fmaf(p, v23.x, a2); a3 = fmaf(p, v23.y, a3);
+            a0 = fmaf(pv, vf.x, a0); a1 = fmaf(pv, vf.y, a1);
+            a2 = fmaf(pv, vf.z, a2); a3 = fmaf(pv, vf.w, a3);
         }
         m = mx;
     }
@@ -1031,8 +1103,19 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
     out[2 + d] = acc;
     if (d == 0) { out[0] = M; out[1] = L; }
 }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<false>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split_kv8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
-extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
+template <bool KV8>
+__device__ __forceinline__ void attn_split1_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
@@ -1065,17 +1148,30 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
     for (unsigned j0 = start + warp; j0 < end; j0 += 4u * GK) {
         float sc[GK];
         uint2 vr[GK];
+        float vsc[GK];
 #pragma unroll
         for (unsigned u = 0; u < GK; ++u) {
             const unsigned j = j0 + 4u * u;
             const bool ok = j < end;
             const unsigned jj = ok ? j : j0;
-            const u64 row = kv_row(jj, rows) * width + (u64)kvh * HD;
-            const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
-            vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
-            const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-            const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-            float tt = scale * (qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y);
+            const u64 prow = kv_row(jj, rows);
+            const u64 row = prow * width + (u64)kvh * HD;
+            float4 kf;
+            float ks = scale;
+            if constexpr (KV8) {
+                kf = e4m3x4(reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(kc) + row)[lane]);
+                vr[u].x = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(vc) + row)[lane];
+                const u64 si = prow * kv_heads + kvh;
+                ks *= kv8_scales(kc, rows, width)[si];
+                vsc[u] = kv8_scales(vc, rows, width)[si];
+            } else {
+                const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
+                vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
+                const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                kf = make_float4(k01.x, k01.y, k23.x, k23.y);
+            }
+            float tt = ks * (qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w);
             const unsigned dist = pos - jj;
             if (lane < n_rel && dist < extent) tt = fmaf(rel_bias[(u64)dist * n_rel + lane], rs, tt);
             sc[u] = tt;
@@ -1096,11 +1192,19 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
 #pragma unroll
         for (unsigned u = 0; u < GK; ++u) {
             const float p = expf(sc[u] - mx);
-            const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
-            const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
+            float4 vf;
+            float pv = p;
+            if constexpr (KV8) {
+                vf = e4m3x4(vr[u].x);
+                pv = p * vsc[u];
+            } else {
+                const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
+                const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
+                vf = make_float4(v01.x, v01.y, v23.x, v23.y);
+            }
             l += p;
-            a0 = fmaf(p, v01.x, a0); a1 = fmaf(p, v01.y, a1);
-            a2 = fmaf(p, v23.x, a2); a3 = fmaf(p, v23.y, a3);
+            a0 = fmaf(pv, vf.x, a0); a1 = fmaf(pv, vf.y, a1);
+            a2 = fmaf(pv, vf.z, a2); a3 = fmaf(pv, vf.w, a3);
         }
         m = mx;
     }
@@ -1123,6 +1227,16 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
     out[2 + d] = acc;
     if (d == 0) { out[0] = M; out[1] = L; }
 }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split1_body<false>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1_kv8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split1_body<true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
 extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge(const float* __restrict__ part, float* __restrict__ out,
                                                                         const int* __restrict__ pos_p, unsigned window,
@@ -1450,8 +1564,15 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
+// Eight e4m3 at src times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
+__device__ __forceinline__ void kv8_tile8(__half* dst, const unsigned char* src, float s) {
+    const uint2 w = *reinterpret_cast<const uint2*>(src);
+    const float4 a = e4m3x4(w.x), b = e4m3x4(w.y);
+    *reinterpret_cast<uint4*>(dst) = make_uint4(pack_h2(a.x * s, a.y * s), pack_h2(a.z * s, a.w * s), pack_h2(b.x * s, b.y * s), pack_h2(b.z * s, b.w * s));
+}
 
-extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill(
+template <bool KV8>
+__device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
@@ -1505,8 +1626,14 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill(
             const unsigned row = c >> 4, part = c & 15u;
             const unsigned kp = min(kb + row, last);
             const u64 src = kv_row(kp, rows) * width + (u64)kvh * HD + part * 8u;
-            cp_async16(Ks + row * FA_ROW + part * 8u, kc + src);
-            cp_async16(Vs + row * FA_ROW + part * 8u, vc + src);
+            if constexpr (KV8) {
+                const u64 si = kv_row(kp, rows) * kv_heads + kvh;
+                kv8_tile8(Ks + row * FA_ROW + part * 8u, reinterpret_cast<const unsigned char*>(kc) + src, kv8_scales(kc, rows, width)[si]);
+                kv8_tile8(Vs + row * FA_ROW + part * 8u, reinterpret_cast<const unsigned char*>(vc) + src, kv8_scales(vc, rows, width)[si]);
+            } else {
+                cp_async16(Ks + row * FA_ROW + part * 8u, kc + src);
+                cp_async16(Vs + row * FA_ROW + part * 8u, vc + src);
+            }
         }
         cp_async_commit();
         cp_async_wait<0>();
@@ -1614,6 +1741,16 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill(
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<false>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)

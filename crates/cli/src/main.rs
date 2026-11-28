@@ -20,7 +20,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...> | dump-logits <model> <llama kld base> <out> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -410,12 +410,18 @@ fn cmd_qwen_generate(dir: &str, n: &str, ids: &[String]) -> Result<bool> {
 
 fn cmd_generate(path: &str, n: &str, ids: &[String]) -> Result<bool> {
     let n: usize = n.parse().map_err(|_| astral_core::AstralError::Invalid("n must be a number".into()))?;
+    // `@file`: whitespace-separated ids from a file (a 200K-token prompt exceeds ARG_MAX).
+    let from_file: Vec<String> = match ids {
+        [one] if one.starts_with('@') => std::fs::read_to_string(&one[1..])?.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    let ids = if from_file.is_empty() { ids } else { &from_file[..] };
     let prompt: Vec<u32> = ids.iter().filter_map(|t| t.parse().ok()).collect();
     if prompt.is_empty() {
         return Err(astral_core::AstralError::Invalid("no token ids".into()));
     }
     let warm_len: usize = std::env::var("ASTRAL_WARM_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 1).max(warm_len).min(astral_model::inkling::MAX_CONTEXT as usize) as u32);
+    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 1).max(warm_len).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
     let mut s = load_session(path, cap)?;
     if let Ok(w) = std::env::var("ASTRAL_TOUCH") {
         s.touch(&w)?;
@@ -878,7 +884,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
     let k: usize = k.parse().map_err(|_| bad("k must be a number"))?;
     let n: usize = n.parse().map_err(|_| bad("n must be a number"))?;
     let prompt = read_ids(ids)?;
-    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 64).min(astral_model::inkling::MAX_CONTEXT as usize) as u32);
+    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 64).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
     let mut s = load_session(path, cap)?;
     let t = std::time::Instant::now();
     s.enable_spec(std::path::Path::new(dir), k)?;

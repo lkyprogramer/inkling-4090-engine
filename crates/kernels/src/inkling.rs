@@ -87,11 +87,14 @@ pub struct InklingOps {
     sum_splits: Function,
     ctrl_apply: Function,
     attn_prefill: Function,
+    attn_prefill_kv8: Function,
     moe_group: Function,
     moe_group_q: Function,
     attn_split: Function,
+    attn_split_kv8: Function,
     attn_merge: Function,
     attn_split1: Function,
+    attn_split1_kv8: Function,
     attn_merge_q8: Function,
     mix_rms_q8: Function,
     router_fused: Function,
@@ -136,6 +139,8 @@ pub struct AttnPrep<'a> {
     pub capacity: u32,
     /// Physical cache rows (see [`AttnShape::rows`]).
     pub rows: u32,
+    /// T44: the caches are KV8 (see [`kv_cache_len`]).
+    pub kv8: bool,
 }
 
 /// Attention geometry of one layer.
@@ -154,6 +159,18 @@ pub struct AttnShape {
     /// Physical cache rows: position j lives in row `j % rows`. `capacity` for full attention;
     /// a sliding-window layer may keep a ring of at least `window` + the longest pass rows.
     pub rows: u32,
+    /// T44: the caches are KV8 (see [`kv_cache_len`]).
+    pub kv8: bool,
+}
+
+/// u16 elements of one K or V cache of `rows` positions: f16 rows of `width`, or with `kv8`
+/// (T44) `rows * width` e4m3 bytes followed by `rows * kv_heads` f32 scales (amax / 448).
+pub fn kv_cache_len(width: usize, kv_heads: usize, rows: usize, kv8: bool) -> usize {
+    if kv8 {
+        rows * (width / 2 + 2 * kv_heads)
+    } else {
+        rows * width
+    }
 }
 
 impl AttnShape {
@@ -202,11 +219,14 @@ impl InklingOps {
             sum_splits: f("astral_ink_sum_splits")?,
             ctrl_apply: f("astral_ink_ctrl_apply")?,
             attn_prefill: f("astral_ink_attn_prefill")?,
+            attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             moe_group: f("astral_ink_moe_group")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
             attn_split: f("astral_ink_attn_split")?,
+            attn_split_kv8: f("astral_ink_attn_split_kv8")?,
             attn_merge: f("astral_ink_attn_merge")?,
             attn_split1: f("astral_ink_attn_split1")?,
+            attn_split1_kv8: f("astral_ink_attn_split1_kv8")?,
             attn_merge_q8: f("astral_ink_attn_merge_q8")?,
             mix_rms_q8: f("astral_ink_mix_rms_q8")?,
             router_fused: f("astral_ink_router_fused")?,
@@ -430,13 +450,16 @@ impl InklingOps {
         if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) || a.n_rel > 64 || a.capacity == 0 || span > MAX_CTX {
             return Err(invalid(format!("attn: unsupported shape {a:?} (n_rel <= 64, attended span <= {MAX_CTX})")));
         }
+        if a.kv8 {
+            return Err(invalid("attn_decode: no KV8 form (use the split kernels)".into()));
+        }
         a.check_rows()?;
         let width = (a.kv_heads * a.head_dim) as usize;
         need("attn q", q.dlen(), (a.heads * a.head_dim) as usize)?;
         need("attn r", r.dlen(), (a.heads * a.n_rel) as usize)?;
         need("attn sink", sink.dlen(), a.heads as usize)?;
-        need("attn k cache", kc.dlen(), width * a.rows as usize)?;
-        need("attn v cache", vc.dlen(), width * a.rows as usize)?;
+        need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
+        need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
         need("attn out", out.dlen(), (a.heads * a.head_dim) as usize)?;
         need("attn pos", pos.dlen(), 1)?;
@@ -630,8 +653,8 @@ impl InklingOps {
             }
             need("prep taps", t.dlen(), 4 * a.dyn_heads as usize)?;
         }
-        need("prep k cache", a.kc.dlen(), width * a.rows as usize)?;
-        need("prep v cache", a.vc.dlen(), width * a.rows as usize)?;
+        need("prep k cache", a.kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
+        need("prep v cache", a.vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("prep pos", a.pos.dlen(), 1)?;
         let (mut pq, mut pr, mut pk, mut pv) = (a.q.dptr(), a.r.dptr(), a.k.dptr(), a.v.dptr());
         let (mut qs, mut rs, mut cs, mut kw, mut vw) = (a.q_scale.dptr(), a.r_scale.dptr(), a.conv_kv.dptr(), a.k_conv.dptr(), a.v_conv.dptr());
@@ -639,7 +662,7 @@ impl InklingOps {
         let (mut kc, mut vc, mut pp) = (a.kc.dptr(), a.vc.dptr(), a.pos.dptr());
         let (mut hh, mut khh, mut hdd, mut nrr) = (a.heads, a.kv_heads, a.head_dim, a.n_rel);
         let (mut tq, mut tr, mut ep, mut gl, mut fl, mut al, mut cap) = (a.thr_qk, a.thr_rel, a.eps, a.global as u32, a.log_floor, a.log_alpha, a.capacity);
-        let (mut dc, mut rows) = (a.conv as u32, a.rows);
+        let (mut dc, mut rows, mut k8) = (a.conv as u32, a.rows, a.kv8 as u32);
         let mut p = [
             param(&mut pq),
             param(&mut pr),
@@ -669,6 +692,7 @@ impl InklingOps {
             param(&mut cap),
             param(&mut dc),
             param(&mut rows),
+            param(&mut k8),
         ];
         let jobs = 2 * (a.heads + a.kv_heads);
         Self::go(&self.attn_prep, s, LaunchConfig { grid: (jobs, a.ntok, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
@@ -942,8 +966,8 @@ impl InklingOps {
         need("attn q", q.dlen(), nt * (a.heads * a.head_dim) as usize)?;
         need("attn r", r.dlen(), nt * (a.heads * a.n_rel) as usize)?;
         need("attn sink", sink.dlen(), nt * a.heads as usize)?;
-        need("attn k cache", kc.dlen(), width * a.rows as usize)?;
-        need("attn v cache", vc.dlen(), width * a.rows as usize)?;
+        need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
+        need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
         need("attn work", work.dlen(), attn_workspace(ntok, a.heads, a.head_dim, max_splits))?;
         need("attn out", out.dlen(), nt * (a.heads * a.head_dim) as usize)?;
@@ -973,7 +997,12 @@ impl InklingOps {
         ];
         // One chunk per split (decode, exact-size prefill splits) or splits looping over chunks
         // (graph-captured multi-token passes with a capped split count).
-        let f = if chunk_loop { &self.attn_split } else { &self.attn_split1 };
+        let f = match (chunk_loop, a.kv8) {
+            (true, false) => &self.attn_split,
+            (true, true) => &self.attn_split_kv8,
+            (false, false) => &self.attn_split1,
+            (false, true) => &self.attn_split1_kv8,
+        };
         Self::go(f, s, LaunchConfig { grid: (a.heads, max_splits, ntok), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
         let (mut pw2, mut po, mut pp2, mut win2, mut cap2, mut ms2) = (work.dptr(), out.dptr(), pos.dptr(), a.window, a.capacity, max_splits);
         let cfg = LaunchConfig { grid: (a.heads, ntok, 1), block: (128, 1, 1), shared_mem_bytes: 0 };
@@ -1192,6 +1221,18 @@ impl InklingOps {
         self.sgemm(s, a.dptr(), 0, lda as u32, lda as u32, w.k, 0, w.qs.device_ptr(), w.k, c.device_ptr(), w.n, m, w.n, w.k, kps, 1)
     }
 
+    /// K13: `c[m][n] = sum_k a[m][k] * w[n][k]` in f32, one K split stored directly (no atomics,
+    /// bit-reproducible): a prefill pass's F32 projections (router, sinks, taps) as one GEMM
+    /// instead of a GEMV per token. `a` rows `lda` apart, `c` rows of `w.n`.
+    pub fn gemm_f32_det(&self, s: &Stream, a: &dyn Dev<f32>, lda: usize, w: &GemvMatrix, c: &mut dyn DevMut<f32>, m: u32) -> Result<()> {
+        if w.ty != GemvType::F32 || w.n_mats != 1 || m == 0 || lda < w.k as usize {
+            return Err(invalid(format!("gemm_f32_det: need one F32 matrix, m > 0, lda >= k (got {:?}, m {m}, lda {lda})", w.ty)));
+        }
+        need("gemm_f32_det a", a.dlen(), (m as usize - 1) * lda + w.k as usize)?;
+        need("gemm_f32_det c", c.dlen(), (m * w.n) as usize)?;
+        self.sgemm(s, a.dptr(), 0, lda as u32, lda as u32, w.k, 0, w.qs.device_ptr(), w.k, c.dptr(), w.n, m, w.n, w.k, w.k.next_multiple_of(32), 0)
+    }
+
     /// Raw launch of astral_ink_sgemm_tn; callers have checked every extent.
     #[allow(clippy::too_many_arguments)]
     fn sgemm(
@@ -1261,8 +1302,8 @@ impl InklingOps {
         need("attn q", q.dlen(), nt * (a.heads * a.head_dim) as usize)?;
         need("attn r", r.dlen(), nt * (a.heads * a.n_rel) as usize)?;
         need("attn sink", sink.dlen(), nt * a.heads as usize)?;
-        need("attn k cache", kc.dlen(), width * a.rows as usize)?;
-        need("attn v cache", vc.dlen(), width * a.rows as usize)?;
+        need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
+        need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
         need("attn out", out.dlen(), nt * (a.heads * a.head_dim) as usize)?;
         need("attn pos", pos.dlen(), 1)?;
@@ -1290,7 +1331,7 @@ impl InklingOps {
             param(&mut cap),
             param(&mut rows),
         ];
-        Self::go(&self.attn_prefill, s, LaunchConfig { grid: (ntok.div_ceil(64), a.heads, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
+        Self::go(if a.kv8 { &self.attn_prefill_kv8 } else { &self.attn_prefill }, s, LaunchConfig { grid: (ntok.div_ceil(64), a.heads, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     /// Groups the `p = ntok * k` router picks in `ids` by expert into tensor-core GEMM work

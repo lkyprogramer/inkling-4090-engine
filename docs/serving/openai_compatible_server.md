@@ -17,7 +17,7 @@ astral serve <model> [options]
 | `--k <n>` | `6` | Most drafted tokens verified per round (1–7) |
 | `--host <addr>` | `0.0.0.0` | Listen address |
 | `--port <port>` | `8000` | Listen port |
-| `--ctx <n>` | `8192` | Context length in tokens (prompt + output) |
+| `--ctx <n>` | `8192` | Context length in tokens (prompt + output); Inkling 2 Mini: up to 205,824, FP8 global K/V above 132,096 |
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
 | `--queue <n>` | `64` | Requests that may wait; more get `503` |
 
@@ -42,7 +42,8 @@ astral serve <model> [options]
 | `stream_options.include_usage` | both | A final chunk with token usage |
 | `stop` | both | String or list of strings; the text stops before the first match |
 | `ignore_eos` | both | Keep generating past the end-of-answer token |
-| `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99] |
+| `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
+| `enable_thinking` | chat | boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
 | `tools` | chat | Function tools; calls come back in `tool_calls` |
 | `speculative` | both | `false` turns speculative decoding off for this request |
 
