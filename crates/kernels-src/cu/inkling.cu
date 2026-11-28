@@ -992,7 +992,11 @@ extern "C" __global__ void astral_ink_conv_residual(const float* __restrict__ x,
 // into part[h][split] = {m, l, acc[hd]}. Splits past the last position exit at once (the grid
 // is fixed so the launch can live in a CUDA graph). Pass 2 merges the splits and the sink.
 #define ATT_CHUNK 64
-template <bool KV8>
+// GK: keys per warp per round. f16 keeps 4 (at the memory bandwidth already). KV8 uses 8 (K18 step 1):
+// its loads are half as large, so with 4 it is bound by loads in flight; on an RTX 4090 a global slot
+// at 128K takes 404 instead of 530 us (16 is slower: 897 us), while skipping the e4m3 decode altogether
+// saves only 4%.
+template <bool KV8, unsigned GK>
 __device__ __forceinline__ void attn_split_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
@@ -1016,9 +1020,8 @@ __device__ __forceinline__ void attn_split_body(
     const float rs = lane < n_rel ? r[(u64)h * n_rel + lane] : 0.0f;
     const float sk = sink[h];
     float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    // Keys warp, warp + 4, ...: processed 4 at a time as independent chains (loads, dots and
+    // Keys warp, warp + 4, ...: processed GK at a time as independent chains (loads, dots and
     // reductions interleaved), then one online-softmax update per group.
-    constexpr unsigned GK = 4;
     for (unsigned start = lo + sp * ATT_CHUNK; start <= pos; start += gridDim.y * ATT_CHUNK) {
     const unsigned end = min(pos + 1, start + ATT_CHUNK);
     for (unsigned j0 = start + warp; j0 < end; j0 += 4u * GK) {
@@ -1107,12 +1110,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
-    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<false>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<false, 4>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split_kv8(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
-    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true, 8>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
 template <bool KV8>
 __device__ __forceinline__ void attn_split1_body(

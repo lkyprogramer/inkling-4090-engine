@@ -8,7 +8,7 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Added
 
-- FP8 (e4m3) K/V for the 8 global slots of Inkling 2 Mini, one f32 scale per position and KV head (`ASTRAL_KV8=1`; always above 132,096 tokens): contexts up to 205,824 tokens (200K + 1,024). On an RTX 4090: 2 GB less memory and +3% decode at 128K, 200K prompt in 60.9 s and decode at 74.4 tok/s; see [docs/hardware/rtx4090.md](docs/hardware/rtx4090.md#fp8-global-kv).
+- FP8 (e4m3) K/V for the 8 global slots of Inkling 2 Mini, one f32 scale per position and KV head (`ASTRAL_KV8=1`; always above 132,096 tokens): contexts up to 205,824 tokens (200K + 1,024). The FP8 split attention takes 8 keys per warp per round (it was bound by loads in flight with 4). On an RTX 4090: 2 GB less memory and +14% decode at 128K (87.7 → 99.6 tok/s), 200K prompt in 61.1 s and decode at 84.2 tok/s; see [docs/hardware/rtx4090.md](docs/hardware/rtx4090.md#fp8-global-kv).
 - `/v1/chat/completions`: `enable_thinking` (top level or in `chat_template_kwargs`) as in the official template: `false` means `reasoning_effort: "none"` unless an effort is given, other non-boolean values are rejected. The `<|content_tool_error|>` and `<|content_invoke_tool_text|>` channels go to `content`, as in the official response template.
 - `astral generate` reads token ids from `@file` (a 200K-token prompt exceeds the argument limit).
 - `ASTRAL_GEMM_F32=1` (experimental, off): prefill F32 projections as one deterministic GEMM instead of a GEMV per token.
