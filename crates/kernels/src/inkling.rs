@@ -92,6 +92,7 @@ pub struct InklingOps {
     moe_group_q: Function,
     attn_split: Function,
     attn_split_kv8: Function,
+    attn_splitm: [Function; 4],
     attn_merge: Function,
     attn_split1: Function,
     attn_split1_kv8: Function,
@@ -163,6 +164,18 @@ pub struct AttnShape {
     pub kv8: bool,
 }
 
+/// Rows per block of the split attention of a multi-token pass (a verify pass) on a global slot:
+/// each key is loaded once for that many rows. `ASTRAL_ATTN_ROWS` = 1 (one row per block, as a
+/// decode step), 4 (default) or 8; the output is bit-identical either way.
+fn attn_rows() -> u32 {
+    static ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("ASTRAL_ATTN_ROWS").ok().as_deref() {
+        Some("1") => 1,
+        Some("8") => 8,
+        _ => 4,
+    })
+}
+
 /// u16 elements of one K or V cache of `rows` positions: f16 rows of `width`, or with `kv8`
 /// (T44) `rows * width` e4m3 bytes followed by `rows * kv_heads` f32 scales (amax / 448).
 pub fn kv_cache_len(width: usize, kv_heads: usize, rows: usize, kv8: bool) -> usize {
@@ -224,6 +237,7 @@ impl InklingOps {
             moe_group_q: f("astral_ink_moe_group_q")?,
             attn_split: f("astral_ink_attn_split")?,
             attn_split_kv8: f("astral_ink_attn_split_kv8")?,
+            attn_splitm: [f("astral_ink_attn_splitm4")?, f("astral_ink_attn_splitm8")?, f("astral_ink_attn_splitm4_kv8")?, f("astral_ink_attn_splitm8_kv8")?],
             attn_merge: f("astral_ink_attn_merge")?,
             attn_split1: f("astral_ink_attn_split1")?,
             attn_split1_kv8: f("astral_ink_attn_split1_kv8")?,
@@ -975,6 +989,7 @@ impl InklingOps {
         let (mut pq, mut pr, mut ps, mut pk, mut pv, mut pb, mut pw, mut pp) = (q.dptr(), r.dptr(), sink.dptr(), kc.dptr(), vc.dptr(), rel_bias.dptr(), work.dptr(), pos.dptr());
         let (mut h, mut kh, mut nr, mut ex, mut win, mut cap, mut ms) = (a.heads, a.kv_heads, a.n_rel, a.extent, a.window, a.capacity, max_splits);
         let mut rows = a.rows;
+        let mut nzv = ntok;
         let mut scale = 1.0f32 / (a.head_dim as f32).sqrt();
         let mut p = [
             param(&mut pq),
@@ -994,16 +1009,25 @@ impl InklingOps {
             param(&mut cap),
             param(&mut ms),
             param(&mut rows),
+            param(&mut nzv),   // read by the multi-row split only
         ];
         // One chunk per split (decode, exact-size prefill splits) or splits looping over chunks
-        // (graph-captured multi-token passes with a capped split count).
-        let f = match (chunk_loop, a.kv8) {
-            (true, false) => &self.attn_split,
-            (true, true) => &self.attn_split_kv8,
-            (false, false) => &self.attn_split1,
-            (false, true) => &self.attn_split1_kv8,
-        };
-        Self::go(f, s, LaunchConfig { grid: (a.heads, max_splits, ntok), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
+        // (graph-captured multi-token passes with a capped split count). A multi-token pass on a
+        // global slot takes several rows per block (sliding-window rows start their chunks at
+        // different keys, so they keep one row per block).
+        let rows_per_block = attn_rows();
+        if chunk_loop && ntok > 1 && a.window == 0 && rows_per_block > 1 {
+            let f = &self.attn_splitm[usize::from(rows_per_block == 8) + 2 * usize::from(a.kv8)];
+            Self::go(f, s, LaunchConfig { grid: (a.heads, max_splits, ntok.div_ceil(rows_per_block)), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
+        } else {
+            let f = match (chunk_loop, a.kv8) {
+                (true, false) => &self.attn_split,
+                (true, true) => &self.attn_split_kv8,
+                (false, false) => &self.attn_split1,
+                (false, true) => &self.attn_split1_kv8,
+            };
+            Self::go(f, s, LaunchConfig { grid: (a.heads, max_splits, ntok), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
+        }
         let (mut pw2, mut po, mut pp2, mut win2, mut cap2, mut ms2) = (work.dptr(), out.dptr(), pos.dptr(), a.window, a.capacity, max_splits);
         let cfg = LaunchConfig { grid: (a.heads, ntok, 1), block: (128, 1, 1), shared_mem_bytes: 0 };
         match gate {

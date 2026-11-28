@@ -1117,6 +1117,161 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split_kv8(
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
     unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true, 8>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
+// The looped split for up to R rows (a verify pass) of one head on a global slot (window 0) per
+// block: every key's K / V is loaded (and decoded) once for all of them instead of once per row.
+// Per row the arithmetic is attn_split_body<KV8, GK>'s: the same chunks, key groups, masks and
+// online-softmax updates, so each row is bit-identical to a one-row pass (and so to a decode
+// step). blockIdx.z = group of R rows; nz = rows in the pass. On an RTX 4090 R = 4 is the default
+// (ASTRAL_ATTN_ROWS): R = 8 needs 218 registers with FP8 and is slower there, equal with f16.
+template <bool KV8, unsigned GK, unsigned R>
+__device__ __forceinline__ void attn_splitm_body(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { PDL_WAIT();
+    constexpr unsigned HD = 128;
+    (void)window;   // 0: global slots only (sliding-window rows start their chunks at different keys)
+    const unsigned h = blockIdx.x, sp = blockIdx.y, z0 = blockIdx.z * R;
+    if (z0 >= nz) return;
+    const unsigned nr = min(R, nz - z0);
+    const unsigned kvh = h / (heads / kv_heads);
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned width = kv_heads * HD;
+    unsigned pos[R];
+    float4 qv[R];
+    float rs[R], sk[R], m[R], l[R], a0[R], a1[R], a2[R], a3[R];
+    unsigned pmax = 0;
+#pragma unroll
+    for (unsigned i = 0; i < R; ++i) {
+        const unsigned z = z0 + (i < nr ? i : nr - 1);   // rows past nr repeat the last (not written)
+        pos[i] = min((unsigned)pos_p[0] + z, capacity - 1u);
+        pmax = max(pmax, pos[i]);
+        const u64 qh = (u64)z * heads + h;
+        qv[i] = reinterpret_cast<const float4*>(q + qh * HD)[lane];
+        rs[i] = lane < n_rel ? r[qh * n_rel + lane] : 0.0f;
+        sk[i] = sink[qh];
+        m[i] = -INFINITY; l[i] = 0.0f; a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f;
+    }
+    if (sp * ATT_CHUNK > pmax) return;
+    for (unsigned start = sp * ATT_CHUNK; start <= pmax; start += gridDim.y * ATT_CHUNK) {
+    const unsigned emax = min(pmax + 1, start + ATT_CHUNK);
+    for (unsigned j0 = start + warp; j0 < emax; j0 += 4u * GK) {
+        float4 kf[GK];
+        uint2 vr[GK];
+        float ks[GK], vsc[GK];
+#pragma unroll
+        for (unsigned u = 0; u < GK; ++u) {
+            const unsigned j = j0 + 4u * u;
+            const u64 prow = kv_row(j < emax ? j : j0, rows);
+            const u64 row = prow * width + (u64)kvh * HD;
+            ks[u] = scale;
+            if constexpr (KV8) {
+                kf[u] = e4m3x4(reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(kc) + row)[lane]);
+                vr[u].x = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(vc) + row)[lane];
+                const u64 si = prow * kv_heads + kvh;
+                ks[u] *= kv8_scales(kc, rows, width)[si];
+                vsc[u] = kv8_scales(vc, rows, width)[si];
+            } else {
+                const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
+                vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
+                const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                kf[u] = make_float4(k01.x, k01.y, k23.x, k23.y);
+                vsc[u] = 1.0f;
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < R; ++i) {
+            const unsigned end = min(pos[i] + 1, start + ATT_CHUNK);
+            if (i >= nr || j0 >= end) continue;   // the one-row pass never runs this group for this row
+            float sc[GK];
+#pragma unroll
+            for (unsigned u = 0; u < GK; ++u) {
+                const unsigned j = j0 + 4u * u;
+                const unsigned jj = j < end ? j : j0;
+                float tt = ks[u] * (qv[i].x * kf[u].x + qv[i].y * kf[u].y + qv[i].z * kf[u].z + qv[i].w * kf[u].w);
+                const unsigned dist = pos[i] - jj;
+                if (lane < n_rel && dist < extent) tt = fmaf(rel_bias[(u64)dist * n_rel + lane], rs[i], tt);
+                sc[u] = tt;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (unsigned u = 0; u < GK; ++u) sc[u] += __shfl_xor_sync(0xffffffffu, sc[u], o);
+            }
+            float mx = m[i];
+#pragma unroll
+            for (unsigned u = 0; u < GK; ++u) {
+                sc[u] = (j0 + 4u * u < end) ? sc[u] - sk[i] : -INFINITY;
+                mx = fmaxf(mx, sc[u]);
+            }
+            const float c = expf(m[i] - mx);
+            l[i] *= c; a0[i] *= c; a1[i] *= c; a2[i] *= c; a3[i] *= c;
+#pragma unroll
+            for (unsigned u = 0; u < GK; ++u) {
+                const float p = expf(sc[u] - mx);
+                float4 vf;
+                float pv = p;
+                if constexpr (KV8) {
+                    vf = e4m3x4(vr[u].x);
+                    pv = p * vsc[u];
+                } else {
+                    const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
+                    const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
+                    vf = make_float4(v01.x, v01.y, v23.x, v23.y);
+                }
+                l[i] += p;
+                a0[i] = fmaf(pv, vf.x, a0[i]); a1[i] = fmaf(pv, vf.y, a1[i]);
+                a2[i] = fmaf(pv, vf.z, a2[i]); a3[i] = fmaf(pv, vf.w, a3[i]);
+            }
+            m[i] = mx;
+        }
+    }
+    }
+    __shared__ float wm[4], wl[4], wacc[4][HD];
+    const unsigned d = threadIdx.x;   // 128 threads = HD
+#pragma unroll
+    for (unsigned i = 0; i < R; ++i) {
+        if (i >= nr || sp * ATT_CHUNK > pos[i]) continue;   // the one-row pass returns without writing
+        if (lane == 0) { wm[warp] = m[i]; wl[warp] = l[i]; }
+        wacc[warp][lane * 4 + 0] = a0[i]; wacc[warp][lane * 4 + 1] = a1[i];
+        wacc[warp][lane * 4 + 2] = a2[i]; wacc[warp][lane * 4 + 3] = a3[i];
+        __syncthreads();
+        const float M = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        float* out = part + (((u64)(z0 + i) * heads + h) * max_splits + sp) * (HD + 2);
+        float acc = 0.0f, L = 0.0f;
+#pragma unroll
+        for (unsigned w = 0; w < 4; ++w) {
+            const float f = wm[w] == -INFINITY ? 0.0f : expf(wm[w] - M);
+            acc = fmaf(wacc[w][d], f, acc);
+            L = fmaf(wl[w], f, L);
+        }
+        out[2 + d] = acc;
+        if (d == 0) { out[0] = M; out[1] = L; }
+        __syncthreads();   // the next row reuses wm / wl / wacc
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_splitm4(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { attn_splitm_body<false, 4, 4>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows, nz); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_splitm8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { attn_splitm_body<false, 4, 8>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows, nz); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_splitm4_kv8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { attn_splitm_body<true, 8, 4>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows, nz); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_splitm8_kv8(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { attn_splitm_body<true, 8, 8>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows, nz); }
+
 template <bool KV8>
 __device__ __forceinline__ void attn_split1_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
