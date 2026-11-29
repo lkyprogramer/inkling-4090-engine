@@ -551,9 +551,9 @@ impl Exec<'_> {
     fn mm_f32(&self, m: &GemvMatrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ntok: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
         if ntok == 1 && !decode_mt() {
             self.gemv.launch(self.st, m, x, 0, y)
-        } else if !small_batch(ntok) && m.ty == GemvType::F32 && m.n_mats == 1 && std::env::var_os("ASTRAL_GEMM_F32").is_some() {
-            // K13 step 0 (ASTRAL_GEMM_F32=1, under test): prefill F32 projections as one
-            // deterministic GEMM instead of a GEMV per token.
+        } else if ntok >= GEMM_F32_MIN && m.ty == GemvType::F32 && m.n_mats == 1 && gemm_f32() {
+            // Long prefill chunks: F32 projections as one deterministic GEMM instead of a GEMV
+            // per token (below the threshold the GEMVs are as fast or faster).
             self.ops.gemm_f32_det(self.st, x, m.k as usize, m, y, ntok as u32)
         } else {
             self.gemv.launch_ids(self.st, m, x, m.k, y, &zero_ids.view(0, ntok)?)
@@ -1555,6 +1555,13 @@ fn small_q8_mma(ctx: &Context) -> Result<bool> {
     }
     let (major, minor) = ctx.device().compute_capability()?;
     Ok(astral_core::arch::ArchProfile::from_compute_capability(major, minor) != Some(astral_core::arch::ArchProfile::Sm89))
+}
+
+/// Rows from which prefill's F32 projections use the GEMM (`ASTRAL_GEMM_F32=0` never).
+const GEMM_F32_MIN: usize = 1024;
+
+fn gemm_f32() -> bool {
+    std::env::var_os("ASTRAL_GEMM_F32").is_none_or(|v| v != "0")
 }
 
 /// Passes of 2..=8 tokens (speculative verification) use the grouped dp4a GEMV instead of the
