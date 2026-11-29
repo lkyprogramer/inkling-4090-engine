@@ -39,6 +39,8 @@ pub struct Job {
     pub max_tokens: usize,
     pub stop_ids: Vec<u32>,
     pub use_draft: bool,
+    /// `(temperature, top_p, seed)`; None: greedy.
+    pub sampling: Option<(f32, f32, u64)>,
     pub tx: Sender<Event>,
 }
 
@@ -148,6 +150,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         return Ok(());
     }
     s.reset()?;
+    s.set_sampling(job.sampling)?;
     let mut n = 0usize;
     // Emits one token; false when the request is over (stop token, length or a cancel).
     let mut emit = |t: u32| -> Option<&'static str> {

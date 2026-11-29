@@ -152,7 +152,15 @@ fn load_session(path: &str, capacity: u32) -> Result<astral_model::inkling::Sess
     let t0 = std::time::Instant::now();
     let w = astral_model::inkling::Weights::load(&ctx, &g)?;
     eprintln!("loaded {:.2} GB of weights in {:.1} s", w.bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
-    astral_model::inkling::Session::new(&ctx, w, capacity)
+    let mut s = astral_model::inkling::Session::new(&ctx, w, capacity)?;
+    // ASTRAL_SAMPLE=temperature,top_p,seed: sample instead of greedy decoding.
+    if let Ok(v) = std::env::var("ASTRAL_SAMPLE") {
+        let bad = || astral_core::AstralError::Invalid("ASTRAL_SAMPLE must be temperature,top_p,seed".into());
+        let f: Vec<&str> = v.split(',').collect();
+        let [t, p, seed] = f[..] else { return Err(bad()) };
+        s.set_sampling(Some((t.parse().map_err(|_| bad())?, p.parse().map_err(|_| bad())?, seed.parse().map_err(|_| bad())?)))?;
+    }
+    Ok(s)
 }
 
 /// Max |a - b| over the printed first/last three values of each row.

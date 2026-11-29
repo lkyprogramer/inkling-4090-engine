@@ -7,7 +7,9 @@
 //! `POST /tokenize`. One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
 //!
-//! Decoding is greedy: `temperature`, `top_p` and `seed` are accepted and ignored.
+//! Decoding is greedy unless the request sets `temperature` above 0; then `top_p` (default 1) and
+//! `seed` (default: one per request) apply. A fixed seed gives the same tokens with and without a
+//! draft.
 
 #![forbid(unsafe_code)]
 
@@ -116,6 +118,30 @@ fn thinking_alias(body: &Value, effort: Option<&Value>) -> std::result::Result<O
     }
 }
 
+/// `(temperature, top_p, seed)` of a request, None for greedy decoding (no temperature, or 0).
+fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result<Option<(f32, f32, u64)>, String> {
+    let num = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or(format!("{k} must be a number")),
+    };
+    let (t, top_p) = (num("temperature")?.unwrap_or(0.0), num("top_p")?.unwrap_or(1.0));
+    let seed = match body.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().or_else(|| v.as_i64().map(|s| s as u64)).ok_or("seed must be an integer")?),
+    };
+    if !(0.0..=2.0).contains(&t) {
+        return Err(format!("temperature must be between 0 and 2, got {t}"));
+    }
+    if !(0.0..=1.0).contains(&top_p) {
+        return Err(format!("top_p must be between 0 and 1, got {top_p}"));
+    }
+    // Too small to sample from in f32: greedy, the limit of both.
+    if t < 1e-3 || top_p < 1e-6 {
+        return Ok(None);
+    }
+    Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
+}
+
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
     let text = if chat_req || body.get("messages").is_some() {
@@ -175,9 +201,13 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let use_draft = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+        Ok(s) => s,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
     let stops = stop_strings(body);
     let (tx, rx) = mpsc::channel();
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, tx };
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, tx };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
@@ -320,7 +350,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::thinking_alias;
+    use super::{sampling, thinking_alias};
     use serde_json::{json, Value};
 
     fn eff(body: Value) -> Result<Option<Value>, String> {
@@ -339,5 +369,19 @@ mod tests {
         assert_eq!(eff(json!({"reasoning_effort": null, "enable_thinking": false})).unwrap(), Some(json!("none")));
         assert_eq!(eff(json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), None);
         assert!(eff(json!({"enable_thinking": "false"})).is_err());
+    }
+
+    #[test]
+    fn sampling_parameters() {
+        let s = |b: Value| sampling(&b, || 7);
+        assert_eq!(s(json!({})).unwrap(), None);
+        assert_eq!(s(json!({"temperature": 0, "top_p": 0.5, "seed": 1})).unwrap(), None);
+        assert_eq!(s(json!({"temperature": null})).unwrap(), None);
+        assert_eq!(s(json!({"temperature": 1, "top_p": 0})).unwrap(), None);
+        assert_eq!(s(json!({"temperature": 0.5})).unwrap(), Some((0.5, 1.0, 7)));
+        assert_eq!(s(json!({"temperature": 1, "top_p": 0.5, "seed": -1})).unwrap(), Some((1.0, 0.5, u64::MAX)));
+        for b in [json!({"temperature": -0.1}), json!({"temperature": 2.5}), json!({"temperature": "1"}), json!({"top_p": 1.1}), json!({"seed": 1.5})] {
+            assert!(s(b).is_err());
+        }
     }
 }

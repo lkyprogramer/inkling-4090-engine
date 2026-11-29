@@ -633,6 +633,8 @@ pub struct Spec {
     pub(crate) forced_host: Vec<u32>,
     /// Rows of the last prefill chunk (its last row is the newest committed token's features).
     pub(crate) last_rows: usize,
+    /// Rows of the last verify pass (the later rows of `logits_all` are stale).
+    pub(crate) last_verified: usize,
     pub stats: SpecStats,
     /// Diagnostics: one JSON line per round (`ASTRAL_SPEC_LOG=<file>`, appended): context
     /// position before the round, drafts verified, drafts accepted, wall time.
@@ -713,6 +715,7 @@ impl Spec {
             first: None,
             policy: Policy::new(k, std::env::var_os("ASTRAL_SPEC_FIXED").is_none()),
             last_rows: 1,
+            last_verified: 0,
             forced: None,
             forced_host: Vec::new(),
             stats: SpecStats::default(),

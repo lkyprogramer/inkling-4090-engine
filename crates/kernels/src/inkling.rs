@@ -69,6 +69,7 @@ pub struct InklingOps {
     add: Function,
     mul_sigmoid: Function,
     softcap: Function,
+    sample: Function,
     argmax: Function,
     rms_q8: Function,
     attn_prep: Function,
@@ -214,6 +215,7 @@ impl InklingOps {
             add: f("astral_ink_add")?,
             mul_sigmoid: f("astral_ink_mul_sigmoid")?,
             softcap: f("astral_ink_softcap")?,
+            sample: f("astral_ink_sample")?,
             argmax: f("astral_ink_argmax")?,
             rms_q8: f("astral_ink_rms_q8")?,
             attn_prep: f("astral_ink_attn_prep")?,
@@ -609,6 +611,22 @@ impl InklingOps {
         let (mut px, mut nn, mut c) = (x.dptr(), n, cap);
         let mut p = [param(&mut px), param(&mut nn), param(&mut c)];
         Self::go(&self.softcap, s, elementwise(n), &mut p)
+    }
+
+    /// Replaces the greedy picks `out[..rows]` by samples when `prm` (see `astral_ink_sample`) has a
+    /// temperature; row r is the token for position `pos + off + r + 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample(&self, s: &Stream, x: &dyn Dev<f32>, stride: u32, n: u32, rows: u32, prm: &dyn Dev<u32>, pos: &dyn Dev<i32>, off: u32, out: &mut dyn DevMut<i32>) -> Result<()> {
+        if rows == 0 {
+            return Err(invalid("sample: no rows".into()));
+        }
+        need("sample x", x.dlen(), (rows as usize - 1) * stride as usize + n as usize)?;
+        need("sample prm", prm.dlen(), 4)?;
+        need("sample pos", pos.dlen(), 1)?;
+        need("sample out", out.dlen(), rows as usize)?;
+        let (mut px, mut ps, mut nn, mut pp, mut po, mut of, mut pt) = (x.dptr(), stride, n, prm.dptr(), pos.dptr(), off, out.dptr());
+        let mut p = [param(&mut px), param(&mut ps), param(&mut nn), param(&mut pp), param(&mut po), param(&mut of), param(&mut pt)];
+        Self::go(&self.sample, s, LaunchConfig { grid: (rows, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     /// Greedy pick over the first `n` logits.

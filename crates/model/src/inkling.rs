@@ -433,6 +433,8 @@ struct Scratch {
     logits: DeviceBuffer<f32>,
     token: DeviceBuffer<i32>,
     pos: DeviceBuffer<i32>,
+    /// Sampling parameters `{1 / T, top_p, seed}` (f32 bits, f32 bits, u64); all zero: greedy.
+    smp: DeviceBuffer<u32>,
     next: DeviceBuffer<i32>,
     qa: [QAct; 3],
     qa_attn: QAct,
@@ -673,6 +675,7 @@ impl Session {
             logits: z(c.vocab_padded)?,
             token: DeviceBuffer::<i32>::zeroed(ctx, t)?,
             pos: DeviceBuffer::<i32>::zeroed(ctx, 1)?,
+            smp: DeviceBuffer::<u32>::zeroed(ctx, 4)?,
             next: DeviceBuffer::<i32>::zeroed(ctx, 1)?,
             qa: [QAct::with_f16(ctx, d as u32, t as u32)?, QAct::with_f16(ctx, d as u32, t as u32)?, QAct::with_f16(ctx, d as u32, t as u32)?],
             qa_attn: QAct::with_f16(ctx, (c.heads * c.head_dim) as u32, t as u32)?,
@@ -748,7 +751,22 @@ impl Session {
         Ok(())
     }
 
-    /// Runs one token at position `self.pos`; returns the greedy next token and advances.
+    /// Sampling for the following calls: `(temperature, top_p, seed)`, or None for greedy decoding
+    /// (the default; also temperature 0). Kept across [`Session::reset`]. The sample for a position
+    /// depends only on the logits, the seed and the position, so speculative and plain decoding
+    /// give the same tokens.
+    pub fn set_sampling(&mut self, p: Option<(f32, f32, u64)>) -> Result<()> {
+        let words = match p {
+            Some((t, _, _)) if t == 0.0 => [0u32; 4],
+            Some((t, top_p, seed)) if (1e-3..=100.0).contains(&t) && top_p > 0.0 && top_p <= 1.0 => [(1.0 / t).to_bits(), top_p.to_bits(), seed as u32, (seed >> 32) as u32],
+            Some((t, top_p, _)) => return Err(bad(format!("sampling: temperature {t} / top_p {top_p} out of range"))),
+            None => [0u32; 4],
+        };
+        self.stream.synchronize()?;
+        self.s.smp.copy_from_slice(&words)
+    }
+
+    /// Runs one token at position `self.pos`; returns the next token (greedy or sampled) and advances.
     ///
     /// The first plain step captures the whole forward pass into a CUDA graph; later steps
     /// replay it (token and position live in device buffers, so the graph never changes).
@@ -1098,6 +1116,7 @@ impl Session {
         let t0 = std::time::Instant::now();
         round.launch(stream)?;
         stream.synchronize()?;
+        sp.last_verified = kv + 1;
         let o = sp.out.to_vec()?;
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let c = (o[0].max(1) as usize).min(kv + 1);
@@ -1170,7 +1189,9 @@ impl Session {
         let sp = self.spec.as_deref().ok_or_else(|| bad("spec_round_logits: speculative decoding is not enabled".into()))?;
         let vp = self.w.output.n as usize;
         let all = sp.logits_all.to_vec()?;
-        Ok((0..=sp.k).map(|r| all[r * vp..r * vp + self.w.cfg.vocab].to_vec()).collect())
+        // Only the rows the last round verified (an adaptive k leaves older ones behind).
+        let rows = sp.last_verified.min(sp.k + 1);
+        Ok((0..rows).map(|r| all[r * vp..r * vp + self.w.cfg.vocab].to_vec()).collect())
     }
 
     /// Whether [`Session::enable_spec`] was called.
@@ -1463,6 +1484,7 @@ fn forward(
                     }
                 }
             }
+            ex.ops.sample(ex.st, &**lg, vp as u32, cfg.vocab as u32, ntok as u32, &s.smp, &s.pos, 0, &mut **na)?;
             return Ok(());
         }
     }
@@ -1487,7 +1509,8 @@ fn forward(
     if cfg.softcap != 0.0 {
         ex.ops.softcap(ex.st, &mut s.logits, w.output.n, cfg.softcap)?;
     }
-    ex.ops.argmax(ex.st, &s.logits, cfg.vocab as u32, &mut s.next)
+    ex.ops.argmax(ex.st, &s.logits, cfg.vocab as u32, &mut s.next)?;
+    ex.ops.sample(ex.st, &s.logits, w.output.n, cfg.vocab as u32, 1, &s.smp, &s.pos, ntok as u32 - 1, &mut s.next)
 }
 
 /// The prefill extras when speculative decoding is on: every token's features.

@@ -45,7 +45,74 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     mxfp4_mma_cases(ctx, &mut out)?;
     gemv_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
+    sample_cases(ctx, &mut out)?;
     Ok(out)
+}
+
+/// `astral_ink_sample`: frequencies over 262144 positions of one 24-token distribution against the
+/// exact probabilities (chi-square, limit at p = 1e-6 for the kept tokens), with the same counts
+/// against a wrong temperature / top_p as the control that must fail; greedy and repeat behaviour.
+fn sample_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::inkling::InklingOps;
+    let reg = KernelRegistry::load(ctx)?;
+    let ops = InklingOps::new(&reg)?;
+    let st = Stream::new(ctx)?;
+    let (n, rows, iters) = (24usize, 4096usize, 64usize);
+    let one: Vec<f32> = (0..n).map(|i| 5.0 - 0.17 * ((i * 7) % n) as f32).collect();
+    let x: Vec<f32> = (0..rows).flat_map(|_| one.iter().copied()).collect();
+    let dx = DeviceBuffer::from_slice(ctx, &x)?;
+    let probs = |t: f64, top_p: f64| -> Vec<f64> {
+        let mut ord: Vec<usize> = (0..n).collect();
+        ord.sort_by(|&a, &b| one[b].total_cmp(&one[a]));
+        let w: Vec<f64> = one.iter().map(|&v| ((v as f64 - 5.0) / t).exp()).collect();
+        let z: f64 = w.iter().sum();
+        let mut p = vec![0.0; n];
+        let mut mass = 0.0;
+        for i in ord {
+            if mass >= top_p * z {
+                break;
+            }
+            p[i] = w[i];
+            mass += w[i];
+        }
+        p.iter().map(|v| v / mass).collect()
+    };
+    let run = |t: f32, top_p: f32, seed: u64| -> Result<Vec<i32>> {
+        let prm = DeviceBuffer::from_slice(ctx, &[if t > 0.0 { (1.0 / t).to_bits() } else { 0 }, top_p.to_bits(), seed as u32, (seed >> 32) as u32])?;
+        let mut all = Vec::new();
+        for i in 0..iters {
+            let pos = DeviceBuffer::from_slice(ctx, &[(i * rows) as i32])?;
+            let mut o = DeviceBuffer::from_slice(ctx, &vec![-1i32; rows])?;
+            ops.sample(&st, &dx, n as u32, n as u32, rows as u32, &prm, &pos, 0, &mut o)?;
+            st.synchronize()?;
+            all.extend(o.to_vec()?);
+        }
+        Ok(all)
+    };
+    let chi2 = |s: &[i32], p: &[f64]| -> f64 {
+        let mut c = vec![0f64; n];
+        for &t in s {
+            if t < 0 || t as usize >= n {
+                return f64::INFINITY;
+            }
+            c[t as usize] += 1.0;
+        }
+        let total = s.len() as f64;
+        c.iter().zip(p).map(|(&o, &q)| if q == 0.0 { if o > 0.0 { f64::INFINITY } else { 0.0 } } else { (o - total * q).powi(2) / (total * q) }).sum()
+    };
+    for (t, top_p) in [(1.0f32, 1.0f32), (0.7, 1.0), (1.3, 0.8), (0.8, 0.35)] {
+        let s = run(t, top_p, 0x1234_5678_9abc)?;
+        let good = chi2(&s, &probs(t as f64, top_p as f64));
+        // Wilson-Hilferty quantile.
+        let df = probs(t as f64, top_p as f64).iter().filter(|&&q| q > 0.0).count().saturating_sub(1).max(1) as f64;
+        let lim = df * (1.0 - 2.0 / (9.0 * df) + 4.753 * (2.0 / (9.0 * df)).sqrt()).powi(3);
+        let wrong = chi2(&s, &probs(t as f64 * 1.15, top_p as f64)).min(chi2(&s, &probs(t as f64, (top_p as f64 * 0.8).min(0.8))));
+        out.push(exact("astral_ink_sample", format!("T {t} top_p {top_p}"), good < lim && wrong > lim, Some(format!("chi2 {good:.1}, control {wrong:.1}, limit {lim:.1}"))));
+    }
+    let (a, b, c) = (run(1.0, 1.0, 5)?, run(1.0, 1.0, 5)?, run(1.0, 1.0, 6)?);
+    let (d, g) = (run(1.0, 1.0, 5 | 1 << 40)?, run(0.0, 1.0, 5)?);
+    out.push(exact("astral_ink_sample", "seed repeats / differs, greedy untouched".into(), a == b && a != c && a != d && g.iter().all(|&t| t == -1), None));
+    Ok(())
 }
 
 fn rmsnorm_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {

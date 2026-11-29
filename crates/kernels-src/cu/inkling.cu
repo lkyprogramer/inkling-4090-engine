@@ -573,6 +573,95 @@ extern "C" __global__ void astral_ink_add(const float* __restrict__ a, const flo
 extern "C" __global__ void astral_ink_mul_sigmoid(float* __restrict__ x, const float* __restrict__ g, unsigned n) { PDL_WAIT();
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] *= 1.0f / (1.0f + expf(-g[i]));
 }
+// Philox4x32-10: first output word of counter (c0, c1, 0, 0) under key (k0, k1).
+__device__ __forceinline__ unsigned philox(unsigned c0, unsigned c1, unsigned k0, unsigned k1) {
+    unsigned c2 = 0, c3 = 0;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const u64 a = (u64)0xD2511F53u * c0, b = (u64)0xCD9E8D57u * c2;
+        c0 = (unsigned)(b >> 32) ^ c1 ^ k0;
+        c1 = (unsigned)b;
+        c2 = (unsigned)(a >> 32) ^ c3 ^ k1;
+        c3 = (unsigned)a;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return c0;
+}
+
+__device__ __forceinline__ float block_sum1024(float v, float* sh) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31u) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (unsigned w = 0; w < 32; ++w) t += sh[w];
+    __syncthreads();
+    return t;
+}
+
+// Sampling (T50). prm = {1 / temperature, top_p, seed lo, seed hi}; 1 / temperature = 0 returns at
+// once and leaves the greedy pick in out[]. Otherwise row r (x + r * stride, first n logits, the
+// token for position pos[0] + off + r + 1) gets argmax_i(x[i] / T + g_i) with Gumbel noise g_i from
+// Philox keyed by the seed at counter (position, token id): an exact categorical sample that depends
+// only on the logits, the seed and the position, so decode steps and verify rows pick the same
+// token. top_p < 1: only tokens with x[i] / T - max >= cut take part, cut the largest bisected
+// threshold whose mass is >= top_p. One block per row. Grid (rows), 1024 threads.
+extern "C" __global__ void __launch_bounds__(1024) astral_ink_sample(const float* __restrict__ x, unsigned stride, unsigned n, const unsigned* __restrict__ prm,
+                                                                     const int* __restrict__ pos, unsigned off, int* __restrict__ out) { PDL_WAIT();
+    const float it = __uint_as_float(prm[0]), top_p = __uint_as_float(prm[1]);
+    if (!(it > 0.0f)) return;
+    __shared__ float sh[32];
+    __shared__ unsigned si[32];
+    const unsigned tid = threadIdx.x, r = blockIdx.x;
+    x += (u64)r * stride;
+    float cut = -INFINITY, mx = -INFINITY;
+    for (unsigned i = tid; i < n; i += 1024u) mx = fmaxf(mx, x[i]);
+    mx = warp_max(mx);
+    if ((tid & 31u) == 0) sh[tid >> 5] = mx;
+    __syncthreads();
+    for (unsigned w = 0; w < 32; ++w) mx = fmaxf(mx, sh[w]);
+    __syncthreads();
+    if (top_p < 1.0f) {
+        float z = 0.0f;
+        for (unsigned i = tid; i < n; i += 1024u) z += expf((x[i] - mx) * it);
+        z = block_sum1024(z, sh);
+        float lo = -88.0f, hi = 0.0f;   // mass(>= lo) is enough; mass(>= hi) may be
+        for (int b = 0; b < 26; ++b) {
+            const float mid = 0.5f * (lo + hi);
+            float m = 0.0f;
+            for (unsigned i = tid; i < n; i += 1024u) {
+                const float y = (x[i] - mx) * it;
+                if (y >= mid) m += expf(y);
+            }
+            m = block_sum1024(m, sh);
+            if (m >= top_p * z) lo = mid; else hi = mid;
+        }
+        cut = lo;
+    }
+    const unsigned p = (unsigned)(pos[0] + (int)(off + r) + 1);
+    float best = -INFINITY;
+    unsigned idx = 0xffffffffu;
+    for (unsigned i = tid; i < n; i += 1024u) {
+        const float y = (x[i] - mx) * it;
+        if (y < cut) continue;
+        // -log(E), E = -log(1 - v) exponential; v in (0, 1 - 2^-24] keeps both logs finite.
+        const float v = fminf(((float)philox(p, i, prm[2], prm[3]) + 0.5f) * 2.3283064365386963e-10f, 0.99999994f);
+        const float k = y - logf(-log1pf(-v));
+        if (k > best) { best = k; idx = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const unsigned oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (ob > best || (ob == best && oi < idx)) { best = ob; idx = oi; }
+    }
+    if ((tid & 31u) == 0) { sh[tid >> 5] = best; si[tid >> 5] = idx; }
+    __syncthreads();
+    if (tid == 0) {
+        for (unsigned w = 1; w < 32; ++w) if (sh[w] > best || (sh[w] == best && si[w] < idx)) { best = sh[w]; idx = si[w]; }
+        if (idx < n) out[r] = (int)idx;
+    }
+}
+
 // x = cap * tanh(x / cap)
 extern "C" __global__ void astral_ink_softcap(float* __restrict__ x, unsigned n, float cap) { PDL_WAIT();
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = cap * tanhf(x[i] / cap);
