@@ -1009,7 +1009,7 @@ impl InklingOps {
             param(&mut cap),
             param(&mut ms),
             param(&mut rows),
-            param(&mut nzv),   // read by the multi-row split only
+            param(&mut nzv), // read by the multi-row split only
         ];
         // One chunk per split (decode, exact-size prefill splits) or splits looping over chunks
         // (graph-captured multi-token passes with a capped split count). A multi-token pass on a

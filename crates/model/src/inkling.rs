@@ -983,20 +983,27 @@ impl Session {
             }
             out.extend(r);
         }
-        // Diagnostics: time the draft-only graph (ASTRAL_SPEC_PROFILE=1).
+        self.spec_profile()?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Diagnostics after a speculative run: times the draft-only graph (`ASTRAL_SPEC_PROFILE=1`;
+    /// otherwise nothing).
+    pub fn spec_profile(&mut self) -> Result<()> {
         if std::env::var_os("ASTRAL_SPEC_PROFILE").is_some() {
             let Session { stream, spec, .. } = self;
-            let sp = spec.as_deref_mut().expect("spec_begin checked");
+            let sp = spec.as_deref_mut().ok_or_else(|| bad("spec_profile: speculative decoding is not enabled".into()))?;
+            let first = sp.first.as_ref().ok_or_else(|| bad("spec_profile: no speculative run yet".into()))?;
             let reps = 50;
             let t = std::time::Instant::now();
             for _ in 0..reps {
-                sp.first.as_ref().expect("captured in spec_begin").launch(stream)?;
+                first.launch(stream)?;
             }
             stream.synchronize()?;
             eprintln!("profile: draft step {:.3} ms (graph replay)", t.elapsed().as_secs_f64() / reps as f64 * 1e3);
         }
-        out.truncate(n);
-        Ok(out)
+        Ok(())
     }
 
     /// Starts a speculative generation (needs [`Session::enable_spec`]): prefills `prompt`

@@ -906,12 +906,23 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         let tp = t0.elapsed().as_secs_f64();
         s.reset()?;
         let before = s.spec_stats().unwrap_or_default();
+        // Session::spec_generate, with the decode loop timed on its own (the prompt's prefill
+        // varies by a few tenths of a second at 200K, more than a 64-token decode takes).
+        let mut out = vec![s.spec_begin(&prompt)?];
         let t1 = std::time::Instant::now();
-        spec_out = s.spec_generate(&prompt, n)?;
-        let total = t1.elapsed().as_secs_f64();
+        while out.len() < n {
+            let r = s.spec_next()?;
+            if r.is_empty() {
+                break;
+            }
+            out.extend(r);
+        }
+        let decode = t1.elapsed().as_secs_f64().max(1e-9);
+        s.spec_profile()?;
+        out.truncate(n);
+        spec_out = out;
         let st = s.spec_stats().unwrap_or_default();
         let (rounds, acc, drafted) = (st.rounds - before.rounds, st.accepted - before.accepted, st.drafted - before.drafted);
-        let decode = (total - tp).max(1e-9);
         println!(
             "run {rep}: prefill {} tok {:.1} ms; decode {} tok in {:.3} s = {:.1} tok/s; {rounds} rounds, {:.2} tokens/round, acceptance {:.1}% of {drafted} verified drafts",
             prompt.len(),
