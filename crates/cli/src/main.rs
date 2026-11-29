@@ -595,23 +595,31 @@ fn cmd_t45_diff(path: &str, p: &str, k: &str, ids: &[String]) -> Result<bool> {
         (m, a[..n].iter().zip(&b[..n]).all(|(x, y)| x.to_bits() == y.to_bits()))
     };
     let mut first = None;
+    let mut tap_bad = false;
     for (i, ((sa, va), (sb, vb))) in ca.iter().zip(&cb).enumerate() {
         let d = va.len();
+        // Row 0 of the (k + 1)-row capture; a slot or length mismatch counts as a difference.
         let (m, same) = cmp(va, &vb[..d.min(vb.len())]);
+        let same = same && sa == sb && d > 0 && vb.len() == d * (k + 1);
         if !same && first.is_none() {
             first = Some((i, *sa));
         }
         println!("{}", serde_json::json!({"visit": i, "slot": sa, "slot_b": sb, "max_abs": m, "identical": same}));
     }
+    if da.len() != db.len() {
+        return Err(bad(format!("t45-diff: {} vs {} taps", da.len(), db.len())));
+    }
     for ((na, va), (nb, vb)) in da.iter().zip(&db) {
         let (m, same) = cmp(va, vb);
+        let same = same && na == nb && !va.is_empty() && vb.len() >= va.len();
+        tap_bad |= !same;
         println!("{}", serde_json::json!({"tap": na, "tap_b": nb, "max_abs": m, "identical": same}));
     }
     match first {
         Some((i, slot)) => println!("first difference: visit {i} (slot {slot}) of {}", ca.len()),
         None => println!("row 0 identical in all {} slots", ca.len()),
     }
-    Ok(true)
+    Ok(!ca.is_empty() && first.is_none() && !tap_bad)
 }
 
 /// `ls-diag <model> <first> <ids...|@file>`: loop self-speculation diagnosis (`ASTRAL_LS_DIAG=1`;

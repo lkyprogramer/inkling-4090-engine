@@ -530,6 +530,8 @@ struct QItem {
     unsigned e, n, xi[NB], yi[NB];
 };
 
+__device__ __forceinline__ uint4 ld_stream16(const void* p);   // below: L1::no_allocate
+
 template <int WT>
 __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
                                            const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
@@ -588,7 +590,7 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
 #pragma unroll
             for (unsigned i = 0; i < U; ++i) {
                 const unsigned u = base + sub + G * i;
-                if (u < units) wv[i] = __ldg(w + u);
+                if (u < units) wv[i] = ld_stream16(w + u);
             }
 #pragma unroll
             for (unsigned i = 0; i < U; ++i) {
@@ -1058,7 +1060,8 @@ __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* _
             }
             if (tid < G2_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4));
         }
-        for (unsigned c = tid; c < MMA_TOK * 8u; c += blockDim.x) {
+        // Only the tiles that are multiplied (count rounded up to 8 rows).
+        for (unsigned c = tid; c < ntiles * 64u; c += blockDim.x) {
             const unsigned j = c >> 3, part = c & 7u;
             cp_async16(S.b + j * G3_BROWH + part * 8u, xh + (u64)xrow[j] * K + k0 + part * 8u);
         }
