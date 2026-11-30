@@ -72,6 +72,19 @@ fn tool_args(f: &Value) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// Function name of the last tool call with this id in `before`.
+fn called_name<'a>(before: &'a [Value], id: &str) -> Option<&'a str> {
+    before.iter().rev().filter(|p| p.get("role").and_then(|r| r.as_str()) == Some("assistant")).find_map(|prev| {
+        prev.get("tool_calls")
+            .and_then(|t| t.as_array())
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|tc| tc.get("id").and_then(|x| x.as_str()) == Some(id))
+            .find_map(|tc| tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
+    })
+}
+
 /// The prompt text for `messages` (OpenAI chat format), as the checkpoint's template renders it.
 pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<String, String> {
     let msgs = messages.as_array().ok_or("messages must be an array")?;
@@ -94,7 +107,7 @@ pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -
         out.push_str(&format!("{MESSAGE_SYSTEM}tool_declare<|content_xml|>{}{END_MESSAGE}", Value::Array(specs)));
     }
     let mut effort_done = false;
-    for m in msgs {
+    for (mi, m) in msgs.iter().enumerate() {
         let role = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
         let mut rtok = match role {
             "user" => MESSAGE_USER.to_string(),
@@ -110,18 +123,13 @@ pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -
         if role == "tool" {
             if let Some(n) = str_of(m, "name") {
                 rtok.push_str(n);
-            } else if let Some(id) = str_of(m, "tool_call_id") {
-                for prev in msgs {
-                    if prev.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-                        for tc in prev.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
-                            if tc.get("id").and_then(|x| x.as_str()) == Some(id)
-                                && let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str())
-                            {
-                                rtok.push_str(n);
-                            }
-                        }
-                    }
-                }
+            } else if let Some(id) = str_of(m, "tool_call_id")
+                && let Some(n) = called_name(&msgs[..mi], id)
+            {
+                // The template joins the names of every call with this id in the whole history.
+                // Ids can repeat across requests (older histories use call_0 everywhere), so this
+                // takes the last call before this result; with unique ids both give the same text.
+                rtok.push_str(n);
             }
         } else if role == "assistant"
             && let Some(n) = str_of(m, "name")
@@ -296,15 +304,17 @@ impl OutputParser {
 
     fn flush_tool(&mut self, _tk: &tokenizers::Tokenizer) {}
 
-    /// Tool calls made by the answer, as OpenAI `tool_calls` entries.
-    pub fn tool_calls(&self) -> Vec<Value> {
+    /// Tool calls made by the answer, as OpenAI `tool_calls` entries. `prefix` makes the ids
+    /// unique per response: a client sends them back as `tool_call_id`, and the renderer looks the
+    /// name up by id.
+    pub fn tool_calls(&self, prefix: &str) -> Vec<Value> {
         let mut v = Vec::new();
         for (i, raw) in self.tool_raw.iter().enumerate() {
             let Ok(j) = serde_json::from_str::<Value>(raw.trim()) else { continue };
             let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = j.get("args").cloned().unwrap_or_else(|| Value::Object(Map::new()));
             v.push(serde_json::json!({
-                "id": format!("call_{i}"),
+                "id": format!("call_{prefix}_{i}"),
                 "type": "function",
                 "function": { "name": name, "arguments": args.to_string() },
             }));
@@ -331,7 +341,7 @@ mod tests {
             for t in [sp.message_model, marker].into_iter().chain(words.iter().copied()).chain([sp.end_message]) {
                 p.push(t, &tk);
             }
-            let tools = p.tool_calls().len();
+            let tools = p.tool_calls("t").len();
             (p.content, p.reasoning, tools)
         };
         for marker in CONTENT_EXTRA {
@@ -340,5 +350,48 @@ mod tests {
         }
         assert_eq!(run(sp.content_thinking), (String::new(), "hello world".to_string(), 0));
         assert_eq!(run(sp.content_text), ("hello world".to_string(), String::new(), 0));
+    }
+
+    /// T59: a tool result is named after the last call with its id, not after every call that ever had it.
+    #[test]
+    fn tool_results_use_the_last_call_with_their_id() {
+        let call =
+            |id: &str, name: &str| serde_json::json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": id, "type": "function", "function": { "name": name, "arguments": "{}" } }] });
+        let result = |id: &str| serde_json::json!({ "role": "tool", "tool_call_id": id, "content": "ok" });
+        let msgs = serde_json::json!([{ "role": "user", "content": "go" }, call("call_0", "read_file"), result("call_0"), call("call_0", "run_tests"), result("call_0")]);
+        let text = render(&msgs, None, None).unwrap();
+        assert_eq!(text.matches("<|message_tool|>read_file").count(), 1, "{text}");
+        assert_eq!(text.matches("<|message_tool|>run_tests").count(), 1, "{text}");
+        assert!(!text.contains("read_filerun_tests") && !text.contains("run_testsread_file"), "{text}");
+        // One turn, unknown id, and an explicit name.
+        let one = render(&serde_json::json!([call("call_1", "a"), result("call_1"), result("call_9"), { "role": "tool", "name": "b", "tool_call_id": "call_1", "content": "x" }]), None, None).unwrap();
+        assert_eq!(one.matches("<|message_tool|>a<|").count() + one.matches("<|message_tool|>b").count(), 2, "{one}");
+        assert!(one.contains("<|message_tool|><|content_text|>"), "unknown id renders no name: {one}");
+        // Several calls in one turn resolve to their own function.
+        let two = serde_json::json!([
+            { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "call_0", "type": "function", "function": { "name": "x", "arguments": "{}" } },
+                { "id": "call_1", "type": "function", "function": { "name": "y", "arguments": "{}" } } ] },
+            result("call_1"), result("call_0")
+        ]);
+        let two = render(&two, None, None).unwrap();
+        assert!(two.find("<|message_tool|>y").unwrap() < two.find("<|message_tool|>x").unwrap(), "{two}");
+    }
+
+    /// T59: ids differ between responses, so a history never has two calls with the same id.
+    #[test]
+    fn tool_call_ids_carry_the_response_prefix() {
+        let sp = Specials { message_model: 0, content_text: 1, content_thinking: 2, end_message: 3, end_sampling: 4, invoke_tool_json: Some(5), content_extra: Vec::new(), endoftext: 6 };
+        let make = || {
+            let mut p = OutputParser::new(sp.clone());
+            p.tool_raw.push("{\"name\":\"f\",\"args\":{\"b\":1,\"a\":[2]}}".into());
+            p.tool_raw.push("not json".into());
+            p
+        };
+        let (a, b) = (make().tool_calls("1f_7"), make().tool_calls("1f_8"));
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(a[0]["id"], "call_1f_7_0");
+        assert_ne!(a[0]["id"], b[0]["id"]);
+        assert_eq!(a[0]["function"]["arguments"], "{\"a\":[2],\"b\":1}");
     }
 }
