@@ -98,7 +98,20 @@ fn sample_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             c[t as usize] += 1.0;
         }
         let total = s.len() as f64;
-        c.iter().zip(p).map(|(&o, &q)| if q == 0.0 { if o > 0.0 { f64::INFINITY } else { 0.0 } } else { (o - total * q).powi(2) / (total * q) }).sum()
+        c.iter()
+            .zip(p)
+            .map(|(&o, &q)| {
+                if q == 0.0 {
+                    if o > 0.0 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (o - total * q).powi(2) / (total * q)
+                }
+            })
+            .sum()
     };
     for (t, top_p) in [(1.0f32, 1.0f32), (0.7, 1.0), (1.3, 0.8), (0.8, 0.35)] {
         let s = run(t, top_p, 0x1234_5678_9abc)?;

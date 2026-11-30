@@ -578,7 +578,21 @@ pub(crate) fn report(st: &Staged, a: &ReportIn) -> Result<Vec<Value>> {
 /// bounds the true skipped mass from above. Missed mass is true probability; the output error is
 /// |o_kept / (1 - missed) - o| / |o| over the head's value dims (needs the V cache).
 #[allow(clippy::too_many_arguments)]
-fn sparse_shadow(lg: &[f64], p: &[f64], pos: usize, lo: usize, kr: &[u16], vr: Option<&[u16]>, g: usize, hd: usize, kv_w: usize, qh: &[f32], scale: f64, sink: f64, seed: u64) -> Option<serde_json::Value> {
+fn sparse_shadow(
+    lg: &[f64],
+    p: &[f64],
+    pos: usize,
+    lo: usize,
+    kr: &[u16],
+    vr: Option<&[u16]>,
+    g: usize,
+    hd: usize,
+    kv_w: usize,
+    qh: &[f32],
+    scale: f64,
+    sink: f64,
+    seed: u64,
+) -> Option<serde_json::Value> {
     const B: usize = 64;
     const RECENT: usize = 1024;
     let n = lg.len();

@@ -464,7 +464,18 @@ impl DsparkOps {
     /// `dyn` rows of `dim / 4` coefficients (`[side][tap][group]`), `base` `[side][tap][dim]`.
     /// The result goes to `out` and/or is quantised into `qa`; `x` must not alias `out`.
     #[allow(clippy::too_many_arguments)]
-    pub fn df2_conv(&self, s: &Stream, x: &dyn Dev<f32>, dynamic: &dyn Dev<f32>, base: &dyn Dev<f32>, side: u32, out: Option<&mut dyn DevMut<f32>>, qa: Option<&mut QAct>, rows: u32, dim: u32) -> Result<()> {
+    pub fn df2_conv(
+        &self,
+        s: &Stream,
+        x: &dyn Dev<f32>,
+        dynamic: &dyn Dev<f32>,
+        base: &dyn Dev<f32>,
+        side: u32,
+        out: Option<&mut dyn DevMut<f32>>,
+        qa: Option<&mut QAct>,
+        rows: u32,
+        dim: u32,
+    ) -> Result<()> {
         if rows == 0 || !dim.is_multiple_of(32) || side > 1 {
             return Err(invalid(format!("df2_conv: {rows} rows of {dim}, side {side}")));
         }
@@ -497,7 +508,18 @@ impl DsparkOps {
     /// Top-16 (value, id) of each of `rows` rows of `x` (stride `x_stride`, first `n` values), best
     /// first; `part_*` hold `rows * DF2_PARTS * DF2_TOPK` partials.
     #[allow(clippy::too_many_arguments)]
-    pub fn df2_topk(&self, s: &Stream, x: &dyn Dev<f32>, x_stride: u32, n: u32, rows: u32, part_v: &mut dyn DevMut<f32>, part_i: &mut dyn DevMut<u32>, cand_v: &mut dyn DevMut<f32>, cand_i: &mut dyn DevMut<i32>) -> Result<()> {
+    pub fn df2_topk(
+        &self,
+        s: &Stream,
+        x: &dyn Dev<f32>,
+        x_stride: u32,
+        n: u32,
+        rows: u32,
+        part_v: &mut dyn DevMut<f32>,
+        part_i: &mut dyn DevMut<u32>,
+        cand_v: &mut dyn DevMut<f32>,
+        cand_i: &mut dyn DevMut<i32>,
+    ) -> Result<()> {
         if rows == 0 || n < DF2_TOPK || n.div_ceil(DF2_PARTS) > DF2_CHUNK_MAX {
             return Err(invalid(format!("df2_topk: {rows} rows of {n}")));
         }

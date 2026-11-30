@@ -656,7 +656,13 @@ fn cmd_ls_diag(path: &str, first: &str, ids: &[String]) -> Result<bool> {
             *a += usize::from(p == r);
         }
         n += 1;
-        let next = if t + 1 < prompt.len() { Some(prompt[t + 1]) } else if t + 1 < prompt.len() + extra { Some(r) } else { None };
+        let next = if t + 1 < prompt.len() {
+            Some(prompt[t + 1])
+        } else if t + 1 < prompt.len() + extra {
+            Some(r)
+        } else {
+            None
+        };
         println!("{{\"pos\":{t},\"final\":{r},\"picks\":{picks:?},\"next\":{},\"generated\":{}}}", next.map_or("null".into(), |v| v.to_string()), t >= prompt.len());
         match next {
             Some(x) => (t, tok) = (t + 1, x),
@@ -778,7 +784,14 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
     }
     let ckpt = ckpt.or_else(|| std::path::Path::new(&gguf).is_dir().then(|| gguf.clone()));
     let ckpt = std::path::PathBuf::from(ckpt.ok_or_else(|| bad("serve: --checkpoint <dir> (tokenizer and draft) is required with a .gguf model".into()))?);
-    let engine = astral_api::engine::EngineConfig { gguf: gguf.into(), draft: draft.then(|| draft_dir.map_or_else(|| ckpt.clone(), std::path::PathBuf::from)), draft_alt: alt_dir.map(|d| (std::path::PathBuf::from(d), alt_from)), k, ctx, queue };
+    let engine = astral_api::engine::EngineConfig {
+        gguf: gguf.into(),
+        draft: draft.then(|| draft_dir.map_or_else(|| ckpt.clone(), std::path::PathBuf::from)),
+        draft_alt: alt_dir.map(|d| (std::path::PathBuf::from(d), alt_from)),
+        k,
+        ctx,
+        queue,
+    };
     astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name })?;
     Ok(true)
 }

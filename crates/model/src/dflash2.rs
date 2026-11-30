@@ -19,15 +19,15 @@
 //! Mirrors llama.cpp's `dflash2` graph (PR #33073, b12823), greedy only. Weights are Q8_0 here
 //! (BF16 in the checkpoint); the selector codebooks stay bf16.
 
-use crate::dspark::{item, kv_half, mm_small, q8, f32m, KvBuf};
+use crate::dspark::{f32m, item, kv_half, mm_small, q8, KvBuf};
 use crate::inkling::{DevWork, Weights as TargetWeights};
 use astral_core::{AstralError, Result};
+#[allow(unused_imports)]
+use astral_gpu::DevMut;
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::inkling::InklingOps;
 use astral_kernels::ops::{Gemv, GemvMatrix, QAct};
-#[allow(unused_imports)]
-use astral_gpu::DevMut;
 use astral_loader::safetensors::Safetensors;
 use std::path::Path;
 use std::sync::Arc;
