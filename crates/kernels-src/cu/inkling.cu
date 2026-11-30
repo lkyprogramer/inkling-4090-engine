@@ -604,8 +604,8 @@ __device__ __forceinline__ float block_sum1024(float v, float* sh) {
 // token for position pos[0] + off + r + 1) gets argmax_i(x[i] / T + g_i) with Gumbel noise g_i from
 // Philox keyed by the seed at counter (position, token id): an exact categorical sample that depends
 // only on the logits, the seed and the position, so decode steps and verify rows pick the same
-// token. top_p < 1: only tokens with x[i] / T - max >= cut take part, cut the largest bisected
-// threshold whose mass is >= top_p. One block per row. Grid (rows), 1024 threads.
+// token. top_p < 1: pick the largest representable cutoff whose retained weight reaches top_p,
+// including all tokens tied at the cutoff. One block per row. Grid (rows), 1024 threads.
 extern "C" __global__ void __launch_bounds__(1024) astral_ink_sample(const float* __restrict__ x, unsigned stride, unsigned n, const unsigned* __restrict__ prm,
                                                                      const int* __restrict__ pos, unsigned off, int* __restrict__ out) { PDL_WAIT();
     const float it = __uint_as_float(prm[0]), top_p = __uint_as_float(prm[1]);
@@ -625,18 +625,23 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_sample(const float
         float z = 0.0f;
         for (unsigned i = tid; i < n; i += 1024u) z += expf((x[i] - mx) * it);
         z = block_sum1024(z, sh);
-        float lo = -88.0f, hi = 0.0f;   // mass(>= lo) is enough; mass(>= hi) may be
-        for (int b = 0; b < 26; ++b) {
-            const float mid = 0.5f * (lo + hi);
+        const float target = top_p * z;
+        // The scaled logits are nonpositive. Search their IEEE-754 magnitude bits instead
+        // of a linear float interval: the old fixed step could straddle distinct logits.
+        // Increasing the magnitude moves the cutoff from -0 toward -inf, adding mass.
+        unsigned lo = 0, hi = 0x7f800000u;
+        while (lo < hi) {  // Uniform across the block, at most 31 mass reductions.
+            const unsigned mid = lo + (hi - lo) / 2;
+            const float threshold = __uint_as_float(mid | 0x80000000u);
             float m = 0.0f;
             for (unsigned i = tid; i < n; i += 1024u) {
                 const float y = (x[i] - mx) * it;
-                if (y >= mid) m += expf(y);
+                if (y >= threshold) m += expf(y);
             }
             m = block_sum1024(m, sh);
-            if (m >= top_p * z) lo = mid; else hi = mid;
+            if (m >= target) hi = mid; else lo = mid + 1;
         }
-        cut = lo;
+        cut = __uint_as_float(lo | 0x80000000u);
     }
     const unsigned p = (unsigned)(pos[0] + (int)(off + r) + 1);
     float best = -INFINITY;

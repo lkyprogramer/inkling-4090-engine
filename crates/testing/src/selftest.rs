@@ -125,6 +125,24 @@ fn sample_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let (a, b, c) = (run(1.0, 1.0, 5)?, run(1.0, 1.0, 5)?, run(1.0, 1.0, 6)?);
     let (d, g) = (run(1.0, 1.0, 5 | 1 << 40)?, run(0.0, 1.0, 5)?);
     out.push(exact("astral_ink_sample", "seed repeats / differs, greedy untouched".into(), a == b && a != c && a != d && g.iter().all(|&t| t == -1), None));
+    // At seed 5 and position 1, the old cutoff samples an excluded token in both
+    // near-tie rows. The two-survivor case catches a fix limited to the top token.
+    for (case, logits, p, expected) in [
+        ("top_p near tie, one survivor", &[0.0f32, -1e-7, -10.0][..], 0.25f32, 0),
+        ("top_p near tie, two survivors", &[0.0, -1e-7, -2e-7, -10.0][..], 0.5, 1),
+        ("top_p separated control", &[0.0, -0.01, -0.02, -10.0][..], 0.5, 1),
+        ("top_p exact cutoff tie is retained", &[0.0, -0.01, -0.01, -10.0][..], 0.5, 2),
+    ] {
+        let n = logits.len() as u32;
+        let x = DeviceBuffer::from_slice(ctx, logits)?;
+        let prm = DeviceBuffer::from_slice(ctx, &[1.0f32.to_bits(), p.to_bits(), 5, 0])?;
+        let pos = DeviceBuffer::from_slice(ctx, &[0i32])?;
+        let mut pick = DeviceBuffer::from_slice(ctx, &[-1i32])?;
+        ops.sample(&st, &x, n, n, 1, &prm, &pos, 0, &mut pick)?;
+        st.synchronize()?;
+        let actual = pick.to_vec()?[0];
+        out.push(exact("astral_ink_sample", case.into(), actual == expected, Some(format!("expected {expected}, got {actual}"))));
+    }
     Ok(())
 }
 
