@@ -44,6 +44,13 @@ struct App {
     sp: Specials,
     model: String,
     next_id: AtomicU64,
+    /// Start time of the server: part of the tool-call ids, so histories that cross a restart do not collide.
+    boot: u64,
+}
+
+/// Wall-clock nanoseconds at start (truncated to 64 bits).
+fn boot_id() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// Loads the model and serves until the process is stopped.
@@ -51,7 +58,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let tok = tokenizers::Tokenizer::from_file(cfg.tokenizer_dir.join("tokenizer.json")).map_err(|e| AstralError::Invalid(format!("tokenizer: {e}")))?;
     let sp = Specials::from_tokenizer(&tok).map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
-    let app = Arc::new(App { engine, tok, sp, model: cfg.model_name.clone(), next_id: AtomicU64::new(1) });
+    let app = Arc::new(App { engine, tok, sp, model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() });
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!(
@@ -211,7 +218,8 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
-    let id = format!("{}-{}", if chat_req { "chatcmpl" } else { "cmpl" }, app.next_id.fetch_add(1, Ordering::Relaxed));
+    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
     let chunk_object = if chat_req { "chat.completion.chunk" } else { "text_completion" };
@@ -299,7 +307,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
         return http::respond_error(stream, 500, &e);
     }
-    let tool_calls = if chat_req { parser.tool_calls() } else { Vec::new() };
+    let tool_calls = if chat_req { parser.tool_calls(&format!("{:x}_{n}", app.boot)) } else { Vec::new() };
     if !tool_calls.is_empty() && finish == "stop" {
         finish = "tool_calls";
     }
