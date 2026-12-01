@@ -249,6 +249,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let max_tokens = asked.unwrap_or(if chat_req { room } else { 16.min(room) });
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Non-streaming only: the generated token ids (and the stop token) plus the prompt ids, so a caller can store exact sequences.
+    let return_ids = body.get("return_token_ids").and_then(|v| v.as_bool()).unwrap_or(false);
+    if return_ids && streaming {
+        return http::respond_error(stream, 400, "return_token_ids needs stream = false");
+    }
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
     let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(s) => s,
@@ -283,6 +288,8 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
     let mut completion_tokens = 0;
+    let mut token_ids: Vec<u32> = Vec::new();
+    let mut stopped_by: Option<u32> = None;
     let mut finish = "length";
     let mut sent = 0usize;
     let mut checked = Instant::now();
@@ -310,7 +317,12 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         let token = match ev {
             Ok(Event::Token(t)) => {
                 completion_tokens += 1;
+                token_ids.push(t);
                 Some(t)
+            }
+            Ok(Event::Stopped(t)) => {
+                stopped_by = Some(t);
+                continue;
             }
             Ok(Event::Done { finish: f }) => {
                 finish = f;
@@ -419,7 +431,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
         return http::sse_send(stream, "[DONE]");
     }
-    let resp = if chat_req {
+    let mut resp = if chat_req {
         let mut msg = json!({ "role": "assistant", "content": parser.content });
         if !parser.reasoning.is_empty() {
             msg["reasoning_content"] = json!(parser.reasoning);
@@ -431,6 +443,12 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     } else {
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": completion, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
+    if return_ids {
+        // token_ids: the raw generated ids (a stop string may cut the text but not this list); stop_token_id: the token that ended it, if any.
+        resp["choices"][0]["token_ids"] = json!(token_ids);
+        resp["choices"][0]["stop_token_id"] = json!(stopped_by);
+        resp["prompt_token_ids"] = json!(prompt);
+    }
     pending.respond_json(stream, 200, &resp)
 }
 
@@ -442,6 +460,10 @@ mod tests {
     type JobInput = (Vec<u32>, usize);
 
     fn generated_response(tok: &tokenizers::Tokenizer, tokens: Vec<u32>, finish: &'static str, chat_req: bool, body: Value) -> (String, Vec<Value>, Option<JobInput>) {
+        generated_response_stop(tok, tokens, None, finish, chat_req, body)
+    }
+
+    fn generated_response_stop(tok: &tokenizers::Tokenizer, tokens: Vec<u32>, stopped: Option<u32>, finish: &'static str, chat_req: bool, body: Value) -> (String, Vec<Value>, Option<JobInput>) {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::AtomicU64;
@@ -464,6 +486,9 @@ mod tests {
                     break;
                 }
             }
+            if let Some(t) = stopped {
+                let _ = job.tx.send(super::Event::Stopped(t));
+            }
             let _ = job.tx.send(super::Event::Done { finish });
             Some((job.prompt, job.max_tokens))
         });
@@ -483,6 +508,27 @@ mod tests {
             vec![serde_json::from_str(data).unwrap()]
         };
         (head.lines().next().unwrap().to_string(), events, job_input)
+    }
+
+    #[test]
+    fn return_token_ids_reports_prompt_output_and_stop_token() {
+        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let tok = tokenizers::Tokenizer::from_file(path).unwrap();
+        let ids = tok.encode("答案 42", false).unwrap().get_ids().to_vec();
+        let sp = super::Specials::from_tokenizer(&tok).unwrap();
+        let stop = sp.stop_ids()[0];
+        let body = json!({ "prompt": "2+2", "max_tokens": 64, "return_token_ids": true });
+        let (_, ev, _) = generated_response_stop(&tok, ids.clone(), Some(stop), "stop", false, body.clone());
+        assert_eq!(ev[0]["choices"][0]["token_ids"], json!(ids));
+        assert_eq!(ev[0]["choices"][0]["stop_token_id"], json!(stop));
+        assert_eq!(ev[0]["usage"]["completion_tokens"], json!(ids.len()));
+        assert!(ev[0]["prompt_token_ids"].as_array().is_some_and(|a| !a.is_empty()));
+        let (_, plain, _) = generated_response_stop(&tok, ids, Some(stop), "stop", false, json!({ "prompt": "2+2", "max_tokens": 64 }));
+        assert!(plain[0]["choices"][0].get("token_ids").is_none());
+        assert!(plain[0].get("prompt_token_ids").is_none());
+        let mut s = body; s["stream"] = json!(true);
+        let (head, _, _) = generated_response_stop(&tok, vec![1], Some(stop), "stop", false, s);
+        assert!(head.contains("400"));
     }
 
     #[test]
