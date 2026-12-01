@@ -47,9 +47,7 @@ impl RequestTrace {
                 "elapsed_us": micros(self.started),
                 "data": data,
             });
-            let result = serde_json::to_writer(&mut *out, &row).and_then(|()| {
-                out.write_all(b"\n").and_then(|()| out.flush()).map_err(serde_json::Error::io)
-            });
+            let result = serde_json::to_writer(&mut *out, &row).and_then(|()| out.write_all(b"\n").and_then(|()| out.flush()).map_err(serde_json::Error::io));
             if let Err(e) = result {
                 eprintln!("ASTRAL_REQUEST_LOG: disabling after write failure: {e}");
                 *writer = None;
@@ -59,16 +57,19 @@ impl RequestTrace {
 
     pub(crate) fn verify_round(&self, begin: u32, drafts: usize, accepted: usize, us: u64) {
         let committed_end = begin as usize + 1 + accepted;
-        self.record("verify_commit", json!({
-            "begin": begin,
-            "target_consumed_end": begin as usize + 1 + drafts,
-            "committed_end": committed_end,
-            "accepted_drafts": accepted,
-            "returned_tokens": accepted + 1,
-            "next_anchor_pos": committed_end,
-            "graph_launches": 1,
-            "graph_round_us": us,
-        }));
+        self.record(
+            "verify_commit",
+            json!({
+                "begin": begin,
+                "target_consumed_end": begin as usize + 1 + drafts,
+                "committed_end": committed_end,
+                "accepted_drafts": accepted,
+                "returned_tokens": accepted + 1,
+                "next_anchor_pos": committed_end,
+                "graph_launches": 1,
+                "graph_round_us": us,
+            }),
+        );
     }
 }
 
@@ -91,10 +92,13 @@ mod tests {
         assert_eq!(event["event"], "verify_commit");
         assert_eq!(event["boot"], "0000000000000003");
         assert_eq!(event["request_id"], "chatcmpl-2");
-        assert_eq!(event["data"], json!({
-            "begin": 64, "target_consumed_end": 68, "committed_end": 66,
-            "accepted_drafts": 1, "returned_tokens": 2, "next_anchor_pos": 66,
-            "graph_launches": 1, "graph_round_us": 42,
-        }));
+        assert_eq!(
+            event["data"],
+            json!({
+                "begin": 64, "target_consumed_end": 68, "committed_end": 66,
+                "accepted_drafts": 1, "returned_tokens": 2, "next_anchor_pos": 66,
+                "graph_launches": 1, "graph_round_us": 42,
+            })
+        );
     }
 }

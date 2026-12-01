@@ -664,24 +664,26 @@ struct PrefillObservation<'a> {
 impl PrefillObservation<'_> {
     fn finish(self, cancelled_before: Option<&str>) {
         let end = self.begin as usize + self.rows;
-        self.trace.record("prefill_block", serde_json::json!({
-            "block": self.block,
-            "begin": self.begin,
-            "rows": self.rows,
-            "target_consumed_end": if self.target.is_some() { end } else { self.begin as usize },
-            "committed_end": if cancelled_before.is_none() { end } else { self.begin as usize },
-            "target_path": self.target.map(|(path, _)| path),
-            "target_us": self.target.map(|(_, us)| us),
-            "target_visit_slot_limit": self.visit_slot_limit,
-            "draft_us": self.draft,
-            "target_graph_launches": usize::from(self.target.is_some_and(|(path, _)| path == "graph")),
-            "draft_graph_launches": usize::from(self.draft.is_some()),
-            "cancelled_before": cancelled_before,
-            "block_us": micros(self.started),
-        }));
+        self.trace.record(
+            "prefill_block",
+            serde_json::json!({
+                "block": self.block,
+                "begin": self.begin,
+                "rows": self.rows,
+                "target_consumed_end": if self.target.is_some() { end } else { self.begin as usize },
+                "committed_end": if cancelled_before.is_none() { end } else { self.begin as usize },
+                "target_path": self.target.map(|(path, _)| path),
+                "target_us": self.target.map(|(_, us)| us),
+                "target_visit_slot_limit": self.visit_slot_limit,
+                "draft_us": self.draft,
+                "target_graph_launches": usize::from(self.target.is_some_and(|(path, _)| path == "graph")),
+                "draft_graph_launches": usize::from(self.draft.is_some()),
+                "cancelled_before": cancelled_before,
+                "block_us": micros(self.started),
+            }),
+        );
     }
 }
-
 
 impl Session {
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32) -> Result<Self> {
@@ -919,10 +921,19 @@ impl Session {
             }
             let block = PrefillBlock { pos: self.pos, rows: t, total: tokens.len(), mode: if ingest_draft { "spec" } else { "plain" }, trace };
             let mut obs = self.request_trace.as_ref().map(|trace| PrefillObservation {
-                trace, begin: self.pos, rows: t, block: block_index, visit_slot_limit: None, started: std::time::Instant::now(), target: None, draft: None,
+                trace,
+                begin: self.pos,
+                rows: t,
+                block: block_index,
+                visit_slot_limit: None,
+                started: std::time::Instant::now(),
+                target: None,
+                draft: None,
             });
             if !block.enter("target", &cancelled) {
-                if let Some(obs) = obs { obs.finish(Some("target")); }
+                if let Some(obs) = obs {
+                    obs.finish(Some("target"));
+                }
                 return Ok(None);
             }
             let chunk = &tokens[done..done + t];
@@ -959,7 +970,8 @@ impl Session {
                 let cap = *capacity;
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
                 let prev = stream.context().set_pdl(std::env::var_os("ASTRAL_PREFILL_PDL").is_some());
-                let captured_graph = stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
+                let captured_graph =
+                    stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
                 stream.context().set_pdl(prev);
                 match captured_graph {
                     Ok(g) => g.launch(stream).and_then(|_| stream.synchronize()),
@@ -977,7 +989,9 @@ impl Session {
             // Speculative decoding: the draft's context K/V for this chunk (one-off graph).
             if let Some(sp) = active_draft {
                 if !block.enter("draft", &cancelled) {
-                    if let Some(obs) = obs { obs.finish(Some("draft")); }
+                    if let Some(obs) = obs {
+                        obs.finish(Some("draft"));
+                    }
                     return Ok(None);
                 }
                 let draft_started = obs.as_ref().map(|_| std::time::Instant::now());
@@ -996,7 +1010,9 @@ impl Session {
                 }
             }
             if !block.enter("complete", &cancelled) {
-                if let Some(obs) = obs { obs.finish(Some("commit")); }
+                if let Some(obs) = obs {
+                    obs.finish(Some("commit"));
+                }
                 return Ok(None);
             }
             *pos += t as u32;
@@ -1225,11 +1241,14 @@ impl Session {
         sp.first.as_ref().expect("captured above").launch(stream)?;
         stream.synchronize()?;
         if let (Some(trace), Some(started)) = (request_trace.as_ref(), started) {
-            trace.record("spec_prime", serde_json::json!({
-                "next_anchor_pos": *pos,
-                "graph_launches": 1,
-                "graph_us": micros(started),
-            }));
+            trace.record(
+                "spec_prime",
+                serde_json::json!({
+                    "next_anchor_pos": *pos,
+                    "graph_launches": 1,
+                    "graph_us": micros(started),
+                }),
+            );
         }
         Ok(Some(next))
     }
@@ -1435,20 +1454,25 @@ impl Session {
     /// Associate observations with one serving job after resetting its session position.
     pub fn attach_request_trace(&mut self, trace: RequestTrace, speculative: bool) {
         let cfg = &self.w.cfg;
-        let visits = (0..cfg.n_slots()).map(|visit| {
-            let (slot, pass) = cfg.visit_slot(visit);
-            let layer = cfg.slot_layer(slot);
-            let kv8 = cfg.kv8_slot(slot, self.s.kv8);
-            let stride = astral_kernels::inkling::kv_cache_len(cfg.kv_width(), cfg.kv_heads, 1, kv8);
-            serde_json::json!({"visit": visit, "slot": slot, "layer": layer, "core_pass": pass,
+        let visits = (0..cfg.n_slots())
+            .map(|visit| {
+                let (slot, pass) = cfg.visit_slot(visit);
+                let layer = cfg.slot_layer(slot);
+                let kv8 = cfg.kv8_slot(slot, self.s.kv8);
+                let stride = astral_kernels::inkling::kv_cache_len(cfg.kv_width(), cfg.kv_heads, 1, kv8);
+                serde_json::json!({"visit": visit, "slot": slot, "layer": layer, "core_pass": pass,
                 "physical_rows": self.kc[slot].len() / stride,
                 "window": if cfg.swa[layer] { cfg.n_swa } else { 0 },
                 "kv": if kv8 { "e4m3" } else { "f16" }})
-        }).collect::<Vec<_>>();
-        trace.record("kv_layout", serde_json::json!({
-            "mode": if speculative { "spec" } else { "plain" },
-            "capacity": self.capacity, "tmax": self.s.tmax, "visits": visits,
-        }));
+            })
+            .collect::<Vec<_>>();
+        trace.record(
+            "kv_layout",
+            serde_json::json!({
+                "mode": if speculative { "spec" } else { "plain" },
+                "capacity": self.capacity, "tmax": self.s.tmax, "visits": visits,
+            }),
+        );
         self.request_trace = Some(trace);
     }
 

@@ -55,10 +55,13 @@ impl Job {
     fn cancelled_in_queue(&self) -> bool {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         if cancelled && let Some(trace) = &self.trace {
-            trace.record("request_end", json!({
-                "phase": "queue", "finish": "cancelled",
-                "committed_end": 0, "worker_enqueued_tokens": 0,
-            }));
+            trace.record(
+                "request_end",
+                json!({
+                    "phase": "queue", "finish": "cancelled",
+                    "committed_end": 0, "worker_enqueued_tokens": 0,
+                }),
+            );
         }
         cancelled
     }
@@ -96,10 +99,13 @@ impl JobQueue {
             }
         }
         if let Some(trace) = &job.trace {
-            trace.record("request_queued", json!({
-                "mode": if job.use_draft { "spec" } else { "plain" },
-                "prompt_tokens": job.prompt.len(), "max_tokens": job.max_tokens,
-            }));
+            trace.record(
+                "request_queued",
+                json!({
+                    "mode": if job.use_draft { "spec" } else { "plain" },
+                    "prompt_tokens": job.prompt.len(), "max_tokens": job.max_tokens,
+                }),
+            );
         }
         p.jobs.push_back(job);
         self.ready.notify_one();
@@ -156,8 +162,8 @@ impl Engine {
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
-        let request_log = std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path))
-            .map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
+        let request_log =
+            std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
         let (tx, rx) = JobQueue::bounded(cfg.queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool)>>();
         let k = cfg.k;
@@ -249,10 +255,13 @@ fn run(s: &mut Session, rx: JobReceiver) {
 fn run_job(s: &mut Session, job: &Job) -> Result<()> {
     if job.prompt.is_empty() || job.max_tokens == 0 {
         if let Some(trace) = &job.trace {
-            trace.record("request_end", json!({
-                "phase": "worker", "finish": "length",
-                "committed_end": 0, "worker_enqueued_tokens": 0,
-            }));
+            trace.record(
+                "request_end",
+                json!({
+                    "phase": "worker", "finish": "length",
+                    "committed_end": 0, "worker_enqueued_tokens": 0,
+                }),
+            );
         }
         let _ = job.tx.send(Event::Done { finish: "length" });
         return Ok(());
@@ -274,10 +283,13 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
     })();
     if let Some(trace) = &job.trace {
         s.detach_request_trace();
-        trace.record("request_end", json!({
-            "phase": "worker", "finish": result.as_ref().ok().copied().unwrap_or("error"),
-            "committed_end": if reset { s.pos } else { 0 }, "worker_enqueued_tokens": n,
-        }));
+        trace.record(
+            "request_end",
+            json!({
+                "phase": "worker", "finish": result.as_ref().ok().copied().unwrap_or("error"),
+                "committed_end": if reset { s.pos } else { 0 }, "worker_enqueued_tokens": n,
+            }),
+        );
     }
     let finish = result?;
     if finish != "cancelled" {
@@ -397,9 +409,12 @@ mod queue_tests {
         assert_eq!(records[1]["event"], "request_end");
         assert_eq!(records[1]["request_id"], "cmpl-1");
         assert_eq!(records[1]["boot"], "0000000000000009");
-        assert_eq!(records[1]["data"], json!({
-            "phase": "queue", "finish": "cancelled", "committed_end": 0, "worker_enqueued_tokens": 0,
-        }));
+        assert_eq!(
+            records[1]["data"],
+            json!({
+                "phase": "queue", "finish": "cancelled", "committed_end": 0, "worker_enqueued_tokens": 0,
+            })
+        );
     }
 
     #[test]
