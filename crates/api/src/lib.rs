@@ -510,6 +510,24 @@ mod tests {
         (head.lines().next().unwrap().to_string(), events, job_input)
     }
 
+    /// Posts a request without answering it, so only validation errors (which never reach the engine) come back.
+    fn raw_post_completion(tok: &tokenizers::Tokenizer, body: Value) -> String {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicU64;
+        let (engine, _jobs) = super::Engine::test_engine();
+        let app = super::App { engine, tok: tok.clone(), sp: super::Specials::from_tokenizer(tok).unwrap(), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let request = body.to_string();
+        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        super::handle(&app, server).unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        wire
+    }
+
     #[test]
     fn return_token_ids_reports_prompt_output_and_stop_token() {
         let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
@@ -526,9 +544,9 @@ mod tests {
         let (_, plain, _) = generated_response_stop(&tok, ids, Some(stop), "stop", false, json!({ "prompt": "2+2", "max_tokens": 64 }));
         assert!(plain[0]["choices"][0].get("token_ids").is_none());
         assert!(plain[0].get("prompt_token_ids").is_none());
-        let mut s = body; s["stream"] = json!(true);
-        let (head, _, _) = generated_response_stop(&tok, vec![1], Some(stop), "stop", false, s);
-        assert!(head.contains("400"));
+        let mut s = body;
+        s["stream"] = json!(true);
+        assert!(raw_post_completion(&tok, s).starts_with("HTTP/1.1 400"), "streaming requests must be refused");
     }
 
     #[test]
