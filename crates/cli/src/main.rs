@@ -990,10 +990,18 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         let mut pred = s.prefill(&prompt)?;
         let mut logits = s.logits()?;
         let (mut miss, mut worst) = (0usize, 0f32);
+        let score_rows = std::env::var_os("ASTRAL_SPEC_SCORE_ROWS").is_some();
         for (i, &t) in spec_out.iter().enumerate() {
+            let gap = logits[pred as usize] - logits[t as usize];
+            if !gap.is_finite() || (score_rows && logits.iter().any(|x| !x.is_finite())) {
+                return Err(bad("spec-generate: non-finite teacher-forced logits"));
+            }
             if t != pred {
                 miss += 1;
-                worst = worst.max(logits[pred as usize] - logits[t as usize]);
+                worst = worst.max(gap);
+            }
+            if score_rows {
+                println!("teacher-forced pos {i}: token {t} argmax {pred} gap {gap:.9}");
             }
             if i + 1 < spec_out.len() {
                 pred = s.step(t)?;
