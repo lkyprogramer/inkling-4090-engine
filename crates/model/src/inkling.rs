@@ -818,6 +818,15 @@ impl Session {
     /// the last one. Eager (no graph): every chunk shape differs and MoE grouping reads the
     /// router's picks on the host once per layer.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+        self.prefill_mode(tokens, self.spec.is_some())
+    }
+
+    /// Target-only prefill, including when a draft is resident for other requests.
+    pub fn prefill_target(&mut self, tokens: &[u32]) -> Result<u32> {
+        self.prefill_mode(tokens, false)
+    }
+
+    fn prefill_mode(&mut self, tokens: &[u32], ingest_draft: bool) -> Result<u32> {
         if tokens.is_empty() {
             return Err(bad("prefill: no tokens".into()));
         }
@@ -838,6 +847,7 @@ impl Session {
             }
             let chunk = &tokens[done..done + t];
             let Session { w, eager_stream: stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, capture, captured, spec, .. } = self;
+            let mut active_draft = spec.as_deref_mut().filter(|_| ingest_draft);
             let mut tok = vec![0i32; s.tmax];
             for (i, &x) in chunk.iter().enumerate() {
                 tok[i] = x as i32;
@@ -865,20 +875,20 @@ impl Session {
                 let cap = *capacity;
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
                 let prev = stream.context().set_pdl(std::env::var_os("ASTRAL_PREFILL_PDL").is_some());
-                let captured_graph = stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(spec)));
+                let captured_graph = stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
                 stream.context().set_pdl(prev);
                 match captured_graph {
                     Ok(g) => g.launch(stream).and_then(|_| stream.synchronize()),
                     Err(e) => Err(e),
                 }
             } else {
-                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), &mut spec_io(spec))
+                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), &mut spec_io(active_draft.as_deref_mut()))
             };
             DIAG_LIMIT.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
             r?;
             stream.synchronize()?;
             // Speculative decoding: the draft's context K/V for this chunk (one-off graph).
-            if let Some(sp) = spec.as_deref_mut() {
+            if let Some(sp) = active_draft {
                 let mut wk = MmaWork::default();
                 wk.push(0, &(0..t as u32).map(|r| (r, r)).collect::<Vec<_>>());
                 sp.work_pf.upload(&wk)?;
@@ -1517,8 +1527,8 @@ fn forward(
 }
 
 /// The prefill extras when speculative decoding is on: every token's features.
-fn spec_io(spec: &mut Option<Box<Spec>>) -> SpecIo<'_> {
-    match spec.as_deref_mut() {
+fn spec_io(spec: Option<&mut Spec>) -> SpecIo<'_> {
+    match spec {
         Some(sp) => {
             let t = &sp.w.cfg.taps;
             let taps = [t[0], t[1], t[2]];

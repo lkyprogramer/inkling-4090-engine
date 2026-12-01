@@ -95,12 +95,10 @@ impl Engine {
 
     /// Positions a request needs beyond its prompt and output (a speculative round may write
     /// up to k + 1 positions past the last one it keeps).
-    pub fn margin(&self) -> usize {
-        if self.draft {
-            self.k + 2
-        } else {
-            1
-        }
+    pub fn request_room(&self, prompt: usize, speculative: bool) -> (bool, usize) {
+        let use_draft = self.draft && speculative;
+        let margin = if use_draft { self.k.saturating_add(2) } else { 1 };
+        (use_draft, (self.capacity as usize).saturating_sub(prompt.saturating_add(margin)))
     }
 }
 
@@ -119,7 +117,7 @@ fn load(cfg: &EngineConfig) -> Result<Session> {
     }
     // Warm-up: capture the decode / speculative graphs before the first request.
     let warm = [200028u32, 760, 6511, 314];
-    s.prefill(&warm)?;
+    s.prefill_target(&warm)?;
     let mut t = 0;
     for _ in 0..4 {
         t = s.step(t)?;
@@ -196,7 +194,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         }
         fin
     } else {
-        let mut t = s.prefill(&job.prompt)?;
+        let mut t = s.prefill_target(&job.prompt)?;
         let mut fin = emit(t);
         while fin.is_none() {
             if s.pos >= s.capacity() {
@@ -214,4 +212,21 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         let _ = job.tx.send(Event::Done { finish: f });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn only_speculative_jobs_reserve_verify_positions() {
+        let (mut engine, _rx) = Engine::test_engine();
+        let e = Arc::get_mut(&mut engine).unwrap();
+        assert_eq!(e.request_room(8100, true), (false, 91));
+        e.draft = true;
+        e.k = 6;
+        assert_eq!(e.request_room(8100, false), (false, 91));
+        assert_eq!(e.request_room(8100, true), (true, 84));
+        assert_eq!(e.request_room(8192, false), (false, 0));
+    }
 }

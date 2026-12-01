@@ -234,7 +234,8 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         Err(e) => return http::respond_error(stream, 400, &e),
     };
     let cap = app.engine.capacity as usize;
-    let room = cap.saturating_sub(prompt.len() + app.engine.margin());
+    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
         return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
     }
@@ -247,7 +248,6 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     }
     let max_tokens = asked.unwrap_or(if chat_req { room } else { 16.min(room) });
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
-    let use_draft = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
     let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
