@@ -28,7 +28,9 @@ if ! ASTRAL_CUDA_ARCHS="$ARCHS" cargo build -q --release -p astral-kernels-src -
   exit 1
 fi
 
-find "$RUN/build" -path '*/astral-kernels-src-*/out/*.fatbin' -type f | sort > "$REPORT/fatbins.txt"
+# Cargo supports both flat package-hash and nested package/hash build outputs.
+find "$RUN/build" -type f \( -path '*/build/astral-kernels-src-*/out/*.fatbin' \
+  -o -path '*/build/astral-kernels-src/*/out/*.fatbin' \) | sort > "$REPORT/fatbins.txt"
 fail=0
 for source in "$ROOT"/crates/kernels-src/cu/*.cu; do
   module=$(basename "$source" .cu)

@@ -9,9 +9,11 @@ import unittest
 HERE = Path(__file__).resolve().parent
 
 CARGO = """#!/usr/bin/env python3
+import os
 from pathlib import Path
 import sys
-out = Path(sys.argv[-1]) / "release/build/astral-kernels-src-fixture/out"
+layout = os.environ["FIXTURE_LAYOUT"]
+out = Path(sys.argv[-1]) / "release/build" / layout / "out"
 out.mkdir(parents=True)
 for source in Path("crates/kernels-src/cu").glob("*.cu"):
     (out / (source.stem + ".fatbin")).touch()
@@ -60,7 +62,7 @@ if mode == "failed-disassembly" and module == "gemv":
 
 
 class FatbinGateTest(unittest.TestCase):
-    def run_gate(self, mode, archs="89"):
+    def run_gate(self, mode, archs="89", layout="astral-kernels-src/fixture"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "ci").mkdir()
@@ -77,14 +79,16 @@ class FatbinGateTest(unittest.TestCase):
             return subprocess.run(
                 ["bash", str(root / "ci/check_fatbin.sh")],
                 env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-                     "ASTRAL_CUDA_ARCHS": archs, "FIXTURE_MODE": mode},
+                     "ASTRAL_CUDA_ARCHS": archs, "FIXTURE_MODE": mode, "FIXTURE_LAYOUT": layout},
                 capture_output=True, text=True, check=False,
             )
 
     def test_accepts_scoped_opcodes_on_each_requested_architecture(self):
-        result = self.run_gate("valid", "80,89")
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("PASS", result.stdout)
+        for layout in ("astral-kernels-src-fixture", "astral-kernels-src/fixture"):
+            with self.subTest(layout=layout):
+                result = self.run_gate("valid", "80,89", layout)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn("PASS", result.stdout)
 
     def test_rejects_missing_or_failed_evidence(self):
         for mode, expected in (
