@@ -904,6 +904,7 @@ impl Session {
     /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
     /// (`config.json` with `mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
     pub fn enable_spec(&mut self, dir: &std::path::Path, k: usize) -> Result<()> {
+        validate_verify_attention(std::env::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
         let ctx = self.stream.context().clone();
         let reg = KernelRegistry::load(&ctx)?;
         let dops = DsparkOps::new(&reg)?;
@@ -1530,6 +1531,28 @@ fn spec_io(spec: &mut Option<Box<Spec>>) -> SpecIo<'_> {
 /// Most attention splits of a graph-captured pass (decode, verify); `ASTRAL_ATT_SPLITS` to tune.
 fn graph_splits() -> u32 {
     std::env::var("ASTRAL_ATT_SPLITS").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n > 0).unwrap_or(32)
+}
+
+// Verify graphs replay at arbitrary positions. This experimental combination captures only
+// the first 64 keys at position zero, so enabling a draft must fail before graph capture.
+fn validate_verify_attention(small_mma: bool, split_prefill: bool) -> Result<()> {
+    if small_mma && split_prefill {
+        return Err(bad("speculative verify cannot combine ASTRAL_SMALL_MMA and ASTRAL_ATTN_SPLIT_PREFILL: historical keys would be omitted".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod verify_attention_tests {
+    use super::*;
+    #[test]
+    fn only_the_incomplete_verify_combination_is_rejected() {
+        for small in [false, true] {
+            for split in [false, true] {
+                assert_eq!(validate_verify_attention(small, split).is_err(), small && split);
+            }
+        }
+    }
 }
 
 /// Prefill attention through the split-K decode kernel instead of flash attention.
