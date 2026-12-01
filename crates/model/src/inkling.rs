@@ -615,6 +615,25 @@ fn attn_work_len(c: &Config, capacity: u32, tmax: usize) -> usize {
     }
 }
 
+struct PrefillBlock {
+    pos: u32,
+    rows: usize,
+    total: usize,
+    mode: &'static str,
+    trace: bool,
+}
+
+impl PrefillBlock {
+    fn enter(&self, phase: &'static str, cancelled: &impl Fn() -> bool) -> bool {
+        let stop = cancelled();
+        if self.trace && (stop || phase != "complete") {
+            let phase = if stop { "cancel" } else { phase };
+            eprintln!("prefill_block mode={} phase={phase} pos={} rows={} total={}", self.mode, self.pos, self.rows, self.total);
+        }
+        !stop
+    }
+}
+
 impl Session {
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32) -> Result<Self> {
         if capacity == 0 || capacity > MAX_CONTEXT_KV8 {
@@ -818,15 +837,16 @@ impl Session {
     /// the last one. Eager (no graph): every chunk shape differs and MoE grouping reads the
     /// router's picks on the host once per layer.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.prefill_mode(tokens, self.spec.is_some())
+        Ok(self.prefill_cancellable(tokens, self.spec.is_some(), || false)?.expect("cancellation disabled"))
     }
 
     /// Target-only prefill, including when a draft is resident for other requests.
     pub fn prefill_target(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.prefill_mode(tokens, false)
+        Ok(self.prefill_cancellable(tokens, false, || false)?.expect("cancellation disabled"))
     }
 
-    fn prefill_mode(&mut self, tokens: &[u32], ingest_draft: bool) -> Result<u32> {
+    /// Stops at a block boundary after all submitted work has synchronized. Reset before reuse.
+    pub fn prefill_cancellable(&mut self, tokens: &[u32], ingest_draft: bool, cancelled: impl Fn() -> bool) -> Result<Option<u32>> {
         if tokens.is_empty() {
             return Err(bad("prefill: no tokens".into()));
         }
@@ -837,6 +857,7 @@ impl Session {
         let mut next = 0;
         let mut done = 0;
         self.captured.clear();
+        let trace = std::env::var_os("ASTRAL_PREFILL_LOG").is_some();
         while done < tokens.len() {
             // Largest chunk whose attention workspace fits.
             let (h, hd) = (self.w.cfg.heads as u32, self.w.cfg.head_dim as u32);
@@ -844,6 +865,10 @@ impl Session {
             // Only the split-K fallback needs workspace; flash-attention prefill does not.
             while split_prefill() && t > 1 && attn_workspace(t as u32, h, hd, (self.pos + t as u32).div_ceil(ATT_CHUNK)) > self.s.attn_work.len() {
                 t /= 2;
+            }
+            let block = PrefillBlock { pos: self.pos, rows: t, total: tokens.len(), mode: if ingest_draft { "spec" } else { "plain" }, trace };
+            if !block.enter("target", &cancelled) {
+                return Ok(None);
             }
             let chunk = &tokens[done..done + t];
             let Session { w, eager_stream: stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, capture, captured, spec, .. } = self;
@@ -889,6 +914,9 @@ impl Session {
             stream.synchronize()?;
             // Speculative decoding: the draft's context K/V for this chunk (one-off graph).
             if let Some(sp) = active_draft {
+                if !block.enter("draft", &cancelled) {
+                    return Ok(None);
+                }
                 let mut wk = MmaWork::default();
                 wk.push(0, &(0..t as u32).map(|r| (r, r)).collect::<Vec<_>>());
                 sp.work_pf.upload(&wk)?;
@@ -900,6 +928,9 @@ impl Session {
                 stream.synchronize()?;
                 sp.last_rows = t;
             }
+            if !block.enter("complete", &cancelled) {
+                return Ok(None);
+            }
             *pos += t as u32;
             next = s.next.to_vec()?[0] as u32;
             done += t;
@@ -908,7 +939,7 @@ impl Session {
             self.graph = None;
             self.capture_graph()?;
         }
-        Ok(next)
+        Ok(Some(next))
     }
 
     /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
@@ -1041,21 +1072,30 @@ impl Session {
     /// from the current position (call [`Session::reset`] first for a new sequence) and drafts
     /// the first block. Returns the first generated token; [`Session::spec_next`] yields the rest.
     pub fn spec_begin(&mut self, prompt: &[u32]) -> Result<u32> {
+        Ok(self.spec_begin_cancellable(prompt, || false)?.expect("cancellation disabled"))
+    }
+
+    /// Like spec_begin, returning None if the request was cancelled during prefill.
+    pub fn spec_begin_cancellable(&mut self, prompt: &[u32], cancelled: impl Fn() -> bool) -> Result<Option<u32>> {
         if self.spec.is_none() {
             return Err(bad("spec_begin: speculative decoding is not enabled".into()));
         }
         if self.spec_alt.is_some() && (self.pos as usize + prompt.len() >= self.alt_from) != self.alt_on {
             self.spec_swap();
         }
-        self.spec_begin_as_is(prompt)
+        self.spec_begin_active(prompt, cancelled)
     }
 
     /// [`Session::spec_begin`] with the active draft, whatever the context length.
     pub fn spec_begin_as_is(&mut self, prompt: &[u32]) -> Result<u32> {
+        Ok(self.spec_begin_active(prompt, || false)?.expect("cancellation disabled"))
+    }
+
+    fn spec_begin_active(&mut self, prompt: &[u32], cancelled: impl Fn() -> bool) -> Result<Option<u32>> {
         if self.spec.is_none() {
             return Err(bad("spec_begin: speculative decoding is not enabled".into()));
         }
-        let mut next = self.prefill(prompt)?;
+        let Some(mut next) = self.prefill_cancellable(prompt, true, cancelled)? else { return Ok(None) };
         if let Some(&t) = self.spec.as_ref().and_then(|sp| sp.forced_host.get(prompt.len())) {
             next = t;
         }
@@ -1111,7 +1151,7 @@ impl Session {
         }
         sp.first.as_ref().expect("captured above").launch(stream)?;
         stream.synchronize()?;
-        Ok(next)
+        Ok(Some(next))
     }
 
     /// One speculative round after [`Session::spec_begin`]: verifies the drafts and returns the
@@ -2172,5 +2212,23 @@ fn layer(
             ex.ops.conv_state(st, &s.o, d, nt, &mut conv.view_mut(st_off, 3 * d)?, du)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn cancellation_skips_draft_and_future_target_blocks() {
+        let stop = Cell::new(false);
+        let cancelled = || stop.get();
+        let block = PrefillBlock { pos: 0, rows: 512, total: 2048, mode: "spec", trace: false };
+        assert!(block.enter("target", &cancelled));
+        stop.set(true);
+        assert!(!block.enter("draft", &cancelled));
+        assert!(!block.enter("complete", &cancelled));
+        assert!(!block.enter("target", &cancelled));
     }
 }

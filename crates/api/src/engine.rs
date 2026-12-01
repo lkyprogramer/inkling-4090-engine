@@ -177,7 +177,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         None
     };
     let finish = if job.use_draft && s.spec_enabled() {
-        let first = s.spec_begin(&job.prompt)?;
+        let Some(first) = s.spec_begin_cancellable(&job.prompt, || job.cancel.load(Ordering::Relaxed))? else { return Ok(()) };
         let mut fin = emit(first);
         while fin.is_none() {
             let r = s.spec_next()?;
@@ -194,7 +194,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         }
         fin
     } else {
-        let mut t = s.prefill_target(&job.prompt)?;
+        let Some(mut t) = s.prefill_cancellable(&job.prompt, false, || job.cancel.load(Ordering::Relaxed))? else { return Ok(()) };
         let mut fin = emit(t);
         while fin.is_none() {
             if s.pos >= s.capacity() {
