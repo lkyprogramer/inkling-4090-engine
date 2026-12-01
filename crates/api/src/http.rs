@@ -54,14 +54,50 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     Ok(Some(Request { method, path, body }))
 }
 
-/// Whether the client has closed (or reset) the connection.
-pub fn client_gone(stream: &TcpStream) -> bool {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1)));
-    let r = stream.peek(&mut [0u8; 1]);
-    let _ = stream.set_read_timeout(None);
-    match r {
-        Ok(n) => n == 0,
-        Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted),
+const STATUS_PREFIX: &str = "HTTP/1.1 ";
+
+/// Tracks the reply while generation is pending, including any bytes sent to probe a read EOF.
+pub(crate) struct PendingResponse {
+    streaming: bool,
+    saw_eof: bool,
+}
+
+impl PendingResponse {
+    pub(crate) fn new(streaming: bool) -> Self {
+        Self { streaming, saw_eof: false }
+    }
+
+    pub(crate) fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
+        if !matches!(stream.take_error(), Ok(None)) {
+            return true;
+        }
+        if self.saw_eof {
+            return false;
+        }
+        if stream.set_read_timeout(Some(std::time::Duration::from_millis(1))).is_err() {
+            return true;
+        }
+        let result = stream.peek(&mut [0; 1]);
+        let _ = stream.set_read_timeout(None);
+        match result {
+            Ok(0) => {
+                // A FIN also arrives when the client shuts down its write half. Sending valid
+                // response bytes lets TCP report a reset if the peer has abandoned the socket.
+                self.saw_eof = true;
+                let probe = if self.streaming { b":\n\n".as_slice() } else { STATUS_PREFIX.as_bytes() };
+                stream.write_all(probe).is_err()
+            }
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted),
+        }
+    }
+
+    pub(crate) fn respond_json(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> io::Result<()> {
+        write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming)
+    }
+
+    pub(crate) fn respond_error(&self, stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
+        self.respond_json(stream, status, &error_body(status, msg))
     }
 }
 
@@ -78,7 +114,12 @@ fn reason(status: u16) -> &'static str {
 }
 
 pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-    let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", reason(status), body.len());
+    write_response(stream, status, content_type, body, false)
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool) -> io::Result<()> {
+    let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
+    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", reason(status), body.len());
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
@@ -89,9 +130,13 @@ pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) 
 }
 
 /// OpenAI-style error body.
-pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
+fn error_body(status: u16, msg: &str) -> serde_json::Value {
     let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
-    respond_json(stream, status, &serde_json::json!({ "error": { "message": msg, "type": kind, "code": status } }))
+    serde_json::json!({ "error": { "message": msg, "type": kind, "code": status } })
+}
+
+pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
+    respond_json(stream, status, &error_body(status, msg))
 }
 
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {

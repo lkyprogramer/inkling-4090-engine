@@ -277,6 +277,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
             http::sse_send(stream, &first.to_string())?;
         }
     }
+    let mut pending = http::PendingResponse::new(streaming);
     let mut parser = OutputParser::new(app.sp.clone());
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
@@ -300,7 +301,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     loop {
         let ev = rx.recv_timeout(CLIENT_CHECK);
         if checked.elapsed() >= CLIENT_CHECK {
-            if http::client_gone(stream) {
+            if pending.client_disconnected(stream) {
                 return Ok(());
             }
             checked = Instant::now();
@@ -367,7 +368,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
             let _ = http::sse_send(stream, &json!({ "error": { "message": e, "type": "server_error" } }).to_string());
             return http::sse_send(stream, "[DONE]");
         }
-        return http::respond_error(stream, 500, &e);
+        return pending.respond_error(stream, 500, &e);
     }
     let tool_calls = if chat_req && finish == "stop" {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
@@ -378,7 +379,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                     http::sse_send(stream, &error.to_string())?;
                     return http::sse_send(stream, "[DONE]");
                 }
-                return http::respond_json(stream, 500, &error);
+                return pending.respond_json(stream, 500, &error);
             }
         }
     } else {
@@ -429,12 +430,12 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     } else {
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": completion, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
-    http::respond_json(stream, 200, &resp)
+    pending.respond_json(stream, 200, &resp)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{budget, http, sampling, shown, stop_strings, thinking_alias};
+    use super::{budget, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
 
     type JobInput = (Vec<u32>, usize);
@@ -700,16 +701,111 @@ mod tests {
         }
     }
 
-    /// T59: a closed client is noticed; a connected silent one is not mistaken for it.
+    fn stalled_completion(streaming: bool) -> (super::TcpStream, super::Job, super::mpsc::Receiver<std::io::Result<()>>) {
+        use std::io::Write;
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
+        let app = super::App { engine, tok, sp, model: "fixture".into(), next_id: Default::default(), boot: 0 };
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let body = json!({"prompt": [1], "stream": streaming}).to_string();
+        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (exit_tx, exit_rx) = super::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = exit_tx.send(super::handle(&app, server));
+        });
+        (client, jobs.recv().unwrap(), exit_rx)
+    }
+
     #[test]
-    fn client_disconnect() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let (s, _) = l.accept().unwrap();
-        assert!(!http::client_gone(&s));
-        drop(c);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(http::client_gone(&s));
+    fn half_closed_nonstreaming_receives_the_final_status() {
+        use std::io::Read;
+        use std::net::Shutdown;
+        for (event, expected_status) in [(super::Event::Done { finish: "stop" }, "200 OK"), (super::Event::Error("fixture failure".into()), "500 Internal Server Error")] {
+            let (mut client, job, exit) = stalled_completion(false);
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut prefix = [0; 9];
+            client.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix, b"HTTP/1.1 ");
+            assert!(!job.cancel.load(super::Ordering::Relaxed));
+            job.tx.send(event).unwrap();
+
+            let mut remainder = String::new();
+            client.read_to_string(&mut remainder).unwrap();
+            exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+            let (head, body) = remainder.split_once("\r\n\r\n").unwrap();
+            assert_eq!(head.lines().next().unwrap(), expected_status);
+            let len: usize = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+            assert_eq!(len, body.len());
+            let value: Value = serde_json::from_str(body).unwrap();
+            if expected_status.starts_with("200") {
+                assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            } else {
+                assert_eq!(value["error"]["message"], "fixture failure");
+            }
+        }
+    }
+
+    #[test]
+    fn half_closed_streaming_receives_comment_and_completion() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::Shutdown;
+        let (client, job, exit) = stalled_completion(true);
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut response = BufReader::new(client);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(response.read_line(&mut head).unwrap(), 0);
+        }
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.contains("\r\nContent-Type: text/event-stream\r\n"));
+        let mut comment = String::new();
+        assert_ne!(response.read_line(&mut comment).unwrap(), 0);
+        assert!(comment.starts_with(':'));
+        assert!(!job.cancel.load(super::Ordering::Relaxed));
+        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+
+        let mut events = String::new();
+        response.read_to_string(&mut events).unwrap();
+        exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        let lines: Vec<_> = events.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 2);
+        let terminal: Value = serde_json::from_str(lines[0].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert_eq!(lines[1], "data: [DONE]");
+    }
+
+    #[test]
+    fn stalled_completion_cancels_after_close_or_reset() {
+        for streaming in [false, true] {
+            let (client, job, exit) = stalled_completion(streaming);
+            if streaming {
+                // Closing with unread response data causes the peer to receive a reset.
+                assert_eq!(client.peek(&mut [0]).unwrap(), 1);
+            }
+            drop(client);
+            exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+            assert!(job.cancel.load(super::Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn stalled_completion_leaves_a_silent_connection_open() {
+        use std::io::{ErrorKind, Read};
+        let (mut client, job, exit) = stalled_completion(false);
+        client.set_read_timeout(Some(super::CLIENT_CHECK * 2)).unwrap();
+        let err = client.read(&mut [0]).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock));
+        assert!(!job.cancel.load(super::Ordering::Relaxed));
+        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     }
 
     fn eff(body: Value) -> Result<Option<Value>, String> {
