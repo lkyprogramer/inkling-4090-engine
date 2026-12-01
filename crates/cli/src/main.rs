@@ -525,7 +525,11 @@ fn cmd_dump_final_logits(path: &str, manifest: &str, out: &str) -> Result<bool> 
         std::fs::write(format!("{out}/{name}_{len}.{kind}.f32"), bytes)?;
         Ok(())
     };
-    let mut s = load_session(path, dump_capacity(cap + 8)?)?;
+    let capacity = dump_capacity(cap + 8)?;
+    let mut s = load_session(path, capacity)?;
+    if std::env::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
+        println!("dump context {}", s.capacity());
+    }
     // ASTRAL_DUMP_KINDS (default "step,prefill,decode") selects the paths, e.g. "prefill,decode"
     // at lengths where stepping from the first token takes too long.
     let kinds = std::env::var("ASTRAL_DUMP_KINDS").unwrap_or_else(|_| "step,prefill,decode".into());
@@ -903,7 +907,11 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     } else {
         None
     };
-    let mut s = load_session(path, dump_capacity(cap + k + 16)?)?;
+    let capacity = dump_capacity(cap + k + 16)?;
+    let mut s = load_session(path, capacity)?;
+    if std::env::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
+        println!("dump context {}", s.capacity());
+    }
     s.enable_spec(std::path::Path::new(dir), k)?;
     let mut index = String::new();
     for (name, lens, ids) in &jobs {
