@@ -60,3 +60,27 @@ With a draft, several tokens arrive in one chunk, so the ITL percentiles mix nea
 with whole verification rounds. The DSpark gain here (1.20×) is below the 1.36× reported for
 H100 upstream; acceptance is low on the reasoning-heavy openings of these prompts (14–49% of
 drafts accepted in a 16-prompt `spec-generate` run). That gap is not analysed yet.
+
+### Update, 2026-12-01: long contexts, fork `cbfeb12`
+
+Greedy, single stream, one RTX 4090 (driver 610.57.04). Prompts are slices of one fixed token stream;
+128 new tokens (256 from 131K on). Medians of 3 alternating runs against a rebuild of `6ae0d2b`
+(that build is not the binary of the earlier long-context figures, so only these pairs compare).
+Every speculative run matched the greedy text of the plain decode (DFlash2 k = 7, DSpark k = 6).
+130,944 and 204,800 tokens use the KV8 cache (the default for long sessions; set explicitly at
+130,944), and peak memory is read with the DFlash2 draft loaded.
+
+| Context | Plain | DFlash2 k = 7 | DSpark k = 6 | Cold prefill (plain) | Peak memory, DFlash2 |
+|---|---|---|---|---|---|
+| 1,000 | 147.7 | 418.3 | 356.1 | 0.195 s | 19,558 MiB |
+| 32,768 | 125.9 | 202.8 | 193.8 | 5.54 s | 21,262 MiB |
+| 65,536 | 110.1 | 255.2 | 205.3 | 12.10 s | 22,292 MiB |
+| 122,624 | 90.2 | 213.2 | – | 26.0 s | 24,062 MiB |
+| 130,944 (KV8) | 99.8 | 148.6 | 117.9 | 29.9 s | 22,368 MiB |
+| 204,800 (KV8) | 84.5 | 181.4 | 138.3 | 55.35 s | 23,566 MiB |
+
+Versus the rebuilt `6ae0d2b` in the same window: plain decode +0.3% to +0.7%, cold prefill −10% to
+−15% (32K and longer), mixed load (T21 burst, DFlash2 + DSpark, 40 requests) 264.1 vs 260.1 tok/s. Speculative tok/s
+at 32K, 64K and 131K are not comparable between the two builds: the drafts accepted different text
+(DSpark at 130,944: 85 rounds against 76). Prefill capture, instantiate and destroy are 2.9% of a
+cold 32K prefill and 1.8% at 204,800 (nsys API trace, which adds about 1%).
