@@ -1,0 +1,148 @@
+# Inkling 4090 引擎代码审查与改造验收
+
+2026-12-01 · 引擎 `main@cbfeb12` · 实验计划 v3.0.53（`4090-report@bb7e9028`） · A1/R3，单张 RTX 4090（SM89，24,564 MiB），驱动 610.57.04。[引擎快照][engine] · [实验室 07 台账][ledger]
+
+**先让工具结果和实验判定可信，再优化长输出、prefill 和 KV。** 工具调用可能被错当作成功，投机验证的一个实验组合会漏读历史，部分测试也会接受不完整的输出。如果把这些结果交给自动搜索，错误候选可能胜出。近期性能改动优先选已有实测依据的流式解码。KV 格式和 kernel 候选按真实请求的输入长度、输出长度与完成质量选择。
+
+**大部分准备工作可在控制机完成，GPU 验收沿用 29 的独占实验窗口。** 测试候选只需临时二进制，涉及 HTTP 的项目再启一个回环服务。长期安装或替换常驻服务不构成验收条件。07 维护排期和状态，本文记录引擎修复、证据和进入各窗口的条件。[单卡排期][roadmap] · [现场运行约定][runbook]
+
+## 1. 代码问题与可判定的修复
+
+| 问题 | 已有证据与影响 | 修改位置和通过条件 |
+|---|---|---|
+| **P1　工具调用被误执行或误判完成** | 真实 tokenizer 驱动 Rust parser，正常工具帧、结尾缺原生闭合标记的完整 JSON、缺 `args` 的 JSON，都返回 1 条调用。遇到非法 JSON，正常 EOS 分支会把原文放进正文并返回 `stop`。Pi 可能执行未闭合的调用，或在没有调用时结束这一轮。 | parser 跟踪每个工具帧的显式闭合，要求 `args` 为对象。非法整批走可识别的错误响应，截断保留 `length`。用正常帧、EOS 前缺闭合、缺参数、一好一坏、长度截断分别跑 HTTP 与 SSE，并在真实客户端用无副作用工具核对执行次数、参数和最终任务状态。[解析][chat] · [响应收尾][finish] |
+| **P1　断开连接后，长 prefill 继续占卡** | 单 worker 在 prefill 前和发 token 时检查取消，块循环内没有检查。归档中 204,800-token plain prefill 三次为 55.329–55.377 s。已取消的排队请求仍占一个槽。TCP 客户端发完整请求后只关闭写端，当前 `peek` 逻辑也会把它判作断开。 | 在块边界和 draft ingest 前检查取消，释放已撤销的排队项。完整请求后的读端 EOF 单独无法区分半关闭和断连，应保留半关闭时读取响应的能力，复用显式取消、连接重置或写失败等确定信号。CPU 用可控分块与本地 TCP 分别验证取消、撤销排队和写端半关闭。29 用同一服务排入长短两个请求，在取消已确认后最多跑完当前块，后一请求的输出与独立会话一致。[worker][worker] · [断连检测][http] · [prefill][prefill] |
+| **P1　实验开关组合使 verify 漏读 KV** | `ASTRAL_SMALL_MMA=1` 与 `ASTRAL_ATTN_SPLIT_PREFILL=1` 同开时，verify 图以 `pos0=0` 捕获，选中一个不循环的 64-key split。对位置 2048 的首个全局 query，索引复算为 64/2049 个 key。结论来自源码与 CPU 枚举，默认路径使用循环 split。 | 可先显式拒绝该组合，让自动搜索报告不支持。若保留组合，令 verify 的 splits 覆盖实际回放位置，校验 workspace 容量与尾行。在 29 用同一 token 前缀、同一注意力实现的 teacher forcing，对拍位置 63/64/65、2048 的实际 verify 各行 logits，再测接受、拒绝及继续解码。[图捕获][verify] · [split 计算][splits] |
+| **P2　关闭投机后仍写草稿 KV，并额外扣容量** | `ctx=8192`、prompt 8100、`k=6`、请求输出 90 时，现有规则下纯目标进程可用 91 个位置，加载草稿的进程只给 84 个。即使传 `speculative:false`，prefill 仍采集特征并捕获、回放每块草稿写入图。 | 在预算计算前确定请求的有效模式，让容量和 prefill 使用同一决定。CPU 验以上边界和真实超额拒绝。29 比较纯目标、草稿驻留但关闭投机、草稿启用三臂。中间臂应无 draft ingest，目标输出与纯目标逐位一致。紧接着开启草稿的下一请求也须正确。[请求预算][budget] · [草稿写入][ingest] |
+| **P2　研究权重加载丢失轴和数值语义** | `attn_rel_bias.weight` 的预期 GGUF 维度为 `[16,1024]`。等元素数的转置也能通过，kernel 仍按 `distance * n_rel + lane` 取值。Native MXFP8 转码的另一个 CPU 算例中，整块 NaN 与整块零生成相同的 34 字节 Q8_0。正式权重是否包含这类异常尚无证据。 | GPU 上传前按配置检查权重名称、轴和类型。非有限值在 native 转码时报告 tensor、expert、行。用等元素转置和 NaN 负例，加合法资产的量化字节/数值对拍。完整对拍显式提供 `ASTRAL_TEST_CKPT`、`ASTRAL_TEST_GGUF` 并记录比较的张量数。[权重加载][weights] · [Q8 编码][quant] · [资产对拍][native] |
+
+原生工具帧由 `<|end_message|>` 关闭。第一项的关键负例是在 JSON 完整、该标记尚未出现时遇到 EOS。
+
+### 验证程序自身的缺口
+
+| 归属 | 复现或源码证据 | 验收改动 |
+|---|---|---|
+| 引擎 teacher forcing、Lab G2 | 空 continuation、空 score 加相同 argmax 就能让 `teacher_forced_verdicts.py` 返回 0 个检查位置且通过。G2 合成输入里 16 个 case 各只检查 1 个位置也可通过。历史 V8 归档确有 16×512 个位置。 | 从独立冻结清单读取 case、位置、采样预算及合法终止，核对覆盖和唯一性。零样本、短样本、缺项、重复、NaN 均需失败。保留原 G2 的近似数值容差，T45/T50 的精确声明另核对逐 token 序列。[teacher forcing][tf] · [G2][g2] |
+| 引擎 T45 诊断 | `t45-diff` 的多行臂实际调用 eager prefill，只对比捕获的层输出。生产 verify 图另走逐行 LM head、argmax、采样和提交接受前缀的分支。 | 保留层级定位。用现有 `dump-verify-logits` 比较真实图各行，并用自然生成的 token SHA 与拒绝后的下一轮覆盖提交。引入只扰动 verify 输出的负例。强制 token 转储可定位数值差异，自然生成负责检验状态推进。[T45 两臂][t45] · [真实 verify 转储][dump] |
+| 引擎 SM89 SASS | 用 CPU 替身分别模拟反汇编非零退出、反汇编仅含无关 kernel，两者都得到 `PASS`。CI 目前只跑 host。 | 传播 `cuobjdump` 退出码，按本次架构逐一匹配预期模块、函数和指令，结果写到本次空目录。CPU 测负例，有 CUDA 12.8 工具链后对 SM89 真实 fatbin 检查，优先加入实测命中的 NVFP4 MoE、MMA、KV8 路径。[静态检查][sass] · [CI][ci] |
+| 引擎 SSE 基准、Lab T53 采集 | 发布用 benchmark 将两段文本、`server_error` 和 `[DONE]` 算出 66.7 tok/s。T53 替身输出重复的错误长度计时并退出 42，脚本仍写 `DONE`。29 的 KV8 补测 18 项“峰值”全为 1 MiB，脚本在推理进程退出后取值。 | SSE 核对无错误、有效 finish、usage 和预期输出长度，区分首个内容、最后内容、连接结束。文本 chunk 不能充当 token 数。T53 按格保留原日志、子进程 rc 和唯一匹配的预期长度，全部预期格有明确结论后发布汇总。显存在进程存活时采样。先用旧原件离线重判，只补缺失字段或受影响的格。[SSE 基准][sse] · [Lab 采集][t53sh] |
+
+## 2. 已有性能证据与下一步选择
+
+**流式解码是优先级最高的 CPU 改动。** 当前 chat 每个 token 都重解本段的完整前缀，completions 也会重解已有 IDs。对与 29 文件 SHA-256 一致的真实 tokenizer 和同一段中英文输入，Rust release 模式三次中位数如下。现有依赖 `tokenizers 0.21.4` 的 `decode_stream` 已能复用。切换时按输出段管理解码状态，保留跨 token 的 UTF-8 和待确认的 stop 后缀。[chat 热路径][chat-decode] · [completions 热路径][completion-decode]
+
+| 输出 tokens | 现有 parser | 增量解码 | 核对结果 |
+|---:|---:|---:|---|
+| 1,024 | 49.0 ms | 0.8 ms | 正文逐字相同 |
+| 2,048 | 194.5 ms | 1.4 ms | 正文逐字相同 |
+| 4,096 | 774.2 ms | 3.0 ms | 正文逐字相同 |
+
+以上为控制机的解析时间。29 上用相同输出轨迹核对 HTTP/SSE 的正文、分段、停止与工具语义，再测最后一个有效输出的交付时间。协议修复和解析加速各留一个可单独对照的版本。
+
+**KV8 是否合算取决于要生成多少 token。** 29 的 A1 plain 以同一二进制交替做 F16/KV8，各三次。预填返回首 token，后续 127 个 decode 步共得到 128 个输出。中位数和日志里的实际输出如下。每种格式在相同输入的三次重复中都产生相同序列。[KV 格式选择][kv8] · [T53 口径][t53spec]
+
+| 输入 tokens | Prefill，F16 → KV8 | Decode，F16 → KV8 | 两种格式的相同前缀 |
+|---:|---:|---:|---:|
+| 32,768 | 5.559 → 5.623 s | 125.8 → 131.8 tok/s | 42 / 128 |
+| 65,536 | 12.074 → 12.367 s | 110.1 → 119.1 tok/s | 96 / 128 |
+| 122,624 | 25.877 → 27.150 s | 90.3 → 102.0 tok/s | 128 / 128 |
+
+在最后一行，用 `prefill 秒数 + 127 / decode tok/s` 估算为 27.28 → 28.40 s。按该点速率外推，需要约 1,000 个后续 decode 步才能抵消 1.273 s 的 prefill 差。这个交叉点仍需在长输出上实测。42/128 和 96/128 表明自由生成发生分叉，有损 KV 的数值误差用已有 T44 全词表 KLD、num-4L 和长上下文检索复核，任务质量用 T60 独立 verifier 判定。能同时容纳两种格式的桶才做配对，高于 F16 容量的桶另报可运行性。采用时比较同任务成功率、完成时间、重试数和在途显存峰值。
+
+| 候选 | 投入依据 | 何时投入 29 |
+|---|---|---|
+| 短上下文 MoE、长上下文 attention | 1K plain 的 `astral_gemm_nvfp4_items` 占 traced kernel 时间 30.4%。65,536 时 `astral_ink_attn_split` 占 28.5%，NVFP4 MoE 占 22.8%。同一张图的回放间隙仅占 trace 跨度的 0.5%–0.6%。融合还可能减少 kernel 固定开销与中间访存。 | T53 ⑧ 先选一项，用真实 shape、布局和 dtype 在 kbench 上跑正确性参考和 CUDA event 重复计时。只有无 profiler 的请求配对支持，才登记速度收益。[T53 ⑦/⑧][t53spec] |
+| Prefill 图复用 | 目标图按块捕获，有草稿还会建立 ingest 图。32K 的整进程 trace 有 18 次 instantiate，合计 87 ms，其中也含请求外工作。 | 先离线做 T53 ⑦ 的按请求/块归因，区分满块、尾块、草稿与真正 plain。可移除的关键路径超过重复测量波动时，只缓存已证明形状、地址和状态稳定的一类图，再比较无 profiler 的整次 prefill。[目标图与草稿图][prefill] |
+| DFlash2 scratch、native 冷启动 | A1 默认形状下，DFlash2 分配约 39.43 MiB 仅 DSpark 使用的 scratch。Native embedding 的 BF16 与整张 F32 展开缓冲同时存活，按尺寸约 2.59 GiB 主机内存。两者都是静态计算。 | 按草稿类型分配后，上卡核对驻留/峰值、proposal、接受数与输出。Native 转码先在有真实资产的 CPU 主机分块读取、复用缓冲，逐块比对量化字节并量 RSS。只在声明加载到可服务时间或推理等价时做 29 验证。[草稿分配][scratch] · [native 转码][conversion] |
+
+**底座先接生产路径的两个实际消费者。** 目前 `Session` 直接分配各 visit 的 KV，`astral-kvcache`、`astral-obs`、`astral-sched` 仍是占位。第一步在 API→Session 入口传递请求实际选中的 plain/spec 与 KV 配置。在真实 prefill、verify、commit 边界记录 request ID、块长、visit、已消费/已提交位置、耗时及取消结果。HTTP 取消测试与 T53 归因可复用这些事件，T63 用普通文件保存回执。T62 对开启 DFlash2 时跳过旧块 ingest 有独立的读窗和首轮 proposal/score 验收，与关闭投机请求的修复分别归因。[Session 分配][session] · [KV crate](../../crates/kvcache/src/lib.rs) · [观测 crate](../../crates/obs/src/lib.rs) · [调度 crate](../../crates/sched/src/lib.rs) · [T63 底座][t63]
+
+## 3. 改造后在哪里验证
+
+| 验证位置 | 可在该层结案的工作 | 进入下一层的条件 |
+|---|---|---|
+| **控制机 CPU，0 GPU 分钟** | 修复判定器、历史日志重判、协议/断连/队列夹具、模式与容量边界、轴与 NaN 负例。用真实 tokenizer 比较增量解码和完整解码，覆盖中英文、跨 token 的 stop、reasoning/工具切段及流式与非流式。完整资产可在任何能读取它的 CPU 机器上做转换对拍。 | 工具与判定器类改动在正反例和历史复算都通过时可以结案。声称真实 HTTP、CUDA 数值、显存、TTFT 或任务墙钟收益的改动继续下测。保留候选身份和第一处失败。 |
+| **有 CUDA 工具链的 Linux x86_64 构建机，0 GPU 分钟** | 以固定 Rust、CUDA 12.8 用户态工具和 `ASTRAL_CUDA_ARCHS=89` 构建候选，验证 fatbin 架构、符号和 SASS。可在其他兼容构建机执行。若借用 29，用独立源码目录和 build 输出，避开对 CPU、内存或 I/O 敏感的正式测时。 | 记录引擎 commit、构建参数、二进制 SHA-256、真实反汇编及负例结果。编译通过只结算静态检查。 |
+| **29 单卡，独立候选，按改动选测** | 改了模型/CUDA/状态路径，先做 `selftest`、适用的 `verify-model` 和定向数值测试。改 verify 时走真实各行 logits 和自然生成，覆盖跨块、拒绝后续写、reset、SWA 回绕及实际草稿。T45 比 greedy 序列，涉及采样时再跑 T50 同 seed。只改 HTTP 或 CPU parser 时跑 T59 真实服务配对。 | 在同一窗口内用冻结输入交替跑基准与候选，固定模型/tokenizer、容量、KV、草稿、k、采样、冷/热状态。历史基准用于定位，同窗基准用于结论。用同输入重复估计噪声。数值、协议或取消回收失败时停止该候选，保留日志与基准。 |
+| **29 的真实任务窗口** | T59 全项通过，驱动退出 0，内层给出 `T59_VERDICT PASS`。核对 T60 使用同一候选 SHA-256 后，用同一真实 Pi 客户端和干净工具工作区跑 8 题 tiny。对照终态、工具副作用、退出原因，以及从任务发出到独立判题通过的耗时，失败和重试均计入。 | 8 题验证链路与归因。需要采用某项策略时再按 T60 做 30 题筛选及相应确认。只修测量脚本无需排这段 GPU 时间。[任务合同][tasks] |
+
+常用入口如下。第一组在引擎根目录执行，第二组在已备妥工具链和冻结资产的独立候选目录执行。这里列的是后续验证入口。
+
+```sh
+cargo fmt --all --check
+cargo test --workspace
+(cd bench/llamacpp_compare && python3 -m unittest -v test_logit_compare)
+```
+
+```sh
+ASTRAL_CUDA_ARCHS=89 cargo build --release -p astral-cli
+ASTRAL_CUDA_ARCHS=89 bash ci/check_fatbin.sh
+```
+
+在目标机器按现场手册加载已有 CUDA 12.8 工具环境后再执行静态检查。新判定逻辑须先通过上文的两个反汇编负例。
+
+实际 verify 转储示例中，`CAND` 为已校验 SHA 的候选可执行文件，`A1` 为目标 GGUF，`DRAFT` 为对应草稿目录，`K` 为固定草稿数，`MANIFEST` 冻结输入与待比较的位置，`OUT` 为本次新目录。将转储交给逐位置比较器。自然生成回归另以相同 seed 对比目标输出与下一轮状态。
+
+```sh
+ASTRAL_SPEC_FIXED=1 "$CAND" dump-verify-logits "$A1" "$DRAFT" "$K" "$MANIFEST" "$OUT"
+```
+
+## 4. 对现有排期的影响
+
+2026-12-01 15:36（上海时间）对 29 的只读检查显示，无活动 GPU 计算进程，显存 1 MiB。现场 Strata 单元为 `inactive/disabled`。T53 主队列在 14:44 写入 `DONE`，KV8 补测写入 `KV8_DONE`。实验室 v3.0.53 台账登记 T53 和 T59 为 `RUNNING`，T59-B 已合入。T60、T62、T63 和 T52 登记为 `NOT_RUN`，其中 T62 已积累 CPU 证据。一次空闲读数仅描述采样时刻。T53 的完成度以按格复核和 ⑦/⑧ 的独立回执为准。[07 台账][ledger] · [T53 补测规格][t53spec]
+
+v3.0.53 的 T59 判定器已覆盖基准/候选 × DSpark/无草稿 × 三个 HTTP 客户端共 12 格。它按基准提交登记已知失败，候选缺项、失败或退出码矛盾均不能通过。工具帧、半关闭、长 prefill 中断需要新增夹具及逐项判定，与这 12 格的结果一并验收。台账另列嵌套键序及 `max_tokens` 与 thinking 的覆盖缺口。若后续改用 `cbfeb12` 做新对照，先登记其预期结果，旧 `d735c91` 的五项预期失败仅适用于旧基准。[当前判定器][t59judge] · [T60 准入][ledger]
+
+**T59 驱动的退出码也要归档。** 本次在控制机用 GNU Bash 5.2 和 GNU sed 4.9 运行，7 个判定器用例通过。3 个端到端夹具中 2 个通过，余下的负控组在“候选 plain 未启动、旧的模型列表仍响应”场景出现一次误放行（退出 0）。单独复跑该场景时，内层仍报 12 格 PASS，但驱动检出服务已退出，以 1 正确拒绝。此现象见于 macOS 上的桩，29 的真实服务是否受影响尚未验证。先在兼容 Linux 的 CPU 环境复核该负控，让桩明确同步就绪与退出，并能标识响应所属实例。T60 的真机放行同时读取外层退出码、内层结果、候选 SHA 和 T59 剩余协议用例，历史归档仍按其原口径解释。[驱动脚本][t59wrapper] · [端到端夹具][t59tests]
+
+1. **现在就能并行。** 在控制机先收紧 teacher forcing、SSE、SASS 负例与 Lab 的 G2/T53 判定，重读已有原件。同时可准备 T59 的 parser/取消/预算夹具和 T63/T60 共用的 8 题清单。单人可按各自验收条件分开实现。`chat.rs` 的闭合语义先固定，再切换增量解码。共享 `Session::prefill` 的取消与草稿模式分别验收后组合。这里不消耗 M1、T53 或 T52 的 GPU 时段。
+2. **需要卡的工作排在已有窗口内串行做。** 协议候选并入 T59 的短 HTTP 窗口，再把真实任务交给独立的 T60。T53 先离线还原图和热点，只为缺项或触发条件成立的候选补卡。T62 仍以同身份的草稿导入占长 prefill 关键路径 ≥3% 开启 GPU 原型。M1 → T53 → T52 的主线优先占用其已排时段。T52 的 LPW02 继续按原有前置条件推进，工具协议和流式解码的修复只约束使用这些行为的验收。额外候选若装不进窗口，推迟该候选。单卡上两个独立模型进程或训练与基准同时运行会争用显存和计算资源，不能产出有效的性能对照。取消测试里的两个客户端共同访问**一个** worker，属于该用例的负载。[窗口预算][roadmap]
+3. **临时投放和恢复。** 将候选与原件放在不同的 run-ID 目录，用完整路径选择二进制。真实 HTTP 只绑定空闲的 `127.0.0.1` 实验端口。基准与候选轮流加载。每臂各记 SHA、模型身份、环境、退出码及独立结果目录，避免覆盖在跑任务的 `LATEST` 或历史原件。候选失败，结束该临时进程，后续继续使用已归档基准。现场生产停启按 08 手册及当时状态处理。在当前 Strata 保持停止的安排下，使用会自动拉起生产的旧窗口脚本会改变现场状态。所列实验使用已有驱动、时钟与权限，归因先用 nsys、CUDA event 和归档。[现场运行约定][runbook]
+
+T60 的既有预算为 tiny 双臂执行与判题上限 24 分钟，模型装载、准备和取消清理另计。30 题双臂筛选上限 6 小时。应把后者作为单独档期。此次审查没有产生新的 GPU 时间预订。[原预算][roadmap]
+
+### 基线、原始记录与范围
+
+- 本次审查固定快照用 Rust 1.100.0 做 host-only 验证，`cargo fmt --all --check` 通过，`cargo test --workspace` 为 60 通过、0 失败、1 项完整资产对拍被标记 ignored。Python 比较器 18 项通过。CPU 反例和解析时间属于改造前证据，修复版各项仍待按上表执行。
+- v3.0.53 的归档用 `python3 -I tools/t59/t59_verdict.py tools/t59/results --archived` 在控制机复算，得到 `T59_VERDICT PASS (12 cells, 0 errors)`。另在 29 只读重算了下列候选二进制的 SHA-256，与归档身份相同。纯 Python 的归档复算可直接在 macOS 执行。shell 端到端夹具在控制机应使用 Bash 5.x 和 GNU sed。已复现系统 Bash 3.2 在 `set -u` 展开空的 `d[@]` 时退出，而 BSD sed 的 `0,/True/s//False/` 在该夹具中保留原值，让本应失败的静默错误样本实际仍为成功。二者均可在控制机验证。
+- 29 上基准为 `~/inkling-lab-v3/runs/t59/20261201T030828Z/astral-cand`，SHA-256 为 `ae02000b34c98fdf8f482cf198f0a892fd1517fb1ae9fd97590b9370b9ddc9ef`。T53 原件在 `~/inkling-lab-v3/runs/t53/20261201T034716Z/`。查 kernel 用 `kern_1000.txt`、`kern_65536.txt`、`gaps_{1000,65536}.txt`，查建图用 `pf_api.txt`，查长度分桶用 `kv8/plain_<长度>_<f16或kv8>_<轮次>.log`。显存 1 MiB 的采集错误仅涉及该次 KV8 补测的峰值列。
+- **Qwen 仅登记。** `qwen-generate` 初始化无条件为可选 GDN kernel 申请 100、140.5、198.5 KiB 动态共享内存，SM89 单块上限为 99 KiB。结论来自源码与硬件规格。Qwen 支持不在本轮范围，资源预算为零。将来若重开，可按设备上限选择现有 recurrence fallback，再做专属回归。[初始化][qwen] · [NVIDIA Ada 规格][ada]
+
+[engine]: https://github.com/lkyprogramer/inkling-4090-engine/tree/cbfeb12f9ef8b9e3da36e21460cdc61fc9de7acb
+[ledger]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/docs/07_tasks.md
+[roadmap]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/STRATEGY.md#roadmap
+[runbook]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/docs/08_runbooks.md#L8
+[tasks]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/STRATEGY.md#task-evaluation
+[t63]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/docs/07_tasks.md#t63-foundation
+[t53spec]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/docs/07_tasks.md#t53-attribution
+[g2]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/tools/t16/g2_judge.py#L62
+[t59wrapper]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/tools/t59/t59.sh#L34
+[t59tests]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/tests/test_t59.py#L146
+[t59judge]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/tools/t59/t59_verdict.py
+[t53sh]: https://github.com/lkyprogramer/CodexGame/blob/bb7e9028f5a1b0a19d6854f739c7b4d37bb56d06/docs/inkling-4090-lab-v3.0/tools/t53/t53.sh#L52
+[chat]: ../../crates/api/src/chat.rs#L271
+[finish]: ../../crates/api/src/lib.rs#L376
+[worker]: ../../crates/api/src/engine.rs#L142
+[http]: ../../crates/api/src/http.rs#L58
+[prefill]: ../../crates/model/src/inkling.rs#L829
+[verify]: ../../crates/model/src/inkling.rs#L1077
+[splits]: ../../crates/model/src/inkling.rs#L1954
+[budget]: ../../crates/api/src/lib.rs#L236
+[ingest]: ../../crates/model/src/inkling.rs#L878
+[weights]: ../../crates/model/src/inkling.rs#L306
+[quant]: ../../crates/quant/src/lib.rs#L935
+[native]: ../../crates/loader/src/inkling_checkpoint.rs#L516
+[tf]: ../../bench/llamacpp_compare/teacher_forced_verdicts.py#L29
+[t45]: ../../crates/cli/src/main.rs#L577
+[dump]: ../../crates/cli/src/main.rs#L866
+[sass]: ../../ci/check_fatbin.sh#L49
+[ci]: ../../.github/workflows/ci.yml
+[sse]: ../../bench/serving/benchmark_serving.py#L31
+[chat-decode]: ../../crates/api/src/chat.rs#L284
+[completion-decode]: ../../crates/api/src/lib.rs#L302
+[kv8]: ../../crates/model/src/inkling.rs#L1550
+[scratch]: ../../crates/model/src/dspark.rs#L690
+[conversion]: ../../crates/loader/src/inkling_checkpoint.rs#L385
+[session]: ../../crates/model/src/inkling.rs#L630
+[qwen]: ../../crates/kernels/src/qwen.rs#L97
+[ada]: https://docs.nvidia.com/cuda/ada-tuning-guide/index.html#occupancy

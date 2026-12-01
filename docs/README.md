@@ -29,3 +29,4 @@ This is the Developer edition (Apache-2.0): one node, one or more GPUs. Multi-no
 - [Design specification](design/spec.md), with per-area specs in [design/spec/](design/spec/)
 - [Architecture decision records](design/adr/)
 - [Engineering log](design/engineering-log.md): measurements and the reasoning behind each optimisation
+- [Inkling RTX 4090 engine review and validation plan](design/inkling-4090-review-and-validation-20261201.md) (Chinese, 2026-12-01)
