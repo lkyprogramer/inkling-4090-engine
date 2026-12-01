@@ -59,7 +59,7 @@ Chat responses follow the OpenAI schema. The model's thinking is returned in `me
 
 ## Request diagnostics
 
-Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An unwritable file prevents diagnostics from starting. If writing fails later, the server disables the trace and reports the error on stderr.
+Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An open failure prevents the server from starting. If a write or flush fails after startup, the server reports it once on stderr, disables the request trace, and continues serving. The trace may end with a partial line or lack the terminal event.
 
 Each JSON line has `version`, `boot`, `request_id`, `event`, `elapsed_us` and `data`. The request ID is the ID in the HTTP completion or stream. Pair it with the server's `boot` value to distinguish process restarts. Elapsed times are host wall-clock intervals from the request's submission. Warm-up runs are outside request events.
 
@@ -76,10 +76,10 @@ All position bounds are zero-based and end-exclusive. A successful target block 
 
 A verify graph at position 64 with three drafts evaluates positions 64–67. If one draft matches, it commits positions 64–65 and returns two tokens. The second returned token is the next anchor at position 66. Its target state is consumed only if a later round accepts work at that position. The worker enqueued count measures channel sends to the HTTP handler. HTTP delivery and the final API finish reason can differ when the handler closes early or applies stop strings.
 
-Use the CPU reader to check a retained request for position, launch and visit consistency.
+Use the CPU reader to check a retained request for position, launch and visit consistency. A completed nonempty request needs full prefill evidence and an initial draft launch in speculative mode. An HTTP `length` completion must enqueue its admitted token budget. The worker can report `stop` with zero enqueued tokens if the first sampled token is EOS.
 
 ```bash
 python3 bench/serving/check_request_log.py /path/to/requests.jsonl chatcmpl-7
 ```
 
-The existing `ASTRAL_PREFILL_LOG` stderr fields and `ASTRAL_SPEC_LOG` per-round fields still serve their current lab consumers. Request timings are suitable for locating work and cancellation boundaries. Profiling graph instantiation or kernel duration requires separate CUDA evidence.
+`ASTRAL_PREFILL_LOG` keeps its stderr fields for lab runs. `ASTRAL_SPEC_LOG` is the explicit numerical diagnostic for speculative rounds. A write or flush failure in that log returns a speculative decode error. With `ASTRAL_SPEC_LOG_PROPOSALS` enabled, it also reads the proposal tokens and next position from the device. Request timings locate work and cancellation boundaries. Profiling graph instantiation or kernel duration requires separate CUDA evidence.

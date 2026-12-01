@@ -55,6 +55,50 @@ class RequestLogTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check_file(events)
 
+    def test_normal_finish_requires_complete_prefill_and_spec_prime(self):
+        for mode in ("plain", "spec"):
+            for finish in ("stop", "length"):
+                events = copy.deepcopy(self.events[:2] + self.events[-1:])
+                events[0][1]["mode"] = events[1][1]["mode"] = mode
+                events[-1][1].update(finish=finish, committed_end=0, worker_enqueued_tokens=0)
+                with self.subTest(mode=mode, finish=finish), self.assertRaisesRegex(ValueError, "complete prefill"):
+                    self.check_file(events)
+        events = copy.deepcopy(self.events[:3] + self.events[-1:])
+        events[-1][1].update(finish="stop", committed_end=3, worker_enqueued_tokens=0)
+        with self.assertRaisesRegex(ValueError, "first draft"):
+            self.check_file(events)
+
+    def test_in_room_length_must_enqueue_full_budget(self):
+        events = copy.deepcopy(self.events)
+        events[-1][1]["worker_enqueued_tokens"] = 2
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.check_file(events)
+
+    def test_first_sampled_token_may_stop_without_emitting_or_verifying(self):
+        for mode in ("plain", "spec"):
+            events = copy.deepcopy(self.events[:4] + self.events[-1:])
+            events[0][1]["mode"] = events[1][1]["mode"] = mode
+            if mode == "plain":
+                events[2][1]["draft_graph_launches"] = 0
+                events.pop(3)
+            events[-1][1].update(finish="stop", committed_end=3, worker_enqueued_tokens=0)
+            with self.subTest(mode=mode):
+                self.assertEqual(self.check_file(events)["verify_rounds"], 0)
+
+    def test_empty_work_and_failure_before_layout_are_valid(self):
+        for update, finish in (({"max_tokens": 0}, "length"), ({"prompt_tokens": 0}, "length"), ({}, "error")):
+            events = copy.deepcopy(self.events[:1] + self.events[-1:])
+            events[0][1].update(update)
+            events[-1][1].update(finish=finish, committed_end=0, worker_enqueued_tokens=0)
+            with self.subTest(update=update, finish=finish):
+                self.assertEqual(self.check_file(events)["finish"], finish)
+
+    def test_error_may_end_with_partial_prefill(self):
+        events = copy.deepcopy(self.events[:3] + self.events[-1:])
+        events[2][1].update(rows=1, target_consumed_end=1, committed_end=1)
+        events[-1][1].update(finish="error", committed_end=1, worker_enqueued_tokens=0)
+        self.assertEqual(self.check_file(events)["committed_end"], 1)
+
     def test_target_can_consume_before_cancel_prevents_commit_and_draft(self):
         events = self.events[:3] + [self.events[-1]]
         events[2][1].update(cancelled_before="draft", committed_end=0, draft_graph_launches=0)
