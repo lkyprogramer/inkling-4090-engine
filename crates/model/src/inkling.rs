@@ -604,6 +604,10 @@ pub struct Session {
     graph: Option<GraphExec>,
     /// `reset()` as a graph (the conv-state memsets), for the same reason as graph prefill.
     reset_graph: Option<GraphExec>,
+    /// K24 (`ASTRAL_PREFILL_REUSE=1`, off by default): the last captured graph of a full prefill
+    /// block (key: active draft address and epoch) and the epoch of the installed draft.
+    prefill_graph: Option<((usize, u64), GraphExec)>,
+    spec_epoch: u64,
     /// DSpark speculative decoding, when enabled ([`Session::enable_spec`]).
     spec: Option<Box<Spec>>,
     /// A second draft ([`Session::enable_spec_alt`]): `spec_begin` swaps it in when the context
@@ -791,6 +795,8 @@ impl Session {
             captured: Vec::new(),
             graph: None,
             reset_graph: None,
+            prefill_graph: None,
+            spec_epoch: 0,
             spec: None,
             spec_alt: None,
             alt_from: usize::MAX,
@@ -937,7 +943,7 @@ impl Session {
                 return Ok(None);
             }
             let chunk = &tokens[done..done + t];
-            let Session { w, eager_stream: stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, capture, captured, spec, .. } = self;
+            let Session { w, eager_stream: stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, capture, captured, spec, prefill_graph, spec_epoch, .. } = self;
             let mut active_draft = spec.as_deref_mut().filter(|_| ingest_draft);
             let mut tok = vec![0i32; s.tmax];
             for (i, &x) in chunk.iter().enumerate() {
@@ -965,7 +971,17 @@ impl Session {
             // process's later graph replays ~6% slower on this driver (measured: decode 135 vs 144
             // tok/s), so a serving process makes none. ASTRAL_PREFILL_EAGER=1 launches eagerly.
             let graph = std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture;
-            let r = if graph {
+            // K24: a full block (`t == tmax`) on the flash path replays the last captured graph when
+            // the same draft is active (the graph reads the position, tokens and item lists from
+            // device buffers; only a `tmax`-row capture and the active draft's buffers are fixed).
+            let key = (active_draft.as_deref().map_or(0usize, |d| d as *const Spec as usize), *spec_epoch);
+            let reuse_ok = prefill_reuse() && graph && t == s.tmax && t > 8 && !split_prefill() && use_mma() && !host_group() && s.dbg.is_none() && std::env::var_os("ASTRAL_EAGER_DIAG").is_none();
+            let hit = reuse_ok && prefill_graph.as_ref().is_some_and(|(k, _)| *k == key);
+            let r = if hit {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| eprintln!("K24 prefill graph reused"));
+                prefill_graph.as_ref().expect("checked").1.launch(stream).and_then(|_| stream.synchronize())
+            } else if graph {
                 let p0 = *pos;
                 let cap = *capacity;
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
@@ -974,7 +990,13 @@ impl Session {
                     stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
                 stream.context().set_pdl(prev);
                 match captured_graph {
-                    Ok(g) => g.launch(stream).and_then(|_| stream.synchronize()),
+                    Ok(g) => {
+                        let launched = g.launch(stream).and_then(|_| stream.synchronize());
+                        if reuse_ok && launched.is_ok() {
+                            *prefill_graph = Some((key, g));
+                        }
+                        launched
+                    }
                     Err(e) => Err(e),
                 }
             } else {
@@ -1073,6 +1095,7 @@ impl Session {
         }
         eprintln!("dspark draft: {:.2} GB, k = {k}", sp.w.bytes as f64 / 1e9);
         self.spec = Some(Box::new(sp));
+        self.spec_epoch += 1;
         Ok(())
     }
 
@@ -1827,6 +1850,12 @@ fn fuse_mix() -> bool {
 /// batches); `ASTRAL_SIDE_BF16=1` keeps the separate BF16 GEMVs.
 fn side_q8() -> bool {
     std::env::var_os("ASTRAL_SIDE_BF16").is_none()
+}
+
+/// K24: replay the full-block prefill graph (`ASTRAL_PREFILL_REUSE=1`; off by default).
+fn prefill_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_PREFILL_REUSE").is_some())
 }
 
 /// Group MoE picks on the host (one sync per layer) instead of on the GPU.
