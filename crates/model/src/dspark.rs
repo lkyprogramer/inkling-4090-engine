@@ -50,6 +50,10 @@ pub struct DraftConfig {
 }
 
 impl DraftConfig {
+    fn df2_shell(c: &Df2Config) -> Self {
+        Self { hidden: c.hidden, layers: 0, heads: 1, kv_heads: 1, inter: 32, rank: 32, eps: c.eps, theta: c.theta, window: c.window, block: c.block, local: Vec::new(), taps: c.taps.clone() }
+    }
+
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(dir.join("config.json"))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(format!("config.json: {e}")))?;
@@ -75,7 +79,7 @@ impl DraftConfig {
             local: (0..layers).map(|i| local_ids.contains(&i)).collect(),
             taps: list("target_layer_ids")?,
         };
-        if u("head_dim")? != HEAD_DIM as usize || c.taps.len() != 4 || c.block < 2 || m.get("markov_head_type").and_then(|x| x.as_str()) != Some("rnn_hidden") {
+        if c.layers == 0 || u("head_dim")? != HEAD_DIM as usize || c.taps.len() != 4 || c.block < 2 || m.get("markov_head_type").and_then(|x| x.as_str()) != Some("rnn_hidden") {
             return Err(bad(format!("unsupported mtp_config {m}")));
         }
         Ok(c)
@@ -252,29 +256,15 @@ fn dense_work(ctx: &Arc<Context>, rows: usize, x0: u32) -> Result<DevWork> {
 }
 
 impl DraftWeights {
-    /// A placeholder for a DFlash2 draft ([`Spec::df2`]): no layers, the DFlash2 taps, block,
-    /// hidden size and mask row, and 1 x 4 dummies for the DSpark head, so [`Spec::new`] sizes
-    /// the verify-side buffers and leaves the DSpark-only ones tiny.
+    /// A placeholder for a DFlash2 draft ([`Spec::df2`]) with its taps, block and hidden size.
+    /// With no DSpark layers, [`Spec::new`] allocates only the shared verify-side buffers.
     pub fn shell(ctx: &Arc<Context>, c: &Df2Config) -> Result<Self> {
         let one = || f32m(ctx, &[0.0; 4], 1, 4);
         Ok(Self {
-            cfg: DraftConfig {
-                hidden: c.hidden,
-                layers: 0,
-                heads: 1,
-                kv_heads: 1,
-                inter: 32,
-                rank: 32,
-                eps: c.eps,
-                theta: c.theta,
-                window: c.window,
-                block: c.block,
-                local: Vec::new(),
-                taps: c.taps.clone(),
-            },
+            cfg: DraftConfig::df2_shell(c),
             layers: Vec::new(),
             alpha: vec![[0.25; 4]],
-            mask_embed: vec![0.0; c.hidden],
+            mask_embed: Vec::new(),
             norm: DeviceBuffer::zeroed(ctx, c.hidden)?,
             mk_norm: DeviceBuffer::zeroed(ctx, c.hidden)?,
             w_s: one()?,
@@ -563,28 +553,27 @@ pub struct SpecStats {
     pub drafted: u64,
 }
 
-/// Speculative-decoding state of a [`crate::inkling::Session`]: the draft, its KV cache and
-/// the verify-side buffers the target's forward pass fills.
-pub struct Spec {
-    /// Drafted tokens verified per round (1..block).
-    pub k: usize,
-    pub w: DraftWeights,
-    pub ops: DsparkOps,
-    pub(crate) tmax: usize,
-    pub(crate) capacity: u32,
-    /// The DFlash2 draft, when enabled: it replaces the DSpark context ingest and draft step.
-    pub df2: Option<Box<Df2>>,
-    /// Target features `[4][tmax][dim]`.
-    pub(crate) feats: DeviceBuffer<f32>,
-    /// Per target slot: the short-conv inputs of the verified tokens (`[4 sites][k + 1][channels]`).
-    pub(crate) hist: Vec<DeviceBuffer<f32>>,
-    pub(crate) table: DeviceBuffer<u64>,
-    pub(crate) entries: u32,
-    pub(crate) max_ch: u32,
-    pub(crate) logits_all: DeviceBuffer<f32>,
-    pub(crate) next_all: DeviceBuffer<i32>,
-    pub(crate) out: DeviceBuffer<i32>,
-    pub(crate) info: DeviceBuffer<i32>,
+/// Larger DSpark-only buffer sizes. The zero-layer DFlash2 shell requires none of them.
+#[derive(Debug, PartialEq, Eq)]
+struct DsparkScratchPlan {
+    context_mix: usize,
+    context_kv: usize,
+    activation_rows: usize,
+    base_logits: usize,
+}
+
+impl DsparkScratchPlan {
+    fn for_config(c: &DraftConfig, tmax: usize, vocab_padded: usize) -> Option<Self> {
+        (c.layers != 0).then(|| Self {
+            context_mix: tmax * c.hidden,
+            context_kv: tmax * 2 * c.kv_heads * HEAD_DIM as usize,
+            activation_rows: tmax.max(c.block),
+            base_logits: (c.block - 1) * vocab_padded,
+        })
+    }
+}
+
+struct DsparkScratch {
     /// Draft K / V caches per layer (see [`KvBuf`]).
     kc: Vec<KvBuf>,
     vc: Vec<KvBuf>,
@@ -613,14 +602,85 @@ pub struct Spec {
     raw: DeviceBuffer<f32>,
     state: DeviceBuffer<f32>,
     zero_ids: DeviceBuffer<i32>,
-    /// Multi-block argmax partials (`[8][ARGMAX_PARTS]`).
-    pub(crate) part_v: DeviceBuffer<f32>,
-    pub(crate) part_i: DeviceBuffer<u32>,
     items_blk: DeviceBuffer<u32>,
     items_head: DeviceBuffer<u32>,
     /// Grouped items of 1..=k rows (index n - 1), for the NVFP4 draft head.
     items_head_n: Vec<DeviceBuffer<u32>>,
     items_ctxv: DeviceBuffer<u32>,
+}
+
+impl DsparkScratch {
+    fn new(ctx: &Arc<Context>, w: &DraftWeights, plan: DsparkScratchPlan, k: usize, tmax: usize, capacity: u32) -> Result<Self> {
+        let c = &w.cfg;
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
+        let (d, nb, r) = (c.hidden, c.block, c.rank);
+        let (qw, kvw) = (c.heads * HEAD_DIM as usize, c.kv_heads * HEAD_DIM as usize);
+        let mut xin = vec![0f32; nb * d];
+        for row in 1..nb {
+            xin[row * d..(row + 1) * d].copy_from_slice(&w.mask_embed);
+        }
+        Ok(Self {
+            kc: (0..c.layers).map(|l| KvBuf::new(ctx, kv_rows(c, l, capacity, tmax), kvw, kv_half())).collect::<Result<_>>()?,
+            vc: (0..c.layers).map(|l| KvBuf::new(ctx, kv_rows(c, l, capacity, tmax), kvw, kv_half())).collect::<Result<_>>()?,
+            xin: DeviceBuffer::from_slice(ctx, &xin)?,
+            res: z(nb * d)?,
+            hid: z(nb * d)?,
+            tmp: z(nb * d)?,
+            mlp: z(nb * d)?,
+            qkv: z(nb * (qw + 2 * kvw))?,
+            att: z(nb * qw)?,
+            gu: z(nb * 2 * c.inter)?,
+            qa_d: QAct::with_f16(ctx, d as u32, plan.activation_rows as u32)?,
+            qa_o: QAct::with_f16(ctx, qw as u32, nb as u32)?,
+            qa_f: QAct::with_f16(ctx, c.inter as u32, nb as u32)?,
+            qa_lat: QAct::new(ctx, r as u32, 1)?,
+            qa_h: QAct::new(ctx, d as u32, nb as u32)?,
+            ctxmix: z(plan.context_mix)?,
+            kvctx: z(plan.context_kv)?,
+            base: z(plan.base_logits)?,
+            fmix: z(d)?,
+            fnorm: z(d)?,
+            emb: z(d)?,
+            cf: z(3 * r)?,
+            ch: z((nb - 1) * 3 * r)?,
+            x2r: z(2 * r)?,
+            raw: z(3 * r)?,
+            state: z(r)?,
+            zero_ids: DeviceBuffer::zeroed(ctx, nb)?,
+            items_blk: item(ctx, nb, 0)?,
+            items_head: item(ctx, k, 0)?,
+            items_head_n: (1..=k).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
+            items_ctxv: item(ctx, k + 1, 0)?,
+        })
+    }
+}
+
+/// Speculative-decoding state of a [`crate::inkling::Session`]: the draft, its KV cache and
+/// the verify-side buffers the target's forward pass fills.
+pub struct Spec {
+    /// Drafted tokens verified per round (1..block).
+    pub k: usize,
+    pub w: DraftWeights,
+    pub ops: DsparkOps,
+    pub(crate) tmax: usize,
+    pub(crate) capacity: u32,
+    /// The DFlash2 draft, when enabled: it replaces the DSpark context ingest and draft step.
+    pub df2: Option<Box<Df2>>,
+    /// Target features `[4][tmax][dim]`.
+    pub(crate) feats: DeviceBuffer<f32>,
+    /// Per target slot: the short-conv inputs of the verified tokens (`[4 sites][k + 1][channels]`).
+    pub(crate) hist: Vec<DeviceBuffer<f32>>,
+    pub(crate) table: DeviceBuffer<u64>,
+    pub(crate) entries: u32,
+    pub(crate) max_ch: u32,
+    pub(crate) logits_all: DeviceBuffer<f32>,
+    pub(crate) next_all: DeviceBuffer<i32>,
+    pub(crate) out: DeviceBuffer<i32>,
+    pub(crate) info: DeviceBuffer<i32>,
+    dspark: Option<DsparkScratch>,
+    /// Multi-block argmax partials (`[8][ARGMAX_PARTS]`).
+    pub(crate) part_v: DeviceBuffer<f32>,
+    pub(crate) part_i: DeviceBuffer<u32>,
     pub(crate) work_pf: DevWork,
     /// Round graphs by the number of drafts verified (index k, 1..=self.k).
     pub(crate) rounds: Vec<Option<GraphExec>>,
@@ -646,7 +706,7 @@ impl Spec {
     /// slots of conv `channels` (`kvw` + `kvw` + `dim` + `dim`), verifying `k` drafts per round.
     #[allow(clippy::too_many_arguments)]
     pub fn new(ctx: &Arc<Context>, w: DraftWeights, ops: DsparkOps, k: usize, tmax: usize, capacity: u32, slots: usize, target_kvw: usize, target_dim: usize, vocab_padded: usize) -> Result<Self> {
-        let c = w.cfg.clone();
+        let c = &w.cfg;
         if k == 0 || k >= c.block || c.block > astral_kernels::ops::QITEM_ROWS {
             return Err(bad(format!("speculative tokens {k} outside 1..{}", c.block)));
         }
@@ -654,16 +714,11 @@ impl Spec {
             return Err(bad(format!("draft hidden {} != target {}", c.hidden, target_dim)));
         }
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
-        let (d, nb, r) = (c.hidden, c.block, c.rank);
-        let (qw, kvw) = (c.heads * HEAD_DIM as usize, c.kv_heads * HEAD_DIM as usize);
+        let (d, nb) = (c.hidden, c.block);
         let vmax = k + 1;
         let dcap = capacity + nb as u32 + 8;
-        let mut xin = vec![0f32; nb * d];
-        for row in 1..nb {
-            xin[row * d..(row + 1) * d].copy_from_slice(&w.mask_embed);
-        }
+        let dspark = DsparkScratchPlan::for_config(c, tmax, vocab_padded).map(|plan| DsparkScratch::new(ctx, &w, plan, k, tmax, dcap)).transpose()?;
         let hist_len = vmax * (2 * target_kvw + 2 * target_dim);
-        let pf_rows = tmax;
         Ok(Self {
             k,
             tmax,
@@ -677,40 +732,10 @@ impl Spec {
             next_all: DeviceBuffer::zeroed(ctx, vmax.max(8))?,
             out: DeviceBuffer::zeroed(ctx, vmax + 2)?,
             info: DeviceBuffer::zeroed(ctx, 4)?,
-            kc: (0..c.layers).map(|l| KvBuf::new(ctx, kv_rows(&c, l, dcap, tmax), kvw, kv_half())).collect::<Result<_>>()?,
-            vc: (0..c.layers).map(|l| KvBuf::new(ctx, kv_rows(&c, l, dcap, tmax), kvw, kv_half())).collect::<Result<_>>()?,
-            xin: DeviceBuffer::from_slice(ctx, &xin)?,
-            res: z(nb * d)?,
-            hid: z(nb * d)?,
-            tmp: z(nb * d)?,
-            mlp: z(nb * d)?,
-            qkv: z(nb * (qw + 2 * kvw))?,
-            att: z(nb * qw)?,
-            gu: z(nb * 2 * c.inter)?,
-            qa_d: QAct::with_f16(ctx, d as u32, pf_rows.max(nb) as u32)?,
-            qa_o: QAct::with_f16(ctx, qw as u32, nb as u32)?,
-            qa_f: QAct::with_f16(ctx, c.inter as u32, nb as u32)?,
-            qa_lat: QAct::new(ctx, r as u32, 1)?,
-            qa_h: QAct::new(ctx, d as u32, nb as u32)?,
-            ctxmix: z(pf_rows * d)?,
-            kvctx: z(pf_rows * 2 * kvw)?,
-            base: z((nb - 1) * vocab_padded)?,
-            fmix: z(d)?,
-            fnorm: z(d)?,
-            emb: z(d)?,
-            cf: z(3 * r)?,
-            ch: z((nb - 1) * 3 * r)?,
-            x2r: z(2 * r)?,
-            raw: z(3 * r)?,
-            state: z(r)?,
-            zero_ids: DeviceBuffer::zeroed(ctx, nb)?,
+            dspark,
             part_v: z(8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
             part_i: DeviceBuffer::zeroed(ctx, 8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
-            items_blk: item(ctx, nb, 0)?,
-            items_head: item(ctx, k, 0)?,
-            items_head_n: (1..=k).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
-            items_ctxv: item(ctx, vmax, 0)?,
-            work_pf: DevWork::new(ctx, pf_rows.div_ceil(astral_kernels::ops::MMA_TOKENS), pf_rows)?,
+            work_pf: DevWork::new(ctx, tmax.div_ceil(astral_kernels::ops::MMA_TOKENS), tmax)?,
             rounds: (0..=k).map(|_| None).collect(),
             first: None,
             policy: Policy::new(k, std::env::var_os("ASTRAL_SPEC_FIXED").is_none()),
@@ -733,23 +758,24 @@ impl Spec {
         if let Some(df) = self.df2.as_deref_mut() {
             return df.store_ctx(st, gemv, &self.ops, &self.feats, self.tmax, rows, pos, verify, &self.work_pf);
         }
+        let ds = self.dspark.as_mut().ok_or_else(|| bad("DFlash2 draft is not initialized".into()))?;
         let c = &self.w.cfg;
         let (d, kvh) = (c.hidden, c.kv_heads as u32);
         let kvw = kvh * HEAD_DIM;
         let tap = self.tmax * d;
         for l in 0..c.layers {
             let lw = &self.w.layers[l];
-            self.ops.mix4(st, &self.feats, tap, None, self.w.alpha[l], &mut self.ctxmix, rows as u32, d as u32)?;
-            self.ops.add_rms_q8(st, self.ctxmix.dptr(), self.ctxmix.len(), None, None, &lw.dflare_norm, None, Some(&mut self.qa_d), rows as u32, d as u32, c.eps)?;
+            self.ops.mix4(st, &self.feats, tap, None, self.w.alpha[l], &mut ds.ctxmix, rows as u32, d as u32)?;
+            self.ops.add_rms_q8(st, ds.ctxmix.dptr(), ds.ctxmix.len(), None, None, &lw.dflare_norm, None, Some(&mut ds.qa_d), rows as u32, d as u32, c.eps)?;
             if verify {
-                mm_small(gemv, st, &lw.wkv_ctx, &self.qa_d, rows as u32, &mut self.kvctx, &self.items_ctxv)?;
+                mm_small(gemv, st, &lw.wkv_ctx, &ds.qa_d, rows as u32, &mut ds.kvctx, &ds.items_ctxv)?;
             } else {
                 let wk = &self.work_pf;
-                gemv.launch_mma(st, &lw.wkv_ctx, &self.qa_d, rows as u32, &mut self.kvctx, rows as u32, &wk.items, wk.n_items, &wk.xidx, &wk.yidx, wk.idx_len)?;
+                gemv.launch_mma(st, &lw.wkv_ctx, &ds.qa_d, rows as u32, &mut ds.kvctx, rows as u32, &wk.items, wk.n_items, &wk.xidx, &wk.yidx, wk.idx_len)?;
             }
-            let kp = self.kvctx.dptr();
-            self.ops.head_prep(st, kp, 2 * kvw, HeadDst::Cache(self.kc[l].r()), Some(&lw.k_norm_ctx), true, pos, rows as u32, kvh, c.theta, c.eps)?;
-            self.ops.head_prep(st, kp + 4 * kvw as u64, 2 * kvw, HeadDst::Cache(self.vc[l].r()), None, false, pos, rows as u32, kvh, c.theta, c.eps)?;
+            let kp = ds.kvctx.dptr();
+            self.ops.head_prep(st, kp, 2 * kvw, HeadDst::Cache(ds.kc[l].r()), Some(&lw.k_norm_ctx), true, pos, rows as u32, kvh, c.theta, c.eps)?;
+            self.ops.head_prep(st, kp + 4 * kvw as u64, 2 * kvw, HeadDst::Cache(ds.vc[l].r()), None, false, pos, rows as u32, kvh, c.theta, c.eps)?;
         }
         Ok(())
     }
@@ -763,6 +789,7 @@ impl Spec {
         if let Some(df) = self.df2.as_deref_mut() {
             return df.draft(st, gemv, &self.ops, iops, tw, token, &self.info, n);
         }
+        let ds = self.dspark.as_mut().ok_or_else(|| bad("DFlash2 draft is not initialized".into()))?;
         let c = &self.w.cfg;
         let (d, nb, r) = (c.hidden, c.block, c.rank);
         let (du, nbu) = (d as u32, nb as u32);
@@ -772,49 +799,49 @@ impl Spec {
         let start = DevIndex::of(&self.info, 2)?;
         let tap = self.tmax * d;
         // Markov context: the last committed token's features.
-        self.ops.mix4(st, &self.feats, tap, Some(DevIndex::of(&self.info, 1)?), self.w.alpha[c.layers], &mut self.fmix, 1, du)?;
-        self.ops.add_rms_q8(st, self.fmix.dptr(), d, None, None, &self.w.mk_norm, Some(&mut self.fnorm), None, 1, du, c.eps)?;
-        gemv.launch(st, &self.w.w_f, &self.fnorm, 0, &mut self.cf)?;
+        self.ops.mix4(st, &self.feats, tap, Some(DevIndex::of(&self.info, 1)?), self.w.alpha[c.layers], &mut ds.fmix, 1, du)?;
+        self.ops.add_rms_q8(st, ds.fmix.dptr(), d, None, None, &self.w.mk_norm, Some(&mut ds.fnorm), None, 1, du, c.eps)?;
+        gemv.launch(st, &self.w.w_f, &ds.fnorm, 0, &mut ds.cf)?;
         // Block input: the anchor's normalised target embedding, then the masks (fixed rows).
-        iops.embed(st, &tw.tok_embd, token, &mut self.emb, 1)?;
-        self.ops.add_rms_q8(st, self.emb.dptr(), d, None, None, &tw.tok_norm, Some(&mut self.xin.view_mut(0, d)?), None, 1, du, tw.cfg.rms_eps)?;
-        let blk = &self.items_blk;
+        iops.embed(st, &tw.tok_embd, token, &mut ds.emb, 1)?;
+        self.ops.add_rms_q8(st, ds.emb.dptr(), d, None, None, &tw.tok_norm, Some(&mut ds.xin.view_mut(0, d)?), None, 1, du, tw.cfg.rms_eps)?;
+        let blk = &ds.items_blk;
         for l in 0..c.layers {
             let lw = &self.w.layers[l];
-            let (x, add) = if l == 0 { (self.xin.dptr(), None) } else { (self.res.dptr(), Some(&self.mlp as &dyn Dev<f32>)) };
-            self.ops.add_rms_q8(st, x, nb * d, add, Some(self.res.dptr()), &lw.in_ln, None, Some(&mut self.qa_d), nbu, du, c.eps)?;
-            mm_small(gemv, st, &lw.wqkv, &self.qa_d, nbu, &mut self.qkv, blk)?;
-            let qp = self.qkv.dptr();
-            self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut self.qkv, stride: qkvw }, Some(&lw.q_norm), true, start, nbu, heads, c.theta, c.eps)?;
-            self.ops.head_prep(st, qp + 4 * qw as u64, qkvw, HeadDst::Cache(self.kc[l].r()), Some(&lw.k_norm), true, start, nbu, kvh, c.theta, c.eps)?;
-            self.ops.head_prep(st, qp + 4 * (qw + kvw) as u64, qkvw, HeadDst::Cache(self.vc[l].r()), None, false, start, nbu, kvh, c.theta, c.eps)?;
+            let (x, add) = if l == 0 { (ds.xin.dptr(), None) } else { (ds.res.dptr(), Some(&ds.mlp as &dyn Dev<f32>)) };
+            self.ops.add_rms_q8(st, x, nb * d, add, Some(ds.res.dptr()), &lw.in_ln, None, Some(&mut ds.qa_d), nbu, du, c.eps)?;
+            mm_small(gemv, st, &lw.wqkv, &ds.qa_d, nbu, &mut ds.qkv, blk)?;
+            let qp = ds.qkv.dptr();
+            self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut ds.qkv, stride: qkvw }, Some(&lw.q_norm), true, start, nbu, heads, c.theta, c.eps)?;
+            self.ops.head_prep(st, qp + 4 * qw as u64, qkvw, HeadDst::Cache(ds.kc[l].r()), Some(&lw.k_norm), true, start, nbu, kvh, c.theta, c.eps)?;
+            self.ops.head_prep(st, qp + 4 * (qw + kvw) as u64, qkvw, HeadDst::Cache(ds.vc[l].r()), None, false, start, nbu, kvh, c.theta, c.eps)?;
             let window = if c.local[l] { c.window + nbu } else { 0 };
-            self.ops.attn(st, qp, qkvw, self.kc[l].r(), self.vc[l].r(), &mut self.att, start, nbu, heads, kvh, window, self.capacity, false)?;
-            self.ops.quant(st, &self.att, qw, nbu, &mut self.qa_o)?;
-            mm_small(gemv, st, &lw.wo, &self.qa_o, nbu, &mut self.tmp, blk)?;
-            self.ops.add_rms_q8(st, self.res.dptr(), nb * d, Some(&self.tmp), Some(self.res.dptr()), &lw.post_ln, None, Some(&mut self.qa_d), nbu, du, c.eps)?;
-            mm_small(gemv, st, &lw.wgu, &self.qa_d, nbu, &mut self.gu, blk)?;
-            self.ops.swiglu_q8(st, &self.gu, nbu, &mut self.qa_f)?;
-            mm_small(gemv, st, &lw.wdown, &self.qa_f, nbu, &mut self.mlp, blk)?;
+            self.ops.attn(st, qp, qkvw, ds.kc[l].r(), ds.vc[l].r(), &mut ds.att, start, nbu, heads, kvh, window, self.capacity, false)?;
+            self.ops.quant(st, &ds.att, qw, nbu, &mut ds.qa_o)?;
+            mm_small(gemv, st, &lw.wo, &ds.qa_o, nbu, &mut ds.tmp, blk)?;
+            self.ops.add_rms_q8(st, ds.res.dptr(), nb * d, Some(&ds.tmp), Some(ds.res.dptr()), &lw.post_ln, None, Some(&mut ds.qa_d), nbu, du, c.eps)?;
+            mm_small(gemv, st, &lw.wgu, &ds.qa_d, nbu, &mut ds.gu, blk)?;
+            self.ops.swiglu_q8(st, &ds.gu, nbu, &mut ds.qa_f)?;
+            mm_small(gemv, st, &lw.wdown, &ds.qa_f, nbu, &mut ds.mlp, blk)?;
         }
-        self.ops.add_rms_q8(st, self.res.dptr(), nb * d, Some(&self.mlp), Some(self.res.dptr()), &self.w.norm, Some(&mut self.hid), Some(&mut self.qa_d), nbu, du, c.eps)?;
+        self.ops.add_rms_q8(st, ds.res.dptr(), nb * d, Some(&ds.mlp), Some(ds.res.dptr()), &self.w.norm, Some(&mut ds.hid), Some(&mut ds.qa_d), nbu, du, c.eps)?;
         // Base logits of the mask rows (block rows 1..nb), and their rnn_proj hidden terms.
         // Only the k mask rows that are drafted from (block rows 1..=k).
         let kr = n as u32;
-        self.ops.quant(st, &self.hid.view(d, n * d)?, du, kr, &mut self.qa_h)?;
+        self.ops.quant(st, &ds.hid.view(d, n * d)?, du, kr, &mut ds.qa_h)?;
         match &self.w.head_fp4 {
-            Some(h) => gemv.launch_items(st, h, &self.qa_h, kr, &mut self.base, kr, &self.items_head_n[n - 1], 1)?,
-            None => mm_small(gemv, st, &tw.output, &self.qa_h, kr, &mut self.base, &self.items_head)?,
+            Some(h) => gemv.launch_items(st, h, &ds.qa_h, kr, &mut ds.base, kr, &ds.items_head_n[n - 1], 1)?,
+            None => mm_small(gemv, st, &tw.output, &ds.qa_h, kr, &mut ds.base, &ds.items_head)?,
         }
-        gemv.launch_ids(st, &self.w.w_h, &self.hid.view(d, n * d)?, du, &mut self.ch, &self.zero_ids.view(0, n)?)?;
+        gemv.launch_ids(st, &self.w.w_h, &ds.hid.view(d, n * d)?, du, &mut ds.ch, &ds.zero_ids.view(0, n)?)?;
         // Sequential Markov head (greedy).
         let vp = tw.output.n as usize;
         let vocab = tw.cfg.vocab as u32;
         for i in 0..n {
-            self.ops.markov_in(st, &self.state, &self.w.w1, DevIndex::of(token, i as u32)?, self.w.w1_rows, i == 0, &mut self.x2r, r as u32)?;
-            gemv.launch(st, &self.w.w_s, &self.x2r, 0, &mut self.raw)?;
-            self.ops.markov_gate(st, &self.raw, &self.ch.view(i * 3 * r, 3 * r)?, &self.cf, &self.w.rnn_bias, &mut self.state, i == 0, &mut self.qa_lat)?;
-            self.ops.fold_argmax(st, &self.w.fold, &self.qa_lat, &self.base.view(i * vp, vp)?, &self.w.fold_bias, vocab, &mut self.part_v, &mut self.part_i, DevIndex::of(token, i as u32 + 1)?)?;
+            self.ops.markov_in(st, &ds.state, &self.w.w1, DevIndex::of(token, i as u32)?, self.w.w1_rows, i == 0, &mut ds.x2r, r as u32)?;
+            gemv.launch(st, &self.w.w_s, &ds.x2r, 0, &mut ds.raw)?;
+            self.ops.markov_gate(st, &ds.raw, &ds.ch.view(i * 3 * r, 3 * r)?, &ds.cf, &self.w.rnn_bias, &mut ds.state, i == 0, &mut ds.qa_lat)?;
+            self.ops.fold_argmax(st, &self.w.fold, &ds.qa_lat, &ds.base.view(i * vp, vp)?, &self.w.fold_bias, vocab, &mut self.part_v, &mut self.part_i, DevIndex::of(token, i as u32 + 1)?)?;
         }
         Ok(())
     }
@@ -824,4 +851,47 @@ impl Spec {
 /// K, V (`kvw` channels each), attention output and FFN output (`dim` each).
 pub(crate) fn hist_offsets(rows: usize, kvw: usize, dim: usize) -> [usize; 4] {
     [0, rows * kvw, 2 * rows * kvw, 2 * rows * kvw + rows * dim]
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn dflash2_shell_skips_dspark_scratch_at_inkling2_shape() {
+        let cfg = Df2Config {
+            hidden: 2304,
+            layers: 5,
+            heads: 24,
+            kv_heads: 8,
+            inter: 1152,
+            eps: 1e-5,
+            theta: 10000.0,
+            window: 2048,
+            block: 8,
+            mask_token: 0,
+            rank: 256,
+            cap: 30.0,
+            taps: vec![5, 23, 41, 48],
+        };
+        let shell = DraftConfig::df2_shell(&cfg);
+        assert_eq!(shell.taps, cfg.taps);
+        let tmax = crate::inkling::PREFILL_TMAX;
+        let vocab = 201_024;
+        assert_eq!(DsparkScratchPlan::for_config(&shell, tmax, vocab), None);
+
+        // The old shell used one dummy KV head and reserved all four large buffers.
+        let synthetic = DraftConfig { layers: 1, ..shell };
+        let plan = DsparkScratchPlan::for_config(&synthetic, tmax, vocab).unwrap();
+        assert_eq!(plan, DsparkScratchPlan { context_mix: 4_718_592, context_kv: 524_288, activation_rows: 2048, base_logits: 1_407_168 });
+        // QAct::with_f16 reserves i8 and f16 values plus one f32 scale per 32 values.
+        let activation_values = plan.activation_rows * synthetic.hidden;
+        let activation_bytes = 3 * activation_values + 4 * (activation_values / 32);
+        assert_eq!(4 * (plan.context_mix + plan.context_kv + plan.base_logits) + activation_bytes, 41_345_792);
+
+        let dspark = DraftConfig { layers: 3, kv_heads: 4, ..synthetic };
+        let plan = DsparkScratchPlan::for_config(&dspark, tmax, vocab).unwrap();
+        assert_eq!(plan.context_kv, 2_097_152);
+        assert_eq!(plan.activation_rows, tmax);
+    }
 }
