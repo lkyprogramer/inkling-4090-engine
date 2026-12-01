@@ -3,74 +3,106 @@
 # Copyright (c) 2026 Synthetic Minds LTD
 #
 # Static architecture gate (spec 01 §7, spec 08 L6, R-HW-5). Needs nvcc + cuobjdump, no GPU.
-#
-#  1. Builds astral-kernels-src for every arch in ASTRAL_CUDA_ARCHS.
-#  2. Asserts every fatbin contains an ELF cubin for *each* requested arch
-#     (catches silent arch drops such as `-arch=sm_121a` emitting plain sm_121).
-#  3. Disassembles each cubin and checks ci/sass_expectations.txt: lines of
-#        <kernel> <arch|*> <regex>
-#     meaning "this kernel's SASS on this arch must match regex".
-#
 # Usage: ASTRAL_CUDA_ARCHS=80,90a,100a,120a ci/check_fatbin.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 ARCHS=${ASTRAL_CUDA_ARCHS:-80}
 TARGET="$ROOT/target/fatbin-check"
 EXPECT="$ROOT/ci/sass_expectations.txt"
-REPORT="$TARGET/report"
-mkdir -p "$REPORT"
-
-echo "== building kernels for: $ARCHS"
-# Start clean so only this build's fatbins are checked. `cargo clean -p` also makes the build
-# script rerun; deleting the fatbins alone leaves cargo thinking they are up to date.
-cargo clean -q --release -p astral-kernels-src --target-dir "$TARGET" 2>/dev/null || true
-if ! ASTRAL_CUDA_ARCHS="$ARCHS" cargo build -q --release -p astral-kernels-src --target-dir "$TARGET" 2> "$REPORT/build.log"; then
-  echo "FAIL: nvcc could not build for [$ARCHS] with $(nvcc --version | grep release)"
-  grep -iE "unsupported|not defined|error" "$REPORT/build.log" | head -5
+IFS=',' read -r -a ARCH_LIST <<< "$ARCHS"
+if [[ ! "$ARCHS" =~ ^[[:space:]]*[0-9]+[af]?[[:space:]]*(,[[:space:]]*[0-9]+[af]?[[:space:]]*)*$ ]]; then
+  echo "FAIL: invalid ASTRAL_CUDA_ARCHS '$ARCHS'" >&2
   exit 1
 fi
-mapfile -t FATBINS < <(find "$TARGET" -path '*astral-kernels-src*' -name '*.fatbin' | sort)
-[ ${#FATBINS[@]} -gt 0 ] || { echo "FAIL: no fatbins built (is nvcc on PATH?)"; exit 1; }
+mkdir -p "$TARGET"
+RUN=$(mktemp -d "$TARGET/run.XXXXXX")
+REPORT="$RUN/report"
+mkdir "$REPORT"
+echo "SASS dumps: $REPORT"
 
+echo "== building kernels for: $ARCHS"
+if ! ASTRAL_CUDA_ARCHS="$ARCHS" cargo build -q --release -p astral-kernels-src --target-dir "$RUN/build" > "$REPORT/build.log" 2>&1; then
+  echo "FAIL: kernel build for [$ARCHS]; see $REPORT/build.log" >&2
+  exit 1
+fi
+
+find "$RUN/build" -path '*/astral-kernels-src-*/out/*.fatbin' -type f | sort > "$REPORT/fatbins.txt"
 fail=0
-IFS=',' read -r -a ARCH_LIST <<< "$ARCHS"
-for fb in "${FATBINS[@]}"; do
-  name=$(basename "$fb" .fatbin)
-  elfs=$(cuobjdump --list-elf "$fb")
-  for a in "${ARCH_LIST[@]}"; do
-    a=$(echo "$a" | tr -d ' ')
-    if grep -Eq "\.sm_${a}\.cubin$" <<< "$elfs"; then
-      echo "ok    $name has sm_$a"
-    else
-      echo "FAIL  $name missing sm_$a cubin"; fail=1
+for source in "$ROOT"/crates/kernels-src/cu/*.cu; do
+  module=$(basename "$source" .cu)
+  fatbins=$(awk -F/ -v name="$module.fatbin" '$NF == name' "$REPORT/fatbins.txt")
+  if [[ -z "$fatbins" || "$fatbins" == *$'\n'* ]]; then
+    echo "FAIL: expected one fatbin for $module"
+    fail=1
+    continue
+  fi
+  if ! cuobjdump --list-elf "$fatbins" > "$REPORT/$module.elf" 2> "$REPORT/$module.elf.err"; then
+    echo "FAIL: cuobjdump --list-elf failed for $module"
+    fail=1
+    continue
+  fi
+  for arch in "${ARCH_LIST[@]}"; do
+    arch=${arch//[[:space:]]/}
+    if ! grep -Eq "\.sm_${arch}\.cubin[[:space:]]*$" "$REPORT/$module.elf"; then
+      echo "FAIL: $module missing sm_$arch cubin"
+      fail=1
+      continue
     fi
-  done
-  for a in "${ARCH_LIST[@]}"; do
-    a=$(echo "$a" | tr -d ' ')
-    cuobjdump -sass -arch "sm_$a" "$fb" > "$REPORT/$name.sm_$a.sass" 2>/dev/null || true
+    dump="$REPORT/$module.sm_$arch.sass"
+    header=$arch
+    if [[ "$arch" == *[af] ]]; then
+      header="${arch%[af]}(${arch: -1})?"
+    fi
+    if ! cuobjdump -sass -arch "sm_$arch" "$fatbins" > "$dump" 2> "$dump.err"; then
+      echo "FAIL: cuobjdump -sass failed for $module sm_$arch"
+      fail=1
+    elif ! awk -v expected="^sm_$header\$" '
+        $1 == "arch" && $2 == "=" { seen++; if ($3 !~ expected) wrong = 1 }
+        END { exit(seen != 1 || wrong) }
+      ' "$dump" ||
+         ! grep -Eq '^[[:space:]]*Function[[:space:]]*:' "$dump"; then
+      echo "FAIL: no sm_$arch functions disassembled for $module"
+      fail=1
+    fi
   done
 done
 
-if [ -f "$EXPECT" ]; then
-  while read -r kernel arch regex; do
-    [[ -z "${kernel:-}" || "$kernel" == \#* ]] && continue
-    for a in "${ARCH_LIST[@]}"; do
-      a=$(echo "$a" | tr -d ' ')
-      [[ "$arch" != "*" && "$arch" != "$a" ]] && continue
-      for sass in "$REPORT"/*.sm_"$a".sass; do
-        # Extract the kernel's function body from the dump.
-        body=$(awk -v k="$kernel" '/Function :/ {on = ($3 == k)} on' "$sass")
-        [ -z "$body" ] && continue
-        if grep -Eq "$regex" <<< "$body"; then
-          echo "ok    $kernel sm_$a matches /$regex/"
-        else
-          echo "FAIL  $kernel sm_$a does not match /$regex/"; fail=1
-        fi
-      done
-    done
+for arch in "${ARCH_LIST[@]}"; do
+  arch=${arch//[[:space:]]/}
+  applicable=0
+  while read -r module kernel scope regex || [[ -n "${module:-}" ]]; do
+    [[ -z "${module:-}" || "$module" == \#* ]] && continue
+    [[ "$scope" == "*" || "$scope" == "$arch" ]] || continue
+    applicable=1
+    dump="$REPORT/$module.sm_$arch.sass"
+    if [[ ! -s "$dump" ]] || ! awk -v kernel="$kernel" '
+        $1 == "Function" && $2 == ":" { selected = ($3 == kernel); hits += selected }
+        END { exit(hits != 1) }
+      ' "$dump"; then
+      echo "FAIL: expected one $module:$kernel on sm_$arch"
+      fail=1
+      continue
+    fi
+    # Match an opcode on an actual instruction line within the selected function.
+    instructions=$(awk -v kernel="$kernel" '
+        $1 == "Function" && $2 == ":" { selected = ($3 == kernel); next }
+        selected && $1 ~ /^\/\*[[:xdigit:]]+\*\/$/ {
+          print ($2 ~ /^@/ ? $3 : $2)
+        }
+      ' "$dump")
+    if [[ -n "$regex" ]] && grep -Eq "^($regex)([.]|$)" <<< "$instructions"; then
+      echo "ok    $module:$kernel sm_$arch matches /$regex/"
+    else
+      echo "FAIL: $module:$kernel sm_$arch does not match /$regex/"
+      fail=1
+    fi
   done < "$EXPECT"
-fi
+  if [[ "$applicable" == 0 ]]; then
+    echo "FAIL: no SASS expectations for sm_$arch"
+    fail=1
+  fi
+done
 
-echo "SASS dumps: $REPORT"
-[ $fail -eq 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
+[ "$fail" -eq 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
