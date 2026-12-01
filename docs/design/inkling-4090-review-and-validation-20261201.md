@@ -2,6 +2,36 @@
 
 2026-12-01 · 引擎 `main@cbfeb12` · 实验计划 v3.0.53（`4090-report@bb7e9028`） · A1/R3，单张 RTX 4090（SM89，24,564 MiB），驱动 610.57.04。[引擎快照][engine] · [实验室 07 台账][ledger]
 
+## 12 月 1 日控制机与静态构建验收
+
+**引擎修复已在独立分支提交。** 候选来自 `codex/inkling-host-fixes-20261201`，Linux SM89 二进制源码为 `0457bc1`。后续提交改进了离线观测判定和文档。实验工具在 CodexGame 的 `codex/inkling-lab-host-fixes-20261201`。两个工作分支分别吸收了上游引擎 `bc2dda8` 与 Lab v3.0.55（`0e9aca20`）的实测与修订。下面的既有审查保留了修复前的代码与数据，当前排期以 v3.0.55 的 07 台账为准。
+
+| 改动和可回退提交 | 已验证的行为 | 上卡还要证明什么 |
+|---|---|---|
+| 工具帧闭合 `971e298`、增量解码 `f637180`、嵌套参数与 thinking 预算 `4a1fd32` | 真实 tokenizer 和回环 HTTP/SSE 都拒绝缺闭合或无效参数，长度截断保留 `length`。与 checkpoint 模板固定样例的 184 个 token 一致。4,096-token 中英文输出逐字节一致，控制机 release 交替测量，chat 解析中位数 805.24 → 3.14 ms，completions 793.75 → 2.99 ms。 | 真实 Pi 的工具副作用、重试和任务完成时间。 |
+| 请求模式和状态 `81583a5`、`1693693`、`85b6f76`、`a4ef0d7` | 8,192 容量、8,100-token prompt、k=6 时 plain 剩 91，spec 剩 84。plain 跳过草稿 prefill。取消在已同步的块边界生效，等待中的已取消请求可让出槽位。真实 TCP 覆盖写半关闭获得完整 200/500、SSE、普通 close、RST 和静默连接。 | 在同一 worker 上取消长 prefill，再接短请求，核对取消边界和短请求结果。非流式半关闭后若客户端先读完探测前缀再退出，TCP 可能到下次写入才通知。 |
+| 权重和内存 `25a8f1a`、`fe43d53`、`9db94d6`、`a25a49e`、`f26490d` | A1 的真实 GGUF 头 744 张量通过，24 层 rel-bias 均为 F32 [16,1024]。量化拒绝 NaN、无穷值和无法表示的 scale。合成 BF16 embedding [201024,2304] 的新旧输出均为 492,106,752 字节，SHA-256 完全相同，峰值 RSS 从 2.59 GiB 降至 0.47 GiB。CPU 分配计划显示 DFlash2 避免了 39.43 MiB 的四块 DSpark 专用缓冲。 | 真机测进程驻留/峰值，逐轮对比 DSpark 与 DFlash2 的 proposal、接受数、拒绝后下一轮和最终输出。正式 native 全量对拍另缺同源主权重及其同一转换规则的 GGUF。29 的 A3 有草稿、缺主 shard，A4 属于另一个 revision。 |
+| 数值门、观测和基准 | 错误 verify 实验组合被显式拒绝。G2/teacher forcing 绑定冻结清单与完整位置，verify-model 同时检查参考层、终态、有限值和形状。T45 分开检查生产 verify 每一行及保留/拒绝后的自然轨迹。请求观测沿实际 API/Session 记录 KV 格式、visit/slot/物理行、prefill 与 verify 已计算/提交的位置，能识别“只发出下一 token 却计为已提交 KV”的负例。SSE 使用 finish、usage、输出预算和配对 prompt；T53 记录子进程 rc 与在途 PID 显存。 | 先验证数值、事务边界和取消，再比较无 profiler 的 TTFT、末个有效输出与任务耗时。日志为 opt-in，主机耗时含同步；逐 proposal 的读回单列诊断，不能混入计时臂。[观测字段与检查器](../serving/openai_compatible_server.md) |
+
+**历史数字重新划定了可用范围。** 对 `t53/20261201T034716Z` 的 424 份历史文件复算，96 个主矩阵、6 个 DSpark 补齐和 36 个 KV8/F16 格有完整日志及退出码。KV8 汇总的 18 个 1 MiB 都采于进程退出后。两个引擎版本的 51 对中有 27 对生成序列不同，KV8/F16 的 18 对中有 12 对不同。它们可用于比较固定输出预算的耗时。T21 的 12 次旧归档均可在排除两组各四轮的 service warm-up 后按请求归因，旧 SSE 缺少 finish/usage 的部分保留缺测。v3.0.55 台账的 T53 为 PASS、T57/T62 为 NO_BENEFIT，T59 仍 RUNNING，T60/T63 为 NOT_RUN。归档复算与本次 CPU 夹具均不改变这些任务状态。Qwen 只保留原审查记录。
+
+**测试回执。** Rust 1.100.0 的 `cargo fmt --all --check` 通过，真实 tokenizer 下 `cargo test --workspace --offline` 为 86 通过、0 失败、1 项缺同源资产的完整对拍 ignored。引擎 Python 数值、SSE/观测、SASS 判定合计 42 项通过。Lab 在 29 用 `CUDA_VISIBLE_DEVICES=-1` 跑完整 Python 主机夹具，Lab 合并提交 `357c2dbe` 为 114/114，包含真实操作系统回环 TCP 与仅用 CPU 的 M1 单测。G2、T45 单独目录的 7 和 15 项测试也通过。历史 T59 的 12 格为归档复算，本次两格补测已有 CPU 负控，真实协议仍待下一窗口。CodexGame 的 typecheck、lint、单测、集成和构建也已通过。
+
+**截至 16:36（上海时间）的真机准备。** 驱动为 610.57.04。三份二进制已用用户态 CUDA 12.8 构建，SM89 的七个 fatbin、12 条具名 SASS 指令检查已通过。控制机保存了构建身份与原始日志。
+
+| 用途 | 29 上的文件，路径相对 `~/inkling-lab-v3/` | 二进制 SHA-256 前 16 位 |
+|---|---|---|
+| 候选 | `scratch/inkling-host-0457bc1/candidate/target/release/astral` | `41a38c571cc0dd1c` |
+| 同一候选，仅还原 DSpark scratch 分配 | `scratch/inkling-host-0457bc1/scratch-reference/target/release/astral` | `e2b9405ff11c59d0` |
+| cbfeb12 数值参考，仅给 dump-final-logits 增加固定容量与回执 | `scratch/inkling-ref-cbfeb12-v2/target/release/astral` | `8f300dec10049639` |
+| T59 已登记的历史负控 d735c91 | `runs/t59/20261201T030828Z/astral-base` | `624ddf36da9c8849` |
+
+1. 在单卡空档，先跑候选 `selftest`、适用的 `verify-model`、T45 的 DSpark/DFlash2 逐行与 scratch 配对。有采样的臂再跑 T50。数值清单已经用 T20 D 组 4 篇真实 token 文档冻结，k=7、tmax=2048，覆盖 63/64/65、窗口和 3072 行物理环边界，SHA-256 为 `51f65585f0320f64014944be5fa8f9574cf2c7079232bb78f54ed8270f90fdca`。DSpark k=6 使用单独冻结的同源清单，SHA-256 为 `3930fd11c912a5bc86539fdc9bf9266c1422ece5cd451f0191ee7d1225f23425`。prompt 与候选分别放在自己的目录。
+2. 同一候选运行 T59 的预构建模式，使用 d735c91 的已登记预期，核对 SHA、四个服务的实际生命周期、原 12 格、两个候选协议格、外层 rc。协议通过后再进入 T60 的 8 题 tiny。CPU 已冻结 8 份原题及 verifier 哈希，AT002 在干净目录中回放真实文件操作，正确解通过 3/3，可信错误解通过公开测试、隐藏测试仅 2/3。真实 Pi 得分与任务耗时仍待执行。
+3. T53 补测优先补缺失的进程内显存与不可配对的数据。K24、kbench 热点、长上下文 KV 格式、训练沿 07 原排期推进。本轮没有为它们占卡，也没有改动 29 服务、驱动设置或生产目录。
+
+## 修复前的审查依据
+
 **先让工具结果和实验判定可信，再优化长输出、prefill 和 KV。** 工具调用可能被错当作成功，投机验证的一个实验组合会漏读历史，部分测试也会接受不完整的输出。如果把这些结果交给自动搜索，错误候选可能胜出。近期性能改动优先选已有实测依据的流式解码。KV 格式和 kernel 候选按真实请求的输入长度、输出长度与完成质量选择。
 
 **大部分准备工作可在控制机完成，GPU 验收沿用 29 的独占实验窗口。** 测试候选只需临时二进制，涉及 HTTP 的项目再启一个回环服务。长期安装或替换常驻服务不构成验收条件。07 维护排期和状态，本文记录引擎修复、证据和进入各窗口的条件。[单卡排期][roadmap] · [现场运行约定][runbook]
