@@ -31,6 +31,8 @@ pub struct EngineConfig {
 
 pub enum Event {
     Token(u32),
+    /// The stop token that ended the request (sent before `Done { finish: "stop" }`; not part of the output).
+    Stopped(u32),
     /// The request finished: "stop" (a stop token) or "length".
     Done {
         finish: &'static str,
@@ -302,6 +304,7 @@ fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Res
     // Emits one token; false when the request is over (stop token, length or a cancel).
     let mut emit = |t: u32| -> Option<&'static str> {
         if job.stop_ids.contains(&t) {
+            let _ = job.tx.send(Event::Stopped(t));
             return Some("stop");
         }
         if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
