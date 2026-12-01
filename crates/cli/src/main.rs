@@ -163,31 +163,55 @@ fn load_session(path: &str, capacity: u32) -> Result<astral_model::inkling::Sess
     Ok(s)
 }
 
-/// Max |a - b| over the printed first/last three values of each row.
-fn row_diff(rows: &[Vec<f32>], printed: &astral_testing::golden::PrintedTensor) -> f64 {
+/// Max |a - b| over the printed edges of every row, after checking full captured geometry.
+fn row_diff<'a>(rows: impl ExactSizeIterator<Item = &'a [f32]>, printed: &astral_testing::golden::PrintedTensor, width: usize) -> Result<f64> {
+    let invalid = |message: String| astral_core::AstralError::Invalid(format!("{}: {message}", printed.name));
+    if rows.len() == 0 || rows.len() != printed.rows.len() || width < 6 || !printed.sum.is_finite() {
+        return Err(invalid(format!("incompatible rows or non-finite sum (Astral {}, callback {}, width {width})", rows.len(), printed.rows.len())));
+    }
     let mut m = 0.0f64;
-    for (r, (head, tail)) in rows.iter().zip(&printed.rows) {
-        let n = r.len();
-        for i in 0..3 {
-            m = m.max((r[i] as f64 - head[i]).abs()).max((r[n - 3 + i] as f64 - tail[i]).abs());
+    for (i, (r, (head, tail))) in rows.zip(&printed.rows).enumerate() {
+        if r.len() != width || r.iter().any(|v| !v.is_finite()) || head.iter().chain(tail).any(|v| !v.is_finite()) {
+            return Err(invalid(format!("row {i} must have {width} finite values (Astral width {})", r.len())));
+        }
+        for j in 0..3 {
+            m = m.max((r[j] as f64 - head[j]).abs()).max((r[width - 3 + j] as f64 - tail[j]).abs());
         }
     }
-    m
+    Ok(m)
+}
+
+fn ordered_layer_rows(captured: Vec<(usize, Vec<f32>)>, n_slots: usize, n_values: usize) -> Result<Vec<Vec<f32>>> {
+    let mut ordered = vec![None; n_slots];
+    for (slot, v) in captured {
+        let layer = ordered.get_mut(slot).ok_or_else(|| astral_core::AstralError::Invalid(format!("unexpected captured layer slot {slot}")))?;
+        if layer.is_some() || v.len() != n_values {
+            return Err(astral_core::AstralError::Invalid(format!("layer slot {slot}: duplicate capture or length mismatch ({} values, expected {n_values})", v.len())));
+        }
+        *layer = Some(v);
+    }
+    ordered.into_iter().enumerate().map(|(slot, row)| row.ok_or_else(|| astral_core::AstralError::Invalid(format!("missing capture for layer slot {slot}")))).collect()
 }
 
 fn cmd_verify_model(path: &str, log_path: &str) -> Result<bool> {
     let log = std::fs::read_to_string(log_path)?;
     let mut s = load_session(path, 64)?;
+    let d = s.w.cfg.dim;
+    let vocab = s.w.cfg.vocab;
+    let n_slots = s.w.cfg.n_slots();
+    let expected: Vec<_> = (0..n_slots).map(|slot| (format!("l_out-{slot}"), [d, GOLDEN_PROMPT.len(), 1, 1])).chain(std::iter::once(("result_output".into(), [vocab, 1, 1, 1]))).collect();
+    let reference = astral_testing::golden::require_tensors(&log, &expected)?;
+    let (output, layers) = reference.split_last().expect("expected includes result_output");
     s.capture = true;
     s.set_debug(true);
     let mut dbg: std::collections::BTreeMap<&'static str, Vec<Vec<f32>>> = Default::default();
     let mut order: Vec<&'static str> = Vec::new();
-    let mut per_slot: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = Default::default();
+    let mut per_slot = vec![Vec::new(); n_slots];
     let mut next = 0;
     for &t in &GOLDEN_PROMPT {
         next = s.step(t)?;
-        for (slot, v) in s.captured.drain(..) {
-            per_slot.entry(slot).or_default().push(v);
+        for (rows, row) in per_slot.iter_mut().zip(ordered_layer_rows(std::mem::take(&mut s.captured), n_slots, d)?) {
+            rows.extend(row);
         }
         for (name, v) in s.take_debug() {
             if !order.contains(&name) {
@@ -200,60 +224,78 @@ fn cmd_verify_model(path: &str, log_path: &str) -> Result<bool> {
         let rows = &dbg[name];
         let ours: f64 = rows.iter().flatten().map(|&x| x as f64).sum();
         match astral_testing::golden::parse_first(&log, &format!("{name}-{}", astral_model::inkling::tap_layer())) {
-            Some(p) if p.rows.len() == rows.len() => {
-                println!("  {name:<16} max|d| {:.2e}  sum astral {ours:>12.4} llama.cpp {:>12.4}", row_diff(rows, &p), p.sum)
-            }
-            Some(p) => println!("  {name:<16} sum astral {ours:>12.4} llama.cpp {:>12.4} (printed as {} rows)", p.sum, p.rows.len()),
-            None => println!("  {name:<16} sum astral {ours:>12.4}  first {:?}", &rows[0][..3]),
+            Some(p) => match row_diff(rows.iter().map(Vec::as_slice), &p, rows[0].len()) {
+                Ok(diff) => println!("  {name:<16} max|d| {diff:.2e}  sum astral {ours:>12.4} llama.cpp {:>12.4}", p.sum),
+                Err(_) => println!("  {name:<16} sum astral {ours:>12.4} llama.cpp {:>12.4} (printed as {} rows)", p.sum, p.rows.len()),
+            },
+            None => println!("  {name:<16} sum astral {ours:>12.4}  first {:?}", &rows[0][..rows[0].len().min(3)]),
         }
     }
     let mut ok = true;
-    for (slot, rows) in &per_slot {
-        let Some(p) = astral_testing::golden::parse_first(&log, &format!("l_out-{slot}")) else {
-            println!("l_out-{slot:<2}  (not in the dump)");
-            continue;
-        };
-        let sum: f64 = rows.iter().flatten().map(|&x| x as f64).sum();
-        let diff = row_diff(rows, &p);
+    for (slot, (rows, p)) in per_slot.iter().zip(layers).enumerate() {
+        let sum: f64 = rows.iter().map(|&x| x as f64).sum();
+        let diff = row_diff(rows.chunks_exact(d), p, d)?;
         let rel = (sum - p.sum).abs() / p.sum.abs().max(1.0);
-        let pass = diff <= 0.05 * rows.iter().flatten().fold(1.0f32, |m, &x| m.max(x.abs())) as f64;
+        let pass = diff <= 0.05 * rows.iter().fold(1.0f32, |m, &x| m.max(x.abs())) as f64;
         ok &= pass;
         println!("l_out-{slot:<2}  max|d| {diff:.2e}  sum astral {sum:>12.4} llama.cpp {:>12.4} (rel {rel:.1e})  {}", p.sum, if pass { "ok" } else { "DIFF" });
     }
     let logits = s.logits()?;
-    if let Some(p) = astral_testing::golden::parse_first(&log, "result_output") {
-        let sum: f64 = logits.iter().map(|&x| x as f64).sum();
-        let diff = row_diff(std::slice::from_ref(&logits), &p);
-        println!("decode  result_output  max|d| {diff:.2e}  sum astral {sum:.4} llama.cpp {:.4}", p.sum);
-    }
+    let sum: f64 = logits.iter().map(|&x| x as f64).sum();
+    let diff = row_diff(std::iter::once(logits.as_slice()), output, vocab)?;
+    println!("decode  result_output  max|d| {diff:.2e}  sum astral {sum:.4} llama.cpp {:.4}", output.sum);
 
     // The same prompt as one batched prefill (llama.cpp's dump is itself a prefill).
     s.reset()?;
     s.set_debug(false);
     let next_p = s.prefill(&GOLDEN_PROMPT)?;
     println!("prefill:");
-    let d = s.w.cfg.dim;
-    for (slot, v) in s.captured.clone() {
-        let Some(p) = astral_testing::golden::parse_first(&log, &format!("l_out-{slot}")) else { continue };
-        let rows: Vec<Vec<f32>> = v.chunks(d).map(|c| c.to_vec()).collect();
-        let sum: f64 = v.iter().map(|&x| x as f64).sum();
-        let diff = row_diff(&rows, &p);
-        let pass = diff <= 0.05 * rows.iter().flatten().fold(1.0f32, |m, &x| m.max(x.abs())) as f64;
+    let captured = ordered_layer_rows(std::mem::take(&mut s.captured), n_slots, GOLDEN_PROMPT.len() * d)?;
+    for (slot, (rows, p)) in captured.iter().zip(layers).enumerate() {
+        let sum: f64 = rows.iter().map(|&x| x as f64).sum();
+        let diff = row_diff(rows.chunks_exact(d), p, d)?;
+        let pass = diff <= 0.05 * rows.iter().fold(1.0f32, |m, &x| m.max(x.abs())) as f64;
         ok &= pass;
         println!("l_out-{slot:<2}  max|d| {diff:.2e}  sum astral {sum:>12.4} llama.cpp {:>12.4}  {}", p.sum, if pass { "ok" } else { "DIFF" });
     }
     println!("prefill greedy next token: {next_p} (decode path: {next})");
     ok &= next_p == next;
     let logits = s.logits()?;
-    if let Some(p) = astral_testing::golden::parse_first(&log, "result_output") {
-        let sum: f64 = logits.iter().map(|&x| x as f64).sum();
-        let diff = row_diff(std::slice::from_ref(&logits), &p);
-        println!("result_output  max|d| {diff:.2e}  sum astral {sum:.4} llama.cpp {:.4}", p.sum);
-        ok &= diff < 0.25;
-    }
+    let sum: f64 = logits.iter().map(|&x| x as f64).sum();
+    let diff = row_diff(std::iter::once(logits.as_slice()), output, vocab)?;
+    println!("result_output  max|d| {diff:.2e}  sum astral {sum:.4} llama.cpp {:.4}", output.sum);
+    ok &= diff < 0.25;
     println!("greedy next token after the prompt: {next}");
+    println!("verify-model coverage: slots {n_slots}, rows per layer {}, layer width {d}, terminal rows 1, vocab {vocab}", GOLDEN_PROMPT.len());
     println!("{}", if ok { "PASS" } else { "FAIL" });
     Ok(ok)
+}
+
+#[cfg(test)]
+#[test]
+fn verify_model_rejects_incomplete_or_nonfinite_captured_rows() {
+    let printed = astral_testing::golden::PrintedTensor { name: "test".into(), rows: vec![([0.0; 3], [0.0; 3]); 2], sum: 0.0 };
+    let row = [0.0; 7];
+    assert_eq!(row_diff([row.as_slice(), row.as_slice()].into_iter(), &printed, 7).unwrap(), 0.0);
+    assert!(row_diff(std::iter::once(row.as_slice()), &printed, 7).is_err());
+    assert!(row_diff([&row[..6], row.as_slice()].into_iter(), &printed, 7).is_err());
+    assert!(row_diff([row.as_slice(); 3].into_iter(), &printed, 7).is_err());
+    let mut interior_nan = row;
+    interior_nan[3] = f32::NAN;
+    assert!(row_diff([interior_nan.as_slice(), row.as_slice()].into_iter(), &printed, 7).is_err());
+    let mut reference = printed.clone();
+    reference.rows[0].0[0] = f64::INFINITY;
+    assert!(row_diff([row.as_slice(); 2].into_iter(), &reference, 7).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn verify_model_rejects_missing_duplicate_or_short_slot_captures() {
+    assert_eq!(ordered_layer_rows(vec![(1, vec![2.0]), (0, vec![1.0])], 2, 1).unwrap(), vec![vec![1.0], vec![2.0]]);
+    assert!(ordered_layer_rows(vec![(0, vec![1.0])], 2, 1).is_err());
+    assert!(ordered_layer_rows(vec![(0, vec![1.0]), (0, vec![2.0])], 2, 1).is_err());
+    assert!(ordered_layer_rows(vec![(0, vec![1.0]), (2, vec![2.0])], 2, 1).is_err());
+    assert!(ordered_layer_rows(vec![(0, vec![]), (1, vec![2.0])], 2, 1).is_err());
 }
 
 /// Teacher-forced: after each token, our greedy pick and the top-2 logit margin.
@@ -504,7 +546,10 @@ fn read_manifest(manifest: &str) -> Result<(Vec<ManifestJob>, usize)> {
 // The two dump paths can hold capacity fixed when comparing identical verify and decode prefixes.
 fn dump_capacity(default: usize) -> Result<u32> {
     if let Some(value) = std::env::var_os("ASTRAL_DUMP_CONTEXT") {
-        return value.to_str().and_then(|v| v.parse::<u32>().ok()).filter(|&v| v as usize >= default)
+        return value
+            .to_str()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v as usize >= default)
             .ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_DUMP_CONTEXT must be at least {default}")));
     }
     Ok(default as u32)
@@ -893,10 +938,9 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     // With all-row evidence, save the real draft inputs and every LM-head row, including
     // rows after the rejected draft. The usual files still follow the committed sequence.
     let all_rows = std::env::var_os("ASTRAL_DUMP_VERIFY_ALL_ROWS").is_some();
-    if all_rows && jobs.iter().any(|(name, lens, ids)| {
-        name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-            || lens.len() < 2 || ids.len() < lens[lens.len() - 1] + k + 1
-    }) {
+    if all_rows
+        && jobs.iter().any(|(name, lens, ids)| name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) || lens.len() < 2 || ids.len() < lens[lens.len() - 1] + k + 1)
+    {
         return Err(bad("all-row verify requires safe case names, decode positions and a full draft of trailing tokens".into()));
     }
     std::fs::create_dir_all(out)?;

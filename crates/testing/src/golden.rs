@@ -20,9 +20,11 @@ pub struct PrintedTensor {
 }
 
 fn parse_row(line: &str) -> Option<([f64; 3], [f64; 3])> {
-    let inner = line.trim().trim_end_matches(',').trim_start_matches('[').trim_end_matches(']');
-    let vals: Vec<f64> = inner.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "...").filter_map(|s| s.parse().ok()).collect();
-    (vals.len() == 6).then(|| ([vals[0], vals[1], vals[2]], [vals[3], vals[4], vals[5]]))
+    let inner = line.trim().trim_end_matches(',').strip_prefix('[')?.strip_suffix(']')?;
+    let fields: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let [a, b, c, "...", d, e, f] = fields.as_slice() else { return None };
+    let value = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+    Some(([value(a)?, value(b)?, value(c)?], [value(d)?, value(e)?, value(f)?]))
 }
 
 /// Parses the first printed tensor whose name is `name` (e.g. `embd`).
@@ -44,6 +46,45 @@ pub fn parse_first(log: &str, name: &str) -> Option<PrintedTensor> {
         }
     }
     None
+}
+
+/// Parses one complete prompt's required two-dimensional tensors in the caller's order.
+pub fn require_tensors(log: &str, expected: &[(String, [usize; 4])]) -> Result<Vec<PrintedTensor>> {
+    let indices: std::collections::HashMap<_, _> = expected.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i)).collect();
+    let mut tensors = vec![None; expected.len()];
+    let mut lines = log.lines();
+    while let Some(line) = lines.next() {
+        let Some((name, declaration)) = line.trim_start().strip_prefix("common_debug_cb_eval:").and_then(|h| h.trim_start().split_once(" = ")) else { continue };
+        let Some(&i) = indices.get(name) else { continue };
+        let shape = expected[i].1;
+        if tensors[i].is_some() {
+            return Err(AstralError::Invalid(format!("duplicate {name} tensor in the callback")));
+        }
+        let parsed_shape = declaration
+            .rsplit_once(" = ")
+            .and_then(|(op, dim)| op.starts_with("(f32)").then_some(dim))
+            .and_then(|dim| dim.strip_prefix('{')?.strip_suffix('}'))
+            .and_then(|dim| dim.split(',').map(|x| x.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>().ok());
+        if parsed_shape.as_deref() != Some(shape.as_slice()) {
+            return Err(AstralError::Invalid(format!("callback {name}: expected f32 shape {shape:?}, got {declaration}")));
+        }
+        let mut next = || lines.next().map(str::trim);
+        let incomplete = || AstralError::Invalid(format!("incomplete {name} tensor in the callback"));
+        if next() != Some("[") || next() != Some("[") {
+            return Err(incomplete());
+        }
+        let mut rows = Vec::with_capacity(shape[1]);
+        for row in 0..shape[1] {
+            let values = next().and_then(parse_row).ok_or_else(|| AstralError::Invalid(format!("callback {name}: malformed or non-finite row {row}")))?;
+            rows.push(values);
+        }
+        if next() != Some("],") || next() != Some("]") {
+            return Err(incomplete());
+        }
+        let sum = next().and_then(|l| l.strip_prefix("sum =")).and_then(|rest| rest.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).ok_or_else(incomplete)?;
+        tensors[i] = Some(PrintedTensor { name: name.to_string(), rows, sum });
+    }
+    tensors.into_iter().zip(expected).map(|(tensor, (name, _))| tensor.ok_or_else(|| AstralError::Invalid(format!("missing {name} tensor in the callback")))).collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +140,42 @@ pub fn match_embedding_rows(g: &Gguf, tensor: &str, printed: &PrintedTensor) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_incomplete_required_callback_tensors() {
+        let layer = "common_debug_cb_eval: l_out-0 = (f32) ADD(x{7, 2, 1, 1}, y{7, 2, 1, 1}) = {7, 2, 1, 1}\n[\n[\n[1, 2, 3, ..., 4, 5, 6],\n[6, 5, 4, ..., 3, 2, 1],\n],\n]\nsum = 42\n";
+        let output = "common_debug_cb_eval: result_output = (f32) CONT(x{7, 1, 1, 1}, }) = {7, 1, 1, 1}\n[\n[\n[1, 2, 3, ..., 4, 5, 6],\n],\n]\nsum = 21\n";
+        let expected = [("l_out-0".into(), [7, 2, 1, 1]), ("result_output".into(), [7, 1, 1, 1])];
+        let full = format!("{layer}{output}");
+        let tensors = require_tensors(&full, &expected).unwrap();
+        assert_eq!((tensors[0].rows.len(), tensors[1].rows.len()), (2, 1));
+        assert_eq!(tensors[0].sum, 42.0);
+        for malformed in [
+            "".into(),
+            layer.into(),
+            output.into(),
+            format!("{layer}{full}"),
+            full.replace(" = {7, 2, 1, 1}", " = {8, 2, 1, 1}"),
+            full.replace(" = {7, 1, 1, 1}", " = {7, 2, 1, 1}"),
+            full.replace("[6, 5, 4, ..., 3, 2, 1],\n", ""),
+            full.replace("[6, 5, 4, ..., 3, 2, 1],\n", "[6, 5, 4, ..., 3, 2, 1],\n[6, 5, 4, ..., 3, 2, 1],\n"),
+            full.replace("sum = 21", "sum = NaN"),
+            full.replace("[1, 2, 3, ..., 4, 5, 6]", "[1, 2, NaN, ..., 4, 5, 6]"),
+            full.replace("[1, 2, 3, ..., 4, 5, 6]", "[wrong, 1, 2, 3, ..., 4, 5, 6]"),
+            full.strip_suffix("sum = 21\n").unwrap().into(),
+        ] {
+            assert!(require_tensors(&malformed, &expected).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn accepts_the_archived_llama_cpp_callback() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/results/h100/eval_callback.log");
+        let log = std::fs::read_to_string(path).unwrap();
+        let expected: Vec<_> = (0..48).map(|i| (format!("l_out-{i}"), [2304, 5, 1, 1])).chain(std::iter::once(("result_output".into(), [200058, 1, 1, 1]))).collect();
+        let tensors = require_tensors(&log, &expected).unwrap();
+        assert_eq!(tensors.iter().map(|t| t.rows.len()).sum::<usize>(), 48 * 5 + 1);
+    }
 
     #[test]
     fn parses_llama_cpp_dump_block() {
