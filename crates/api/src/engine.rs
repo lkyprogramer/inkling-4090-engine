@@ -55,6 +55,12 @@ pub struct Engine {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(super) fn test_engine() -> (Arc<Self>, Receiver<Job>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0 }), rx)
+    }
+
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
         let (tx, rx) = mpsc::sync_channel::<Job>(cfg.queue.max(1));

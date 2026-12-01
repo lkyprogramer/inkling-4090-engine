@@ -367,27 +367,32 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
         return http::respond_error(stream, 500, &e);
     }
-    // Text still to be streamed: held-back text that did not become a stop string.
-    let mut tail = String::new();
-    if streaming && !stops.is_empty() && !stopped_by_string {
-        let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
-        tail = full.get(sent..).unwrap_or_default().to_string();
-    }
-    let tool_calls = match if chat_req { parser.tool_calls(&format!("{:x}_{n}", app.boot)) } else { Ok(Vec::new()) } {
-        Ok(v) => v,
-        // One call is malformed or cut off: none of the batch is returned as a call. At the length
-        // limit the finish reason says so; otherwise the raw text is shown instead of being lost.
-        Err(raw) => {
-            if finish == "stop" {
-                parser.content.push_str(&raw);
-                tail.push_str(&raw);
+    let tool_calls = if chat_req && finish == "stop" {
+        match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
+            Ok(calls) => calls,
+            Err(message) => {
+                let error = json!({ "error": { "message": message, "type": "server_error", "code": "invalid_tool_call" } });
+                if streaming {
+                    http::sse_send(stream, &error.to_string())?;
+                    return http::sse_send(stream, "[DONE]");
+                }
+                return http::respond_json(stream, 500, &error);
             }
-            Vec::new()
         }
+    } else {
+        // A length-limited answer may end before the model finishes the batch.
+        Vec::new()
     };
-    if !tool_calls.is_empty() && finish == "stop" {
+    if !tool_calls.is_empty() {
         finish = "tool_calls";
     }
+    // Text still to be streamed: held-back text that did not become a stop string.
+    let tail = if streaming && !stops.is_empty() && !stopped_by_string {
+        let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
+        full.get(sent..).unwrap_or_default().to_string()
+    } else {
+        String::new()
+    };
     let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": ids.len(), "total_tokens": prompt.len() + ids.len() });
     if streaming {
         if !tail.is_empty() {
@@ -445,6 +450,130 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 mod tests {
     use super::{budget, http, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
+
+    fn generated_response(tok: &tokenizers::Tokenizer, tokens: Vec<u32>, finish: &'static str, chat_req: bool, body: Value) -> (String, Vec<Value>) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicU64;
+
+        let sp = super::Specials::from_tokenizer(tok).unwrap();
+        let (engine, jobs) = super::Engine::test_engine();
+        let app = super::App { engine, tok: tok.clone(), sp, model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let path = if chat_req { "/v1/chat/completions" } else { "/v1/completions" };
+        let request = body.to_string();
+        write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let job = jobs.recv().unwrap();
+            for token in tokens {
+                if job.tx.send(super::Event::Token(token)).is_err() {
+                    return;
+                }
+            }
+            let _ = job.tx.send(super::Event::Done { finish });
+        });
+        let (server, _) = listener.accept().unwrap();
+        super::handle(&app, server).unwrap();
+        drop(app);
+        worker.join().unwrap();
+
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+        let events = if body["stream"] == true {
+            let (data, done) = data.rsplit_once("data: ").unwrap();
+            assert_eq!(done, "[DONE]\n\n");
+            data.lines().filter_map(|line| line.strip_prefix("data: ")).map(|event| serde_json::from_str(event).unwrap()).collect()
+        } else {
+            vec![serde_json::from_str(data).unwrap()]
+        };
+        (head.lines().next().unwrap().to_string(), events)
+    }
+
+    #[test]
+    fn tool_frame_http_and_sse() {
+        const VALID: &str = r#"{"name":"noop","args":{"x":"中文"}}"#;
+        const SECOND: &str = r#"{"name":"second","args":{}}"#;
+        const NO_ARGS: &str = r#"{"name":"noop"}"#;
+        const BAD_ARGS: &str = r#"{"name":"noop","args":[]}"#;
+        const BAD_JSON: &str = r#"{"name":"noop","args":"#;
+        let tok = if let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") {
+            tokenizers::Tokenizer::from_file(path).unwrap()
+        } else {
+            let vocab = [
+                "[UNK]",
+                "<|message_model|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|end_message|>",
+                "<|end_sampling|>",
+                "<|endoftext|>",
+                "<|content_invoke_tool_json|>",
+                VALID,
+                SECOND,
+                NO_ARGS,
+                BAD_ARGS,
+                BAD_JSON,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| (text.to_string(), id as u32))
+            .collect();
+            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap())
+        };
+        let sp = super::Specials::from_tokenizer(&tok).unwrap();
+        let tool = |payload: &str, close: bool| {
+            let encoded = tok.encode(payload, false).unwrap();
+            [sp.message_model, sp.invoke_tool_json.unwrap()].into_iter().chain(encoded.get_ids().iter().copied()).chain(close.then_some(sp.end_message)).collect::<Vec<_>>()
+        };
+        let batch = |payload, close| [tool(VALID, true), tool(payload, close)].concat();
+        let interrupted = [tool(VALID, false), vec![sp.message_model, sp.end_message]].concat();
+        for (name, tokens, finish, expected) in [
+            ("valid", batch(SECOND, true), "stop", "tool_calls"),
+            ("unclosed", tool(VALID, false), "stop", "invalid_tool_call"),
+            ("interrupted", interrupted, "stop", "invalid_tool_call"),
+            ("missing args", tool(NO_ARGS, true), "stop", "invalid_tool_call"),
+            ("non-object args", tool(BAD_ARGS, true), "stop", "invalid_tool_call"),
+            ("mixed", batch(BAD_JSON, true), "stop", "invalid_tool_call"),
+            ("truncated", batch(SECOND, false), "length", "length"),
+            ("budget exactly at closure", tool(VALID, true), "length", "length"),
+        ] {
+            for stream in [false, true] {
+                let body = json!({ "stream": stream, "messages": [{ "role": "user", "content": "hello" }] });
+                let (status, events) = generated_response(&tok, tokens.clone(), finish, true, body);
+                let last = events.last().unwrap();
+                let choice = &last["choices"][0];
+                let field = if stream { "delta" } else { "message" };
+                let context = format!("{name}, stream={stream}: {events:?}");
+                if expected == "invalid_tool_call" {
+                    assert_eq!(last["error"]["type"], "server_error", "{context}");
+                    assert_eq!(last["error"]["code"], expected, "{context}");
+                    assert!(events.iter().all(|e| e["choices"][0]["finish_reason"].is_null()), "{context}");
+                    assert_eq!(status.split_whitespace().nth(1).unwrap(), if stream { "200" } else { "500" }, "{context}");
+                } else {
+                    assert_eq!(status.split_whitespace().nth(1).unwrap(), "200", "{context}");
+                    assert_eq!(choice["finish_reason"], expected, "{context}");
+                    if expected == "tool_calls" {
+                        let calls = choice[field]["tool_calls"].as_array().unwrap();
+                        assert_eq!(calls.len(), 2, "{context}");
+                        assert_eq!(calls[0]["id"], "call_ab_1_0", "{context}");
+                        assert_eq!(calls[0]["function"]["name"], "noop", "{context}");
+                        assert_eq!(calls[0]["function"]["arguments"], r#"{"x":"中文"}"#, "{context}");
+                        assert_eq!(calls[1]["function"]["name"], "second", "{context}");
+                        assert_eq!(calls[1]["function"]["arguments"], "{}", "{context}");
+                        assert_eq!(calls[1]["index"], if stream { json!(1) } else { Value::Null }, "{context}");
+                    }
+                }
+                if expected != "tool_calls" {
+                    assert!(events.iter().all(|e| e["choices"][0][field]["tool_calls"].is_null()), "{context}");
+                    assert!(events.iter().all(|e| e["choices"][0][field]["content"].as_str().unwrap_or_default().is_empty()), "{context}");
+                }
+            }
+        }
+    }
 
     /// T59: null is absent (it must not shadow the other field); anything else must be a positive integer.
     #[test]

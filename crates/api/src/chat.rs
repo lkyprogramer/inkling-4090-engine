@@ -238,6 +238,12 @@ impl Specials {
     }
 }
 
+#[derive(Default)]
+struct ToolFrame {
+    raw: String,
+    closed: bool,
+}
+
 /// Incremental parse of a chat answer: feed tokens, get text deltas per part.
 pub struct OutputParser {
     sp: Specials,
@@ -246,12 +252,12 @@ pub struct OutputParser {
     seg_emitted: usize,
     pub reasoning: String,
     pub content: String,
-    tool_raw: Vec<String>,
+    tool_frames: Vec<ToolFrame>,
 }
 
 impl OutputParser {
     pub fn new(sp: Specials) -> Self {
-        Self { sp, part: Part::Header, seg: Vec::new(), seg_emitted: 0, reasoning: String::new(), content: String::new(), tool_raw: Vec::new() }
+        Self { sp, part: Part::Header, seg: Vec::new(), seg_emitted: 0, reasoning: String::new(), content: String::new(), tool_frames: Vec::new() }
     }
 
     /// Feeds one generated token; returns a text delta of the reasoning or the content.
@@ -263,18 +269,20 @@ impl OutputParser {
             Some(Part::Content)
         } else if Some(tok) == sp.invoke_tool_json {
             Some(Part::ToolCall)
-        } else if tok == sp.message_model || tok == sp.end_message {
+        } else if tok == sp.message_model || tok == sp.end_message || (self.part == Part::ToolCall && (tok == sp.end_sampling || tok == sp.endoftext)) {
             Some(Part::Header)
         } else {
             None
         };
         if let Some(p) = new_part {
-            self.flush_tool(tk);
+            if self.part == Part::ToolCall && tok == sp.end_message {
+                self.tool_frames.last_mut().unwrap().closed = true;
+            }
             self.part = p;
             self.seg.clear();
             self.seg_emitted = 0;
             if p == Part::ToolCall {
-                self.tool_raw.push(String::new());
+                self.tool_frames.push(ToolFrame::default());
             }
             return None;
         }
@@ -292,9 +300,7 @@ impl OutputParser {
             Part::Reasoning => self.reasoning.push_str(&delta),
             Part::Content => self.content.push_str(&delta),
             Part::ToolCall => {
-                if let Some(t) = self.tool_raw.last_mut() {
-                    t.push_str(&delta);
-                }
+                self.tool_frames.last_mut().unwrap().raw.push_str(&delta);
                 return None;
             }
             Part::Header => {}
@@ -302,20 +308,18 @@ impl OutputParser {
         Some((self.part, delta))
     }
 
-    fn flush_tool(&mut self, _tk: &tokenizers::Tokenizer) {}
-
     /// Tool calls made by the answer, as OpenAI `tool_calls` entries. `prefix` makes the ids
     /// unique per response: a client sends them back as `tool_call_id`, and the renderer looks the
-    /// name up by id. All or nothing: when one call is malformed or cut off, `Err` holds the raw text of all.
+    /// name up by id. An unclosed or malformed frame invalidates the entire batch.
     pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
-        for (i, raw) in self.tool_raw.iter().enumerate() {
-            let j = serde_json::from_str::<Value>(raw.trim()).unwrap_or(Value::Null);
-            let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let args = j.get("args").cloned().unwrap_or_else(|| Value::Object(Map::new()));
-            if name.is_empty() || !args.is_object() {
-                return Err(self.tool_raw.join("\n"));
+        for (i, frame) in self.tool_frames.iter().enumerate() {
+            if !frame.closed {
+                return Err(format!("tool frame {i} is missing <|end_message|>"));
             }
+            let j: Value = serde_json::from_str(&frame.raw).map_err(|_| format!("tool frame {i} contains invalid JSON"))?;
+            let name = j.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| format!("tool frame {i} requires a nonempty name"))?;
+            let args = j.get("args").filter(|a| a.is_object()).ok_or_else(|| format!("tool frame {i} requires an args object"))?;
             v.push(serde_json::json!({
                 "id": format!("call_{prefix}_{i}"),
                 "type": "function",
@@ -387,15 +391,15 @@ mod tests {
         let sp = Specials { message_model: 0, content_text: 1, content_thinking: 2, end_message: 3, end_sampling: 4, invoke_tool_json: Some(5), content_extra: Vec::new(), endoftext: 6 };
         let make = || {
             let mut p = OutputParser::new(sp.clone());
-            p.tool_raw.push("{\"name\":\"f\",\"args\":{\"b\":1,\"a\":[2]}}".into());
+            p.tool_frames.push(ToolFrame { raw: r#"{"name":"f","args":{"b":1,"a":[2]}}"#.into(), closed: true });
             p
         };
         let (a, b) = (make().tool_calls("1f_7").unwrap(), make().tool_calls("1f_8").unwrap());
         // A malformed or cut-off call voids the batch.
         for bad in ["not json", "{\"name\":\"g\",\"args\":{\"x\":1", "{\"args\":{}}", "{\"name\":\"g\",\"args\":[1]}"] {
             let mut p = make();
-            p.tool_raw.push(bad.into());
-            assert!(p.tool_calls("t").unwrap_err().ends_with(bad), "{bad}");
+            p.tool_frames.push(ToolFrame { raw: bad.into(), closed: true });
+            assert!(p.tool_calls("t").unwrap_err().starts_with("tool frame 1"), "{bad}");
         }
         assert_eq!((a.len(), b.len()), (1, 1));
         assert_eq!(a[0]["id"], "call_1f_7_0");
