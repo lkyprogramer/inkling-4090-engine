@@ -20,7 +20,9 @@ jobs:
         run: cargo test --workspace
       - name: Python scripts compile
         run: python3 -m py_compile bench/llamacpp_compare/*.py bench/serving/*.py
-      - name: Comparison calculator tests
+      - name: Host-side comparison, stream and SASS gate tests
         run: |
           python3 -m pip install --quiet numpy
-          cd bench/llamacpp_compare && python3 -m unittest -v test_logit_compare
+          python3 -B -m unittest discover -s bench/llamacpp_compare -p 'test_*.py'
+          python3 -B -m unittest discover -s bench/serving -p 'test_*.py'
+          python3 -B -m unittest discover -s ci -p 'test_*.py'
