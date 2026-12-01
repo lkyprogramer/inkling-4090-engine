@@ -1238,7 +1238,7 @@ impl Session {
     /// accepted tokens plus the target's next one (1..=k+1 tokens), or none when the context
     /// is full.
     pub fn spec_next(&mut self) -> Result<Vec<u32>> {
-        let Session { stream, capacity, pos, spec, request_trace, .. } = self;
+        let Session { stream, capacity, pos, spec, s, request_trace, .. } = self;
         let sp = spec.as_deref_mut().ok_or_else(|| bad("spec_next: speculative decoding is not enabled".into()))?;
         let vmax = sp.k + 1;
         if *pos as usize + vmax + 1 > *capacity as usize {
@@ -1246,6 +1246,8 @@ impl Session {
         }
         let kv = sp.policy.cur;
         let round = sp.rounds[kv].as_ref().ok_or_else(|| bad("spec_next: call spec_begin first".into()))?;
+        // The round overwrites the current proposals with drafts for the next round.
+        let trace = if sp.log.is_some() && std::env::var_os("ASTRAL_SPEC_LOG_PROPOSALS").is_some() { Some(s.token.to_vec_range(0, kv + 1)?) } else { None };
         let t0 = std::time::Instant::now();
         round.launch(stream)?;
         stream.synchronize()?;
@@ -1256,7 +1258,15 @@ impl Session {
         let c = (o[0].max(1) as usize).min(kv + 1);
         if let Some(log) = sp.log.as_mut() {
             use std::io::Write;
-            writeln!(log, "{{\"pos\":{},\"k\":{kv},\"acc\":{},\"ms\":{ms:.4}}}", *pos, c - 1).and_then(|()| log.flush()).map_err(|e| bad(format!("ASTRAL_SPEC_LOG: {e}")))?;
+            let wrote = if let Some(input) = trace {
+                let next_pos = s.pos.to_vec_range(0, 1)?[0];
+                let row = serde_json::json!({"pos": *pos, "k": kv, "acc": i64::from(o[0]) - 1, "ms": ms, "anchor": input[0],
+                    "proposed": &input[1..], "emitted": &o[1..=c], "next_pos": next_pos});
+                writeln!(log, "{row}")
+            } else {
+                writeln!(log, "{{\"pos\":{},\"k\":{kv},\"acc\":{},\"ms\":{ms:.4}}}", *pos, c - 1)
+            };
+            wrote.and_then(|()| log.flush()).map_err(|e| bad(format!("ASTRAL_SPEC_LOG: {e}")))?;
         }
         let begin = *pos;
         *pos += c as u32;
