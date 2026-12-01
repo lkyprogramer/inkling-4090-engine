@@ -117,7 +117,12 @@ impl Source {
 
     fn f32(&self, name: &str) -> Result<Vec<f32>> {
         let (st, t) = self.get(name)?;
-        st.read_f32(t)
+        let values = st.read_f32(t)?;
+        if let Some(i) = values.iter().position(|x| !x.is_finite()) {
+            let width = t.shape.last().copied().unwrap_or(1) as usize;
+            return Err(bad(format!("{name}: non-finite input at row {}, column {}", i / width, i % width)));
+        }
+        Ok(values)
     }
 
     fn raw(&self, name: &str) -> Result<Vec<u8>> {
@@ -380,14 +385,21 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             if src.dtype(name)? != "BF16" {
                 return Err(bad(format!("{name}: expected BF16")));
             }
-            src.raw(name)?
+            let raw = src.raw(name)?;
+            if let Some(i) = raw.as_chunks::<2>().0.iter().position(|b| !astral_quant::bf16_to_f32(u16::from_le_bytes(*b)).is_finite()) {
+                let width = info.dims[0] as usize;
+                return Err(bad(format!("{name}: non-finite input at row {}, column {}", i / width, i % width)));
+            }
+            raw
         }
         Recipe::Q8(name) => {
             let k = info.dims[0] as usize;
-            let v = src.f32(name)?;
+            let (st, t) = src.get(name)?;
+            let v = st.read_f32(t)?;
             let mut out = vec![0u8; info.n_bytes as usize];
             par_rows(&mut out, k / 32 * 34, |r, dst| {
-                dst.copy_from_slice(&astral_quant::quantize_q8_0(&v[r * k..(r + 1) * k])?);
+                let q = astral_quant::quantize_q8_0(&v[r * k..(r + 1) * k]).map_err(|e| bad(format!("{name}: row {r}: {e}")))?;
+                dst.copy_from_slice(&q);
                 Ok(())
             })?;
             out
@@ -403,10 +415,18 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             f32_bytes(&out)
         }
         Recipe::ExpertScale(base) => {
-            let amax = src.f32(&format!("{base}_amax"))?;
+            let name = format!("{base}_amax");
+            let (st, t) = src.get(&name)?;
+            let mut amax = st.read_f32(t)?;
             let den = src.f32(&format!("{base}_outer_scale_denominator"))?;
             let d = *den.first().ok_or_else(|| bad(format!("{base}: empty outer scale denominator")))?;
-            f32_bytes(&amax.iter().map(|a| a / d).collect::<Vec<_>>())
+            for (expert, a) in amax.iter_mut().enumerate() {
+                *a /= d;
+                if !a.is_finite() {
+                    return Err(bad(format!("{base}: non-finite outer scale for expert {expert} row 0")));
+                }
+            }
+            f32_bytes(&amax)
         }
         Recipe::Nvfp4(base, split) => {
             let (k, n, e) = (info.dims[0] as usize, info.dims[1] as usize, info.dims[2] as usize);
@@ -422,6 +442,9 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
                 let sr = ex * n + src_row(r, n, *split);
                 let qs = &w[sr * k / 2..(sr + 1) * k / 2];
                 let ds = &sc[sr * k / 16..(sr + 1) * k / 16];
+                if let Some(block) = ds.iter().position(|&b| b & 0x7f == 0x7f) {
+                    return Err(bad(format!("{base}: non-finite NVFP4 scale for expert {ex} row {r} (source row {}), block {block}", sr % n)));
+                }
                 let mut vals = vec![0u8; k];
                 for (j, &b) in qs.iter().enumerate() {
                     vals[2 * j] = b & 0xf;
@@ -454,7 +477,8 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
                 let x: Vec<f32> = (0..k).map(|j| lut[w[sr * k + j] as usize] * e8m0(sc[sr * k / 32 + j / 32])).collect();
-                dst.copy_from_slice(&astral_quant::quantize_q8_0(&x)?);
+                let q = astral_quant::quantize_q8_0(&x).map_err(|e| bad(format!("{base}: expert {ex} row {r} (source row {}): {e}", sr % n)))?;
+                dst.copy_from_slice(&q);
                 Ok(())
             })?;
             out
@@ -491,6 +515,39 @@ pub fn open(dir: impl AsRef<Path>) -> Result<Gguf> {
 mod tests {
     use super::*;
 
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type TensorFixture<'a> = (&'a str, &'a str, &'a [u64], &'a [u8]);
+
+    fn fixture(name: &str, tensors: &[TensorFixture<'_>]) -> (Fixture, Source) {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!("astral-native-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = Fixture(path);
+        let mut header = serde_json::Map::new();
+        let mut offset = 0;
+        for &(name, dtype, shape, bytes) in tensors {
+            header.insert(name.into(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()]}));
+            offset += bytes.len();
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = std::fs::File::create(dir.0.join("model.safetensors")).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        for &(_, _, _, bytes) in tensors {
+            file.write_all(bytes).unwrap();
+        }
+        let src = Source::open(&dir.0).unwrap();
+        (dir, src)
+    }
+
     #[test]
     fn fp8_decoders() {
         assert_eq!(e4m3(0x38), 1.0);
@@ -511,42 +568,120 @@ mod tests {
         assert_eq!(src_row(5, n, false), 5);
     }
 
+    #[test]
+    fn native_mxfp8_reports_expert_and_both_row_coordinates() {
+        // Expert 1 / source row 1 becomes expert 1 / GGUF row 2 after gate/up split.
+        let mut weights = [0x38u8; 2 * 4 * 32];
+        weights[(4 + 1) * 32 + 7] = 0x7f;
+        let scales = [127u8; 2 * 4];
+        let (_dir, src) = fixture("mxfp8-nan", &[("experts", "F8_E4M3", &[2, 4, 32], &weights), ("experts_scale", "U8", &[2, 4, 1], &scales)]);
+        let info = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![32, 4, 2], ty: GgmlType::Q8_0, offset: 0, n_elements: 256, n_bytes: 272 };
+        let err = build(&src, &Recipe::Mxfp8ToQ8("experts".into(), true), &info, 0).unwrap_err().to_string();
+        assert!(err.contains("experts: expert 1 row 2 (source row 1)"), "{err}");
+        assert!(err.contains("non-finite input at block 0, lane 7"), "{err}");
+    }
+
+    #[test]
+    fn native_rejects_non_finite_float_weights_and_nvfp4_scales() {
+        let nf_bf16 = 0x7f80u16.to_le_bytes();
+        let nf_f32 = f32::NAN.to_le_bytes();
+        let (_dir, src) = fixture(
+            "non-finite",
+            &[
+                ("projection", "BF16", &[1, 1], &nf_bf16),
+                ("norm", "F32", &[1], &nf_f32),
+                ("experts", "U8", &[1, 1, 32], &[0; 32]),
+                ("experts_scale", "F8_E4M3", &[1, 1, 4], &[0x38, 0x38, 0x7f, 0x38]),
+                ("experts_amax", "F32", &[1], &1.0f32.to_le_bytes()),
+                ("experts_outer_scale_denominator", "F32", &[], &0.0f32.to_le_bytes()),
+            ],
+        );
+        let info = |name: &str, dims: Vec<u64>, ty| {
+            let n_elements = dims.iter().product::<u64>();
+            let (values, bytes) = GgmlType::layout(ty).unwrap();
+            TensorInfo { name: name.into(), dims, ty, offset: 0, n_elements, n_bytes: n_elements / values as u64 * bytes as u64 }
+        };
+        let bf16 = info("projection", vec![1, 1], GgmlType::Bf16);
+        let f32 = info("norm", vec![1], GgmlType::F32);
+        let nvfp4 = info("experts", vec![64, 1, 1], GgmlType::Nvfp4);
+        let scale = info("experts.scale", vec![1], GgmlType::F32);
+        for (info, recipe, message) in [
+            (bf16, Recipe::Bf16("projection".into()), "projection: non-finite input at row 0"),
+            (f32, Recipe::F32("norm".into(), Xf::Id), "norm: non-finite input at row 0"),
+            (nvfp4, Recipe::Nvfp4("experts".into(), false), "experts: non-finite NVFP4 scale for expert 0 row 0"),
+            (scale, Recipe::ExpertScale("experts".into()), "experts: non-finite outer scale for expert 0 row 0"),
+        ] {
+            let err = build(&src, &recipe, &info, 0).unwrap_err().to_string();
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    fn comparison_error(t: &TensorInfo, native: &[u8], gguf: &[u8]) -> Result<f64> {
+        let (values, bytes) = t.ty.layout().unwrap();
+        if native.is_empty() || native.len() as u64 != t.n_bytes || gguf.len() != native.len() || !native.len().is_multiple_of(bytes) {
+            return Err(bad(format!("{}: incomplete tensor comparison", t.name)));
+        }
+        let chunk_bytes = 4096 * bytes;
+        let (mut ref_max, mut error_max) = (0f64, 0f64);
+        for (i, (a, b)) in native.chunks(chunk_bytes).zip(gguf.chunks(chunk_bytes)).enumerate() {
+            let count = a.len() / bytes * values;
+            let native = astral_quant::dequantize(t.ty, a, count)?;
+            let gguf = if a == b { None } else { Some(astral_quant::dequantize(t.ty, b, count)?) };
+            for (j, (&x, &y)) in native.iter().zip(gguf.as_deref().unwrap_or(&native)).enumerate() {
+                if !x.is_finite() || !y.is_finite() {
+                    let element = i * (chunk_bytes / bytes * values) + j;
+                    return Err(bad(format!("{}: non-finite compared element {element}: native={x}, GGUF={y}", t.name)));
+                }
+                ref_max = ref_max.max(f64::from(y).abs());
+                error_max = error_max.max((f64::from(x) - f64::from(y)).abs());
+            }
+        }
+        Ok(error_max / ref_max.max(1e-30))
+    }
+
+    #[test]
+    fn asset_comparison_rejects_identical_and_one_sided_nan() {
+        let t = TensorInfo { name: "bias".into(), dims: vec![1], ty: GgmlType::F32, offset: 0, n_elements: 1, n_bytes: 4 };
+        let clean = 1.0f32.to_le_bytes();
+        let nan = f32::NAN.to_le_bytes();
+        assert_eq!(comparison_error(&t, &clean, &clean).unwrap(), 0.0);
+        for (lhs, rhs) in [(&nan, &nan), (&nan, &clean), (&clean, &nan)] {
+            let err = comparison_error(&t, lhs, rhs).unwrap_err().to_string();
+            assert!(err.contains("bias: non-finite compared element 0"), "{err}");
+        }
+        assert!(comparison_error(&t, &[], &[]).is_err());
+    }
+
     /// Compares every tensor of a checkpoint with a GGUF conversion of it. Run with
     /// `ASTRAL_TEST_CKPT=<dir> ASTRAL_TEST_GGUF=<file> cargo test -p astral-loader -- --ignored`.
     #[test]
     #[ignore]
     fn matches_gguf_conversion() {
-        let (Ok(ckpt), Ok(gguf)) = (std::env::var("ASTRAL_TEST_CKPT"), std::env::var("ASTRAL_TEST_GGUF")) else {
-            eprintln!("ASTRAL_TEST_CKPT / ASTRAL_TEST_GGUF not set");
-            return;
-        };
+        let ckpt = std::env::var_os("ASTRAL_TEST_CKPT").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_CKPT to the native checkpoint directory");
+        let gguf = std::env::var_os("ASTRAL_TEST_GGUF").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_GGUF to the reference GGUF file");
         let a = open(&ckpt).unwrap();
         let b = Gguf::open(&gguf).unwrap();
         let mut names_a: Vec<&str> = a.tensors.iter().map(|t| t.name.as_str()).collect();
         let mut names_b: Vec<&str> = b.tensors.iter().map(|t| t.name.as_str()).collect();
         names_a.sort_unstable();
         names_b.sort_unstable();
+        assert!(!names_a.is_empty(), "no tensors in native checkpoint");
         assert_eq!(names_a, names_b, "tensor sets differ");
         let (mut same, mut close, mut differ) = (0, 0, Vec::new());
         for tb in &b.tensors {
             let ta = a.tensor(&tb.name).unwrap();
             assert_eq!((&ta.dims, ta.ty), (&tb.dims, tb.ty), "{}: dims/type", tb.name);
             let (ra, rb) = (a.read_tensor(ta).unwrap(), b.read_tensor(tb).unwrap());
+            let err = comparison_error(tb, &ra, &rb).unwrap();
             if ra == rb {
                 same += 1;
-                continue;
-            }
-            let n = tb.n_elements as usize;
-            let (va, vb) = (astral_quant::dequantize(ta.ty, &ra, n).unwrap(), astral_quant::dequantize(tb.ty, &rb, n).unwrap());
-            let scale = vb.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-30);
-            let err = va.iter().zip(&vb).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale;
-            if err < 1e-6 {
+            } else if err < 1e-6 {
                 close += 1;
             } else {
                 differ.push(format!("{} rel err {err:.2e}", tb.name));
             }
         }
-        eprintln!("{same} tensors byte-identical, {close} equal within 1e-6, {} differ", differ.len());
+        eprintln!("{} tensors compared: {same} byte-identical, {close} equal within 1e-6, {} differ", b.tensors.len(), differ.len());
         assert!(differ.is_empty(), "{differ:#?}");
     }
 }

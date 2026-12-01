@@ -926,17 +926,27 @@ pub fn quantize_nvfp4(x: &[f32]) -> Result<Vec<u8>> {
 
 /// Quantises f32 values to GGUF Q8_0 blocks (`{ f16 d; i8 qs[32] }`) exactly as ggml's
 /// `quantize_row_q8_0_ref`: `d = amax / 127`, `q = round(x / d)` with the unrounded `d`, and
-/// `d` stored as f16. Byte-identical to llama.cpp's output for the same input.
+/// `d` stored as f16. Non-finite inputs and scales are rejected.
 pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
     if !x.len().is_multiple_of(32) {
         return Err(AstralError::Invalid(format!("q8_0: {} values is not a multiple of 32", x.len())));
     }
     let mut out = Vec::with_capacity(x.len() / 32 * 34);
-    for blk in x.chunks_exact(32) {
-        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (block, blk) in x.chunks_exact(32).enumerate() {
+        let mut amax = 0f32;
+        for (col, &v) in blk.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(AstralError::Invalid(format!("q8_0: non-finite input at block {block}, lane {col}")));
+            }
+            amax = amax.max(v.abs());
+        }
         let d = amax / 127.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        let dh = f32_to_f16(d);
+        if dh == 0x7c00 || !id.is_finite() {
+            return Err(AstralError::Invalid(format!("q8_0: non-finite scale or inverse at block {block}")));
+        }
+        out.extend_from_slice(&dh.to_le_bytes());
         out.extend(blk.iter().map(|&v| ((v * id).round() as i8) as u8));
     }
     Ok(out)
@@ -986,6 +996,18 @@ mod nvfp4_encode_tests {
         assert_eq!(b[2] as i8, -127);
         assert!(quantize_q8_0(&x[..40]).is_err());
         assert_eq!(quantize_q8_0(&[0.0; 32]).unwrap(), vec![0u8; 34]);
+    }
+
+    #[test]
+    fn q8_0_rejects_non_finite_input_and_scale() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = [0.0; 64];
+            x[38] = bad;
+            let err = quantize_q8_0(&x).unwrap_err().to_string();
+            assert!(err.contains("non-finite input at block 1, lane 6"), "{err}");
+        }
+        let err = quantize_q8_0(&[f32::MAX; 32]).unwrap_err().to_string();
+        assert!(err.contains("non-finite scale or inverse at block 0"), "{err}");
     }
 
     #[test]
