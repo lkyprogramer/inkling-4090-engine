@@ -238,6 +238,33 @@ impl Specials {
     }
 }
 
+/// State used by tokenizers' incremental decoder. Keep it here so the remaining UTF-8
+/// bytes can be finalized at a segment boundary (DecodeStream has no flush method).
+#[derive(Default)]
+pub(crate) struct TokenDecoder {
+    ids: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
+}
+
+impl TokenDecoder {
+    pub(crate) fn push(&mut self, tok: u32, tk: &tokenizers::Tokenizer) -> Option<String> {
+        if tk.get_added_vocabulary().get_added_tokens_decoder().get(&tok).is_some_and(|token| token.special) {
+            return None;
+        }
+        tokenizers::tokenizer::step_decode_stream(tk, tok, true, &mut self.ids, &mut self.prefix, &mut self.prefix_index).ok().flatten()
+    }
+
+    pub(crate) fn finish(&mut self, tk: &tokenizers::Tokenizer) -> Option<String> {
+        let tail =
+            if self.ids.len() > self.prefix_index { tk.decode(&self.ids, true).ok().and_then(|text| text.strip_prefix(&self.prefix).filter(|tail| !tail.is_empty()).map(str::to_owned)) } else { None };
+        self.ids.clear();
+        self.prefix.clear();
+        self.prefix_index = 0;
+        tail
+    }
+}
+
 #[derive(Default)]
 struct ToolFrame {
     raw: String,
@@ -248,8 +275,7 @@ struct ToolFrame {
 pub struct OutputParser {
     sp: Specials,
     part: Part,
-    seg: Vec<u32>,
-    seg_emitted: usize,
+    decoder: TokenDecoder,
     pub reasoning: String,
     pub content: String,
     tool_frames: Vec<ToolFrame>,
@@ -257,7 +283,7 @@ pub struct OutputParser {
 
 impl OutputParser {
     pub fn new(sp: Specials) -> Self {
-        Self { sp, part: Part::Header, seg: Vec::new(), seg_emitted: 0, reasoning: String::new(), content: String::new(), tool_frames: Vec::new() }
+        Self { sp, part: Part::Header, decoder: TokenDecoder::default(), reasoning: String::new(), content: String::new(), tool_frames: Vec::new() }
     }
 
     /// Feeds one generated token; returns a text delta of the reasoning or the content.
@@ -275,27 +301,29 @@ impl OutputParser {
             None
         };
         if let Some(p) = new_part {
-            if self.part == Part::ToolCall && tok == sp.end_message {
+            let tail = self.finish(tk);
+            if self.part == Part::ToolCall && tok == self.sp.end_message {
                 self.tool_frames.last_mut().unwrap().closed = true;
             }
             self.part = p;
-            self.seg.clear();
-            self.seg_emitted = 0;
             if p == Part::ToolCall {
                 self.tool_frames.push(ToolFrame::default());
             }
-            return None;
+            return tail;
         }
         if self.part == Part::Header {
             return None;
         }
-        self.seg.push(tok);
-        let text = tk.decode(&self.seg, true).ok()?;
-        if text.ends_with('\u{FFFD}') || text.len() <= self.seg_emitted || !text.is_char_boundary(self.seg_emitted) {
-            return None;
-        }
-        let delta = text[self.seg_emitted..].to_string();
-        self.seg_emitted = text.len();
+        let delta = self.decoder.push(tok, tk)?;
+        self.record(delta)
+    }
+
+    pub(crate) fn finish(&mut self, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
+        let tail = self.decoder.finish(tk)?;
+        self.record(tail)
+    }
+
+    fn record(&mut self, delta: String) -> Option<(Part, String)> {
         match self.part {
             Part::Reasoning => self.reasoning.push_str(&delta),
             Part::Content => self.content.push_str(&delta),

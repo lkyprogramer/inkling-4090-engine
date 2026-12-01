@@ -278,13 +278,25 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
     }
     let mut parser = OutputParser::new(app.sp.clone());
-    let mut ids: Vec<u32> = Vec::new();
-    let mut text_emitted = 0usize; // completions: bytes of decoded text already sent
+    let mut decoder = chat::TokenDecoder::default();
+    let mut completion = String::new();
+    let mut completion_tokens = 0;
     let mut finish = "length";
-    let mut stopped_by_string = false;
-    let mut sent = 0usize; // bytes of the answer text released (only tracked with stop strings)
+    let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut error: Option<String> = None;
+    let send_delta = |stream: &mut TcpStream, part: Part, text: &str| {
+        if !streaming || text.is_empty() {
+            return Ok(());
+        }
+        let choice = if chat_req {
+            let delta = if part == Part::Reasoning { json!({ "reasoning_content": text }) } else { json!({ "content": text }) };
+            json!({ "index": 0, "delta": delta, "finish_reason": Value::Null })
+        } else {
+            json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": Value::Null })
+        };
+        http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string())
+    };
     loop {
         let ev = rx.recv_timeout(CLIENT_CHECK);
         if checked.elapsed() >= CLIENT_CHECK {
@@ -293,71 +305,61 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
             }
             checked = Instant::now();
         }
-        let ev = match ev {
-            Ok(e) => e,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        match ev {
-            Event::Token(t) => {
-                ids.push(t);
-                // The new text of this token (reasoning or content for chat; all text otherwise).
-                let delta: Option<(Part, String)> = if chat_req {
-                    parser.push(t, &app.tok)
-                } else {
-                    let text = app.tok.decode(&ids, true).unwrap_or_default();
-                    if text.len() > text_emitted && !text.ends_with('\u{FFFD}') && text.is_char_boundary(text_emitted) {
-                        let d = text[text_emitted..].to_string();
-                        text_emitted = text.len();
-                        Some((Part::Content, d))
-                    } else {
-                        None
-                    }
-                };
-                let Some((part, mut d)) = delta else { continue };
-                // Stop strings apply to the answer text.
-                if part == Part::Content && !stops.is_empty() {
-                    let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
-                    let (end, found) = shown(&full, &stops);
-                    d = full.get(sent..end).unwrap_or_default().to_string();
-                    sent = sent.max(end);
-                    if found && chat_req {
-                        parser.content.truncate(end);
-                    }
-                    stopped_by_string = found;
-                }
-                if streaming && !d.is_empty() {
-                    let delta = if chat_req {
-                        if part == Part::Reasoning {
-                            json!({ "reasoning_content": d })
-                        } else {
-                            json!({ "content": d })
-                        }
-                    } else {
-                        Value::Null
-                    };
-                    let chunk = if chat_req {
-                        json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }] })
-                    } else {
-                        json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": d, "logprobs": Value::Null, "finish_reason": Value::Null }] })
-                    };
-                    if http::sse_send(stream, &chunk.to_string()).is_err() {
-                        return Ok(()); // client gone: dropping rx cancels the request
-                    }
-                }
-                if stopped_by_string {
-                    finish = "stop";
-                    break; // dropping rx cancels the rest of the generation
-                }
+        let token = match ev {
+            Ok(Event::Token(t)) => {
+                completion_tokens += 1;
+                Some(t)
             }
-            Event::Done { finish: f } => {
+            Ok(Event::Done { finish: f }) => {
                 finish = f;
-                break;
+                None
             }
-            Event::Error(e) => {
+            Ok(Event::Error(e)) => {
                 error = Some(e);
                 break;
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        };
+        let delta = if chat_req {
+            match token {
+                Some(t) => parser.push(t, &app.tok),
+                None => parser.finish(&app.tok),
+            }
+        } else {
+            let text = match token {
+                Some(t) => decoder.push(t, &app.tok),
+                None => decoder.finish(&app.tok),
+            };
+            text.map(|text| (Part::Content, text))
+        };
+        if let Some((part, delta)) = delta {
+            if part == Part::Content {
+                let full = if chat_req {
+                    &mut parser.content
+                } else {
+                    completion.push_str(&delta);
+                    &mut completion
+                };
+                // Previously released bytes cannot start a stop string. Search just the
+                // pending suffix and this delta, and keep any new partial match for later.
+                let (size, stopped) = shown(&full[sent..], &stops);
+                let end = sent + size;
+                if send_delta(stream, part, &full[sent..end]).is_err() {
+                    return Ok(()); // client gone: dropping rx cancels the request
+                }
+                sent = end;
+                if stopped {
+                    full.truncate(end);
+                    finish = "stop";
+                    break;
+                }
+            } else if send_delta(stream, part, &delta).is_err() {
+                return Ok(());
+            }
+        }
+        if token.is_none() {
+            break;
         }
     }
     if let Some(e) = error {
@@ -386,23 +388,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     if !tool_calls.is_empty() {
         finish = "tool_calls";
     }
-    // Text still to be streamed: held-back text that did not become a stop string.
-    let tail = if streaming && !stops.is_empty() && !stopped_by_string {
-        let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
-        full.get(sent..).unwrap_or_default().to_string()
-    } else {
-        String::new()
-    };
-    let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": ids.len(), "total_tokens": prompt.len() + ids.len() });
+    let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens });
     if streaming {
-        if !tail.is_empty() {
-            let choice = if chat_req {
-                json!({ "index": 0, "delta": { "content": tail }, "finish_reason": Value::Null })
-            } else {
-                json!({ "index": 0, "text": tail, "logprobs": Value::Null, "finish_reason": Value::Null })
-            };
-            http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string())?;
-        }
+        // Release the pending suffix once generation ends without completing a stop string.
+        let full = if chat_req { &parser.content } else { &completion };
+        send_delta(stream, Part::Content, &full[sent..])?;
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
@@ -437,11 +427,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "message": msg, "finish_reason": finish }], "usage": usage })
     } else {
-        let mut text = app.tok.decode(&ids, true).unwrap_or_default();
-        if let Some(cut) = stops.iter().filter_map(|s| text.find(s.as_str())).min() {
-            text.truncate(cut);
-        }
-        json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
+        json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": completion, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
     http::respond_json(stream, 200, &resp)
 }
@@ -467,7 +453,7 @@ mod tests {
         write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
 
         let worker = std::thread::spawn(move || {
-            let job = jobs.recv().unwrap();
+            let Ok(job) = jobs.recv() else { return };
             for token in tokens {
                 if job.tx.send(super::Event::Token(token)).is_err() {
                     return;
@@ -509,7 +495,7 @@ mod tests {
                 "<|content_text|>",
                 "<|content_thinking|>",
                 "<|end_message|>",
-                "<|end_sampling|>",
+                "<|content_model_end_sampling|>",
                 "<|endoftext|>",
                 "<|content_invoke_tool_json|>",
                 VALID,
@@ -522,7 +508,7 @@ mod tests {
             .enumerate()
             .map(|(id, text)| (text.to_string(), id as u32))
             .collect();
-            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap())
+            tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap())
         };
         let sp = super::Specials::from_tokenizer(&tok).unwrap();
         let tool = |payload: &str, close: bool| {
@@ -571,6 +557,65 @@ mod tests {
                     assert!(events.iter().all(|e| e["choices"][0][field]["tool_calls"].is_null()), "{context}");
                     assert!(events.iter().all(|e| e["choices"][0][field]["content"].as_str().unwrap_or_default().is_empty()), "{context}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_decode_http_and_sse() {
+        // This fixture uses the individual byte tokens of the production Inkling tokenizer.
+        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let tok = tokenizers::Tokenizer::from_file(path).unwrap();
+        let sp = super::Specials::from_tokenizer(&tok).unwrap();
+        let ids = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();
+        let crab = ["ð", "Ł", "¦", "Ģ"].map(|s| tok.token_to_id(s).unwrap());
+        assert_eq!(tok.decode(&crab, true).unwrap(), "🦀");
+        assert_eq!(tok.decode(&crab[..1], true).unwrap(), "�");
+
+        let content = [ids("答案 "), crab.to_vec()].concat();
+        let stop = [ids("停"), ids("止")].concat();
+        assert_eq!(tok.decode(&[content.clone(), stop.clone()].concat(), true).unwrap(), "答案 🦀停止");
+        let trailing = [content.clone(), crab[..1].to_vec()].concat();
+        let partial_stop = [content.clone(), ids("停")].concat();
+        let reasoning = [ids("分析 停止 "), crab.to_vec(), ids("�")].concat();
+        let both = |text: Vec<u32>| [vec![sp.message_model, sp.content_thinking], reasoning.clone(), vec![sp.end_message, sp.message_model, sp.content_text], text].concat();
+
+        for (name, chat, tokens, raw_finish, stops, answer, expected_finish, consumed) in [
+            ("completions split stop", false, [content.clone(), stop.clone(), ids("hidden")].concat(), "length", json!(["停止", "END"]), "答案 🦀", "stop", Some(content.len() + stop.len())),
+            ("completions unfinished UTF-8", false, trailing.clone(), "length", Value::Null, "答案 🦀�", "length", None),
+            ("completions unfinished stop", false, partial_stop.clone(), "length", json!("停止"), "答案 🦀停", "length", None),
+            ("chat split stop", true, both([content.clone(), stop.clone(), ids("hidden")].concat()), "length", json!("停止"), "答案 🦀", "stop", Some(both([content.clone(), stop].concat()).len())),
+            ("chat unfinished UTF-8", true, both(trailing), "length", Value::Null, "答案 🦀�", "length", None),
+            ("chat unfinished stop", true, both(partial_stop), "stop", json!("停止"), "答案 🦀停", "stop", None),
+        ] {
+            for stream in [false, true] {
+                let body = json!({
+                    "stream": stream, "stream_options": { "include_usage": true }, "stop": stops,
+                    "prompt": [1], "messages": chat.then(|| json!([{ "role": "user", "content": "hello" }]))
+                });
+                let mut body = body;
+                if !chat {
+                    body.as_object_mut().unwrap().remove("messages");
+                }
+                let (status, events) = generated_response(&tok, tokens.clone(), raw_finish, chat, body);
+                assert_eq!(status, "HTTP/1.1 200 OK", "{name}, stream={stream}");
+                let mut actual_text = String::new();
+                let mut actual_reasoning = String::new();
+                let mut finish = None;
+                for event in &events {
+                    assert!(event["error"].is_null(), "{event:?}");
+                    let choice = &event["choices"][0];
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        assert!(finish.replace(reason).is_none(), "{name}, stream={stream}");
+                    }
+                    let rendered = &choice[if stream { "delta" } else { "message" }];
+                    actual_reasoning.push_str(rendered["reasoning_content"].as_str().unwrap_or_default());
+                    actual_text.push_str(if chat { &rendered["content"] } else { &choice["text"] }.as_str().unwrap_or_default());
+                }
+                assert_eq!(actual_text, answer, "{name}, stream={stream}");
+                assert_eq!(actual_reasoning, if chat { "分析 停止 🦀�" } else { "" }, "{name}, stream={stream}");
+                assert_eq!(finish, Some(expected_finish), "{name}, stream={stream}");
+                assert_eq!(events.last().unwrap()["usage"]["completion_tokens"], consumed.unwrap_or(tokens.len()), "{name}, stream={stream}");
             }
         }
     }
