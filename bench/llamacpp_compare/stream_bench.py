@@ -1,42 +1,70 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 inkling-4090-engine contributors
-"""Single-stream serving benchmark for any OpenAI-compatible server (Astral, llama-server).
+"""Single-stream serving benchmark for Astral and llama-server.
 
-Sends chat-template token ids (from chat_prompt_ids.py) to streaming /v1/completions:
-512 tokens, greedy, ignore_eos, one request at a time, one unrecorded warm-up. Records
-TTFT, every inter-chunk interval and decode tok/s per request as JSONL.
+Sends chat-template token ids to streaming /v1/completions. Measures first and
+last content delivery, response EOF, inter-chunk intervals, and decode tok/s
+using validated usage. Runs one unrecorded warm-up.
 
     python3 stream_bench.py <base url> ids.json <label> <reps> out.jsonl ['{"speculative": false}']
 """
-import json, sys, time, urllib.request
-base, ids_file, label, reps, out = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
-extra = json.loads(sys.argv[6]) if len(sys.argv) > 6 else {}
-ids = json.load(open(ids_file))
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
 
-def run(x):
-    body = {"model": "m", "prompt": x["ids"], "max_tokens": 512, "ignore_eos": True, "temperature": 0,
-            "stream": True, "stream_options": {"include_usage": True}, **extra}
-    req = urllib.request.Request(base + "/v1/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    t0 = time.perf_counter(); stamps, usage, ntext = [], None, 0
-    for raw in urllib.request.urlopen(req, timeout=900):
-        line = raw.decode().strip()
-        if not line.startswith("data:") or line == "data: [DONE]":
-            continue
-        ch = json.loads(line[5:])
-        if ch.get("usage"):
-            usage = ch["usage"]
-        if ch.get("choices") and ch["choices"][0].get("text"):
-            stamps.append(time.perf_counter() - t0); ntext += 1
-    n = usage["completion_tokens"] if usage else ntext
-    ttft = stamps[0]; dec = stamps[-1] - stamps[0]
-    itl = [b - a for a, b in zip(stamps, stamps[1:])]
-    return {"n": n, "chunks": ntext, "ttft_ms": ttft * 1e3, "decode_tps": (n - 1) / dec, "decode_ms_per_tok": dec * 1e3 / (n - 1), "itl_ms": [round(v * 1e3, 3) for v in itl]}
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here.parent / "serving"), str(here)]
+from completion_stream import measure
 
-run(ids[0])  # warm-up, not recorded
-with open(out, "w") as f:
-    for rep in range(reps):
-        for x in ids:
-            r = run(x)
-            r.update({"label": label, "rep": rep, "set": x["set"], "case": x["case"]})
-            f.write(json.dumps(r) + "\n"); f.flush()
-            print(f"{label} rep {rep} {x['set']}/{x['case']:02d}: {r['decode_tps']:.1f} tok/s ttft {r['ttft_ms']:.0f} ms n {r['n']} chunks {r['chunks']}", flush=True)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base")
+    parser.add_argument("ids_file", type=Path)
+    parser.add_argument("label")
+    parser.add_argument("reps", type=int)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("extra", nargs="?", type=json.loads, default={})
+    args = parser.parse_args()
+    fixed = {
+        "ignore_eos": True, "temperature": 0, "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    reserved = {"prompt", "max_completion_tokens", "n", "best_of", "stop", "echo"}
+    if not isinstance(args.extra, dict) or reserved.intersection(args.extra) or any(
+        key in args.extra and args.extra[key] != value for key, value in fixed.items()
+    ):
+        parser.error("extra JSON must preserve the single greedy, fixed-budget streaming workload")
+    cases = json.loads(args.ids_file.read_text())
+    if not cases or args.reps < 1:
+        parser.error("need at least one prompt and a positive repetition count")
+    case_keys = [(case["set"], case["case"]) for case in cases]
+    if len(set(case_keys)) != len(cases):
+        parser.error("duplicate set/case in prompt file")
+
+    def run(case):
+        return measure(args.base, {"model": "m", "max_tokens": 512, **args.extra, **fixed, "prompt": case["ids"]})
+
+    run(cases[0])
+    # A later invalid stream must not publish a partial comparison arm.
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as directory:
+        pending = Path(directory) / args.out.name
+        with pending.open("w") as out:
+            for rep in range(args.reps):
+                for case in cases:
+                    result = run(case)
+                    digest = hashlib.sha256(json.dumps(case["ids"], separators=(",", ":")).encode()).hexdigest()
+                    result.update(label=args.label, rep=rep, set=case["set"], case=case["case"], prompt_sha256=digest)
+                    out.write(json.dumps(result) + "\n")
+                    print(
+                        f"{args.label} rep {rep} {case['set']}/{case['case']:02d}: {result['decode_tps']:.1f} tok/s "
+                        f"ttft {result['ttft_ms']:.0f} ms n {result['n']} chunks {result['chunks']}", flush=True,
+                    )
+        pending.replace(args.out)
+
+
+if __name__ == "__main__":
+    main()

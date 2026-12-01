@@ -4,7 +4,7 @@
 
 For every prompt of a prompt set, the chat-template token ids are sent to streaming
 /v1/completions (512 tokens, greedy, ignore_eos), and decode speed is measured from the
-first streamed token to the last. One warm-up request runs first.
+first content event to the last, using the server's output token count. One warm-up request runs first.
 
     python bench/serving/benchmark_serving.py --base-url http://localhost:8000 \
         --prompts bench/serving/prompts_set_a.json --label astral
@@ -15,8 +15,9 @@ both implement it); pass --ids to reuse a saved file with another server.
 
 import argparse
 import json
-import time
 import urllib.request
+
+from completion_stream import measure
 
 
 def post(base, path, body):
@@ -29,23 +30,11 @@ def tokenize(base, prompts):
 
 
 def run(base, model, ids, max_tokens):
-    t0 = time.perf_counter()
-    ttft, usage, chunks = None, None, 0
-    body = {"model": model, "prompt": ids, "max_tokens": max_tokens, "ignore_eos": True, "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-    for raw in post(base, "/v1/completions", body):
-        line = raw.decode().strip()
-        if not line.startswith("data:") or line == "data: [DONE]":
-            continue
-        ch = json.loads(line[5:])
-        if ch.get("usage"):
-            usage = ch["usage"]
-        if ch.get("choices") and ch["choices"][0].get("text"):
-            chunks += 1
-            if ttft is None:
-                ttft = time.perf_counter() - t0
-    total = time.perf_counter() - t0
-    n = usage["completion_tokens"] if usage else chunks
-    return (n - 1) / (total - ttft), ttft
+    body = {
+        "model": model, "prompt": ids, "max_tokens": max_tokens, "ignore_eos": True,
+        "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
+    }
+    return measure(base, body)
 
 
 def main():
@@ -67,9 +56,13 @@ def main():
     run(a.base_url, a.model, ids[0], a.max_tokens)  # warm-up
     rates = []
     for i, x in enumerate(ids):
-        r, t = run(a.base_url, a.model, x, a.max_tokens)
-        rates.append(r)
-        print(f"{a.label} prompt {i:2d}: {r:6.1f} tok/s (ttft {t * 1e3:.0f} ms)", flush=True)
+        result = run(a.base_url, a.model, x, a.max_tokens)
+        rates.append(result["decode_tps"])
+        print(
+            f"{a.label} prompt {i:2d}: {result['decode_tps']:6.1f} tok/s "
+            f"(ttft {result['ttft_ms']:.0f} ms, last content {result['last_content_ms']:.0f} ms, "
+            f"EOF {result['eof_ms']:.0f} ms)", flush=True,
+        )
     print(f"{a.label} MEAN {sum(rates) / len(rates):.1f} tok/s over {len(rates)} prompts")
 
 
