@@ -1,32 +1,77 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 inkling-4090-engine contributors
-"""Greedy reference continuations from a llama.cpp llama-server, for teacher-forced checks.
-
-prompts.json is a list of {"ids": [...]} (chat-template token ids). For each prompt this writes
-NN.ids (prompt + continuation, for astral score / cmp-prefill) and ref.json with the
-generated tokens, llama.cpp's raw top-1 per position and its top-2 log-prob margin. The
-request uses ignore_eos, so the sampled token can differ from the raw top-1 at EOG
-positions; compare against ref_top1.
+"""Freeze input cases, then collect llama.cpp greedy continuations for teacher forcing.
 
     python3 greedy_reference.py http://127.0.0.1:8080 prompts.json out_dir 500
+
+prompts.json is a list of {"ids": [...]} (chat-template token IDs).
+manifest.json records the prompts and token budget before the first request. NN.ids
+and ref.json record the prompt plus generated continuation and each raw top-2 margin.
+The request ignores EOS by default. --stop-at-eos ID [--stop-at-eos ID ...] records
+an explicit terminal-token policy for a reference that returns the final EOS token.
 """
-import json, sys, urllib.request
-base, prompts, outdir, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-items = json.load(open(prompts))
-res = []
-for i, it in enumerate(items):
-    body = {"prompt": it["ids"], "n_predict": n, "temperature": 0, "top_k": 1, "cache_prompt": False,
-            "return_tokens": True, "n_probs": 2, "ignore_eos": True}
-    r = json.loads(urllib.request.urlopen(urllib.request.Request(base + "/completion", data=json.dumps(body).encode(),
-                   headers={"Content-Type": "application/json"}), timeout=600).read())
-    gen = r["tokens"]
-    margins, top1 = [], []
-    for cp in r["completion_probabilities"]:
-        tl = cp["top_logprobs"]
-        margins.append(tl[0]["logprob"] - tl[1]["logprob"] if len(tl) > 1 else None)
-        top1.append(tl[0]["id"])   # raw argmax; differs from gen only where ignore_eos banned an EOG token
-    seq = it["ids"] + gen
-    open(f"{outdir}/{i:02d}.ids", "w").write(" ".join(map(str, seq)))
-    res.append({"i": i, "plen": len(it["ids"]), "gen": gen, "ref_margin": margins, "ref_top1": top1, "tps": r["timings"]["predicted_per_second"]})
-json.dump(res, open(f"{outdir}/ref.json", "w"))
-print("ok", len(res))
+import argparse
+import json
+from pathlib import Path
+import urllib.request
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("base")
+    ap.add_argument("prompts", type=Path)
+    ap.add_argument("outdir", type=Path)
+    ap.add_argument("budget", type=int)
+    ap.add_argument("--stop-at-eos", type=int, action="append", default=[])
+    a = ap.parse_args()
+    items = json.loads(a.prompts.read_text())
+    if a.budget < 1 or not items or any(not it["ids"] for it in items):
+        ap.error("a positive budget and nonempty prompts are required")
+    if any(type(t) is not int or not 0 <= t < 2**32 for it in items for t in it["ids"]):
+        ap.error("prompt tokens must be unsigned integers")
+    if len(set(a.stop_at_eos)) != len(a.stop_at_eos) or any(not 0 <= t < 2**32 for t in a.stop_at_eos):
+        ap.error("terminal tokens must be unique unsigned integers")
+
+    a.outdir.mkdir(parents=True, exist_ok=True)
+    ignore_eos = not a.stop_at_eos
+    cases = [{"i": i, "ids": it["ids"]} for i, it in enumerate(items)]
+    manifest = {"version": 1, "budget": a.budget, "eos_policy": "ignore" if ignore_eos else "stop",
+                "eos_ids": a.stop_at_eos, "cases": cases}
+    manifest_path = a.outdir / "manifest.json"
+    try:
+        with manifest_path.open("x") as f:
+            json.dump(manifest, f)
+    except FileExistsError:
+        if json.loads(manifest_path.read_text()) != manifest:
+            ap.error("requested inputs differ from the existing manifest")
+
+    refs = []
+    for case in cases:
+        body = {"prompt": case["ids"], "n_predict": a.budget, "temperature": 0, "top_k": 1,
+                "cache_prompt": False, "return_tokens": True, "n_probs": 2, "ignore_eos": ignore_eos}
+        request = urllib.request.Request(a.base + "/completion", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=600) as response:
+            r = json.load(response)
+        gen = r["tokens"]
+        margins, top1 = [], []
+        for cp in r["completion_probabilities"]:
+            first, second = cp["top_logprobs"][:2]
+            margins.append(first["logprob"] - second["logprob"])
+            top1.append(first["id"])
+        stop_type = r.get("stop_type")
+        if stop_type is None and r.get("stopped_eos") is True:
+            stop_type = "eos"
+        if stop_type is None and len(gen) == a.budget:
+            stop_type = "limit"
+        refs.append({"i": case["i"], "plen": len(case["ids"]), "gen": gen, "ref_margin": margins,
+                     "ref_top1": top1, "tps": r["timings"]["predicted_per_second"], "stop_type": stop_type})
+        (a.outdir / f'{case["i"]:02d}.ids').write_text(" ".join(map(str, case["ids"] + gen)))
+    tmp = a.outdir / "ref.json.tmp"
+    tmp.write_text(json.dumps(refs, allow_nan=False))
+    tmp.replace(a.outdir / "ref.json")
+    print("ok", len(refs))
+
+
+if __name__ == "__main__":
+    main()

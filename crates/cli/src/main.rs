@@ -258,12 +258,15 @@ fn cmd_verify_model(path: &str, log_path: &str) -> Result<bool> {
 
 /// Teacher-forced: after each token, our greedy pick and the top-2 logit margin.
 fn cmd_score(path: &str, ids: &[String]) -> Result<bool> {
-    let toks: Vec<u32> = ids.iter().filter_map(|t| t.parse().ok()).collect();
+    let toks = read_ids(ids)?;
     let mut s = load_session(path, (toks.len() + 1) as u32)?;
     let mut agree = 0;
     for (i, &t) in toks.iter().enumerate() {
         let next = s.step(t)?;
         let l = s.logits()?;
+        if l.iter().any(|x| !x.is_finite()) {
+            return Err(astral_core::AstralError::Invalid(format!("score: non-finite logits at position {i}")));
+        }
         let mut best = (f32::MIN, 0usize, f32::MIN);
         for (j, &v) in l.iter().enumerate() {
             if v > best.0 {
@@ -686,6 +689,9 @@ fn cmd_cmp_prefill(path: &str, ids: &[String]) -> Result<bool> {
     s.reset()?;
     s.prefill(&prompt)?;
     let b = s.logits()?;
+    if a.iter().chain(&b).any(|x| !x.is_finite()) {
+        return Err(astral_core::AstralError::Invalid("cmp-prefill: non-finite logits".into()));
+    }
     let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m });
     let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     println!("{} tokens: max |logit diff| {diff:.4}; argmax step {:?} prefill {:?}", prompt.len(), am(&a), am(&b));
