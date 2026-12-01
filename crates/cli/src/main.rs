@@ -981,6 +981,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
             plain.push(next);
         }
         let td = t1.elapsed().as_secs_f64();
+        println!("plain tokens: {plain:?}");
         let same = spec_out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
         println!("plain decode {} tok at {:.1} tok/s; spec output equals plain greedy for the first {same} / {} tokens", n - 1, (n - 1) as f64 / td.max(1e-9), plain.len());
         // Teacher-forced check: plain decode along the spec tokens; at every position the spec
