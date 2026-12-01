@@ -326,10 +326,16 @@ fn e8m0(s: u8) -> f32 {
     }
 }
 
-/// Fills `out` (`rows` rows of `row_bytes`) by calling `f(row, dst)` on every CPU core.
-fn par_rows(out: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) -> Result<()> + Sync) -> Result<()> {
+/// Partition whole rows across workers, passing each its first row and output range.
+fn par_row_ranges(out: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) -> Result<()> + Sync) -> Result<()> {
+    if row_bytes == 0 || !out.len().is_multiple_of(row_bytes) {
+        return Err(bad(format!("invalid conversion row size {row_bytes} for {} output bytes", out.len())));
+    }
     let rows = out.len() / row_bytes;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, rows.max(1));
+    if rows == 0 {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(rows);
     let per = rows.div_ceil(threads);
     std::thread::scope(|sc| {
         let jobs: Vec<_> = out
@@ -337,15 +343,44 @@ fn par_rows(out: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) -> Re
             .enumerate()
             .map(|(t, chunk)| {
                 let f = &f;
-                sc.spawn(move || -> Result<()> {
-                    for (i, dst) in chunk.chunks_mut(row_bytes).enumerate() {
-                        f(t * per + i, dst)?;
-                    }
-                    Ok(())
-                })
+                sc.spawn(move || f(t * per, chunk))
             })
             .collect();
         jobs.into_iter().try_for_each(|j| j.join().map_err(|_| bad("conversion thread panicked".into()))?)
+    })
+}
+
+fn par_rows(out: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) -> Result<()> + Sync) -> Result<()> {
+    par_row_ranges(out, row_bytes, |first, chunk| {
+        for (i, dst) in chunk.chunks_mut(row_bytes).enumerate() {
+            f(first + i, dst)?;
+        }
+        Ok(())
+    })
+}
+
+const BF16_CHUNK_BYTES: usize = 1 << 20;
+
+/// Read BF16 rows into bounded, reusable worker buffers and encode into the final Q8_0 bytes.
+fn bf16_to_q8(st: &Safetensors, t: &StTensor, k: usize, out: &mut [u8], chunk_bytes: usize) -> Result<()> {
+    let src_row_bytes = k * 2;
+    let dst_row_bytes = k / 32 * 34;
+    par_row_ranges(out, dst_row_bytes, |first, dst| {
+        let rows = (chunk_bytes / src_row_bytes).clamp(1, dst.len() / dst_row_bytes);
+        let mut raw = vec![0; rows * src_row_bytes];
+        let mut values = vec![0.0; k];
+        for (chunk, q) in dst.chunks_mut(rows * dst_row_bytes).enumerate() {
+            let first = first + chunk * rows;
+            let input = &mut raw[..q.len() / dst_row_bytes * src_row_bytes];
+            st.read_range_into(t, (first * src_row_bytes) as u64, input)?;
+            for (i, (b, qrow)) in input.chunks_exact(src_row_bytes).zip(q.chunks_exact_mut(dst_row_bytes)).enumerate() {
+                for (v, b) in values.iter_mut().zip(b.as_chunks::<2>().0) {
+                    *v = astral_quant::bf16_to_f32(u16::from_le_bytes(*b));
+                }
+                astral_quant::quantize_q8_0_into(&values, qrow).map_err(|e| bad(format!("{}: row {}: {e}", t.name, first + i)))?;
+            }
+        }
+        Ok(())
     })
 }
 
@@ -395,13 +430,13 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
         Recipe::Q8(name) => {
             let k = info.dims[0] as usize;
             let (st, t) = src.get(name)?;
-            let v = st.read_f32(t)?;
             let mut out = vec![0u8; info.n_bytes as usize];
-            par_rows(&mut out, k / 32 * 34, |r, dst| {
-                let q = astral_quant::quantize_q8_0(&v[r * k..(r + 1) * k]).map_err(|e| bad(format!("{name}: row {r}: {e}")))?;
-                dst.copy_from_slice(&q);
-                Ok(())
-            })?;
+            if t.dtype == "BF16" {
+                bf16_to_q8(st, t, k, &mut out, BF16_CHUNK_BYTES)?;
+            } else {
+                let v = st.read_f32(t)?;
+                par_rows(&mut out, k / 32 * 34, |r, dst| astral_quant::quantize_q8_0_into(&v[r * k..(r + 1) * k], dst).map_err(|e| bad(format!("{name}: row {r}: {e}"))))?;
+            }
             out
         }
         Recipe::MsgQuery(i) => {
@@ -477,9 +512,7 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
                 let x: Vec<f32> = (0..k).map(|j| lut[w[sr * k + j] as usize] * e8m0(sc[sr * k / 32 + j / 32])).collect();
-                let q = astral_quant::quantize_q8_0(&x).map_err(|e| bad(format!("{base}: expert {ex} row {r} (source row {}): {e}", sr % n)))?;
-                dst.copy_from_slice(&q);
-                Ok(())
+                astral_quant::quantize_q8_0_into(&x, dst).map_err(|e| bad(format!("{base}: expert {ex} row {r} (source row {}): {e}", sr % n)))
             })?;
             out
         }
@@ -614,6 +647,58 @@ mod tests {
             let err = build(&src, &recipe, &info, 0).unwrap_err().to_string();
             assert!(err.contains(message), "{err}");
         }
+    }
+
+    #[test]
+    fn bf16_q8_reads_asset_width_and_matches_reference_at_chunk_tail() {
+        const K: usize = 2304; // Inkling 2 Mini's embedding width.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let rows = 2 * workers + 1;
+        let dims = [rows as u64, K as u64];
+        let mut raw: Vec<u8> = (0..rows * K)
+            .flat_map(|i| {
+                let bits: u16 = if i < K || i % 47 == 0 { 0 } else { (0x3d80 + (i * 19 % 512) as u16) | ((i % 2) as u16) << 15 };
+                bits.to_le_bytes()
+            })
+            .collect();
+        let name = "model.llm.embed.weight";
+        let (_dir, src) = fixture("bf16-stream", &[(name, "BF16", &dims, &raw)]);
+        let (st, t) = src.get(name).unwrap();
+
+        // Independently reproduce the old whole-tensor decode and GGML reference encoder.
+        let f32 = st.read_f32(t).unwrap();
+        let mut expected = Vec::new();
+        for block in f32.chunks_exact(32) {
+            let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
+            let d = max / 127.0;
+            let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+            expected.extend_from_slice(&astral_quant::f32_to_f16(d).to_le_bytes());
+            expected.extend(block.iter().map(|&x| ((x * inv).round() as i8) as u8));
+        }
+
+        let mut chunked = vec![0; expected.len()];
+        // Each worker receives up to three rows. The first worker has a one-row tail.
+        let chunk_bytes = 2 * (K * 2);
+        bf16_to_q8(st, t, K, &mut chunked, chunk_bytes).unwrap();
+        assert_eq!(chunked, expected);
+
+        let gguf = Gguf::converted(
+            "fixture".into(),
+            Vec::new(),
+            vec![("token_embd.weight".into(), vec![K as u64, rows as u64], GgmlType::Q8_0)],
+            Box::new(move |t| build(&src, &Recipe::Q8(name.into()), t, K)),
+        )
+        .unwrap();
+        let info = gguf.tensor("token_embd.weight").unwrap();
+        assert_eq!(gguf.read_tensor(info).unwrap(), expected);
+
+        let col = 7;
+        let byte = (2 * K + col) * 2;
+        raw[byte..byte + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+        let (_dir, src) = fixture("bf16-stream-nan", &[(name, "BF16", &dims, &raw)]);
+        let (st, t) = src.get(name).unwrap();
+        let err = bf16_to_q8(st, t, K, &mut chunked, chunk_bytes).unwrap_err().to_string();
+        assert!(err.contains("model.llm.embed.weight: row 2") && err.contains("lane 7"), "{err}");
     }
 
     fn comparison_error(t: &TensorInfo, native: &[u8], gguf: &[u8]) -> Result<f64> {

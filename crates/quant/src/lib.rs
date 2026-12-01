@@ -928,11 +928,17 @@ pub fn quantize_nvfp4(x: &[f32]) -> Result<Vec<u8>> {
 /// `quantize_row_q8_0_ref`: `d = amax / 127`, `q = round(x / d)` with the unrounded `d`, and
 /// `d` stored as f16. Non-finite inputs and scales are rejected.
 pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
-    if !x.len().is_multiple_of(32) {
-        return Err(AstralError::Invalid(format!("q8_0: {} values is not a multiple of 32", x.len())));
+    let mut out = vec![0; x.len() / 32 * 34];
+    quantize_q8_0_into(x, &mut out)?;
+    Ok(out)
+}
+
+/// Encodes GGUF Q8_0 directly into a buffer of 34 bytes per 32 values.
+pub fn quantize_q8_0_into(x: &[f32], out: &mut [u8]) -> Result<()> {
+    if !x.len().is_multiple_of(32) || out.len() != x.len() / 32 * 34 {
+        return Err(AstralError::Invalid(format!("q8_0: {} values do not fit {} bytes of blocks", x.len(), out.len())));
     }
-    let mut out = Vec::with_capacity(x.len() / 32 * 34);
-    for (block, blk) in x.chunks_exact(32).enumerate() {
+    for (block, (blk, q)) in x.as_chunks::<32>().0.iter().zip(out.as_chunks_mut::<34>().0).enumerate() {
         let mut amax = 0f32;
         for (col, &v) in blk.iter().enumerate() {
             if !v.is_finite() {
@@ -946,10 +952,12 @@ pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
         if dh == 0x7c00 || !id.is_finite() {
             return Err(AstralError::Invalid(format!("q8_0: non-finite scale or inverse at block {block}")));
         }
-        out.extend_from_slice(&dh.to_le_bytes());
-        out.extend(blk.iter().map(|&v| ((v * id).round() as i8) as u8));
+        q[..2].copy_from_slice(&dh.to_le_bytes());
+        for (byte, &v) in q[2..].iter_mut().zip(blk) {
+            *byte = ((v * id).round() as i8) as u8;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Quantises f32 rows (`n` x `k`, k % 32 == 0) to Q8_0 in Astral's repacked layout (int8 values

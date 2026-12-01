@@ -96,8 +96,17 @@ impl Safetensors {
 
     pub fn read(&self, t: &StTensor) -> Result<Vec<u8>> {
         let mut v = vec![0u8; t.len as usize];
-        self.file.read_exact_at(&mut v, t.offset)?;
+        self.read_range_into(t, 0, &mut v)?;
         Ok(v)
+    }
+
+    /// Reads into a caller-owned buffer using a byte offset within the tensor.
+    pub(crate) fn read_range_into(&self, t: &StTensor, start: u64, out: &mut [u8]) -> Result<()> {
+        if start.checked_add(out.len() as u64).is_none_or(|end| end > t.len) {
+            return Err(bad(format!("{}: read [{start}, +{}) exceeds {} bytes", t.name, out.len(), t.len)));
+        }
+        self.file.read_exact_at(out, t.offset + start)?;
+        Ok(())
     }
 
     /// A tensor converted to f32 (F32, BF16 or F16).
