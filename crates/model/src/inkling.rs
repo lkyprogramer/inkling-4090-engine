@@ -18,6 +18,7 @@ use astral_quant::GgmlType;
 use std::sync::Arc;
 
 mod probe;
+mod weight_layout;
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("inkling: {m}"))
@@ -323,6 +324,7 @@ impl Loader<'_> {
 impl Weights {
     pub fn load(ctx: &Arc<Context>, g: &Gguf) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
+        weight_layout::validate(g, &cfg)?;
         let mut l = Loader { g, ctx, bytes: 0 };
         let tok_embd = l.mat("token_embd.weight")?;
         let tok_norm = l.vec("token_embd_norm.weight")?;
