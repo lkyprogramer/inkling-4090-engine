@@ -7,6 +7,7 @@
 //! the prelude output and steered by loop "messages"), with per-slot KV and short-conv state.
 
 use crate::dspark::{hist_offsets, DraftWeights, Spec, SpecStats};
+use crate::request_log::{micros, RequestTrace};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, GraphExec, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps};
@@ -144,6 +145,19 @@ impl Config {
             slot
         } else {
             self.core_start + (slot - self.n_layer) % (self.core_end - self.core_start)
+        }
+    }
+
+    /// Cache slot and core pass in the target forward traversal's execution order.
+    fn visit_slot(&self, visit: usize) -> (usize, Option<usize>) {
+        let core = self.core_end - self.core_start;
+        if visit < self.core_end {
+            (visit, (visit >= self.core_start).then_some(0))
+        } else if visit < self.core_start + self.passes * core {
+            let repeated = visit - self.core_end;
+            (self.n_layer + repeated, Some(1 + repeated / core))
+        } else {
+            (visit - (self.passes - 1) * core, None)
         }
     }
 
@@ -599,6 +613,7 @@ pub struct Session {
     alt_on: bool,
     /// Host copies of small weights for [`Session::probe_report`], read on first use.
     probe_w: Option<probe::HostW>,
+    request_trace: Option<RequestTrace>,
 }
 
 /// Floats of attention workspace: decode at full capacity, or `tmax` tokens over 512 positions.
@@ -633,6 +648,40 @@ impl PrefillBlock {
         !stop
     }
 }
+
+/// Observation of synchronized work within one prefill block.
+struct PrefillObservation<'a> {
+    trace: &'a RequestTrace,
+    begin: u32,
+    rows: usize,
+    block: usize,
+    visit_slot_limit: Option<usize>,
+    started: std::time::Instant,
+    target: Option<(&'static str, u64)>,
+    draft: Option<u64>,
+}
+
+impl PrefillObservation<'_> {
+    fn finish(self, cancelled_before: Option<&str>) {
+        let end = self.begin as usize + self.rows;
+        self.trace.record("prefill_block", serde_json::json!({
+            "block": self.block,
+            "begin": self.begin,
+            "rows": self.rows,
+            "target_consumed_end": if self.target.is_some() { end } else { self.begin as usize },
+            "committed_end": if cancelled_before.is_none() { end } else { self.begin as usize },
+            "target_path": self.target.map(|(path, _)| path),
+            "target_us": self.target.map(|(_, us)| us),
+            "target_visit_slot_limit": self.visit_slot_limit,
+            "draft_us": self.draft,
+            "target_graph_launches": usize::from(self.target.is_some_and(|(path, _)| path == "graph")),
+            "draft_graph_launches": usize::from(self.draft.is_some()),
+            "cancelled_before": cancelled_before,
+            "block_us": micros(self.started),
+        }));
+    }
+}
+
 
 impl Session {
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32) -> Result<Self> {
@@ -745,6 +794,7 @@ impl Session {
             alt_from: usize::MAX,
             alt_on: false,
             probe_w: None,
+            request_trace: None,
             w,
         };
         me.capture_graph()?;
@@ -858,6 +908,7 @@ impl Session {
         let mut done = 0;
         self.captured.clear();
         let trace = std::env::var_os("ASTRAL_PREFILL_LOG").is_some();
+        let mut block_index = 0usize;
         while done < tokens.len() {
             // Largest chunk whose attention workspace fits.
             let (h, hd) = (self.w.cfg.heads as u32, self.w.cfg.head_dim as u32);
@@ -867,7 +918,11 @@ impl Session {
                 t /= 2;
             }
             let block = PrefillBlock { pos: self.pos, rows: t, total: tokens.len(), mode: if ingest_draft { "spec" } else { "plain" }, trace };
+            let mut obs = self.request_trace.as_ref().map(|trace| PrefillObservation {
+                trace, begin: self.pos, rows: t, block: block_index, visit_slot_limit: None, started: std::time::Instant::now(), target: None, draft: None,
+            });
             if !block.enter("target", &cancelled) {
+                if let Some(obs) = obs { obs.finish(Some("target")); }
                 return Ok(None);
             }
             let chunk = &tokens[done..done + t];
@@ -891,11 +946,15 @@ impl Session {
             let ex = Exec { st: stream, gemv, ops, rms };
             if let Some(k) = std::env::var("ASTRAL_EAGER_DIAG").ok().and_then(|v| v.parse().ok()) {
                 DIAG_LIMIT.store(k, std::sync::atomic::Ordering::Relaxed);
+                if let Some(obs) = obs.as_mut() {
+                    obs.visit_slot_limit = Some(k);
+                }
             }
             // Prefill runs as a one-off CUDA graph: bursts of eager launches (or memsets) leave the
             // process's later graph replays ~6% slower on this driver (measured: decode 135 vs 144
             // tok/s), so a serving process makes none. ASTRAL_PREFILL_EAGER=1 launches eagerly.
-            let r = if std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture {
+            let graph = std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture;
+            let r = if graph {
                 let p0 = *pos;
                 let cap = *capacity;
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
@@ -912,11 +971,16 @@ impl Session {
             DIAG_LIMIT.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
             r?;
             stream.synchronize()?;
+            if let Some(obs) = obs.as_mut() {
+                obs.target = Some((if graph { "graph" } else { "eager" }, micros(obs.started)));
+            }
             // Speculative decoding: the draft's context K/V for this chunk (one-off graph).
             if let Some(sp) = active_draft {
                 if !block.enter("draft", &cancelled) {
+                    if let Some(obs) = obs { obs.finish(Some("draft")); }
                     return Ok(None);
                 }
+                let draft_started = obs.as_ref().map(|_| std::time::Instant::now());
                 let mut wk = MmaWork::default();
                 wk.push(0, &(0..t as u32).map(|r| (r, r)).collect::<Vec<_>>());
                 sp.work_pf.upload(&wk)?;
@@ -927,11 +991,19 @@ impl Session {
                 g?.launch(stream)?;
                 stream.synchronize()?;
                 sp.last_rows = t;
+                if let (Some(obs), Some(started)) = (obs.as_mut(), draft_started) {
+                    obs.draft = Some(micros(started));
+                }
             }
             if !block.enter("complete", &cancelled) {
+                if let Some(obs) = obs { obs.finish(Some("commit")); }
                 return Ok(None);
             }
             *pos += t as u32;
+            if let Some(obs) = obs {
+                obs.finish(None);
+                block_index += 1;
+            }
             next = s.next.to_vec()?[0] as u32;
             done += t;
         }
@@ -1099,7 +1171,7 @@ impl Session {
         if let Some(&t) = self.spec.as_ref().and_then(|sp| sp.forced_host.get(prompt.len())) {
             next = t;
         }
-        let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, spec, .. } = self;
+        let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, spec, request_trace, .. } = self;
         let sp = spec.as_deref_mut().expect("checked above");
         let vmax = sp.k + 1;
         // The verify pass's dense work list (prefill left its own in work[0]).
@@ -1149,8 +1221,16 @@ impl Session {
             })?;
             sp.rounds[kv] = Some(g);
         }
+        let started = request_trace.as_ref().map(|_| std::time::Instant::now());
         sp.first.as_ref().expect("captured above").launch(stream)?;
         stream.synchronize()?;
+        if let (Some(trace), Some(started)) = (request_trace.as_ref(), started) {
+            trace.record("spec_prime", serde_json::json!({
+                "next_anchor_pos": *pos,
+                "graph_launches": 1,
+                "graph_us": micros(started),
+            }));
+        }
         Ok(Some(next))
     }
 
@@ -1158,7 +1238,7 @@ impl Session {
     /// accepted tokens plus the target's next one (1..=k+1 tokens), or none when the context
     /// is full.
     pub fn spec_next(&mut self) -> Result<Vec<u32>> {
-        let Session { stream, capacity, pos, spec, .. } = self;
+        let Session { stream, capacity, pos, spec, request_trace, .. } = self;
         let sp = spec.as_deref_mut().ok_or_else(|| bad("spec_next: speculative decoding is not enabled".into()))?;
         let vmax = sp.k + 1;
         if *pos as usize + vmax + 1 > *capacity as usize {
@@ -1171,13 +1251,18 @@ impl Session {
         stream.synchronize()?;
         sp.last_verified = kv + 1;
         let o = sp.out.to_vec()?;
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let elapsed = t0.elapsed();
+        let ms = elapsed.as_secs_f64() * 1e3;
         let c = (o[0].max(1) as usize).min(kv + 1);
         if let Some(log) = sp.log.as_mut() {
             use std::io::Write;
             writeln!(log, "{{\"pos\":{},\"k\":{kv},\"acc\":{},\"ms\":{ms:.4}}}", *pos, c - 1).and_then(|()| log.flush()).map_err(|e| bad(format!("ASTRAL_SPEC_LOG: {e}")))?;
         }
+        let begin = *pos;
         *pos += c as u32;
+        if let Some(trace) = request_trace.as_ref() {
+            trace.verify_round(begin, kv, c - 1, elapsed.as_micros() as u64);
+        }
         sp.stats.rounds += 1;
         sp.stats.accepted += (c - 1) as u64;
         sp.stats.drafted += kv as u64;
@@ -1335,6 +1420,30 @@ impl Session {
             _ => self.ops.argmax(st, &self.s.logits, 16, &mut self.s.next)?,
         }
         st.synchronize()
+    }
+
+    /// Associate observations with one serving job after resetting its session position.
+    pub fn attach_request_trace(&mut self, trace: RequestTrace, speculative: bool) {
+        let cfg = &self.w.cfg;
+        let visits = (0..cfg.n_slots()).map(|visit| {
+            let (slot, pass) = cfg.visit_slot(visit);
+            let layer = cfg.slot_layer(slot);
+            let kv8 = cfg.kv8_slot(slot, self.s.kv8);
+            let stride = astral_kernels::inkling::kv_cache_len(cfg.kv_width(), cfg.kv_heads, 1, kv8);
+            serde_json::json!({"visit": visit, "slot": slot, "layer": layer, "core_pass": pass,
+                "physical_rows": self.kc[slot].len() / stride,
+                "window": if cfg.swa[layer] { cfg.n_swa } else { 0 },
+                "kv": if kv8 { "e4m3" } else { "f16" }})
+        }).collect::<Vec<_>>();
+        trace.record("kv_layout", serde_json::json!({
+            "mode": if speculative { "spec" } else { "plain" },
+            "capacity": self.capacity, "tmax": self.s.tmax, "visits": visits,
+        }));
+        self.request_trace = Some(trace);
+    }
+
+    pub fn detach_request_trace(&mut self) {
+        self.request_trace = None;
     }
 
     /// Forget the sequence: position 0, zeroed short-conv state (the KV cache is overwritten).

@@ -6,6 +6,8 @@
 
 use astral_core::{AstralError, Result};
 use astral_model::inkling::{Session, Weights};
+use astral_model::request_log::{RequestLog, RequestTrace};
+use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,20 @@ pub struct Job {
     /// Set when the client is gone: the job is dropped before its prefill, or at the next token.
     pub cancel: Arc<AtomicBool>,
     pub tx: Sender<Event>,
+    pub trace: Option<RequestTrace>,
+}
+
+impl Job {
+    fn cancelled_in_queue(&self) -> bool {
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        if cancelled && let Some(trace) = &self.trace {
+            trace.record("request_end", json!({
+                "phase": "queue", "finish": "cancelled",
+                "committed_end": 0, "worker_enqueued_tokens": 0,
+            }));
+        }
+        cancelled
+    }
 }
 
 #[derive(Default)]
@@ -74,10 +90,16 @@ impl JobQueue {
             return Err("engine stopped".into());
         }
         if p.jobs.len() == self.capacity {
-            p.jobs.retain(|j| !j.cancel.load(Ordering::Relaxed));
+            p.jobs.retain(|j| !j.cancelled_in_queue());
             if p.jobs.len() == self.capacity {
                 return Err("server busy: request queue is full".into());
             }
+        }
+        if let Some(trace) = &job.trace {
+            trace.record("request_queued", json!({
+                "mode": if job.use_draft { "spec" } else { "plain" },
+                "prompt_tokens": job.prompt.len(), "max_tokens": job.max_tokens,
+            }));
         }
         p.jobs.push_back(job);
         self.ready.notify_one();
@@ -90,7 +112,7 @@ impl JobReceiver {
         let mut p = self.0.pending.lock().unwrap();
         loop {
             if let Some(job) = p.jobs.pop_front() {
-                if !job.cancel.load(Ordering::Relaxed) {
+                if !job.cancelled_in_queue() {
                     return Ok(job);
                 }
             } else if p.closed {
@@ -115,6 +137,7 @@ pub struct Engine {
     pub capacity: u32,
     pub draft: bool,
     pub k: usize,
+    request_log: Option<RequestLog>,
 }
 
 impl Drop for Engine {
@@ -128,11 +151,13 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn test_engine() -> (Arc<Self>, JobReceiver) {
         let (tx, rx) = JobQueue::bounded(1);
-        (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0 }), rx)
+        (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0, request_log: None }), rx)
     }
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
+        let request_log = std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path))
+            .map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
         let (tx, rx) = JobQueue::bounded(cfg.queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool)>>();
         let k = cfg.k;
@@ -151,12 +176,16 @@ impl Engine {
             })
             .map_err(|e| AstralError::Invalid(format!("engine thread: {e}")))?;
         let (capacity, draft) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
-        Ok(Arc::new(Engine { tx, capacity, draft, k }))
+        Ok(Arc::new(Engine { tx, capacity, draft, k, request_log }))
     }
 
     /// Queues a request; `Err` when the queue is full (the caller answers 503).
     pub fn submit(&self, job: Job) -> std::result::Result<(), String> {
         self.tx.submit(job)
+    }
+
+    pub fn request_trace(&self, boot: u64, id: &str) -> Option<RequestTrace> {
+        self.request_log.as_ref().map(|log| log.request(boot, id))
     }
 
     /// Positions a request needs beyond its prompt and output (a speculative round may write
@@ -219,15 +248,45 @@ fn run(s: &mut Session, rx: JobReceiver) {
 
 fn run_job(s: &mut Session, job: &Job) -> Result<()> {
     if job.prompt.is_empty() || job.max_tokens == 0 {
+        if let Some(trace) = &job.trace {
+            trace.record("request_end", json!({
+                "phase": "worker", "finish": "length",
+                "committed_end": 0, "worker_enqueued_tokens": 0,
+            }));
+        }
         let _ = job.tx.send(Event::Done { finish: "length" });
         return Ok(());
     }
-    if job.cancel.load(Ordering::Relaxed) {
+    if job.cancelled_in_queue() {
         return Ok(());
     }
-    s.reset()?;
-    s.set_sampling(job.sampling)?;
     let mut n = 0usize;
+    let mut reset = false;
+    let result = (|| {
+        s.reset()?;
+        reset = true;
+        let use_draft = job.use_draft && s.spec_enabled();
+        if let Some(trace) = &job.trace {
+            s.attach_request_trace(trace.clone(), use_draft);
+        }
+        s.set_sampling(job.sampling)?;
+        run_tokens(s, job, use_draft, &mut n)
+    })();
+    if let Some(trace) = &job.trace {
+        s.detach_request_trace();
+        trace.record("request_end", json!({
+            "phase": "worker", "finish": result.as_ref().ok().copied().unwrap_or("error"),
+            "committed_end": if reset { s.pos } else { 0 }, "worker_enqueued_tokens": n,
+        }));
+    }
+    let finish = result?;
+    if finish != "cancelled" {
+        let _ = job.tx.send(Event::Done { finish });
+    }
+    Ok(())
+}
+
+fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Result<&'static str> {
     // Emits one token; false when the request is over (stop token, length or a cancel).
     let mut emit = |t: u32| -> Option<&'static str> {
         if job.stop_ids.contains(&t) {
@@ -236,14 +295,14 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
             return Some("cancelled");
         }
-        n += 1;
-        if n >= job.max_tokens {
+        *n += 1;
+        if *n >= job.max_tokens {
             return Some("length");
         }
         None
     };
-    let finish = if job.use_draft && s.spec_enabled() {
-        let Some(first) = s.spec_begin_cancellable(&job.prompt, || job.cancel.load(Ordering::Relaxed))? else { return Ok(()) };
+    let finish = if use_draft {
+        let Some(first) = s.spec_begin_cancellable(&job.prompt, || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
         let mut fin = emit(first);
         while fin.is_none() {
             let r = s.spec_next()?;
@@ -260,7 +319,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         }
         fin
     } else {
-        let Some(mut t) = s.prefill_cancellable(&job.prompt, false, || job.cancel.load(Ordering::Relaxed))? else { return Ok(()) };
+        let Some(mut t) = s.prefill_cancellable(&job.prompt, false, || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
         let mut fin = emit(t);
         while fin.is_none() {
             if s.pos >= s.capacity() {
@@ -272,12 +331,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         }
         fin
     };
-    if let Some(f) = finish
-        && f != "cancelled"
-    {
-        let _ = job.tx.send(Event::Done { finish: f });
-    }
-    Ok(())
+    Ok(finish.unwrap_or("length"))
 }
 
 #[cfg(test)]
@@ -302,7 +356,7 @@ mod queue_tests {
     use super::*;
 
     fn job(token: u32) -> Job {
-        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0 }
+        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0, trace: None }
     }
 
     #[test]
@@ -319,6 +373,33 @@ mod queue_tests {
         assert_eq!(rx.recv().unwrap().prompt, [3]);
         drop(rx);
         assert!(q.submit(job(4)).is_err());
+    }
+
+    #[test]
+    fn queue_trace_reports_cancel_before_any_kv_work() {
+        let key = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("astral-queue-trace-{}-{key}.jsonl", std::process::id()));
+        let log = RequestLog::open(&p).unwrap();
+        let (q, rx) = JobQueue::bounded(1);
+        let mut cancelled = job(1);
+        cancelled.trace = Some(log.request(9, "cmpl-1"));
+        let flag = cancelled.cancel.clone();
+        q.submit(cancelled).unwrap();
+        flag.store(true, Ordering::Relaxed);
+        q.submit(job(2)).unwrap();
+        assert_eq!(rx.recv().unwrap().prompt, [2]);
+        drop(log);
+        let lines = std::fs::read_to_string(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let records: Vec<serde_json::Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "request_queued");
+        assert_eq!(records[1]["event"], "request_end");
+        assert_eq!(records[1]["request_id"], "cmpl-1");
+        assert_eq!(records[1]["boot"], "0000000000000009");
+        assert_eq!(records[1]["data"], json!({
+            "phase": "queue", "finish": "cancelled", "committed_end": 0, "worker_enqueued_tokens": 0,
+        }));
     }
 
     #[test]

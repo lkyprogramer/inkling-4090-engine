@@ -261,12 +261,13 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, cancel, tx };
+    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
+    let trace = app.engine.request_trace(app.boot, &id);
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, cancel, tx, trace };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
-    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
-    let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
     let chunk_object = if chat_req { "chat.completion.chunk" } else { "text_completion" };

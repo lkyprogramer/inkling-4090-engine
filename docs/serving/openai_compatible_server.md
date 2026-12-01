@@ -56,3 +56,30 @@ Chat responses follow the OpenAI schema. The model's thinking is returned in `me
 - Decoding is greedy. `temperature`, `top_p` and `seed` are accepted and ignored.
 - Text input only; image parts are rejected.
 - Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
+
+## Request diagnostics
+
+Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An unwritable file prevents diagnostics from starting. If writing fails later, the server disables the trace and reports the error on stderr.
+
+Each JSON line has `version`, `boot`, `request_id`, `event`, `elapsed_us` and `data`. The request ID is the ID in the HTTP completion or stream. Pair it with the server's `boot` value to distinguish process restarts. Elapsed times are host wall-clock intervals from the request's submission. Warm-up runs are outside request events.
+
+| Event | Data |
+|---|---|
+| `request_queued` | Effective `plain` or `spec` mode, prompt token count and output budget. |
+| `kv_layout` | Actual capacity, block limit, and visit order. Each visit records cache slot, physical layer, loop pass, F16 or e4m3 format, SWA window and allocated physical rows. A logical position maps to physical row `position % physical_rows` within that slot. Repeated physical layers have separate visits and cache slots. |
+| `prefill_block` | Block index, starting position, row count, target-evaluated and committed ends, target path and completed target/draft graph launch counts. Target and draft times include host preparation and synchronization. A cancelled block identifies the next stage skipped. If cancellation reached the draft boundary, the target rows have completed and the logical commit has been skipped. |
+| `spec_prime` | The initial proposal graph and its host duration. The next anchor is the first generated token position after the prompt. This stage leaves the target's committed position unchanged. |
+| `verify_commit` | One synchronized round graph, its time through host result read, the evaluated and committed ends, accepted draft count, returned token count and next anchor position. This graph includes verification, state commit, and the next proposal. |
+| `request_end` | Queue or worker phase, finish reason, committed end and the number of tokens the worker enqueued for the API. A queued cancellation shows zero committed positions. |
+
+All position bounds are zero-based and end-exclusive. A successful target block or verify round covers the worker's target visits in `kv_layout`. With the existing partial-forward diagnostic, `target_visit_slot_limit` restricts prefill target work to slot IDs below that limit. A graph launch is recorded once per completed graph. The layout is reusable for each block or round.
+
+A verify graph at position 64 with three drafts evaluates positions 64–67. If one draft matches, it commits positions 64–65 and returns two tokens. The second returned token is the next anchor at position 66. Its target state is consumed only if a later round accepts work at that position. The worker enqueued count measures channel sends to the HTTP handler. HTTP delivery and the final API finish reason can differ when the handler closes early or applies stop strings.
+
+Use the CPU reader to check a retained request for position, launch and visit consistency.
+
+```bash
+python3 bench/serving/check_request_log.py /path/to/requests.jsonl chatcmpl-7
+```
+
+The existing `ASTRAL_PREFILL_LOG` stderr fields and `ASTRAL_SPEC_LOG` per-round fields still serve their current lab consumers. Request timings are suitable for locating work and cancellation boundaries. Profiling graph instantiation or kernel duration requires separate CUDA evidence.
