@@ -53,6 +53,9 @@ pub(super) fn validate(g: &Gguf, c: &Config) -> Result<()> {
     let e = axis("expert_count", c.n_expert as u64)?;
     let v = axis("vocab_size", c.vocab_padded as u64)?;
     let taps = axis_key("shortconv.l_cache")?;
+    if taps != 4 {
+        return Err(bad(format!("shortconv.l_cache: Inkling kernels require 4 taps, got {taps}")));
+    }
     let dyn_taps = axis("dynamic convolution width", kh * taps)?;
     let rank = axis_key("loop.gate_rank")?;
     let gate_up = axis("expert gate/up width", 2 * f)?;
@@ -126,8 +129,8 @@ mod tests {
     use super::*;
     use astral_loader::Value;
 
-    fn model(rel_bias: Vec<u64>, ty: GgmlType) -> (Gguf, Config) {
-        let metadata = [("attention.relative_length", 16), ("attention.relative_extent", 1024), ("shortconv.l_cache", 4), ("loop.gate_rank", 8)];
+    fn model(rel_bias: Vec<u64>, ty: GgmlType, taps: u32) -> (Gguf, Config) {
+        let metadata = [("attention.relative_length", 16), ("attention.relative_extent", 1024), ("shortconv.l_cache", taps), ("loop.gate_rank", 8)];
         let mut metadata: Vec<_> = metadata.into_iter().map(|(k, n)| (format!("inkling2_loop.{k}"), Value::U32(n))).collect();
         metadata.push(("general.architecture".into(), Value::Str("inkling2_loop".into())));
         let mut tensors: Vec<(_, _, _)> =
@@ -205,15 +208,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_convolution_taps_the_kernels_do_not_implement() {
+        let (g, c) = model(vec![16, 1024], F32, 5);
+        assert!(validate(&g, &c).unwrap_err().to_string().contains("require 4 taps, got 5"));
+    }
+
+    #[test]
     fn model_layout_checks_relative_bias_axes_and_type_before_reading_weights() {
-        let (g, c) = model(vec![16, 1024], F32);
+        let (g, c) = model(vec![16, 1024], F32, 4);
         validate(&g, &c).unwrap();
 
-        let (g, c) = model(vec![1024, 16], F32);
+        let (g, c) = model(vec![1024, 16], F32, 4);
         let err = validate(&g, &c).unwrap_err().to_string();
         assert!(err.contains("blk.0.attn_rel_bias.weight: GGML dims [1024, 16], expected [16, 1024]"), "{err}");
 
-        let (g, c) = model(vec![16, 1024], GgmlType::I32);
+        let (g, c) = model(vec![16, 1024], GgmlType::I32, 4);
         let err = validate(&g, &c).unwrap_err().to_string();
         assert!(err.contains("blk.0.attn_rel_bias.weight: type i32"), "{err}");
     }
