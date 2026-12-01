@@ -6,10 +6,11 @@
 
 use astral_core::{AstralError, Result};
 use astral_model::inkling::{Session, Weights};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -47,23 +48,92 @@ pub struct Job {
     pub tx: Sender<Event>,
 }
 
+#[derive(Default)]
+struct Pending {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+struct JobQueue {
+    capacity: usize,
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+pub(super) struct JobReceiver(Arc<JobQueue>);
+
+impl JobQueue {
+    fn bounded(capacity: usize) -> (Arc<Self>, JobReceiver) {
+        let queue = Arc::new(Self { capacity: capacity.max(1), pending: Mutex::default(), ready: Condvar::new() });
+        (queue.clone(), JobReceiver(queue))
+    }
+
+    fn submit(&self, job: Job) -> std::result::Result<(), String> {
+        let mut p = self.pending.lock().unwrap();
+        if p.closed {
+            return Err("engine stopped".into());
+        }
+        if p.jobs.len() == self.capacity {
+            p.jobs.retain(|j| !j.cancel.load(Ordering::Relaxed));
+            if p.jobs.len() == self.capacity {
+                return Err("server busy: request queue is full".into());
+            }
+        }
+        p.jobs.push_back(job);
+        self.ready.notify_one();
+        Ok(())
+    }
+}
+
+impl JobReceiver {
+    pub(super) fn recv(&self) -> std::result::Result<Job, mpsc::RecvError> {
+        let mut p = self.0.pending.lock().unwrap();
+        loop {
+            if let Some(job) = p.jobs.pop_front() {
+                if !job.cancel.load(Ordering::Relaxed) {
+                    return Ok(job);
+                }
+            } else if p.closed {
+                return Err(mpsc::RecvError);
+            } else {
+                p = self.0.ready.wait(p).unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for JobReceiver {
+    fn drop(&mut self) {
+        let mut p = self.0.pending.lock().unwrap();
+        p.closed = true;
+        p.jobs.clear();
+    }
+}
+
 pub struct Engine {
-    tx: SyncSender<Job>,
+    tx: Arc<JobQueue>,
     pub capacity: u32,
     pub draft: bool,
     pub k: usize,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.tx.pending.lock().unwrap().closed = true;
+        self.tx.ready.notify_one();
+    }
+}
+
 impl Engine {
     #[cfg(test)]
-    pub(super) fn test_engine() -> (Arc<Self>, Receiver<Job>) {
-        let (tx, rx) = mpsc::sync_channel(1);
+    pub(super) fn test_engine() -> (Arc<Self>, JobReceiver) {
+        let (tx, rx) = JobQueue::bounded(1);
         (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0 }), rx)
     }
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
-        let (tx, rx) = mpsc::sync_channel::<Job>(cfg.queue.max(1));
+        let (tx, rx) = JobQueue::bounded(cfg.queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool)>>();
         let k = cfg.k;
         std::thread::Builder::new()
@@ -86,11 +156,7 @@ impl Engine {
 
     /// Queues a request; `Err` when the queue is full (the caller answers 503).
     pub fn submit(&self, job: Job) -> std::result::Result<(), String> {
-        match self.tx.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err("server busy: request queue is full".into()),
-            Err(TrySendError::Disconnected(_)) => Err("engine stopped".into()),
-        }
+        self.tx.submit(job)
     }
 
     /// Positions a request needs beyond its prompt and output (a speculative round may write
@@ -143,7 +209,7 @@ fn load(cfg: &EngineConfig) -> Result<Session> {
     Ok(s)
 }
 
-fn run(s: &mut Session, rx: Receiver<Job>) {
+fn run(s: &mut Session, rx: JobReceiver) {
     while let Ok(job) = rx.recv() {
         if let Err(e) = run_job(s, &job) {
             let _ = job.tx.send(Event::Error(e.to_string()));
@@ -228,5 +294,38 @@ mod room_tests {
         assert_eq!(e.request_room(8100, false), (false, 91));
         assert_eq!(e.request_room(8100, true), (true, 84));
         assert_eq!(e.request_room(8192, false), (false, 0));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn job(token: u32) -> Job {
+        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0 }
+    }
+
+    #[test]
+    fn expired_job_releases_capacity_without_reordering_live_jobs() {
+        let (q, rx) = JobQueue::bounded(2);
+        let expired = job(2);
+        let flag = expired.cancel.clone();
+        q.submit(job(1)).unwrap();
+        q.submit(expired).unwrap();
+        assert!(q.submit(job(3)).is_err());
+        flag.store(true, Ordering::Relaxed);
+        q.submit(job(3)).unwrap();
+        assert_eq!(rx.recv().unwrap().prompt, [1]);
+        assert_eq!(rx.recv().unwrap().prompt, [3]);
+        drop(rx);
+        assert!(q.submit(job(4)).is_err());
+    }
+
+    #[test]
+    fn dropping_engine_wakes_waiting_worker() {
+        let (engine, reader) = Engine::test_engine();
+        let worker = std::thread::spawn(move || reader.recv().is_err());
+        drop(engine);
+        assert!(worker.join().unwrap());
     }
 }
