@@ -437,7 +437,9 @@ mod tests {
     use super::{budget, http, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
 
-    fn generated_response(tok: &tokenizers::Tokenizer, tokens: Vec<u32>, finish: &'static str, chat_req: bool, body: Value) -> (String, Vec<Value>) {
+    type JobInput = (Vec<u32>, usize);
+
+    fn generated_response(tok: &tokenizers::Tokenizer, tokens: Vec<u32>, finish: &'static str, chat_req: bool, body: Value) -> (String, Vec<Value>, Option<JobInput>) {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::AtomicU64;
@@ -453,18 +455,20 @@ mod tests {
         write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
 
         let worker = std::thread::spawn(move || {
-            let Ok(job) = jobs.recv() else { return };
-            for token in tokens {
+            let job = jobs.recv().ok()?;
+            let finish = if tokens.len() >= job.max_tokens { "length" } else { finish };
+            for token in tokens.into_iter().take(job.max_tokens) {
                 if job.tx.send(super::Event::Token(token)).is_err() {
-                    return;
+                    break;
                 }
             }
             let _ = job.tx.send(super::Event::Done { finish });
+            Some((job.prompt, job.max_tokens))
         });
         let (server, _) = listener.accept().unwrap();
         super::handle(&app, server).unwrap();
         drop(app);
-        worker.join().unwrap();
+        let job_input = worker.join().unwrap();
 
         let mut wire = String::new();
         client.read_to_string(&mut wire).unwrap();
@@ -476,7 +480,7 @@ mod tests {
         } else {
             vec![serde_json::from_str(data).unwrap()]
         };
-        (head.lines().next().unwrap().to_string(), events)
+        (head.lines().next().unwrap().to_string(), events, job_input)
     }
 
     #[test]
@@ -529,7 +533,7 @@ mod tests {
         ] {
             for stream in [false, true] {
                 let body = json!({ "stream": stream, "messages": [{ "role": "user", "content": "hello" }] });
-                let (status, events) = generated_response(&tok, tokens.clone(), finish, true, body);
+                let (status, events, _) = generated_response(&tok, tokens.clone(), finish, true, body);
                 let last = events.last().unwrap();
                 let choice = &last["choices"][0];
                 let field = if stream { "delta" } else { "message" };
@@ -597,7 +601,7 @@ mod tests {
                 if !chat {
                     body.as_object_mut().unwrap().remove("messages");
                 }
-                let (status, events) = generated_response(&tok, tokens.clone(), raw_finish, chat, body);
+                let (status, events, _) = generated_response(&tok, tokens.clone(), raw_finish, chat, body);
                 assert_eq!(status, "HTTP/1.1 200 OK", "{name}, stream={stream}");
                 let mut actual_text = String::new();
                 let mut actual_reasoning = String::new();
@@ -617,6 +621,38 @@ mod tests {
                 assert_eq!(finish, Some(expected_finish), "{name}, stream={stream}");
                 assert_eq!(events.last().unwrap()["usage"]["completion_tokens"], consumed.unwrap_or(tokens.len()), "{name}, stream={stream}");
             }
+        }
+    }
+
+    #[test]
+    fn thinking_effort_and_completion_budget_are_independent() {
+        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let tok = tokenizers::Tokenizer::from_file(path).unwrap();
+        let sp = super::Specials::from_tokenizer(&tok).unwrap();
+        let ids = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();
+        let reasoning = ids(" plan");
+        let answer = ids(" answer");
+        assert_eq!(reasoning.len(), 1);
+        assert_eq!(answer.len(), 1);
+        let tokens = [vec![sp.message_model, sp.content_thinking], reasoning, vec![sp.end_message, sp.message_model, sp.content_text], answer].concat();
+
+        for (options, effort, budget, reason, text, finish, count) in [
+            (json!({ "max_tokens": 3 }), "0.9", 3, " plan", "", "length", 3),
+            (json!({ "max_tokens": 3, "enable_thinking": false }), "0", 3, " plan", "", "length", 3),
+            (json!({ "max_tokens": 20, "max_completion_tokens": 3, "enable_thinking": false, "reasoning_effort": "low" }), "0.2", 3, " plan", "", "length", 3),
+            (json!({ "max_tokens": 8, "chat_template_kwargs": { "enable_thinking": false } }), "0", 8, " plan", " answer", "stop", 7),
+        ] {
+            let expected_prompt = format!("<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|><|message_user|><|content_text|>Go<|end_message|>");
+            let mut body = options;
+            body["messages"] = json!([{ "role": "user", "content": "Go" }]);
+            let (status, events, job) = generated_response(&tok, tokens.clone(), "stop", true, body);
+            assert_eq!(status, "HTTP/1.1 200 OK");
+            assert_eq!(job, Some((ids(&expected_prompt), budget)));
+            let choice = &events[0]["choices"][0];
+            assert_eq!(choice["message"]["reasoning_content"], reason);
+            assert_eq!(choice["message"]["content"], text);
+            assert_eq!(choice["finish_reason"], finish);
+            assert_eq!(events[0]["usage"]["completion_tokens"], count);
         }
     }
 

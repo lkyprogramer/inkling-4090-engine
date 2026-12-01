@@ -103,8 +103,10 @@ pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -
             spec.insert("type".into(), Value::String(str_of(t, "type").unwrap_or("function").into()));
             specs.push(Value::Object(spec));
         }
-        // serde_json maps are sorted by key: the template's tojson(sort_keys=true), compact.
-        out.push_str(&format!("{MESSAGE_SYSTEM}tool_declare<|content_xml|>{}{END_MESSAGE}", Value::Array(specs)));
+        // Match the template's tojson(sort_keys=true) for the schema, including nested properties.
+        let mut specs = Value::Array(specs);
+        specs.sort_all_objects();
+        out.push_str(&format!("{MESSAGE_SYSTEM}tool_declare<|content_xml|>{specs}{END_MESSAGE}"));
     }
     let mut effort_done = false;
     for (mi, m) in msgs.iter().enumerate() {
@@ -177,9 +179,10 @@ pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -
             for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
                 let f = tc.get("function").ok_or("tool call without a function")?;
                 let name = f.get("name").and_then(|n| n.as_str()).ok_or("tool call function name must be a string")?;
-                let args = tool_args(f)?;
-                let body: Vec<String> = args.iter().map(|(k, v)| format!("{}:{}", Value::String(k.clone()), v)).collect();
-                out.push_str(&format!("{MESSAGE_MODEL}{name}{INVOKE_TOOL_JSON}{{\"name\":{},\"args\":{{{}}}}}{END_MESSAGE}", Value::String(name.into()), body.join(",")));
+                let mut args = tool_args(f)?;
+                // Jinja dictsort sorts argument names and preserves the order inside their values.
+                args.sort_keys();
+                out.push_str(&format!("{MESSAGE_MODEL}{name}{INVOKE_TOOL_JSON}{{\"name\":{},\"args\":{}}}{END_MESSAGE}", Value::String(name.into()), Value::Object(args)));
             }
         }
         if assistant {
@@ -345,13 +348,13 @@ impl OutputParser {
             if !frame.closed {
                 return Err(format!("tool frame {i} is missing <|end_message|>"));
             }
-            let j: Value = serde_json::from_str(&frame.raw).map_err(|_| format!("tool frame {i} contains invalid JSON"))?;
+            let mut j: Value = serde_json::from_str(&frame.raw).map_err(|_| format!("tool frame {i} contains invalid JSON"))?;
+            j.get_mut("args").and_then(Value::as_object_mut).ok_or_else(|| format!("tool frame {i} requires an args object"))?.sort_keys();
             let name = j.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or_else(|| format!("tool frame {i} requires a nonempty name"))?;
-            let args = j.get("args").filter(|a| a.is_object()).ok_or_else(|| format!("tool frame {i} requires an args object"))?;
             v.push(serde_json::json!({
                 "id": format!("call_{prefix}_{i}"),
                 "type": "function",
-                "function": { "name": name, "arguments": args.to_string() },
+                "function": { "name": name, "arguments": j["args"].to_string() },
             }));
         }
         Ok(v)
@@ -387,6 +390,43 @@ mod tests {
         assert_eq!(run(sp.content_text), ("hello world".to_string(), String::new(), 0));
     }
 
+    #[test]
+    fn tool_prompt_matches_checkpoint_template() {
+        // Captured from chat_template.jinja with Hugging Face's Jinja environment.
+        const EXPECTED: &str = concat!(
+            "<|message_system|>tool_declare<|content_xml|>",
+            r#"[{"description":"","name":"noop","parameters":{"properties":{"a":{"title":"Object","type":"object"},"z":{"type":"number"}},"title":"Schema","type":"object"},"type":"function"}]"#,
+            "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
+            "<|message_user|><|content_text|>Go<|end_message|>",
+            "<|message_model|>noop<|content_invoke_tool_json|>",
+            r#"{"name":"noop","args":{"A":true,"a":{"title":"参数","b":[{"z":2,"a":1}]},"z":7}}"#,
+            "<|end_message|><|content_model_end_sampling|><|message_tool|>noop<|content_text|>OK<|end_message|>"
+        );
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "noop", "title": "Ignored",
+                "parameters": { "type": "object", "title": "Schema", "properties": { "z": { "type": "number" }, "a": { "type": "object", "title": "Object" } } }
+            }
+        }]);
+        let args = r#"{"z":7,"a":{"title":"参数","b":[{"z":2,"a":1}]},"A":true}"#;
+        let tok = std::env::var("ASTRAL_TEST_TOKENIZER").ok().map(|p| tokenizers::Tokenizer::from_file(p).unwrap());
+        for arguments in [Value::String(args.into()), serde_json::from_str(args).unwrap()] {
+            let messages = serde_json::json!([
+                { "role": "user", "content": "Go" },
+                { "role": "assistant", "content": null, "tool_calls": [{ "type": "function", "id": "call_0", "function": { "name": "noop", "arguments": arguments } }] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "OK" }
+            ]);
+            let rendered = render(&messages, Some(&tools), Some(&Value::String("none".into()))).unwrap();
+            assert_eq!(rendered, EXPECTED);
+            if let Some(tok) = &tok {
+                let actual = tok.encode(rendered, false).unwrap();
+                assert_eq!(actual.get_ids(), tok.encode(EXPECTED, false).unwrap().get_ids());
+                assert_eq!(actual.get_ids().len(), 184);
+            }
+        }
+    }
+
     /// T59: a tool result is named after the last call with its id, not after every call that ever had it.
     #[test]
     fn tool_results_use_the_last_call_with_their_id() {
@@ -419,7 +459,7 @@ mod tests {
         let sp = Specials { message_model: 0, content_text: 1, content_thinking: 2, end_message: 3, end_sampling: 4, invoke_tool_json: Some(5), content_extra: Vec::new(), endoftext: 6 };
         let make = || {
             let mut p = OutputParser::new(sp.clone());
-            p.tool_frames.push(ToolFrame { raw: r#"{"name":"f","args":{"b":1,"a":[2]}}"#.into(), closed: true });
+            p.tool_frames.push(ToolFrame { raw: r#"{"name":"f","args":{"b":1,"a":[{"z":2,"a":3}]}}"#.into(), closed: true });
             p
         };
         let (a, b) = (make().tool_calls("1f_7").unwrap(), make().tool_calls("1f_8").unwrap());
@@ -432,6 +472,6 @@ mod tests {
         assert_eq!((a.len(), b.len()), (1, 1));
         assert_eq!(a[0]["id"], "call_1f_7_0");
         assert_ne!(a[0]["id"], b[0]["id"]);
-        assert_eq!(a[0]["function"]["arguments"], "{\"a\":[2],\"b\":1}");
+        assert_eq!(a[0]["function"]["arguments"], r#"{"a":[{"z":2,"a":3}],"b":1}"#);
     }
 }
