@@ -1025,7 +1025,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
     println!("spec tokens: {spec_out:?}");
     if std::env::var_os("ASTRAL_SPEC_NO_CHECK").is_none() {
         s.reset()?;
-        let mut next = s.prefill(&prompt)?;
+        let mut next = s.prefill_target(&prompt)?;
         let mut plain = vec![next];
         let t1 = std::time::Instant::now();
         for _ in 1..n {
@@ -1040,7 +1040,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         // token must be the plain argmax, up to near-ties (logit gap below the batched-vs-decode
         // numerical noise).
         s.reset()?;
-        let mut pred = s.prefill(&prompt)?;
+        let mut pred = s.prefill_target(&prompt)?;
         let mut logits = s.logits()?;
         let (mut miss, mut worst) = (0usize, 0f32);
         let score_rows = std::env::var_os("ASTRAL_SPEC_SCORE_ROWS").is_some();
