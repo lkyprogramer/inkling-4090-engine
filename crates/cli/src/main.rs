@@ -501,6 +501,15 @@ fn read_manifest(manifest: &str) -> Result<(Vec<ManifestJob>, usize)> {
     Ok((jobs, cap))
 }
 
+// The two dump paths can hold capacity fixed when comparing identical verify and decode prefixes.
+fn dump_capacity(default: usize) -> Result<u32> {
+    if let Some(value) = std::env::var_os("ASTRAL_DUMP_CONTEXT") {
+        return value.to_str().and_then(|v| v.parse::<u32>().ok()).filter(|&v| v as usize >= default)
+            .ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_DUMP_CONTEXT must be at least {default}")));
+    }
+    Ok(default as u32)
+}
+
 /// `dump-final-logits <model> <manifest> <out dir>`: raw logits after the first L tokens of a
 /// sequence, once from token-by-token steps (`<name>_<L>.step.f32`) and once from a batched
 /// prefill of the same L tokens (`<name>_<L>.prefill.f32`), and for every length after the first
@@ -516,7 +525,7 @@ fn cmd_dump_final_logits(path: &str, manifest: &str, out: &str) -> Result<bool> 
         std::fs::write(format!("{out}/{name}_{len}.{kind}.f32"), bytes)?;
         Ok(())
     };
-    let mut s = load_session(path, (cap + 8) as u32)?;
+    let mut s = load_session(path, dump_capacity(cap + 8)?)?;
     // ASTRAL_DUMP_KINDS (default "step,prefill,decode") selects the paths, e.g. "prefill,decode"
     // at lengths where stepping from the first token takes too long.
     let kinds = std::env::var("ASTRAL_DUMP_KINDS").unwrap_or_else(|_| "step,prefill,decode".into());
@@ -875,9 +884,26 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     if std::env::var_os("ASTRAL_SPEC_FIXED").is_none() {
         return Err(bad("dump-verify-logits: set ASTRAL_SPEC_FIXED=1 so every round verifies k drafts".into()));
     }
+    use std::io::Write;
     let (jobs, cap) = read_manifest(manifest)?;
+    // With all-row evidence, save the real draft inputs and every LM-head row, including
+    // rows after the rejected draft. The usual files still follow the committed sequence.
+    let all_rows = std::env::var_os("ASTRAL_DUMP_VERIFY_ALL_ROWS").is_some();
+    if all_rows && jobs.iter().any(|(name, lens, ids)| {
+        name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            || lens.len() < 2 || ids.len() < lens[lens.len() - 1] + k + 1
+    }) {
+        return Err(bad("all-row verify requires safe case names, decode positions and a full draft of trailing tokens".into()));
+    }
     std::fs::create_dir_all(out)?;
-    let mut s = load_session(path, (cap + k + 16) as u32)?;
+    let row_dir = format!("{out}/rows");
+    let mut evidence = if all_rows {
+        std::fs::create_dir(&row_dir)?;
+        Some(std::io::BufWriter::new(std::fs::File::create(format!("{row_dir}/rounds.jsonl"))?))
+    } else {
+        None
+    };
+    let mut s = load_session(path, dump_capacity(cap + k + 16)?)?;
     s.enable_spec(std::path::Path::new(dir), k)?;
     let mut index = String::new();
     for (name, lens, ids) in &jobs {
@@ -887,6 +913,7 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
         let mut p = lens[0];
         let mut want = lens[1..].iter().copied().peekable();
         while want.peek().is_some() {
+            let inputs = if all_rows { Some(s.spec_next_inputs()?) } else { None };
             let got = s.spec_next()?;
             let c = got.len();
             if c == 0 {
@@ -897,6 +924,20 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
                 return Err(bad(format!("{name}: round at {p} did not follow the forced sequence")));
             }
             let rows = s.spec_round_logits()?;
+            if rows.len() != k + 1 {
+                return Err(bad(format!("{name}: round at {p} verified {} rows, expected {}", rows.len(), k + 1)));
+            }
+            if let (Some(inputs), Some(evidence)) = (inputs, evidence.as_mut()) {
+                if inputs.len() != rows.len() || inputs[..c] != ids[p..p + c] || got != ids[p + 1..p + c + 1] {
+                    return Err(bad(format!("{name}: round at {p} did not commit the frozen prefix")));
+                }
+                for (row, logits) in rows.iter().enumerate() {
+                    let len = p + row + 1;
+                    let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    std::fs::write(format!("{row_dir}/{name}_r{p}_{len}.verify{k}.f32"), bytes)?;
+                }
+                writeln!(evidence, "{}", serde_json::json!({"case": name, "pos": p, "inputs": inputs, "outputs": got}))?;
+            }
             while let Some(l) = want.next_if(|&l| l <= p + c) {
                 let row = l - p - 1;
                 let bytes: Vec<u8> = rows[row].iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -906,6 +947,9 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
             p += c;
         }
         println!("{name}: {} lengths up to {}", lens.len() - 1, lens[lens.len() - 1]);
+    }
+    if let Some(evidence) = evidence.as_mut() {
+        evidence.flush()?;
     }
     std::fs::write(format!("{out}/verify{k}.tsv"), index)?;
     Ok(true)

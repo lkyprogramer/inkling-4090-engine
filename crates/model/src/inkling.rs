@@ -1236,6 +1236,13 @@ impl Session {
         probe::report(&staged, &a)
     }
 
+    /// Diagnostic snapshot of the anchor and draft inputs to the next verify graph.
+    pub fn spec_next_inputs(&self) -> Result<Vec<u32>> {
+        let sp = self.spec.as_deref().ok_or_else(|| bad("spec_next_inputs: speculative decoding is not enabled".into()))?;
+        let inputs = self.s.token.to_vec_range(0, sp.policy.cur + 1)?;
+        Ok(inputs.into_iter().map(|token| token as u32).collect())
+    }
+
     /// Diagnostics: the logits of every row of the last speculative verify pass (rows `0..=k`,
     /// unpadded vocabulary). Rows past the accepted prefix saw rejected drafts.
     pub fn spec_round_logits(&self) -> Result<Vec<Vec<f32>>> {
