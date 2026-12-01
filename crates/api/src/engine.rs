@@ -7,6 +7,7 @@
 use astral_core::{AstralError, Result};
 use astral_model::inkling::{Session, Weights};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 
@@ -41,6 +42,8 @@ pub struct Job {
     pub use_draft: bool,
     /// `(temperature, top_p, seed)`; None: greedy.
     pub sampling: Option<(f32, f32, u64)>,
+    /// Set when the client is gone: the job is dropped before its prefill, or at the next token.
+    pub cancel: Arc<AtomicBool>,
     pub tx: Sender<Event>,
 }
 
@@ -149,6 +152,9 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         let _ = job.tx.send(Event::Done { finish: "length" });
         return Ok(());
     }
+    if job.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     s.reset()?;
     s.set_sampling(job.sampling)?;
     let mut n = 0usize;
@@ -157,7 +163,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         if job.stop_ids.contains(&t) {
             return Some("stop");
         }
-        if job.tx.send(Event::Token(t)).is_err() {
+        if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
             return Some("cancelled");
         }
         n += 1;

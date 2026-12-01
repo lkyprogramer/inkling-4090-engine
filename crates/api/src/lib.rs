@@ -23,10 +23,10 @@ use engine::{Engine, EngineConfig, Event, Job};
 use serde_json::{json, Value};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -180,11 +180,50 @@ fn tokenize(app: &App, stream: &mut TcpStream, body: &Value) -> std::io::Result<
     }
 }
 
-fn stop_strings(body: &Value) -> Vec<String> {
-    match body.get("stop") {
-        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-        _ => Vec::new(),
+fn stop_strings(body: &Value) -> std::result::Result<Vec<String>, String> {
+    let one = |v: &Value| v.as_str().map(str::to_string).ok_or(format!("stop must be a string or a list of strings, got {v}"));
+    let all = match body.get("stop") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().map(one).collect::<std::result::Result<_, _>>()?,
+        Some(v) => vec![one(v)?],
+    };
+    Ok(all.into_iter().filter(|s| !s.is_empty()).collect())
+}
+
+/// Bytes at the end of `text` that may be the start of a stop string (the longest suffix that is a
+/// proper prefix of one): not sent until the next text decides.
+fn held(text: &str, stops: &[String]) -> usize {
+    stops.iter().flat_map(|s| s.char_indices().map(move |(i, _)| &s[..i])).filter(|p| text.ends_with(p)).map(str::len).max().unwrap_or(0)
+}
+
+/// How far `text` may be shown: up to the first stop string (true: found), else up to what is held back.
+fn shown(text: &str, stops: &[String]) -> (usize, bool) {
+    match stops.iter().filter_map(|s| text.find(s.as_str())).min() {
+        Some(cut) => (cut, true),
+        None => (text.len() - held(text, stops), false),
+    }
+}
+
+/// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
+fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
+    for k in ["max_completion_tokens", "max_tokens"] {
+        match body.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => return v.as_u64().filter(|&m| m >= 1).map(|m| Some(m as usize)).ok_or(format!("{k} must be a positive integer, got {v}")),
+        }
+    }
+    Ok(None)
+}
+
+/// How often a running request checks that its client is still connected.
+const CLIENT_CHECK: Duration = Duration::from_millis(250);
+
+/// Cancels the job when the request ends for any reason, so a queued job does not start a prefill for nobody.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -199,7 +238,10 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     if room == 0 {
         return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
     }
-    let asked = body.get("max_completion_tokens").or_else(|| body.get("max_tokens")).and_then(|v| v.as_u64()).map(|v| v as usize);
+    let asked = match budget(body) {
+        Ok(m) => m,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
     if asked.is_some_and(|m| m > room) {
         return http::respond_error(stream, 400, &format!("max_tokens {} exceeds the room left in the context ({room} after a {}-token prompt)", asked.unwrap_or(0), prompt.len()));
     }
@@ -212,9 +254,14 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
-    let stops = stop_strings(body);
+    let stops = match stop_strings(body) {
+        Ok(s) => s,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
     let (tx, rx) = mpsc::channel();
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, tx };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, cancel, tx };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
@@ -235,8 +282,22 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let mut text_emitted = 0usize; // completions: bytes of decoded text already sent
     let mut finish = "length";
     let mut stopped_by_string = false;
+    let mut sent = 0usize; // bytes of the answer text released (only tracked with stop strings)
+    let mut checked = Instant::now();
     let mut error: Option<String> = None;
-    for ev in rx.iter() {
+    loop {
+        let ev = rx.recv_timeout(CLIENT_CHECK);
+        if checked.elapsed() >= CLIENT_CHECK {
+            if http::client_gone(stream) {
+                return Ok(());
+            }
+            checked = Instant::now();
+        }
+        let ev = match ev {
+            Ok(e) => e,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match ev {
             Event::Token(t) => {
                 ids.push(t);
@@ -257,14 +318,13 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                 // Stop strings apply to the answer text.
                 if part == Part::Content && !stops.is_empty() {
                     let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
-                    if let Some(cut) = stops.iter().filter_map(|s| full.find(s.as_str())).min() {
-                        let before = full.len() - d.len();
-                        d = if cut > before { full[before..cut].to_string() } else { String::new() };
-                        if chat_req {
-                            parser.content.truncate(cut);
-                        }
-                        stopped_by_string = true;
+                    let (end, found) = shown(&full, &stops);
+                    d = full.get(sent..end).unwrap_or_default().to_string();
+                    sent = sent.max(end);
+                    if found && chat_req {
+                        parser.content.truncate(end);
                     }
+                    stopped_by_string = found;
                 }
                 if streaming && !d.is_empty() {
                     let delta = if chat_req {
@@ -307,12 +367,37 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
         return http::respond_error(stream, 500, &e);
     }
-    let tool_calls = if chat_req { parser.tool_calls(&format!("{:x}_{n}", app.boot)) } else { Vec::new() };
+    // Text still to be streamed: held-back text that did not become a stop string.
+    let mut tail = String::new();
+    if streaming && !stops.is_empty() && !stopped_by_string {
+        let full = if chat_req { parser.content.clone() } else { app.tok.decode(&ids, true).unwrap_or_default() };
+        tail = full.get(sent..).unwrap_or_default().to_string();
+    }
+    let tool_calls = match if chat_req { parser.tool_calls(&format!("{:x}_{n}", app.boot)) } else { Ok(Vec::new()) } {
+        Ok(v) => v,
+        // One call is malformed or cut off: none of the batch is returned as a call. At the length
+        // limit the finish reason says so; otherwise the raw text is shown instead of being lost.
+        Err(raw) => {
+            if finish == "stop" {
+                parser.content.push_str(&raw);
+                tail.push_str(&raw);
+            }
+            Vec::new()
+        }
+    };
     if !tool_calls.is_empty() && finish == "stop" {
         finish = "tool_calls";
     }
     let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": ids.len(), "total_tokens": prompt.len() + ids.len() });
     if streaming {
+        if !tail.is_empty() {
+            let choice = if chat_req {
+                json!({ "index": 0, "delta": { "content": tail }, "finish_reason": Value::Null })
+            } else {
+                json!({ "index": 0, "text": tail, "logprobs": Value::Null, "finish_reason": Value::Null })
+            };
+            http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string())?;
+        }
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
@@ -358,8 +443,64 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{sampling, thinking_alias};
+    use super::{budget, http, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
+
+    /// T59: null is absent (it must not shadow the other field); anything else must be a positive integer.
+    #[test]
+    fn output_budget() {
+        assert_eq!(budget(&json!({})), Ok(None));
+        assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
+        assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
+        for bad in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
+            assert!(budget(&json!({ "max_tokens": bad })).is_err(), "{bad}");
+            assert!(budget(&json!({ "max_completion_tokens": bad, "max_tokens": 7 })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stop_field() {
+        assert_eq!(stop_strings(&json!({ "stop": ["a", "", "b"] })), Ok(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(stop_strings(&json!({ "stop": null })), Ok(vec![]));
+        assert!(stop_strings(&json!({ "stop": 3 })).is_err() && stop_strings(&json!({ "stop": ["a", 1] })).is_err());
+    }
+
+    /// T59: whatever the chunking, the streamed text is the text before the first stop string, with no part of it.
+    #[test]
+    fn stop_prefix_is_held_back() {
+        let stops = vec!["END".to_string(), "\n\n".to_string(), "停止".to_string()];
+        for (text, want) in [("abcENDxyz", "abc"), ("aEEND", "aE"), ("a\nb\n\nc", "a\nb"), ("好停停止x", "好停"), ("abcEN", "abcEN"), ("a\n", "a\n")] {
+            let chars: Vec<char> = text.chars().collect();
+            for size in 1..=chars.len() {
+                let (mut full, mut out, mut sent, mut found) = (String::new(), String::new(), 0, false);
+                for c in chars.chunks(size) {
+                    full.extend(c);
+                    let (end, f) = shown(&full, &stops);
+                    out.push_str(&full[sent..end]);
+                    (sent, found) = (end, f);
+                    if f {
+                        break;
+                    }
+                }
+                if !found {
+                    out.push_str(&full[sent..]);
+                }
+                assert_eq!(out, want, "{text} in chunks of {size}");
+            }
+        }
+    }
+
+    /// T59: a closed client is noticed; a connected silent one is not mistaken for it.
+    #[test]
+    fn client_disconnect() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        assert!(!http::client_gone(&s));
+        drop(c);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(http::client_gone(&s));
+    }
 
     fn eff(body: Value) -> Result<Option<Value>, String> {
         let e = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));

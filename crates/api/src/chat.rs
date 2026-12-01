@@ -306,20 +306,23 @@ impl OutputParser {
 
     /// Tool calls made by the answer, as OpenAI `tool_calls` entries. `prefix` makes the ids
     /// unique per response: a client sends them back as `tool_call_id`, and the renderer looks the
-    /// name up by id.
-    pub fn tool_calls(&self, prefix: &str) -> Vec<Value> {
+    /// name up by id. All or nothing: when one call is malformed or cut off, `Err` holds the raw text of all.
+    pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
         for (i, raw) in self.tool_raw.iter().enumerate() {
-            let Ok(j) = serde_json::from_str::<Value>(raw.trim()) else { continue };
+            let j = serde_json::from_str::<Value>(raw.trim()).unwrap_or(Value::Null);
             let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
             let args = j.get("args").cloned().unwrap_or_else(|| Value::Object(Map::new()));
+            if name.is_empty() || !args.is_object() {
+                return Err(self.tool_raw.join("\n"));
+            }
             v.push(serde_json::json!({
                 "id": format!("call_{prefix}_{i}"),
                 "type": "function",
                 "function": { "name": name, "arguments": args.to_string() },
             }));
         }
-        v
+        Ok(v)
     }
 }
 
@@ -341,7 +344,7 @@ mod tests {
             for t in [sp.message_model, marker].into_iter().chain(words.iter().copied()).chain([sp.end_message]) {
                 p.push(t, &tk);
             }
-            let tools = p.tool_calls("t").len();
+            let tools = p.tool_calls("t").unwrap().len();
             (p.content, p.reasoning, tools)
         };
         for marker in CONTENT_EXTRA {
@@ -385,10 +388,15 @@ mod tests {
         let make = || {
             let mut p = OutputParser::new(sp.clone());
             p.tool_raw.push("{\"name\":\"f\",\"args\":{\"b\":1,\"a\":[2]}}".into());
-            p.tool_raw.push("not json".into());
             p
         };
-        let (a, b) = (make().tool_calls("1f_7"), make().tool_calls("1f_8"));
+        let (a, b) = (make().tool_calls("1f_7").unwrap(), make().tool_calls("1f_8").unwrap());
+        // A malformed or cut-off call voids the batch.
+        for bad in ["not json", "{\"name\":\"g\",\"args\":{\"x\":1", "{\"args\":{}}", "{\"name\":\"g\",\"args\":[1]}"] {
+            let mut p = make();
+            p.tool_raw.push(bad.into());
+            assert!(p.tool_calls("t").unwrap_err().ends_with(bad), "{bad}");
+        }
         assert_eq!((a.len(), b.len()), (1, 1));
         assert_eq!(a[0]["id"], "call_1f_7_0");
         assert_ne!(a[0]["id"], b[0]["id"]);

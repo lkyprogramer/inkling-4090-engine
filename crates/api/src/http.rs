@@ -54,6 +54,17 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     Ok(Some(Request { method, path, body }))
 }
 
+/// Whether the client has closed (or reset) the connection.
+pub fn client_gone(stream: &TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1)));
+    let r = stream.peek(&mut [0u8; 1]);
+    let _ = stream.set_read_timeout(None);
+    match r {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted),
+    }
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
