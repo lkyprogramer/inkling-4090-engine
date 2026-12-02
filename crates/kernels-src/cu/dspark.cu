@@ -558,18 +558,47 @@ extern "C" __global__ void __launch_bounds__(256) astral_df2_topk_fin(const floa
 
 __device__ __forceinline__ float bf16f(unsigned short b) { return __uint_as_float((unsigned)b << 16); }
 
-// Candidate selector, greedy path (one block of 16 warps, one candidate per warp): for step
-// t = 1..n, prev = token[t - 1] (token[0] is the anchor), score(c) = unary(c) +
+// Philox4x32-10, first output word of counter (c0, c1, 0, 0) under key (k0, k1). The same
+// function as `philox` in inkling.cu (`astral_ink_sample`): the selector draws the target sampler's
+// Gumbel noise from it, so the two copies must stay identical.
+__device__ __forceinline__ unsigned df2_philox(unsigned c0, unsigned c1, unsigned k0, unsigned k1) {
+    unsigned c2 = 0, c3 = 0;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const u64 a = (u64)0xD2511F53u * c0, b = (u64)0xCD9E8D57u * c2;
+        c0 = (unsigned)(b >> 32) ^ c1 ^ k0;
+        c1 = (unsigned)b;
+        c2 = (unsigned)(a >> 32) ^ c3 ^ k1;
+        c3 = (unsigned)a;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return c0;
+}
+
+// Candidate selector (one block of 16 warps, one candidate per warp): for step t = 1..n,
+// prev = token[t - 1] (token[0] is the anchor), score(c) = unary(c) +
 // sum_r succ[c][r] pred[prev][r] gate[t-1][r], capped cap * tanh(score / cap) when cap > 0
-// (softcap after the correction); token[t] = the best candidate (ties: the earlier, i.e. higher
-// unary), chance[t-1] = softmax of the 16 capped scores at it. Codebooks are bf16 [vocab][rank].
+// (softcap after the correction). Greedy (prm or start null, rho <= 0, or prm's 1 / temperature
+// 0): token[t] = the best candidate (ties: the earlier, i.e. higher unary). C1K (T54) otherwise:
+// token[t] = argmax_c((score(c) - best) * it / rho + g_c), with it = 1 / temperature from
+// prm = {1 / T, top_p, seed lo, seed hi} (see astral_ink_sample) and g_c the Gumbel noise
+// astral_ink_sample gives token c at position start[0] + t: the draft samples at temperature
+// rho * T with the target sampler's noise for the same position, so the two agree more often;
+// the target's samples, and so the output, do not change. chance[t-1] = softmax of the 16 capped
+// scores at the pick. Codebooks are bf16 [vocab][rank].
 extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
                                                                     const float* __restrict__ gate, const unsigned short* __restrict__ pred,
                                                                     const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
-                                                                    int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance) { PDL_WAIT();
+                                                                    int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
+                                                                    const unsigned* __restrict__ prm, const int* __restrict__ start, float rho) { PDL_WAIT();
     __shared__ float sc[DF2_TOPK];
+    __shared__ float gk[DF2_TOPK];
     __shared__ int prev_s;
     const unsigned lane = threadIdx.x & 31u, w = threadIdx.x >> 5;
+    const float it = prm ? __uint_as_float(prm[0]) : 0.0f;
+    const bool c1k = prm && start && rho > 0.0f && it > 0.0f;
+    const float dit = c1k ? it / rho : 0.0f;
     if (threadIdx.x == 0) prev_s = token[0];
     __syncthreads();
     for (unsigned t = 1; t <= n; t++) {
@@ -583,7 +612,15 @@ extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* _
             for (unsigned r = lane; r < rank; r += 32) s = fmaf(bf16f(sp[r]) * bf16f(pp[r]), gp[r], s);
             s = warp_sum(s) + cand_v[(t - 1) * DF2_TOPK + w];
             if (cap > 0.0f) s = cap * tanhf(s / cap);
-            if (lane == 0) sc[w] = s;
+            if (lane == 0) {
+                sc[w] = s;
+                if (c1k) {
+                    // The same draw as astral_ink_sample's for token c at this position.
+                    const unsigned p = (unsigned)(start[0] + (int)t);
+                    const float v = fminf(((float)df2_philox(p, (unsigned)cand_i[(t - 1) * DF2_TOPK + w], prm[2], prm[3]) + 0.5f) * 2.3283064365386963e-10f, 0.99999994f);
+                    gk[w] = -logf(-log1pf(-v));
+                }
+            }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -592,10 +629,18 @@ extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* _
                 if (sc[j] > sc[best]) best = j;
             float z = 0.0f;
             for (unsigned j = 0; j < DF2_TOPK; j++) z += __expf(sc[j] - sc[best]);
-            const int tok = cand_i[(t - 1) * DF2_TOPK + best];
+            unsigned pick = best;
+            if (c1k) {
+                float bk = -INFINITY;
+                for (unsigned j = 0; j < DF2_TOPK; j++) {
+                    const float key = (sc[j] - sc[best]) * dit + gk[j];
+                    if (key > bk) { bk = key; pick = j; }
+                }
+            }
+            const int tok = cand_i[(t - 1) * DF2_TOPK + pick];
             token[t] = tok;
             prev_s = tok;
-            if (chance) chance[t - 1] = 1.0f / z;
+            if (chance) chance[t - 1] = pick == best ? 1.0f / z : __expf(sc[pick] - sc[best]) / z;
         }
         __syncthreads();
     }

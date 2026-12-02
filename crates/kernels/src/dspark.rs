@@ -536,7 +536,10 @@ impl DsparkOps {
 
     /// DFlash2 candidate selector: walks `n` steps from the anchor `token[0]`, writing
     /// `token[1..=n]` and the selector's `chance` of each pick. `gate` is `[n][rank]`, the
-    /// codebooks bf16 `[vocab][rank]`.
+    /// codebooks bf16 `[vocab][rank]`. `c1k` (T54) = `(prm, start, rho)`: when `prm` (see
+    /// `astral_ink_sample`) holds a temperature T and rho > 0, draft t is drawn at temperature
+    /// rho * T with the Gumbel noise the target's sampler uses at position `start + t`; otherwise
+    /// (None, greedy `prm`, rho 0) the selector stays greedy.
     #[allow(clippy::too_many_arguments)]
     pub fn df2_select(
         &self,
@@ -552,15 +555,38 @@ impl DsparkOps {
         n: u32,
         cap: f32,
         chance: &mut dyn DevMut<f32>,
+        c1k: Option<(&dyn Dev<u32>, DevIndex, f32)>,
     ) -> Result<()> {
         need("df2_select cand", cand_i.dlen().min(cand_v.dlen()), (n * DF2_TOPK) as usize)?;
         need("df2_select gate", gate.dlen(), (n * rank) as usize)?;
         need("df2_select codebooks", pred.dlen().min(succ.dlen()), (vocab * rank) as usize)?;
         need("df2_select token", token.dlen(), n as usize + 1)?;
         need("df2_select chance", chance.dlen(), n as usize)?;
+        let (mut pm, mut pst, mut rh) = match c1k {
+            Some((prm, start, rho)) => {
+                need("df2_select prm", prm.dlen(), 4)?;
+                (prm.dptr(), start.ptr + 4 * start.idx as u64, rho)
+            }
+            None => (0, 0, 0.0f32),
+        };
         let (mut ci, mut cv, mut pg, mut pp, mut ps, mut r, mut v, mut pt, mut nn, mut c, mut pc) =
             (cand_i.dptr(), cand_v.dptr(), gate.dptr(), pred.dptr(), succ.dptr(), rank, vocab, token.dptr(), n, cap, chance.dptr());
-        let mut p = [param(&mut ci), param(&mut cv), param(&mut pg), param(&mut pp), param(&mut ps), param(&mut r), param(&mut v), param(&mut pt), param(&mut nn), param(&mut c), param(&mut pc)];
+        let mut p = [
+            param(&mut ci),
+            param(&mut cv),
+            param(&mut pg),
+            param(&mut pp),
+            param(&mut ps),
+            param(&mut r),
+            param(&mut v),
+            param(&mut pt),
+            param(&mut nn),
+            param(&mut c),
+            param(&mut pc),
+            param(&mut pm),
+            param(&mut pst),
+            param(&mut rh),
+        ];
         Self::go(&self.df2_select, s, LaunchConfig { grid: (1, 1, 1), block: (512, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 }

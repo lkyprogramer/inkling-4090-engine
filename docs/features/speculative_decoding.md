@@ -24,6 +24,18 @@ A round verifying *k* drafts only drafts the *k* + 1 tokens the next round can u
 
 On a 16-prompt benchmark, adaptive length reached 241.2 tok/s against 234.6 tok/s for a fixed *k* = 3.
 
+## Sampled requests (DFlash2 C1K)
+
+A sampled request (temperature > 0) draws each token as `argmax(logits / T + g)`, where the Gumbel noise `g` comes from Philox keyed by the seed, the position and the token id. The output depends only on the logits, the seed and the position, so speculation never changes it.
+
+With the DFlash2 draft, the candidate selector samples each draft from its 16 candidates at temperature `rho * T`, using the same noise the target will use at that position (C1K). When the draft and the target distributions are close, they now pick the same token more often than a greedy draft would. Greedy requests keep the greedy selector.
+
+T54 measured this offline on 18 prompt groups and 3 sampling settings, with `rho` chosen by cross-fitting:
+
+- the first-draft match rose from 0.704 to 0.755;
+- every group improved;
+- tool-call JSON matched slightly less often, on a small sample of rounds.
+
 ## Tuning
 
 | Variable | Default | Effect |
@@ -35,6 +47,7 @@ On a 16-prompt benchmark, adaptive length reached 241.2 tok/s against 234.6 tok/
 | `ASTRAL_DRAFT_HEAD_FP4=1` | off | NVFP4 copy of the LM head for the draft's base logits |
 | `ASTRAL_DRAFT_KV_F32=1` | off (f16) | Draft K/V stored as f32 (twice the draft cache). The f16 default changes the drafts in rounding only: identical generated tokens, rounds and acceptance at 16K and 100K |
 | `ASTRAL_DRAFT_KV_FULL=1` | off | Keep every position for the draft's sliding-window layers too (by default they keep a ring of `max(window + block, tmax)` rows; the drafts are bit-identical either way) |
+| `ASTRAL_DF2_C1K=<rho>` | `0.75` | DFlash2 draft temperature for sampled requests, as a multiple of the request's; `0` keeps the greedy selector |
 | `ASTRAL_SPEC_LOG=<file>` | off | Append one JSON line per round: position, drafts verified, accepted, wall ms |
 
 ## Correctness

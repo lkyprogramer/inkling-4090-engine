@@ -16,7 +16,10 @@
 //!   top-16 per row; and the candidate selector walks one path greedily from the anchor
 //!   (`score = 30 tanh((logit + <pred[prev] * gate, succ[c]>) / 30)`).
 //!
-//! Mirrors llama.cpp's `dflash2` graph (PR #33073, b12823), greedy only. Weights are Q8_0 here
+//! Mirrors llama.cpp's `dflash2` graph (PR #33073, b12823), greedy only. Sampled requests add
+//! C1K (T54, ours): the selector draws each draft at temperature `rho * T` with the Gumbel noise
+//! the target's sampler uses for that position (`ASTRAL_DF2_C1K=<rho>`, default
+//! [`C1K_RHO_DEFAULT`], 0 keeps the greedy selector); the output is unchanged. Weights are Q8_0 here
 //! (BF16 in the checkpoint); the selector codebooks stay bf16.
 
 use crate::dspark::{f32m, item, kv_half, mm_small, q8, KvBuf};
@@ -34,6 +37,18 @@ use std::sync::Arc;
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(m)
+}
+
+/// C1K draft temperature as a multiple of the request's sampling temperature: T54's offline gate
+/// picked 0.75 in both cross-fit folds (first-draft match 0.7042 greedy -> 0.7548).
+pub const C1K_RHO_DEFAULT: f32 = 0.75;
+
+/// `ASTRAL_DF2_C1K` (a finite rho >= 0; 0 disables C1K), else [`C1K_RHO_DEFAULT`].
+fn c1k_rho() -> Result<f32> {
+    match std::env::var("ASTRAL_DF2_C1K") {
+        Ok(v) => v.trim().parse::<f32>().ok().filter(|r| r.is_finite() && *r >= 0.0).ok_or_else(|| bad(format!("ASTRAL_DF2_C1K must be a finite number >= 0, got {v:?}"))),
+        Err(_) => Ok(C1K_RHO_DEFAULT),
+    }
 }
 
 /// `dflash_config` and the Qwen3 fields of the draft's `config.json`.
@@ -157,6 +172,8 @@ pub struct Df2 {
     gate: DeviceBuffer<f32>,
     /// The selector's softmax probability of each drafted token (for a round planner).
     pub chance: DeviceBuffer<f32>,
+    /// C1K draft temperature factor for sampled requests (0: greedy selector).
+    pub c1k_rho: f32,
     zero_ids: DeviceBuffer<i32>,
     items_blk: DeviceBuffer<u32>,
     items_head: DeviceBuffer<u32>,
@@ -294,6 +311,7 @@ impl Df2 {
             items_head: item(ctx, k, 0)?,
             items_ctx: item(ctx, vmax, 0)?,
             capacity,
+            c1k_rho: c1k_rho()?,
             layers,
             fc,
             hidden_norm: vecd("hidden_norm.weight")?,
@@ -341,9 +359,20 @@ impl Df2 {
     }
 
     /// One draft step: the block for anchor `token[0]` at position `info[2]`; writes `n` drafts to
-    /// `token[1..=n]` (and their selector chances).
+    /// `token[1..=n]` (and their selector chances). `smp` is the target's sampling words (C1K).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft(&mut self, st: &Stream, gemv: &Gemv, ops: &DsparkOps, iops: &InklingOps, tw: &TargetWeights, token: &DeviceBuffer<i32>, info: &DeviceBuffer<i32>, n: usize) -> Result<()> {
+    pub(crate) fn draft(
+        &mut self,
+        st: &Stream,
+        gemv: &Gemv,
+        ops: &DsparkOps,
+        iops: &InklingOps,
+        tw: &TargetWeights,
+        token: &DeviceBuffer<i32>,
+        info: &DeviceBuffer<i32>,
+        smp: &DeviceBuffer<u32>,
+        n: usize,
+    ) -> Result<()> {
         let c = &self.cfg;
         let (d, nb) = (c.hidden, c.block);
         let n = n.clamp(1, nb - 1);
@@ -386,6 +415,7 @@ impl Df2 {
         mm_small(gemv, st, &tw.output, &self.qa_h, kr, &mut self.logits, &self.items_head)?;
         ops.df2_topk(st, &self.logits, vp, self.vocab, kr, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
         gemv.launch_ids(st, &self.hproj, &self.hid.view(d, n * d)?, du, &mut self.gate, &self.zero_ids.view(0, n)?)?;
-        ops.df2_select(st, &self.cand_i, &self.cand_v, &self.gate, &self.pred, &self.succ, c.rank as u32, self.vocab, token, kr, c.cap, &mut self.chance)
+        let c1k = (self.c1k_rho > 0.0).then_some((smp as &dyn Dev<u32>, start, self.c1k_rho));
+        ops.df2_select(st, &self.cand_i, &self.cand_v, &self.gate, &self.pred, &self.succ, c.rank as u32, self.vocab, token, kr, c.cap, &mut self.chance, c1k)
     }
 }

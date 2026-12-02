@@ -47,6 +47,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
+    df2_select_cases(ctx, &mut out)?;
     Ok(out)
 }
 
@@ -144,6 +145,86 @@ fn sample_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let actual = pick.to_vec()?[0];
         out.push(exact("astral_ink_sample", case.into(), actual == expected, Some(format!("expected {expected}, got {actual}"))));
     }
+    Ok(())
+}
+
+/// `astral_df2_select` with C1K (T54). With zero codebooks and no softcap the selector's scores are
+/// the 16 candidates' unary values, so drafting at temperature rho * T must give exactly the token
+/// `astral_ink_sample` draws at the same position from logits unary / rho (the same Philox-Gumbel
+/// noise; rho 1 and 0.5 keep the keys bit-identical), for every row and anchor; chance is the
+/// selector softmax at the pick. Controls: the target with another seed must disagree, and a
+/// greedy prm, rho 0 or no C1K must give the greedy path bit for bit.
+fn df2_select_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_gpu::Dev;
+    use astral_kernels::dspark::{DevIndex, DsparkOps, DF2_TOPK};
+    use astral_kernels::inkling::InklingOps;
+    let reg = KernelRegistry::load(ctx)?;
+    let (dops, iops) = (DsparkOps::new(&reg)?, InklingOps::new(&reg)?);
+    let st = Stream::new(ctx)?;
+    let (k, kn, rank) = (7usize, DF2_TOPK as usize, 32usize);
+    let vocab = kn as u32;
+    let ids: Vec<i32> = (0..kn).map(|j| ((j * 5 + 3) % kn) as i32).collect();
+    let unary: Vec<f32> = (0..kn).map(|j| 1.5 - 0.21 * j as f32 + 0.05 * ((j * 3) % 4) as f32).collect();
+    let cand_i = DeviceBuffer::from_slice(ctx, &ids.repeat(k))?;
+    let cand_v = DeviceBuffer::from_slice(ctx, &unary.repeat(k))?;
+    let gate = DeviceBuffer::<f32>::zeroed(ctx, k * rank)?;
+    let code = DeviceBuffer::<u16>::zeroed(ctx, kn * rank)?;
+    let prm_of = |t: f32, seed: u64| DeviceBuffer::from_slice(ctx, &[if t > 0.0 { (1.0 / t).to_bits() } else { 0 }, 1.0f32.to_bits(), seed as u32, (seed >> 32) as u32]);
+    // Draft t of the anchor at position a is the token for position a + t.
+    let draft = |prm: Option<&DeviceBuffer<u32>>, rho: f32, anchor: i32| -> Result<(Vec<i32>, Vec<f32>)> {
+        let token = DeviceBuffer::from_slice(ctx, &vec![ids[0]; k + 1])?;
+        let info = DeviceBuffer::from_slice(ctx, &[0i32, 0, anchor, 0])?;
+        let mut chance = DeviceBuffer::<f32>::zeroed(ctx, k)?;
+        let c1k = match prm {
+            Some(p) => Some((p as &dyn Dev<u32>, DevIndex::of(&info, 2)?, rho)),
+            None => None,
+        };
+        dops.df2_select(&st, &cand_i, &cand_v, &gate, &code, &code, rank as u32, vocab, &token, k as u32, 0.0, &mut chance, c1k)?;
+        st.synchronize()?;
+        Ok((token.to_vec()?[1..].to_vec(), chance.to_vec()?))
+    };
+    // The target's samples for rows 0..k (row r: position anchor + r + 1) from logits by token id.
+    let sample = |x: &DeviceBuffer<f32>, prm: &DeviceBuffer<u32>, anchor: i32| -> Result<Vec<i32>> {
+        let pos = DeviceBuffer::from_slice(ctx, &[anchor])?;
+        let mut o = DeviceBuffer::from_slice(ctx, &vec![-1i32; k])?;
+        iops.sample(&st, x, vocab, vocab, k as u32, prm, &pos, 0, &mut o)?;
+        st.synchronize()?;
+        o.to_vec()
+    };
+    let umax = unary.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let z: f64 = unary.iter().map(|&u| ((u - umax) as f64).exp()).sum();
+    for (t, rho) in [(1.0f32, 1.0f32), (0.7, 1.0), (1.0, 0.5), (0.7, 0.5)] {
+        let mut x = vec![0f32; kn];
+        for (j, &id) in ids.iter().enumerate() {
+            x[id as usize] = unary[j] / rho;
+        }
+        let x = DeviceBuffer::from_slice(ctx, &x.repeat(k))?;
+        let (prm, other) = (prm_of(t, 42)?, prm_of(t, 43)?);
+        let (mut same, mut ctrl, mut total, mut moved, mut chance_ok) = (0usize, 0usize, 0usize, 0usize, true);
+        for a in (0..512).map(|i| 1000 + 7 * i) {
+            let (d, ch) = draft(Some(&prm), rho, a)?;
+            let (s, s2) = (sample(&x, &prm, a)?, sample(&x, &other, a)?);
+            same += d.iter().zip(&s).filter(|(p, q)| p == q).count();
+            ctrl += d.iter().zip(&s2).filter(|(p, q)| p == q).count();
+            total += k;
+            moved += d.iter().filter(|&&v| v != ids[0]).count();
+            for (tok, c) in d.iter().zip(&ch) {
+                let want = ids.iter().position(|v| v == tok).map_or(f64::NAN, |j| ((unary[j] - umax) as f64).exp() / z);
+                chance_ok &= ((*c as f64) - want).abs() <= 1e-4 * want;
+            }
+        }
+        let pass = same == total && ctrl < total * 9 / 10 && moved > 0 && chance_ok;
+        out.push(exact(
+            "astral_df2_select",
+            format!("C1K T {t} rho {rho}: draft == target sample"),
+            pass,
+            Some(format!("{same}/{total}, other seed {ctrl}/{total}, non-greedy {moved}, chance {chance_ok}")),
+        ));
+    }
+    let greedy = draft(None, 0.0, 1000)?;
+    let (g0, g1) = (prm_of(0.0, 42)?, prm_of(1.0, 42)?);
+    let pass = greedy.0.iter().all(|&v| v == ids[0]) && draft(Some(&g0), 0.75, 1000)? == greedy && draft(Some(&g1), 0.0, 1000)? == greedy;
+    out.push(exact("astral_df2_select", "greedy: no C1K, greedy prm and rho 0 agree bit for bit".into(), pass, None));
     Ok(())
 }
 

@@ -783,11 +783,12 @@ impl Spec {
     /// One draft step: the block for anchor `token[0]` at position `info[2]`, with the Markov
     /// context from feature row `info[1]`; writes the `k` drafts to `token[1..=k]`.
     /// `n` (1..=k) drafts are made; the rest of `token[1..=k]` keeps stale values the next
-    /// round does not verify.
-    pub(crate) fn draft(&mut self, st: &Stream, gemv: &Gemv, iops: &InklingOps, tw: &TargetWeights, token: &DeviceBuffer<i32>, n: usize) -> Result<()> {
+    /// round does not verify. `smp` (the target's sampling words) feeds DFlash2's C1K selector.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft(&mut self, st: &Stream, gemv: &Gemv, iops: &InklingOps, tw: &TargetWeights, token: &DeviceBuffer<i32>, smp: &DeviceBuffer<u32>, n: usize) -> Result<()> {
         let n = n.clamp(1, self.k);
         if let Some(df) = self.df2.as_deref_mut() {
-            return df.draft(st, gemv, &self.ops, iops, tw, token, &self.info, n);
+            return df.draft(st, gemv, &self.ops, iops, tw, token, &self.info, smp, n);
         }
         let ds = self.dspark.as_mut().ok_or_else(|| bad("DFlash2 draft is not initialized".into()))?;
         let c = &self.w.cfg;

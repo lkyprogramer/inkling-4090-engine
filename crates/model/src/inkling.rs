@@ -1227,7 +1227,7 @@ impl Session {
         sp.info.copy_from_slice(&[*pos as i32, sp.last_rows as i32 - 1, *pos as i32, 0])?;
         if sp.first.is_none() {
             let kmax = sp.k;
-            let g = stream.capture(|st| sp.draft(st, gemv, ops, w, &s.token, kmax))?;
+            let g = stream.capture(|st| sp.draft(st, gemv, ops, w, &s.token, &s.smp, kmax))?;
             sp.first = Some(g);
         }
         // One round graph per verified length (captured once; capture runs nothing).
@@ -1256,7 +1256,7 @@ impl Session {
                 let at = DevIndex::of(&sp.info, 0)?;
                 sp.store_ctx(st, gemv, nv, at, true)?;
                 let nd = sp.policy.drafts_after(kv);
-                sp.draft(st, gemv, ops, w, &s.token, nd)
+                sp.draft(st, gemv, ops, w, &s.token, &s.smp, nd)
             })?;
             sp.rounds[kv] = Some(g);
         }
