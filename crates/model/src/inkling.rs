@@ -1890,6 +1890,12 @@ fn nvfp4_items1() -> bool {
     *ON.get_or_init(|| std::env::var_os("ASTRAL_NVFP4_ITEMS1").is_none_or(|v| v != "0"))
 }
 
+/// K22-B: NVFP4 expert GEMMs of prefill on mma4 (on by default; `ASTRAL_MOE_MMA4=0` keeps mma3).
+fn moe_mma4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_MOE_MMA4").is_none_or(|v| v != "0"))
+}
+
 /// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).
 fn prefill_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2375,13 +2381,33 @@ fn layer(
         } else if use_mma() && !host_group() {
             // Group the (token, expert) pairs by expert on the GPU: no host sync.
             // Few tokens (verify passes): launch only as many items as can be used.
-            let max_items = ((s.work[1].items.len() / 3) as u32).min((p32.div_ceil(64) + cfg.n_expert as u32).min(p32));
+            // K22-B: NVFP4 experts take the 128 x 128 tile GEMM (mma4) on items of up to 128 tokens
+            // where launch_mma would take its f16 path. Same dequantisation, MMAs and K order per
+            // output as mma3 (MoE launches never split K), so outputs stay bit-identical.
+            let big = moe_mma4()
+                && l.gate_up.ty == GemvType::Nvfp4
+                && l.down.ty == GemvType::Nvfp4
+                && l.gate_up.n.is_multiple_of(128)
+                && l.down.n.is_multiple_of(128)
+                && l.gate_up.k.is_multiple_of(64)
+                && l.down.k.is_multiple_of(64)
+                && s.qa[0].has_f16()
+                && s.qa_ff.has_f16()
+                && std::env::var_os("ASTRAL_MMA_INT8").is_none();
+            let tok: u32 = if big { 128 } else { 64 };
+            let max_items = ((s.work[1].items.len() / 3) as u32).min((p32.div_ceil(tok) + cfg.n_expert as u32).min(p32));
             let [_, w1, w2] = &mut s.work;
-            ex.ops.moe_group(st, &s.ids, p32, k, cfg.n_expert as u32, (&mut w1.items, &mut w1.xidx, &mut w1.yidx), (&mut w2.items, &mut w2.xidx, &mut w2.yidx), max_items)?;
+            ex.ops.moe_group(st, &s.ids, p32, k, cfg.n_expert as u32, (&mut w1.items, &mut w1.xidx, &mut w1.yidx), (&mut w2.items, &mut w2.xidx, &mut w2.yidx), max_items, tok)?;
             let (w1, w2) = (&s.work[1], &s.work[2]);
-            ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
-            ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-            ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
+            if big {
+                ex.gemv.launch_mma4(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
+                ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+                ex.gemv.launch_mma4(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
+            } else {
+                ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
+                ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+                ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
+            }
         } else {
             // Group the (token, expert) pairs by expert on the host, so each expert's weights are
             // read once per 8 (dp4a) or 64 (tensor cores) of its tokens.

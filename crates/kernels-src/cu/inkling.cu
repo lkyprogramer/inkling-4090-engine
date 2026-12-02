@@ -2066,11 +2066,14 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8(
 // be the fixed maximum `max_items`. Order within an expert follows atomics (each output row
 // is computed independently, so results do not depend on it). One block of 1024 threads;
 // n_expert <= 256.
-extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group(const int* __restrict__ ids, unsigned P, unsigned k,
-                                                                        unsigned n_expert, unsigned* __restrict__ items_gu,
-                                                                        unsigned* __restrict__ xidx_gu, unsigned* __restrict__ yidx_gu,
-                                                                        unsigned* __restrict__ items_dn, unsigned* __restrict__ xidx_dn,
-                                                                        unsigned* __restrict__ yidx_dn, unsigned max_items) { PDL_WAIT();
+// K22-B: items of up to TOK tokens: 64 for gemm_mma3 (astral_ink_moe_group), 128 for gemm_mma4
+// (astral_ink_moe_group128).
+template <unsigned TOK>
+__device__ __forceinline__ void moe_group_body(const int* __restrict__ ids, unsigned P, unsigned k,
+                                               unsigned n_expert, unsigned* __restrict__ items_gu,
+                                               unsigned* __restrict__ xidx_gu, unsigned* __restrict__ yidx_gu,
+                                               unsigned* __restrict__ items_dn, unsigned* __restrict__ xidx_dn,
+                                               unsigned* __restrict__ yidx_dn, unsigned max_items) {
     __shared__ unsigned cnt[256], off[256], ibase[256], cur[256];
     const unsigned tid = threadIdx.x;
     for (unsigned e = tid; e < 256u; e += blockDim.x) { cnt[e] = 0u; cur[e] = 0u; }
@@ -2083,7 +2086,7 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group(const in
             off[e] = o;
             ibase[e] = ib;
             o += cnt[e];
-            ib += (cnt[e] + MMA_TOK_G - 1u) / MMA_TOK_G;
+            ib += (cnt[e] + TOK - 1u) / TOK;
         }
         cur[255] = ib;   // total items (stashed; cur[e] for e < n_expert <= 255 restarts at 0)
     }
@@ -2101,11 +2104,11 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group(const in
         yidx_dn[slot] = p;
     }
     for (unsigned e = tid; e < n_expert; e += blockDim.x) {
-        const unsigned chunks = (cnt[e] + MMA_TOK_G - 1u) / MMA_TOK_G;
+        const unsigned chunks = (cnt[e] + TOK - 1u) / TOK;
         for (unsigned c = 0; c < chunks; ++c) {
             const unsigned i = ibase[e] + c;
             if (i >= max_items) break;
-            const unsigned st = off[e] + c * MMA_TOK_G, n = min(MMA_TOK_G, cnt[e] - c * MMA_TOK_G);
+            const unsigned st = off[e] + c * TOK, n = min(TOK, cnt[e] - c * TOK);
             items_gu[3 * i] = e; items_gu[3 * i + 1] = st; items_gu[3 * i + 2] = n;
             items_dn[3 * i] = e; items_dn[3 * i + 1] = st; items_dn[3 * i + 2] = n;
         }
@@ -2115,6 +2118,16 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group(const in
         items_dn[3 * i] = 0u; items_dn[3 * i + 1] = 0u; items_dn[3 * i + 2] = 0u;
     }
 }
+extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group(const int* __restrict__ ids, unsigned P, unsigned k,
+                                                                        unsigned n_expert, unsigned* __restrict__ items_gu,
+                                                                        unsigned* __restrict__ xidx_gu, unsigned* __restrict__ yidx_gu,
+                                                                        unsigned* __restrict__ items_dn, unsigned* __restrict__ xidx_dn,
+                                                                        unsigned* __restrict__ yidx_dn, unsigned max_items) { PDL_WAIT(); moe_group_body<64u>(ids, P, k, n_expert, items_gu, xidx_gu, yidx_gu, items_dn, xidx_dn, yidx_dn, max_items); }
+extern "C" __global__ void __launch_bounds__(1024) astral_ink_moe_group128(const int* __restrict__ ids, unsigned P, unsigned k,
+                                                                        unsigned n_expert, unsigned* __restrict__ items_gu,
+                                                                        unsigned* __restrict__ xidx_gu, unsigned* __restrict__ yidx_gu,
+                                                                        unsigned* __restrict__ items_dn, unsigned* __restrict__ xidx_dn,
+                                                                        unsigned* __restrict__ yidx_dn, unsigned max_items) { PDL_WAIT(); moe_group_body<128u>(ids, P, k, n_expert, items_gu, xidx_gu, yidx_gu, items_dn, xidx_dn, yidx_dn, max_items); }
 
 // Small-batch (verify) MoE grouping into the dp4a grouped-GEMV work items of gemv.cu
 // (struct QItem: e, n, xi[8], yi[8]): the P = ntok * k picks in ids grouped by expert, up to

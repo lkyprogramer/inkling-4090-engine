@@ -535,6 +535,11 @@ pub struct QAct {
 }
 
 impl QAct {
+    /// Whether these activations carry the f16 copy that the prefill f16 GEMMs read.
+    pub fn has_f16(&self) -> bool {
+        self.h.is_some()
+    }
+
     /// Device planes for a kernel that writes `slots` quantised vectors of `k` values.
     /// Planes (int8, scales, optional f16) for a kernel that writes `slots` vectors of `k`.
     pub(crate) fn planes_for(&mut self, slots: u32) -> Result<(DevicePtr, DevicePtr, DevicePtr)> {

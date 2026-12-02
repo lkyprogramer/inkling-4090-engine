@@ -90,6 +90,7 @@ pub struct InklingOps {
     attn_prefill: Function,
     attn_prefill_kv8: Function,
     moe_group: Function,
+    moe_group128: Function,
     moe_group_q: Function,
     attn_split: Function,
     attn_split_kv8: Function,
@@ -236,6 +237,7 @@ impl InklingOps {
             attn_prefill: f("astral_ink_attn_prefill")?,
             attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             moe_group: f("astral_ink_moe_group")?,
+            moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
             attn_split: f("astral_ink_attn_split")?,
             attn_split_kv8: f("astral_ink_attn_split_kv8")?,
@@ -1391,9 +1393,10 @@ impl InklingOps {
         gu: (&mut dyn DevMut<u32>, &mut dyn DevMut<u32>, &mut dyn DevMut<u32>),
         dn: (&mut dyn DevMut<u32>, &mut dyn DevMut<u32>, &mut dyn DevMut<u32>),
         max_items: u32,
+        tok: u32,
     ) -> Result<()> {
-        if p == 0 || k == 0 || n_expert == 0 || n_expert > 255 || max_items < (p.div_ceil(64) + n_expert).min(p) {
-            return Err(invalid(format!("moe_group: {p} picks, {n_expert} experts, {max_items} items")));
+        if (tok != 64 && tok != 128) || p == 0 || k == 0 || n_expert == 0 || n_expert > 255 || max_items < (p.div_ceil(tok) + n_expert).min(p) {
+            return Err(invalid(format!("moe_group: {p} picks, {n_expert} experts, {max_items} items of {tok}")));
         }
         need("moe_group ids", ids.dlen(), p as usize)?;
         for (w, b) in [("items gu", gu.0.dlen()), ("items dn", dn.0.dlen())] {
@@ -1405,7 +1408,8 @@ impl InklingOps {
         let (mut pi, mut pp, mut kk, mut ne) = (ids.dptr(), p, k, n_expert);
         let (mut a0, mut a1, mut a2, mut b0, mut b1, mut b2, mut mi) = (gu.0.dptr(), gu.1.dptr(), gu.2.dptr(), dn.0.dptr(), dn.1.dptr(), dn.2.dptr(), max_items);
         let mut prm = [param(&mut pi), param(&mut pp), param(&mut kk), param(&mut ne), param(&mut a0), param(&mut a1), param(&mut a2), param(&mut b0), param(&mut b1), param(&mut b2), param(&mut mi)];
-        Self::go(&self.moe_group, s, LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 }, &mut prm)
+        let f = if tok == 128 { &self.moe_group128 } else { &self.moe_group };
+        Self::go(f, s, LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 }, &mut prm)
     }
 
     /// Groups the `p = ntok * k` router picks in `ids` by expert into [`crate::ops::QItem`]
