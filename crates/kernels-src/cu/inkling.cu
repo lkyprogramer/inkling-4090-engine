@@ -1816,9 +1816,8 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
-// Eight e4m3 at src times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
-__device__ __forceinline__ void kv8_tile8(__half* dst, const unsigned char* src, float s) {
-    const uint2 w = *reinterpret_cast<const uint2*>(src);
+// Eight e4m3 (w, byte i = element i) times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
+__device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
     const float4 a = e4m3x4(w.x), b = e4m3x4(w.y);
     *reinterpret_cast<uint4*>(dst) = make_uint4(pack_h2(a.x * s, a.y * s), pack_h2(a.z * s, a.w * s), pack_h2(b.x * s, b.y * s), pack_h2(b.z * s, b.w * s));
 }
@@ -1872,24 +1871,57 @@ __device__ __forceinline__ void attn_prefill_body(
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
 
-    for (unsigned kb = kbeg & ~(FA_K - 1u); kb <= last; kb += FA_K) {
+    // KV8 (K22-A step 1): the next tile's e4m3 bytes and scales are loaded into registers while the
+    // current tile is in the MMAs, then dequantised into Ks / Vs with kv8_put8 (the arithmetic the
+    // synchronous loop used, so tiles and output are bit-identical). With 128 threads, thread tid
+    // owns column part tid & 15 of rows (tid >> 4) + 8 i, i < 8 (the old loop's c = tid + 128 i).
+    constexpr unsigned KV8_N = FA_K * 16u / 128u;
+    uint2 kw[KV8_N], vw[KV8_N];
+    float ksc[KV8_N], vsc[KV8_N];
+    const unsigned part8 = (tid & 15u) * 8u, row0 = tid >> 4;
+    auto kv8_load = [&](unsigned kb) {
+        const unsigned char* kc8 = reinterpret_cast<const unsigned char*>(kc);
+        const unsigned char* vc8 = reinterpret_cast<const unsigned char*>(vc);
+        const float* kscl = kv8_scales(kc, rows, width);
+        const float* vscl = kv8_scales(vc, rows, width);
+#pragma unroll
+        for (unsigned i = 0; i < KV8_N; ++i) {
+            const u64 pr = kv_row(min(kb + row0 + 8u * i, last), rows);
+            const u64 src = pr * width + (u64)kvh * HD + part8;
+            kw[i] = *reinterpret_cast<const uint2*>(kc8 + src);
+            vw[i] = *reinterpret_cast<const uint2*>(vc8 + src);
+            ksc[i] = kscl[pr * kv_heads + kvh];
+            vsc[i] = vscl[pr * kv_heads + kvh];
+        }
+    };
+    unsigned kb = kbeg & ~(FA_K - 1u);
+    if constexpr (KV8) {
+        if (blockDim.x != 128u) __trap();
+        if (kb <= last) kv8_load(kb);
+    }
+    for (; kb <= last; kb += FA_K) {
         __syncthreads();
-        for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
-            const unsigned row = c >> 4, part = c & 15u;
-            const unsigned kp = min(kb + row, last);
-            const u64 src = kv_row(kp, rows) * width + (u64)kvh * HD + part * 8u;
-            if constexpr (KV8) {
-                const u64 si = kv_row(kp, rows) * kv_heads + kvh;
-                kv8_tile8(Ks + row * FA_ROW + part * 8u, reinterpret_cast<const unsigned char*>(kc) + src, kv8_scales(kc, rows, width)[si]);
-                kv8_tile8(Vs + row * FA_ROW + part * 8u, reinterpret_cast<const unsigned char*>(vc) + src, kv8_scales(vc, rows, width)[si]);
-            } else {
+        if constexpr (KV8) {
+#pragma unroll
+            for (unsigned i = 0; i < KV8_N; ++i) {
+                kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
+                kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
+            }
+        } else {
+            for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
+                const unsigned row = c >> 4, part = c & 15u;
+                const unsigned kp = min(kb + row, last);
+                const u64 src = kv_row(kp, rows) * width + (u64)kvh * HD + part * 8u;
                 cp_async16(Ks + row * FA_ROW + part * 8u, kc + src);
                 cp_async16(Vs + row * FA_ROW + part * 8u, vc + src);
             }
+            cp_async_commit();
+            cp_async_wait<0>();
         }
-        cp_async_commit();
-        cp_async_wait<0>();
         __syncthreads();
+        if constexpr (KV8) {
+            if (kb + FA_K <= last) kv8_load(kb + FA_K);
+        }
         // S = Q K^T for this warp's 16 queries x 64 keys.
         float s[8][4];
 #pragma unroll
