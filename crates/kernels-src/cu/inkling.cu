@@ -1922,21 +1922,39 @@ __device__ __forceinline__ void attn_prefill_body(
         if constexpr (KV8) {
             if (kb + FA_K <= last) kv8_load(kb + FA_K);
         }
-        // S = Q K^T for this warp's 16 queries x 64 keys.
+        // S = Q K^T for this warp's 16 queries x 64 keys. K22-A step 1b: one ldmatrix.x2 per k-step gives
+        // the B fragments (lanes 0..7 address the rows of the low 8 dims, lanes 8..15 the high 8); they are
+        // the halves the two 32-bit loads read, and the MMAs keep their order. (An x4 over two k-steps
+        // spills in the KV8 kernel, which holds the next tile's prefetch in registers.)
         float s[8][4];
+        const unsigned kfrag = (unsigned)__cvta_generic_to_shared(Ks + (lane & 7u) * FA_ROW + ((lane >> 3) & 1u) * 8u);
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
-            const __half* kr = Ks + (nt * 8u + g) * FA_ROW + 2u * t;
 #pragma unroll
             for (unsigned ks = 0; ks < 8; ++ks) {
-                const unsigned b0 = *reinterpret_cast<const unsigned*>(kr + ks * 16u);
-                const unsigned b1 = *reinterpret_cast<const unsigned*>(kr + ks * 16u + 8u);
+                unsigned b0, b1;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(b0), "=r"(b1) : "r"(kfrag + (nt * 8u * FA_ROW + ks * 16u) * 2u));
                 mma_f16(s[nt], qa[ks], b0, b1);
             }
         }
-        // Logits with bias, sink and masks; tile row maxima.
+        // Logits with bias, sink and masks; tile row maxima. K22-A step 1b: a tile whose keys every real
+        // row sees (no window) at distances past the bias extent takes the same arithmetic without the
+        // per-key tests (bias stays 0.0f there, as in the general path).
         float tma = -INFINITY, tmb = -INFINITY;
+        if (!window && kb + FA_K - 1u + extent <= first) {
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    const bool rowb = i >= 2;
+                    const float l = (rowb ? okb : oka) ? fmaf(scale, s[nt][i], 0.0f) - (rowb ? skb : ska) : -INFINITY;
+                    s[nt][i] = l;
+                    if (rowb) tmb = fmaxf(tmb, l); else tma = fmaxf(tma, l);
+                }
+            }
+        } else
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) {
 #pragma unroll
@@ -1998,13 +2016,16 @@ __device__ __forceinline__ void attn_prefill_body(
         for (unsigned kk = 0; kk < 4; ++kk) {
             const unsigned pa_[4] = {pack_h2(s[2 * kk][0], s[2 * kk][1]), pack_h2(s[2 * kk][2], s[2 * kk][3]),
                                      pack_h2(s[2 * kk + 1][0], s[2 * kk + 1][1]), pack_h2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+            // K22-A step 1b: ldmatrix.x4.trans loads the fragments of two output column blocks (lanes 16..31
+            // address column block dn + 1); same values and MMA order as two x2 loads.
 #pragma unroll
-            for (unsigned dn = 0; dn < 16; ++dn) {
-                unsigned b0, b1;
-                const __half* vp = Vs + (kk * 16u + (lane & 15u)) * FA_ROW + dn * 8u;
+            for (unsigned dn = 0; dn < 16; dn += 2) {
+                unsigned b0, b1, b2, b3;
+                const __half* vp = Vs + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
                 const unsigned sp = (unsigned)__cvta_generic_to_shared(vp);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(sp));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sp));
                 mma_f16(o[dn], pa_, b0, b1);
+                mma_f16(o[dn + 1u], pa_, b2, b3);
             }
         }
     }
