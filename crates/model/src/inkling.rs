@@ -2329,6 +2329,8 @@ fn layer(
             // K25: one token routes each used expert once, so every item holds one row.
             let one = ntok == 1 && nvfp4_items1() && l.gate_up.ty == GemvType::Nvfp4 && l.down.ty == GemvType::Nvfp4;
             if one {
+                static SEEN: std::sync::Once = std::sync::Once::new();
+                SEEN.call_once(|| eprintln!("K25 nvfp4 items1 path taken"));
                 ex.gemv.launch_items1(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
             } else {
                 ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
