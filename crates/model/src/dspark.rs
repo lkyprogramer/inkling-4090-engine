@@ -416,6 +416,10 @@ impl DraftWeights {
 /// much more often than later ones, and predictable stretches come in bursts), hence per
 /// position.
 #[derive(Debug, Clone)]
+/// T55 chance window: the selector-chance product a draft prefix must keep (in-sample best
+/// worst-bucket tau on T55 W with at least one draft per round, `tools/t55/results/t55c_tau.txt`).
+pub const CHANCE_TAU_DEFAULT: f64 = 0.65;
+
 pub struct Policy {
     pub adaptive: bool,
     pub kmin: usize,
@@ -433,13 +437,21 @@ pub struct Policy {
     /// early reject ("dec": one fewer, "jump": accepted + 1, "half": halfway between).
     grow: usize,
     shrink: u8,
+    /// T55 (`ASTRAL_SPEC_POLICY=chance`, adaptive only): greedy DFlash2 requests verify the longest
+    /// draft prefix whose selector chances multiply to at least `tau` (`ASTRAL_SPEC_TAU`), at
+    /// least one draft; sampled requests and DSpark keep the burst rule.
+    pub chance: bool,
+    tau: f64,
 }
 
 impl Policy {
     /// Drafts the round that verifies `k` must leave for the next one (the longest the policy
     /// can pick after it).
     pub fn drafts_after(&self, k: usize) -> usize {
-        if self.adaptive && self.burst {
+        if self.chance {
+            // The window needs every draft's chance.
+            self.kmax
+        } else if self.adaptive && self.burst {
             (k + self.grow).min(self.kmax)
         } else {
             self.kmax
@@ -465,7 +477,33 @@ impl Policy {
                 Ok("half") => 2,
                 _ => 0,
             },
+            chance: adaptive && std::env::var("ASTRAL_SPEC_POLICY").is_ok_and(|v| v == "chance"),
+            tau: env("ASTRAL_SPEC_TAU", CHANCE_TAU_DEFAULT),
         }
+    }
+
+    /// The shortest round the policy can pick (round graphs are captured from it to `kmax`).
+    pub fn kfloor(&self) -> usize {
+        if self.chance {
+            1
+        } else {
+            self.kmin
+        }
+    }
+
+    /// Chance window: the longest prefix of the drafts whose selector chances multiply to at
+    /// least tau, at least one draft and at most `kmax`.
+    pub fn window(&self, chance: &[f32]) -> usize {
+        let mut prod = 1.0f64;
+        let mut l = 0;
+        for &c in chance.iter().take(self.kmax) {
+            prod *= c as f64;
+            if prod < self.tau {
+                break;
+            }
+            l += 1;
+        }
+        l.clamp(1, self.kmax)
     }
 
     /// Acceptance rate of draft position `i` given all earlier drafts were accepted (a weak
@@ -857,6 +895,22 @@ pub(crate) fn hist_offsets(rows: usize, kvw: usize, dim: usize) -> [usize; 4] {
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
+
+    #[test]
+    fn chance_window_follows_the_chance_product() {
+        let mut p = Policy::new(7, true);
+        p.tau = 0.65;
+        // 0.9, 0.81, 0.729, then 0.3645 < 0.65.
+        assert_eq!(p.window(&[0.9, 0.9, 0.9, 0.5, 1.0, 1.0, 1.0]), 3);
+        assert_eq!(p.window(&[1.0; 7]), 7);
+        // A weak first draft still verifies one.
+        assert_eq!(p.window(&[0.3, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]), 1);
+        // Only kmax chances count.
+        let q = Policy::new(3, true);
+        assert_eq!(q.window(&[1.0; 7]), 3);
+        p.tau = 0.0;
+        assert_eq!(p.window(&[0.01; 7]), 7);
+    }
 
     #[test]
     fn dflash2_shell_skips_dspark_scratch_at_inkling2_shape() {
