@@ -112,15 +112,13 @@ pub fn nvfp4_items(ctx: &Arc<Context>, n: usize, k: usize, x_rows: usize, iters:
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(25);
     let nb = k / 64;
-    let mut blocks = vec![0u8; MATS * n * nb * 36];
-    for b in blocks.chunks_exact_mut(36) {
-        for d in &mut b[..4] {
-            *d = 0x30 + (rng.next_u64() % 16) as u8;
-        }
-        for q in &mut b[4..] {
-            *q = rng.next_u64() as u8;
-        }
-    }
+    let blocks: Vec<u8> = (0..MATS * n * nb)
+        .flat_map(|_| {
+            let mut b: Vec<u8> = (0..4).map(|_| 0x30 + (rng.next_u64() % 16) as u8).collect();
+            b.extend((0..32).map(|_| rng.next_u64() as u8));
+            b
+        })
+        .collect();
     let (qs, aux) = astral_quant::repack_nvfp4(&blocks)?;
     let mat_scale: Vec<f32> = (0..MATS).map(|_| 0.5 + (rng.next_u64() % 1000) as f32 / 1000.0).collect();
     let m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, MATS as u32, &qs, &aux, Some(&mat_scale))?;
@@ -214,7 +212,11 @@ pub fn nvfp4_items(ctx: &Arc<Context>, n: usize, k: usize, x_rows: usize, iters:
             e1.record(&stream)?;
             e1.synchronize()?;
             let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters.max(1) as f64;
-            if arm == 0 { base_us.push(us) } else { cand_us.push(us) }
+            if arm == 0 {
+                base_us.push(us)
+            } else {
+                cand_us.push(us)
+            }
         }
     }
     let call_bytes = (USED * n * k) as f64 * (0.5 + 1.0 / 16.0);

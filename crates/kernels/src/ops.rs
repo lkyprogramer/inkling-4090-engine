@@ -667,7 +667,19 @@ impl Gemv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_items_with(&self, f: &Function, warps: u32, stream: &Stream, m: &GemvMatrix, x: &QAct, x_rows: u32, y: &mut dyn DevMut<f32>, y_rows: u32, items: &DeviceBuffer<u32>, n_items: u32) -> Result<()> {
+    fn launch_items_with(
+        &self,
+        f: &Function,
+        warps: u32,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        y: &mut dyn DevMut<f32>,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+    ) -> Result<()> {
         if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots {
             return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix", x.k, m.k)));
         }

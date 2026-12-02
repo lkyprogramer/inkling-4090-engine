@@ -1138,7 +1138,13 @@ fn cmd_kbench_nvfp4_items(a: &[String]) -> Result<bool> {
     let (b, c) = (med(&r.base_us), med(&r.cand_us));
     let gb = |us: f64| r.call_bytes / (us * 1e-6) / 1e9;
     let ok = r.bitwise_equal && r.err_base <= 1e-5 && r.err_wrong > 1e-2;
-    println!("nvfp4 items n{n} k{k} x_rows{x_rows}: bitwise {} | ref err {:.2e} (<= 1e-5) | wrong-layout err {:.2e} (> 1e-2) | {}", r.bitwise_equal, r.err_base, r.err_wrong, if ok { "CHECKS PASS" } else { "CHECKS FAIL" });
+    println!(
+        "nvfp4 items n{n} k{k} x_rows{x_rows}: bitwise {} | ref err {:.2e} (<= 1e-5) | wrong-layout err {:.2e} (> 1e-2) | {}",
+        r.bitwise_equal,
+        r.err_base,
+        r.err_wrong,
+        if ok { "CHECKS PASS" } else { "CHECKS FAIL" }
+    );
     println!("  base  {b:.2} us ({:.0} GB/s), rounds {:?}", gb(b), r.base_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
     println!("  items1 {c:.2} us ({:.0} GB/s), rounds {:?}  change {:+.1}%", gb(c), r.cand_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), 100.0 * (c / b - 1.0));
     Ok(ok)
