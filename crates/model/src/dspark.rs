@@ -437,9 +437,10 @@ pub struct Policy {
     /// early reject ("dec": one fewer, "jump": accepted + 1, "half": halfway between).
     grow: usize,
     shrink: u8,
-    /// T55 (`ASTRAL_SPEC_POLICY=chance`, adaptive only): greedy DFlash2 requests verify the longest
-    /// draft prefix whose selector chances multiply to at least `tau` (`ASTRAL_SPEC_TAU`), at
-    /// least one draft; sampled requests and DSpark keep the burst rule.
+    /// T55 (default for adaptive drafting; `ASTRAL_SPEC_POLICY=burst` or `=model` turns it off): greedy
+    /// DFlash2 requests verify the longest draft prefix whose selector chances multiply to at least
+    /// `tau` (`ASTRAL_SPEC_TAU`), at least one draft; sampled requests and DSpark keep the burst rule
+    /// (`enable_spec` clears the flag for a DSpark draft).
     pub chance: bool,
     tau: f64,
 }
@@ -477,7 +478,7 @@ impl Policy {
                 Ok("half") => 2,
                 _ => 0,
             },
-            chance: adaptive && std::env::var("ASTRAL_SPEC_POLICY").is_ok_and(|v| v == "chance"),
+            chance: adaptive && std::env::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v == "chance"),
             tau: env("ASTRAL_SPEC_TAU", CHANCE_TAU_DEFAULT),
         }
     }
@@ -910,6 +911,11 @@ mod scratch_tests {
         assert_eq!(q.window(&[1.0; 7]), 3);
         p.tau = 0.0;
         assert_eq!(p.window(&[0.01; 7]), 7);
+        // T55c: on by default for adaptive drafting, never for a fixed k.
+        if std::env::var_os("ASTRAL_SPEC_POLICY").is_none() {
+            assert!(Policy::new(7, true).chance);
+            assert!(!Policy::new(7, false).chance);
+        }
     }
 
     #[test]

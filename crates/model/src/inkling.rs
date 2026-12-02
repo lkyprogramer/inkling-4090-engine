@@ -1079,6 +1079,8 @@ impl Session {
             eprintln!("dflash2 draft: {:.2} GB", df.bytes as f64 / 1e9);
             sp.df2 = Some(Box::new(df));
         }
+        // The chance window reads the DFlash2 selector's chances; a DSpark draft keeps the burst rule.
+        sp.policy.chance &= sp.df2.is_some();
         // Conv rollback table: (state, hist, channels) per slot and site.
         let (kvw, d) = (c.kv_width(), c.dim);
         let ho = hist_offsets(k + 1, kvw, d);
