@@ -67,6 +67,7 @@ pub struct InklingOps {
     situ: Function,
     combine: Function,
     add: Function,
+    lora_up_add: Function,
     mul_sigmoid: Function,
     softcap: Function,
     sample: Function,
@@ -213,6 +214,7 @@ impl InklingOps {
             situ: f("astral_ink_situ")?,
             combine: f("astral_ink_moe_combine")?,
             add: f("astral_ink_add")?,
+            lora_up_add: f("astral_ink_lora_up_add")?,
             mul_sigmoid: f("astral_ink_mul_sigmoid")?,
             softcap: f("astral_ink_softcap")?,
             sample: f("astral_ink_sample")?,
@@ -595,6 +597,17 @@ impl InklingOps {
         let (mut pa, mut pb, mut po, mut nn) = (a.dptr(), b.dptr(), out.dptr(), n);
         let mut p = [param(&mut pa), param(&mut pb), param(&mut po), param(&mut nn)];
         Self::go(&self.add, s, elementwise(n), &mut p)
+    }
+
+    /// LPW sidecar: `y[t] += scale * B u[t]` for `ntok` rows of width `n` (`B` is `[n][8]`, `u` is `[ntok][8]`, f32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_up_add(&self, s: &Stream, y: &mut impl DevMut<f32>, u: &impl Dev<f32>, b: &impl Dev<f32>, scale: f32, n: u32, ntok: u32) -> Result<()> {
+        need("lora_up_add y", y.dlen(), (n * ntok) as usize)?;
+        need("lora_up_add u", u.dlen(), (8 * ntok) as usize)?;
+        need("lora_up_add b", b.dlen(), (8 * n) as usize)?;
+        let (mut py, mut pu, mut pb, mut sc, mut nn, mut nt) = (y.dptr(), u.dptr(), b.dptr(), scale, n, ntok);
+        let mut p = [param(&mut py), param(&mut pu), param(&mut pb), param(&mut sc), param(&mut nn), param(&mut nt)];
+        Self::go(&self.lora_up_add, s, elementwise(n * ntok), &mut p)
     }
 
     /// `x *= sigmoid(g)`.

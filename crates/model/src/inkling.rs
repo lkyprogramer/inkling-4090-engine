@@ -222,6 +222,58 @@ struct Layer {
     probs_b: Option<DeviceBuffer<f32>>,
     gate_up: GemvMatrix,
     down: GemvMatrix,
+    /// LPW sidecar (`ASTRAL_LORA`), core layers only.
+    lora: Option<Lora>,
+}
+
+/// Rank of the LPW sidecar (`lpw03_train.py` exports r = 8).
+const LORA_RANK: usize = 8;
+
+/// LPW sidecar: rank-8 updates of one core layer's Q and O projections, `y += scale B (A x)` in f32 on
+/// every pass. The Q input is the normalised attention input, the O input the gated attention output.
+struct Lora {
+    qa: GemvMatrix,
+    qb: DeviceBuffer<f32>,
+    qn: u32,
+    oa: GemvMatrix,
+    ob: DeviceBuffer<f32>,
+    scale: f32,
+}
+
+/// Loads `ASTRAL_LORA=<file.safetensors>` (`core.{i}.{q,o}.{A,B}`: A `[8, in]`, B `[out, 8]`, f32, every core
+/// layer; `scale` `[1]` = alpha / r) into the core layers; returns the device bytes (0 when unset).
+fn load_lora(ctx: &Arc<Context>, cfg: &Config, layers: &mut [Layer]) -> Result<usize> {
+    let Some(path) = std::env::var_os("ASTRAL_LORA").filter(|v| !v.is_empty()) else { return Ok(0) };
+    let st = astral_loader::safetensors::Safetensors::open(&path)?;
+    let get = |name: &str, shape: &[usize]| -> Result<Vec<f32>> {
+        let t = st.tensor(name).ok_or_else(|| bad(format!("ASTRAL_LORA: missing {name}")))?;
+        if t.shape.iter().map(|&x| x as usize).ne(shape.iter().copied()) {
+            return Err(bad(format!("ASTRAL_LORA {name}: shape {:?}, want {shape:?}", t.shape)));
+        }
+        let v = st.read_f32(t)?;
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(bad(format!("ASTRAL_LORA {name}: non-finite values")));
+        }
+        Ok(v)
+    };
+    let scale = get("scale", &[1])?[0];
+    let (d, qw, r) = (cfg.dim, cfg.heads * cfg.head_dim, LORA_RANK);
+    let up = |v: &[f32], n: usize, k: usize| -> Result<GemvMatrix> {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        GemvMatrix::upload(ctx, GemvType::F32, n as u32, k as u32, 1, &bytes, &[], None)
+    };
+    let mut total = 0usize;
+    for (i, layer) in layers.iter_mut().enumerate().take(cfg.core_end).skip(cfg.core_start) {
+        let p = |s: &str| format!("core.{i}.{s}");
+        let qa = up(&get(&p("q.A"), &[r, d])?, r, d)?;
+        let qb = DeviceBuffer::from_slice(ctx, &get(&p("q.B"), &[qw, r])?)?;
+        let oa = up(&get(&p("o.A"), &[r, qw])?, r, qw)?;
+        let ob = DeviceBuffer::from_slice(ctx, &get(&p("o.B"), &[d, r])?)?;
+        total += qa.bytes() + oa.bytes() + 4 * r * (qw + d);
+        layer.lora = Some(Lora { qa, qb, qn: qw as u32, oa, ob, scale });
+    }
+    eprintln!("ASTRAL_LORA: rank {r} Q / O sidecar on core layers {}..{}, scale {scale}, from {}", cfg.core_start, cfg.core_end, path.to_string_lossy());
+    Ok(total)
 }
 
 struct LoopLayer {
@@ -379,6 +431,7 @@ impl Weights {
                 probs_b: l.opt_vec(&b("exp_probs_b.bias"))?,
                 gate_up: l.mat(&b("ffn_gate_up_exps.weight"))?,
                 down: l.mat(&b("ffn_down_exps.weight"))?,
+                lora: None,
             });
         }
         let mut loops = Vec::new();
@@ -400,7 +453,8 @@ impl Weights {
             let gain_forget: [GemvMatrix; 4] = gf.try_into().map_err(|_| bad("loop controllers".into()))?;
             loops.push(LoopLayer { msg_query: l.vec(&b("loop_msg_query.weight"))?, down, gain_forget });
         }
-        Ok(Self { cfg, tok_embd, tok_norm, output, output_norm, output_res_query, layers, loops, bytes: l.bytes })
+        let lora_bytes = load_lora(ctx, &cfg, &mut layers)?;
+        Ok(Self { cfg, tok_embd, tok_norm, output, output_norm, output_res_query, layers, loops, bytes: l.bytes + lora_bytes })
     }
 }
 
@@ -436,6 +490,8 @@ struct Scratch {
     rlogits: DeviceBuffer<f32>,
     ids: DeviceBuffer<i32>,
     zero_ids: DeviceBuffer<i32>,
+    /// LPW sidecar: `[tmax][LORA_RANK]` low-rank activations.
+    lora_u: DeviceBuffer<f32>,
     /// Per-token completion counters of the fused router (always zero between launches).
     router_cnt: DeviceBuffer<u32>,
     w: DeviceBuffer<f32>,
@@ -739,6 +795,7 @@ impl Session {
             rlogits: z(t * c.n_expert)?,
             ids: DeviceBuffer::<i32>::zeroed(ctx, t * ke)?,
             zero_ids: DeviceBuffer::<i32>::zeroed(ctx, t)?,
+            lora_u: z(t * LORA_RANK)?,
             router_cnt: DeviceBuffer::<u32>::zeroed(ctx, t)?,
             w: z(t * ke)?,
             gu: z(t * ke * 2 * c.n_ff_exp)?,
@@ -2115,6 +2172,11 @@ fn layer(
             ex.mm_f32(vp, &s.normed[iv], &mut s.vdyn, ntok, &s.zero_ids)?;
         }
     }
+    // LPW sidecar: q += scale B_q (A_q x) on the normalised query input (every path writes normed[0]).
+    if let Some(lo) = &l.lora {
+        ex.mm_f32(&lo.qa, &s.normed[0], &mut s.lora_u, ntok, &s.zero_ids)?;
+        ex.ops.lora_up_add(st, &mut s.q, &s.lora_u, &lo.qb, lo.scale, lo.qn, nt)?;
+    }
 
     // Short convs (per token in attn_prep when decoding; sequentially over the chunk when
     // prefilling), clips, value norm, log-length scale and the KV append.
@@ -2237,6 +2299,12 @@ fn layer(
         p.f(st, "attn.out", &s.attn, 0, cfg.heads * cfg.head_dim, Vec::new())?;
     }
     ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, &s.items_dense, &s.work[0])?;
+    // LPW sidecar: o += scale B_o (A_o a) on the gated attention output (s.attn holds it after the
+    // fused merge or gate_q8).
+    if let Some(lo) = &l.lora {
+        ex.mm_f32(&lo.oa, &s.attn, &mut s.lora_u, ntok, &s.zero_ids)?;
+        ex.ops.lora_up_add(st, &mut s.o, &s.lora_u, &lo.ob, lo.scale, du, nt)?;
+    }
     let starts_block = ip % cfg.attn_res_block == 0;
     if starts_block && *next_row >= cfg.bank_rows() {
         return Err(bad("attention-residual bank full".into()));

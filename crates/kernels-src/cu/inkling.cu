@@ -569,6 +569,20 @@ extern "C" __global__ void astral_ink_moe_combine(const float* __restrict__ y, c
 extern "C" __global__ void astral_ink_add(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, unsigned n) { PDL_WAIT();
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = a[i] + b[i];
 }
+// LPW sidecar (ASTRAL_LORA): y[t * n + i] += scale * sum_j b[i * 8 + j] * u[t * 8 + j], rank 8, f32.
+extern "C" __global__ void astral_ink_lora_up_add(float* __restrict__ y, const float* __restrict__ u, const float* __restrict__ b,
+                                                  float scale, unsigned n, unsigned ntok) { PDL_WAIT();
+    const unsigned total = n * ntok;
+    for (unsigned idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+        const unsigned t = idx / n, i = idx - t * n;
+        const float* bi = b + (u64)i * 8u;
+        const float* ut = u + (u64)t * 8u;
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) acc = fmaf(bi[j], ut[j], acc);
+        y[idx] = fmaf(scale, acc, y[idx]);
+    }
+}
 // x *= sigmoid(g)
 extern "C" __global__ void astral_ink_mul_sigmoid(float* __restrict__ x, const float* __restrict__ g, unsigned n) { PDL_WAIT();
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] *= 1.0f / (1.0f + expf(-g[i]));
