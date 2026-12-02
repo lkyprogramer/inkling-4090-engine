@@ -24,12 +24,20 @@ A round verifying *k* drafts only drafts the *k* + 1 tokens the next round can u
 
 On a 16-prompt benchmark, adaptive length reached 241.2 tok/s against 234.6 tok/s for a fixed *k* = 3.
 
+### Chance window (DFlash2, `ASTRAL_SPEC_POLICY=chance`)
+
+The DFlash2 selector gives each draft a chance: the softmax of its 16 candidate scores at the pick. With the chance policy, a greedy request drafts all 7 tokens every round. The next round then verifies the longest prefix of those drafts whose chances multiply to at least `tau` (default 0.65), and always at least one draft. Sampled requests and the DSpark draft keep the burst rule.
+
+T55 estimated this rule offline from round logs at 5 context lengths, from short prompts to 200K. Against the measured burst rule, it gained 7.7% at worst and 9.3% on average, in-sample.
+
 ## Tuning
 
 | Variable | Default | Effect |
 |---|---|---|
 | `ASTRAL_SPEC_FIXED=1` | off | Verify exactly `--k` drafts every round |
 | `ASTRAL_SPEC_KMIN` | `2` | Fewest drafts the adaptive policy verifies |
+| `ASTRAL_SPEC_POLICY=chance` | burst rule | DFlash2 greedy requests: verify the draft prefix whose selector chances multiply to at least `ASTRAL_SPEC_TAU` |
+| `ASTRAL_SPEC_TAU` | `0.65` | Chance-window threshold |
 | `ASTRAL_SPEC_POLICY=model` | burst rule | Pick *k* from per-position acceptance rates and measured round times instead |
 | `ASTRAL_SPEC_GROW`, `ASTRAL_SPEC_SHRINK` | `1`, `dec` | Burst-rule step sizes (`dec`, `jump`, `half`) |
 | `ASTRAL_DRAFT_HEAD_FP4=1` | off | NVFP4 copy of the LM head for the draft's base logits |

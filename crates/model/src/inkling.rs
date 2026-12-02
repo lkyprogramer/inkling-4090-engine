@@ -618,6 +618,8 @@ pub struct Session {
     /// Host copies of small weights for [`Session::probe_report`], read on first use.
     probe_w: Option<probe::HostW>,
     request_trace: Option<RequestTrace>,
+    /// The current sampling is not greedy ([`Session::set_sampling`]).
+    sampled: bool,
 }
 
 /// Floats of attention workspace: decode at full capacity, or `tmax` tokens over 512 positions.
@@ -803,6 +805,7 @@ impl Session {
             alt_on: false,
             probe_w: None,
             request_trace: None,
+            sampled: false,
             w,
         };
         me.capture_graph()?;
@@ -842,6 +845,7 @@ impl Session {
             None => [0u32; 4],
         };
         self.stream.synchronize()?;
+        self.sampled = words[0] != 0;
         self.s.smp.copy_from_slice(&words)
     }
 
@@ -1210,7 +1214,7 @@ impl Session {
         if let Some(&t) = self.spec.as_ref().and_then(|sp| sp.forced_host.get(prompt.len())) {
             next = t;
         }
-        let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, spec, request_trace, .. } = self;
+        let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, spec, request_trace, sampled, .. } = self;
         let sp = spec.as_deref_mut().expect("checked above");
         let vmax = sp.k + 1;
         // The verify pass's dense work list (prefill left its own in work[0]).
@@ -1231,7 +1235,7 @@ impl Session {
             sp.first = Some(g);
         }
         // One round graph per verified length (captured once; capture runs nothing).
-        let (lo, hi) = if sp.policy.adaptive { (sp.policy.kmin, sp.k) } else { (sp.k, sp.k) };
+        let (lo, hi) = if sp.policy.adaptive { (sp.policy.kfloor(), sp.k) } else { (sp.k, sp.k) };
         for kv in lo..=hi {
             if sp.rounds[kv].is_some() {
                 continue;
@@ -1263,6 +1267,7 @@ impl Session {
         let started = request_trace.as_ref().map(|_| std::time::Instant::now());
         sp.first.as_ref().expect("captured above").launch(stream)?;
         stream.synchronize()?;
+        chance_window(sp, *sampled)?;
         if let (Some(trace), Some(started)) = (request_trace.as_ref(), started) {
             trace.record(
                 "spec_prime",
@@ -1280,7 +1285,7 @@ impl Session {
     /// accepted tokens plus the target's next one (1..=k+1 tokens), or none when the context
     /// is full.
     pub fn spec_next(&mut self) -> Result<Vec<u32>> {
-        let Session { stream, capacity, pos, spec, s, request_trace, .. } = self;
+        let Session { stream, capacity, pos, spec, s, request_trace, sampled, .. } = self;
         let sp = spec.as_deref_mut().ok_or_else(|| bad("spec_next: speculative decoding is not enabled".into()))?;
         let vmax = sp.k + 1;
         if *pos as usize + vmax + 1 > *capacity as usize {
@@ -1319,6 +1324,7 @@ impl Session {
         sp.stats.accepted += (c - 1) as u64;
         sp.stats.drafted += kv as u64;
         sp.policy.update(kv, c - 1, ms);
+        chance_window(sp, *sampled)?;
         Ok(o[1..=c].iter().map(|&t| t as u32).collect())
     }
 
@@ -1737,6 +1743,19 @@ fn forward(
     }
     ex.ops.argmax(ex.st, &s.logits, cfg.vocab as u32, &mut s.next)?;
     ex.ops.sample(ex.st, &s.logits, w.output.n, cfg.vocab as u32, 1, &s.smp, &s.pos, ntok as u32 - 1, &mut s.next)
+}
+
+/// T55 chance policy: after a draft, a greedy DFlash2 request verifies the window of the new
+/// drafts' selector chances next round (the draft step left them in `Df2::chance`).
+fn chance_window(sp: &mut Spec, sampled: bool) -> Result<()> {
+    if !sp.policy.chance || sampled {
+        return Ok(());
+    }
+    if let Some(df) = sp.df2.as_deref() {
+        let ch = df.chance.to_vec_range(0, sp.k)?;
+        sp.policy.cur = sp.policy.window(&ch);
+    }
+    Ok(())
 }
 
 /// The prefill extras when speculative decoding is on: every token's features.
