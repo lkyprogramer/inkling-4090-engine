@@ -1852,11 +1852,11 @@ fn side_q8() -> bool {
     std::env::var_os("ASTRAL_SIDE_BF16").is_none()
 }
 
-/// K25: the decode NVFP4 expert GEMM as the one-row, 6-warp kernel (`ASTRAL_NVFP4_ITEMS1=1`;
-/// off by default while it is a candidate).
+/// K25: the decode NVFP4 expert GEMM as the one-row, 6-warp kernel (on by default;
+/// `ASTRAL_NVFP4_ITEMS1=0` restores the 8-row kernel). Same outputs bit for bit.
 fn nvfp4_items1() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_NVFP4_ITEMS1").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_NVFP4_ITEMS1").is_none_or(|v| v != "0"))
 }
 
 /// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).

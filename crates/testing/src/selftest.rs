@@ -44,6 +44,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     mxfp4_cases(ctx, &mut out)?;
     mxfp4_mma_cases(ctx, &mut out)?;
     gemv_cases(ctx, &mut out)?;
+    items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
     Ok(out)
@@ -477,6 +478,47 @@ fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, k: usize) -
             })
             .collect(),
     }
+}
+
+/// K25: the one-row NVFP4 expert kernel (decode) against the 8-row items kernel on the same
+/// work: 8 items of one row each on 8 of 8 matrices, at the gate_up shape (one activation row)
+/// and the down shape (one row per item). The outputs must be equal bit for bit and nonzero.
+fn items1_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{QAct, QItem, QITEM_ROWS};
+    let reg = KernelRegistry::load(ctx)?;
+    let gemv = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A25);
+    let mats = 8usize;
+    for &(n, k, x_rows) in &[(2304usize, 2304usize, 1usize), (2304, 1152, 8)] {
+        let raw = random_ggml(&mut rng, GemvType::Nvfp4, mats, n, k);
+        let (qs, aux) = astral_quant::repack_nvfp4(&raw)?;
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.25 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, Some(&scales))?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(x_rows * k, 1.0))?;
+        let mut qa = QAct::new(ctx, k as u32, x_rows as u32)?;
+        gemv.quantize(&stream, &dx, k as u32, x_rows as u32, &mut qa)?;
+        let order = [5u32, 2, 7, 0, 3, 6, 1, 4];
+        let items: Vec<QItem> = (0..mats)
+            .map(|j| {
+                let (mut xi, mut yi) = ([0u32; QITEM_ROWS], [0u32; QITEM_ROWS]);
+                xi[0] = j.min(x_rows - 1) as u32;
+                yi[0] = j as u32;
+                QItem { e: order[j], n: 1, xi, yi }
+            })
+            .collect();
+        let ditems = DeviceBuffer::from_slice(ctx, &QItem::words(&items))?;
+        let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, mats * n)?, DeviceBuffer::<f32>::zeroed(ctx, mats * n)?);
+        gemv.launch_items(&stream, &m, &qa, x_rows as u32, &mut y0, mats as u32, &ditems, mats as u32)?;
+        gemv.launch_items1(&stream, &m, &qa, x_rows as u32, &mut y1, mats as u32, &ditems, mats as u32)?;
+        stream.synchronize()?;
+        let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+        let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+        let nonzero = b.iter().filter(|v| **v != 0.0).count();
+        let info = Some(format!("{nonzero} of {} outputs nonzero", b.len()));
+        out.push(exact("astral_gemm_nvfp4_items1", format!("n{n} k{k} x_rows{x_rows}: vs items, bit for bit"), same && nonzero > b.len() / 2, info));
+    }
+    Ok(())
 }
 
 /// Deterministic split-K (prefill GEMMs). The grouped tensor-core GEMM reads the f16 activation
