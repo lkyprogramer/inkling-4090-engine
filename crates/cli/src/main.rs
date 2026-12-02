@@ -13,6 +13,7 @@
 //!
 //! `<model>` is a `.gguf` file or a safetensors checkpoint directory.
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
+//!   astral kbench nvfp4-items <n> <k> <x_rows> [iters] [rounds]   K25: decode expert GEMM, baseline vs one-row kernel
 //!   astral version        print version and build information
 
 #![forbid(unsafe_code)]
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-gemv" => cmd_kbench_mxfp4(&args[2..], false),
         Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma" => cmd_kbench_mxfp4(&args[2..], true),
         Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma-f16" => cmd_kbench_mxfp4_f16(&args[2..]),
+        Some("kbench") if args.len() >= 5 && args[1] == "nvfp4-items" => cmd_kbench_nvfp4_items(&args[2..]),
         Some("version") | Some("--version") | Some("-V") => {
             cmd_version();
             Ok(true)
@@ -1118,6 +1120,28 @@ fn cmd_kbench_mxfp4(a: &[String], mma: bool) -> Result<bool> {
         if mma { ("mxfp4 mma", astral_testing::kbench::gemm_mxfp4_mma(&ctx, n, k, b, iters as u32, false)?) } else { ("mxfp4 gemv", astral_testing::kbench::gemv_mxfp4(&ctx, n, k, b, iters as u32)?) };
     println!("{name} n{n} k{k} b{b}: {:.1} us/call, {:.0} GB/s of weights", r.us_per_call, r.weight_gbps);
     Ok(true)
+}
+
+/// K25 kernel check: exit status 0 only if the candidate equals the baseline bit for bit, the
+/// baseline matches the f64 reference (normalised error <= 1e-5) and the wrong-layout control
+/// misses it (> 1e-2). Timing is reported, not gated here.
+fn cmd_kbench_nvfp4_items(a: &[String]) -> Result<bool> {
+    let p = |i: usize, d: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, k, x_rows, iters, rounds) = (p(0, 2304), p(1, 2304), p(2, 1), p(3, 200), p(4, 5));
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let r = astral_testing::kbench::nvfp4_items(&ctx, n, k, x_rows, iters as u32, rounds as u32)?;
+    let med = |v: &[f64]| {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s[s.len() / 2]
+    };
+    let (b, c) = (med(&r.base_us), med(&r.cand_us));
+    let gb = |us: f64| r.call_bytes / (us * 1e-6) / 1e9;
+    let ok = r.bitwise_equal && r.err_base <= 1e-5 && r.err_wrong > 1e-2;
+    println!("nvfp4 items n{n} k{k} x_rows{x_rows}: bitwise {} | ref err {:.2e} (<= 1e-5) | wrong-layout err {:.2e} (> 1e-2) | {}", r.bitwise_equal, r.err_base, r.err_wrong, if ok { "CHECKS PASS" } else { "CHECKS FAIL" });
+    println!("  base  {b:.2} us ({:.0} GB/s), rounds {:?}", gb(b), r.base_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
+    println!("  items1 {c:.2} us ({:.0} GB/s), rounds {:?}  change {:+.1}%", gb(c), r.cand_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), 100.0 * (c / b - 1.0));
+    Ok(ok)
 }
 
 fn cmd_kbench_mxfp4_f16(a: &[String]) -> Result<bool> {

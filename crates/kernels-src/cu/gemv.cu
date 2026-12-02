@@ -532,7 +532,7 @@ struct QItem {
 
 __device__ __forceinline__ uint4 ld_stream16(const void* p);   // below: L1::no_allocate
 
-template <int WT>
+template <int WT, unsigned NBT = NB>
 __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
                                            const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
                                            u64 mat_aux, const QItem* __restrict__ items, unsigned x_rows, unsigned y_rows,
@@ -543,14 +543,14 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
     if (n >= N) return;
     const unsigned sub = lane % G, mask = (G == 32u ? 0xffffffffu : ((1u << G) - 1u) << (lane & ~(G - 1u)));
     const QItem& it = items[blockIdx.y];
-    const unsigned e = min(it.e, n_mats - 1u), cnt = min(it.n, (unsigned)NB);
+    const unsigned e = min(it.e, n_mats - 1u), cnt = min(it.n, NBT);
     if (cnt == 0) return;   // unused work item (device-built lists end with empty ones)
-    unsigned xr[NB];
+    unsigned xr[NBT];
 #pragma unroll
-    for (unsigned b = 0; b < NB; ++b) xr[b] = min(it.xi[b], x_rows - 1u);
-    float acc[NB];
+    for (unsigned b = 0; b < NBT; ++b) xr[b] = min(it.xi[b], x_rows - 1u);
+    float acc[NBT];
 #pragma unroll
-    for (unsigned b = 0; b < NB; ++b) acc[b] = 0.0f;
+    for (unsigned b = 0; b < NBT; ++b) acc[b] = 0.0f;
     if constexpr (WT == 2) {    // Q8_0: unit = 16 weights
         const unsigned units = K >> 4;
         const uint4* w = reinterpret_cast<const uint4*>(qs + e * mat_qs + (u64)n * K);
@@ -568,7 +568,7 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
                 if (u < units) {
                     const float dw = __half2float(__ushort_as_half(__ldg(wd + (u >> 1))));
 #pragma unroll
-                    for (unsigned b = 0; b < NB; ++b) {
+                    for (unsigned b = 0; b < NBT; ++b) {
                         if (b < cnt) {
                             const uint4 a = __ldg(reinterpret_cast<const uint4*>(xq + (u64)xr[b] * K) + u);
                             int sum = __dp4a((int)wv[i].x, (int)a.x, 0);
@@ -602,7 +602,7 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
                     const float2 d2 = __half22float2(__halves2half2(__ushort_as_half((unsigned short)((sc & 0xffu) << 7)),
                                                                     __ushort_as_half((unsigned short)((sc >> 8) << 7))));
 #pragma unroll
-                    for (unsigned b = 0; b < NB; ++b) {
+                    for (unsigned b = 0; b < NBT; ++b) {
                         if (b < cnt) {
                             const uint4* xv = reinterpret_cast<const uint4*>(xq + (u64)xr[b] * K);
                             const uint4 x0 = __ldg(xv + 2u * u), x1 = __ldg(xv + 2u * u + 1u);
@@ -621,11 +621,11 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
             }
         }
 #pragma unroll
-        for (unsigned b = 0; b < NB; ++b) acc[b] *= 128.0f;
+        for (unsigned b = 0; b < NBT; ++b) acc[b] *= 128.0f;
     }
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
 #pragma unroll
-    for (unsigned b = 0; b < NB; ++b) {
+    for (unsigned b = 0; b < NBT; ++b) {
         float a = acc[b];
 #pragma unroll
         for (unsigned o = G / 2; o > 0; o >>= 1) a += __shfl_xor_sync(mask, a, o);
@@ -643,6 +643,20 @@ __device__ __forceinline__ void gemm_items(const u8* __restrict__ qs, const u8* 
     }
 GEMM_ITEMS_ENTRY(astral_gemm_q8_0_items, 2)
 GEMM_ITEMS_ENTRY(astral_gemm_nvfp4_items, 3)
+
+// K25: the decode form of astral_gemm_nvfp4_items. With one token every work item holds one row,
+// so one accumulator does: the per-row arithmetic (8 lanes a row, lane sub takes units sub + 8 j
+// in order, the same shuffle reduction) is that of gemm_items<3>, bit for bit. Fewer registers
+// and 6 warps a block let a 2304-row matrix run as 96 x 8 = 768 blocks, one wave of 6 per SM on
+// a 128-SM GPU (the 8-row form needs 80 registers: 3 blocks of 8 warps per SM, 1.5 waves).
+// Mirrored by Gemv::launch_items1 in ops.rs.
+extern "C" __global__ void __launch_bounds__(192, 6) astral_gemm_nvfp4_items1(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+    const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
+    const QItem* __restrict__ items, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
+    unsigned n_mats) { PDL_WAIT();
+    gemm_items<3, 1>(qs, aux, xq, xd, y, N, K, mat_qs, mat_aux, items, x_rows, y_rows, mat_scale, n_mats);
+}
 
 // =============================================================================================
 // Tensor-core int8 GEMM for prefill (mma.sync, sm_80+). Same maths as gemm_items: per 32-value

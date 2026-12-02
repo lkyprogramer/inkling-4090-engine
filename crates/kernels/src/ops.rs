@@ -394,6 +394,8 @@ pub struct Gemv {
     /// Small batches (2..=8 tokens) on tensor cores rather than dp4a ([`Gemv::small_mma`]).
     small_mma: bool,
     items: [Function; 2],
+    /// K25: the decode (one row per item) form of the NVFP4 `items` kernel.
+    items1: Function,
     mma: [Function; 2],
     mma2: [Function; 2],
     mma3: [Function; 2],
@@ -451,6 +453,9 @@ fn astral_kernels_src_has_sm90a() -> bool {
 
 /// Activation rows per [`QItem`] (`NB` in gemv.cu).
 pub const QITEM_ROWS: usize = 8;
+
+/// K25: warps per block of `astral_gemm_nvfp4_items1` (its `__launch_bounds__`).
+const ITEMS1_WARPS: u32 = 6;
 
 /// One work item of [`Gemv::launch_items`]: matrix `e` times activation rows `xi[..n]`,
 /// written to output rows `yi[..n]` (`struct QItem` of gemv.cu).
@@ -545,6 +550,11 @@ impl QAct {
         (self.q.device_ptr(), self.d.device_ptr())
     }
 
+    /// Host copies of the int8 values and the per-32 scales (tests and kernel benchmarks).
+    pub fn to_host(&self) -> Result<(Vec<i8>, Vec<f32>)> {
+        Ok((self.q.to_vec()?, self.d.to_vec()?))
+    }
+
     /// Like [`QAct::new`], also keeping an f16 copy (for [`Gemv::launch_mma`]'s f16 kernels).
     pub fn with_f16(ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, max_slots: u32) -> Result<Self> {
         let mut a = Self::new(ctx, k, max_slots)?;
@@ -581,6 +591,7 @@ impl Gemv {
             multi_mma: f("astral_gemv_q8_0_multi_mma")?,
             small_mma: std::env::var_os("ASTRAL_SMALL_DP4A").is_none(),
             items: [f("astral_gemm_q8_0_items")?, f("astral_gemm_nvfp4_items")?],
+            items1: f("astral_gemm_nvfp4_items1")?,
             mma: [f("astral_gemm_q8_0_mma")?, f("astral_gemm_nvfp4_mma")?],
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
@@ -641,6 +652,22 @@ impl Gemv {
             GemvType::Nvfp4 => 1,
             t => return Err(invalid(format!("launch_items: {t:?} has no int8-activation kernel"))),
         };
+        self.launch_items_with(&self.items[fi], Self::ROWS_PER_BLOCK, stream, m, x, x_rows, y, y_rows, items, n_items)
+    }
+
+    /// K25: [`Gemv::launch_items`] for NVFP4 items of at most one row each (decode: one token,
+    /// each routed expert once). Same per-row arithmetic and output; only the first row of an
+    /// item is computed, so callers must not pass items with more rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_items1(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, x_rows: u32, y: &mut dyn DevMut<f32>, y_rows: u32, items: &DeviceBuffer<u32>, n_items: u32) -> Result<()> {
+        if m.ty != GemvType::Nvfp4 {
+            return Err(invalid(format!("launch_items1: {:?} is not NVFP4", m.ty)));
+        }
+        self.launch_items_with(&self.items1, ITEMS1_WARPS, stream, m, x, x_rows, y, y_rows, items, n_items)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_items_with(&self, f: &Function, warps: u32, stream: &Stream, m: &GemvMatrix, x: &QAct, x_rows: u32, y: &mut dyn DevMut<f32>, y_rows: u32, items: &DeviceBuffer<u32>, n_items: u32) -> Result<()> {
         if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots {
             return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix", x.k, m.k)));
         }
@@ -670,11 +697,12 @@ impl Gemv {
             param(&mut psc),
             param(&mut nm),
         ];
-        let rows = Self::ROWS_PER_BLOCK * Self::q_rows_per_warp(m.ty);
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(rows), n_items, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match GEMM_ITEMS_ENTRY in gemv.cu; planes validated at upload, the
-        // item words cover n_items, y covers y_rows, and the kernel clamps every index.
-        unsafe { self.items[fi].launch(cfg, stream, &mut params) }
+        let rows = warps * Self::q_rows_per_warp(m.ty);
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(rows), n_items, 1), block: (32 * warps, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match GEMM_ITEMS_ENTRY / astral_gemm_nvfp4_items1 in gemv.cu; planes
+        // validated at upload, the item words cover n_items, y covers y_rows, and the kernel
+        // clamps every index.
+        unsafe { f.launch(cfg, stream, &mut params) }
     }
 
     /// Tensor-core grouped GEMM (prefill): `y[yidx[j]] = W_e x[xidx[j]]` for the tokens `j` of

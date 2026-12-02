@@ -1852,6 +1852,13 @@ fn side_q8() -> bool {
     std::env::var_os("ASTRAL_SIDE_BF16").is_none()
 }
 
+/// K25: the decode NVFP4 expert GEMM as the one-row, 6-warp kernel (`ASTRAL_NVFP4_ITEMS1=1`;
+/// off by default while it is a candidate).
+fn nvfp4_items1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_NVFP4_ITEMS1").is_some_and(|v| v != "0"))
+}
+
 /// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).
 fn prefill_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2319,9 +2326,19 @@ fn layer(
             // on the GPU (graph-capturable).
             let mi = astral_kernels::inkling::moe_items_bound(p32, cfg.n_expert as u32);
             ex.ops.moe_group_q(st, &s.ids, p32, k, cfg.n_expert as u32, &mut s.items_gu, &mut s.items_dn, mi)?;
-            ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
+            // K25: one token routes each used expert once, so every item holds one row.
+            let one = ntok == 1 && nvfp4_items1() && l.gate_up.ty == GemvType::Nvfp4 && l.down.ty == GemvType::Nvfp4;
+            if one {
+                ex.gemv.launch_items1(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
+            } else {
+                ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
+            }
             ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-            ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
+            if one {
+                ex.gemv.launch_items1(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
+            } else {
+                ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
+            }
         } else if use_mma() && !host_group() {
             // Group the (token, expert) pairs by expert on the GPU: no host sync.
             // Few tokens (verify passes): launch only as many items as can be used.
