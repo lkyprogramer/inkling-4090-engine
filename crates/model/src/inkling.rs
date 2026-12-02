@@ -604,7 +604,7 @@ pub struct Session {
     graph: Option<GraphExec>,
     /// `reset()` as a graph (the conv-state memsets), for the same reason as graph prefill.
     reset_graph: Option<GraphExec>,
-    /// K24 (`ASTRAL_PREFILL_REUSE=1`, off by default): the last captured graph of a full prefill
+    /// K24 (on by default, `ASTRAL_PREFILL_REUSE=0` turns it off): the last captured graph of a full prefill
     /// block (key: active draft address and epoch) and the epoch of the installed draft.
     prefill_graph: Option<((usize, u64), GraphExec)>,
     spec_epoch: u64,
@@ -1852,10 +1852,10 @@ fn side_q8() -> bool {
     std::env::var_os("ASTRAL_SIDE_BF16").is_none()
 }
 
-/// K24: replay the full-block prefill graph (`ASTRAL_PREFILL_REUSE=1`; off by default).
+/// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).
 fn prefill_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_PREFILL_REUSE").is_some())
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_PREFILL_REUSE").is_none_or(|v| v != "0"))
 }
 
 /// Group MoE picks on the host (one sync per layer) instead of on the GPU.
