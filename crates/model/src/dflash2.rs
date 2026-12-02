@@ -340,6 +340,12 @@ impl Df2 {
         Ok(())
     }
 
+    /// T55 diagnostics: the selector chances of the first `n` drafts of the last draft step (call
+    /// after the stream has finished that step).
+    pub fn chance_host(&self, n: usize) -> Result<Vec<f32>> {
+        self.chance.to_vec_range(0, n.clamp(1, self.cfg.block - 1))
+    }
+
     /// One draft step: the block for anchor `token[0]` at position `info[2]`; writes `n` drafts to
     /// `token[1..=n]` (and their selector chances).
     #[allow(clippy::too_many_arguments)]

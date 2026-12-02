@@ -1290,6 +1290,13 @@ impl Session {
         let round = sp.rounds[kv].as_ref().ok_or_else(|| bad("spec_next: call spec_begin first".into()))?;
         // The round overwrites the current proposals with drafts for the next round.
         let trace = if sp.log.is_some() && std::env::var_os("ASTRAL_SPEC_LOG_PROPOSALS").is_some() { Some(s.token.to_vec_range(0, kv + 1)?) } else { None };
+        // T55: the DFlash2 selector chances of this round's drafts (read before the round redrafts).
+        let chance = if sp.log.is_some() && std::env::var_os("ASTRAL_SPEC_LOG_CHANCE").is_some() {
+            stream.synchronize()?;
+            sp.df2.as_deref().map(|d| d.chance_host(sp.k)).transpose()?
+        } else {
+            None
+        };
         let t0 = std::time::Instant::now();
         round.launch(stream)?;
         stream.synchronize()?;
@@ -1304,6 +1311,9 @@ impl Session {
                 let next_pos = s.pos.to_vec_range(0, 1)?[0];
                 let row = serde_json::json!({"pos": *pos, "k": kv, "acc": i64::from(o[0]) - 1, "ms": ms, "anchor": input[0],
                     "proposed": &input[1..], "emitted": &o[1..=c], "next_pos": next_pos});
+                writeln!(log, "{row}")
+            } else if let Some(chance) = chance {
+                let row = serde_json::json!({"pos": *pos, "k": kv, "acc": c - 1, "ms": ms, "chance": chance});
                 writeln!(log, "{row}")
             } else {
                 writeln!(log, "{{\"pos\":{},\"k\":{kv},\"acc\":{},\"ms\":{ms:.4}}}", *pos, c - 1)
