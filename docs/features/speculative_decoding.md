@@ -24,9 +24,9 @@ A round verifying *k* drafts only drafts the *k* + 1 tokens the next round can u
 
 On a 16-prompt benchmark, adaptive length reached 241.2 tok/s against 234.6 tok/s for a fixed *k* = 3.
 
-### Chance window (DFlash2 greedy requests, default)
+### Chance window (DFlash2 greedy requests from position 32,768, default)
 
-The DFlash2 selector gives each draft a chance: the softmax of its 16 candidate scores at the pick. With the chance policy (the default with the DFlash2 draft; `ASTRAL_SPEC_POLICY=burst` restores the burst rule), a greedy request drafts all 7 tokens every round. The next round then verifies the longest prefix of those drafts whose chances multiply to at least `tau` (default 0.65), and always at least one draft. Sampled requests and the DSpark draft keep the burst rule.
+The DFlash2 selector gives each draft a chance: the softmax of its 16 candidate scores at the pick. With the chance policy (the default with the DFlash2 draft for greedy requests that decode from position `ASTRAL_SPEC_CHANCE_FROM` = 32,768 on; `ASTRAL_SPEC_POLICY=burst` restores the burst rule everywhere), a greedy request drafts all 7 tokens every round. The next round then verifies the longest prefix of those drafts whose chances multiply to at least `tau` (default 0.65), and always at least one draft. Sampled requests and the DSpark draft keep the burst rule.
 
 T55 estimated this rule offline from round logs at 5 context lengths, from short prompts to 200K. Against the measured burst rule, it gained 7.7% at worst and 9.3% on average, in-sample.
 
@@ -50,6 +50,7 @@ T54 measured this offline on 18 prompt groups and 3 sampling settings, with `rho
 | `ASTRAL_SPEC_KMIN` | `2` | Fewest drafts the adaptive policy verifies |
 | `ASTRAL_SPEC_POLICY=burst` | chance window for DFlash2 greedy requests, burst rule otherwise | Burst rule for every request (the chance window verifies the draft prefix whose selector chances multiply to at least `ASTRAL_SPEC_TAU`) |
 | `ASTRAL_SPEC_TAU` | `0.65` | Chance-window threshold |
+| `ASTRAL_SPEC_CHANCE_FROM` | `32768` | First decode position that takes the chance window (0: every greedy DFlash2 request) |
 | `ASTRAL_SPEC_POLICY=model` | burst rule | Pick *k* from per-position acceptance rates and measured round times instead |
 | `ASTRAL_SPEC_GROW`, `ASTRAL_SPEC_SHRINK` | `1`, `dec` | Burst-rule step sizes (`dec`, `jump`, `half`) |
 | `ASTRAL_DRAFT_HEAD_FP4=1` | off | NVFP4 copy of the LM head for the draft's base logits |

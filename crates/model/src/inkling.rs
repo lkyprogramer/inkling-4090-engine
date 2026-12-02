@@ -1080,7 +1080,7 @@ impl Session {
             sp.df2 = Some(Box::new(df));
         }
         // The chance window reads the DFlash2 selector's chances; a DSpark draft keeps the burst rule.
-        sp.policy.chance &= sp.df2.is_some();
+        sp.policy.chance_on &= sp.df2.is_some();
         // Conv rollback table: (state, hist, channels) per slot and site.
         let (kvw, d) = (c.kv_width(), c.dim);
         let ho = hist_offsets(k + 1, kvw, d);
@@ -1235,6 +1235,16 @@ impl Session {
             let kmax = sp.k;
             let g = stream.capture(|st| sp.draft(st, gemv, ops, w, &s.token, &s.smp, kmax))?;
             sp.first = Some(g);
+        }
+        // T55d: the chance window for greedy DFlash2 requests decoding from chance_from on. The two
+        // modes capture different round graphs (drafts left, shortest round), so each keeps its own.
+        let want = sp.policy.chance_for(*pos as usize, *sampled);
+        if want != sp.policy.chance {
+            sp.policy.chance = want;
+            std::mem::swap(&mut sp.rounds, &mut sp.rounds_other);
+            if !want {
+                sp.policy.cur = sp.policy.cur.clamp(sp.policy.kmin, sp.policy.kmax);
+            }
         }
         // One round graph per verified length (captured once; capture runs nothing).
         let (lo, hi) = if sp.policy.adaptive { (sp.policy.kfloor(), sp.k) } else { (sp.k, sp.k) };

@@ -409,6 +409,9 @@ impl DraftWeights {
     }
 }
 
+/// T55d: default first position of the chance window.
+pub const CHANCE_FROM_DEFAULT: usize = 32768;
+
 /// T55 chance window: the selector-chance product a draft prefix must keep (in-sample best
 /// worst-bucket tau on T55 W with at least one draft per round, `tools/t55/results/t55c_tau.txt`).
 pub const CHANCE_TAU_DEFAULT: f64 = 0.65;
@@ -441,7 +444,13 @@ pub struct Policy {
     /// DFlash2 requests verify the longest draft prefix whose selector chances multiply to at least
     /// `tau` (`ASTRAL_SPEC_TAU`), at least one draft; sampled requests and DSpark keep the burst rule
     /// (`enable_spec` clears the flag for a DSpark draft).
+    /// `chance` is the current request's mode, set by `spec_begin` from [`Policy::chance_for`].
     pub chance: bool,
+    /// The chance window is configured (adaptive drafting with the DFlash2 draft).
+    pub chance_on: bool,
+    /// T55d: first decode position that takes the chance window (`ASTRAL_SPEC_CHANCE_FROM`, default
+    /// 32,768; 0 gives every greedy request the window, as T55c did).
+    pub chance_from: usize,
     tau: f64,
 }
 
@@ -478,9 +487,17 @@ impl Policy {
                 Ok("half") => 2,
                 _ => 0,
             },
-            chance: adaptive && std::env::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v == "chance"),
+            chance: false,
+            chance_on: adaptive && std::env::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v == "chance"),
+            chance_from: env("ASTRAL_SPEC_CHANCE_FROM", CHANCE_FROM_DEFAULT as f64) as usize,
             tau: env("ASTRAL_SPEC_TAU", CHANCE_TAU_DEFAULT),
         }
+    }
+
+    /// Whether a request decoding from position `pos` takes the chance window: configured on, greedy,
+    /// and `pos >= chance_from` (T55d measured the gain only there; short contexts stay on the burst rule).
+    pub fn chance_for(&self, pos: usize, sampled: bool) -> bool {
+        self.chance_on && !sampled && pos >= self.chance_from
     }
 
     /// The shortest round the policy can pick (round graphs are captured from it to `kmax`).
@@ -723,6 +740,8 @@ pub struct Spec {
     pub(crate) work_pf: DevWork,
     /// Round graphs by the number of drafts verified (index k, 1..=self.k).
     pub(crate) rounds: Vec<Option<GraphExec>>,
+    /// Round graphs of the other chance mode, swapped with `rounds` when a request changes mode.
+    pub(crate) rounds_other: Vec<Option<GraphExec>>,
     pub(crate) first: Option<GraphExec>,
     /// Chooses how many of the drafted tokens each round verifies.
     pub policy: Policy,
@@ -776,6 +795,7 @@ impl Spec {
             part_i: DeviceBuffer::zeroed(ctx, 8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
             work_pf: DevWork::new(ctx, tmax.div_ceil(astral_kernels::ops::MMA_TOKENS), tmax)?,
             rounds: (0..=k).map(|_| None).collect(),
+            rounds_other: (0..=k).map(|_| None).collect(),
             first: None,
             policy: Policy::new(k, std::env::var_os("ASTRAL_SPEC_FIXED").is_none()),
             last_rows: 1,
@@ -911,10 +931,15 @@ mod scratch_tests {
         assert_eq!(q.window(&[1.0; 7]), 3);
         p.tau = 0.0;
         assert_eq!(p.window(&[0.01; 7]), 7);
-        // T55c: on by default for adaptive drafting, never for a fixed k.
-        if std::env::var_os("ASTRAL_SPEC_POLICY").is_none() {
-            assert!(Policy::new(7, true).chance);
-            assert!(!Policy::new(7, false).chance);
+        // T55c / T55d: configured on by default for adaptive drafting, never for a fixed k; a request
+        // takes it when greedy and decoding from position chance_from (32,768) on.
+        if std::env::var_os("ASTRAL_SPEC_POLICY").is_none() && std::env::var_os("ASTRAL_SPEC_CHANCE_FROM").is_none() {
+            let p = Policy::new(7, true);
+            assert!(p.chance_on && !p.chance && p.chance_from == 32768);
+            assert!(!Policy::new(7, false).chance_on);
+            assert!(p.chance_for(32768, false) && p.chance_for(200_000, false));
+            assert!(!p.chance_for(32767, false) && !p.chance_for(40_000, true));
+            assert!(!Policy::new(7, false).chance_for(40_000, false));
         }
     }
 
