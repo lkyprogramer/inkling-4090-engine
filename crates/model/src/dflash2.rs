@@ -111,6 +111,22 @@ struct Layer {
     k_norm: DeviceBuffer<f32>,
 }
 
+/// T54 diagnostics: what the selector chose from in the last draft step, rows 1..=n.
+#[derive(Debug, Clone)]
+pub struct Df2Snapshot {
+    /// Selector rank (entries of one gate row).
+    pub rank: usize,
+    /// Score cap of the selector (`score = cap tanh(s / cap)`; 0 means no cap).
+    pub cap: f32,
+    /// Top-16 token ids and their head logits, 16 per row.
+    pub cand_i: Vec<i32>,
+    pub cand_v: Vec<f32>,
+    /// The selector gate of each row (`rank` values per row).
+    pub gate: Vec<f32>,
+    /// The selector's softmax probability of each drafted token.
+    pub chance: Vec<f32>,
+}
+
 /// The DFlash2 draft: weights, its sliding-window K/V and the block buffers.
 pub struct Df2 {
     pub cfg: Df2Config,
@@ -338,6 +354,21 @@ impl Df2 {
             ops.head_prep(st, kp + 4 * kvw as u64, 2 * kvw, HeadDst::Cache(self.vc[l].r()), None, false, pos, ru, kvh, c.theta, c.eps)?;
         }
         Ok(())
+    }
+
+    /// T54 diagnostics: host copies of the candidates, gates and chances of the last draft step
+    /// for its first `n` rows (call after the stream has finished that step).
+    pub fn snapshot(&self, n: usize) -> Result<Df2Snapshot> {
+        let n = n.clamp(1, self.cfg.block - 1);
+        let (k, r) = (DF2_TOPK as usize, self.cfg.rank);
+        Ok(Df2Snapshot {
+            rank: r,
+            cap: self.cfg.cap,
+            cand_i: self.cand_i.to_vec_range(0, n * k)?,
+            cand_v: self.cand_v.to_vec_range(0, n * k)?,
+            gate: self.gate.to_vec_range(0, n * r)?,
+            chance: self.chance.to_vec_range(0, n)?,
+        })
     }
 
     /// One draft step: the block for anchor `token[0]` at position `info[2]`; writes `n` drafts to

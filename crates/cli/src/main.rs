@@ -945,6 +945,11 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     {
         return Err(bad("all-row verify requires safe case names, decode positions and a full draft of trailing tokens".into()));
     }
+    // T54: with all-row evidence, also the DFlash2 candidates, gates and chances of each round.
+    let dump_df2 = std::env::var_os("ASTRAL_DUMP_DF2").is_some();
+    if dump_df2 && !all_rows {
+        return Err(bad("ASTRAL_DUMP_DF2 needs ASTRAL_DUMP_VERIFY_ALL_ROWS".into()));
+    }
     std::fs::create_dir_all(out)?;
     let row_dir = format!("{out}/rows");
     let mut evidence = if all_rows {
@@ -953,6 +958,7 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     } else {
         None
     };
+    let mut df2_log = if dump_df2 { Some(std::io::BufWriter::new(std::fs::File::create(format!("{row_dir}/df2.jsonl"))?)) } else { None };
     let capacity = dump_capacity(cap + k + 16)?;
     let mut s = load_session(path, capacity)?;
     if std::env::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
@@ -968,6 +974,7 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
         let mut want = lens[1..].iter().copied().peekable();
         while want.peek().is_some() {
             let inputs = if all_rows { Some(s.spec_next_inputs()?) } else { None };
+            let df2 = if dump_df2 { Some(s.spec_df2_snapshot()?.ok_or_else(|| bad("ASTRAL_DUMP_DF2: the draft is not DFlash2".into()))?) } else { None };
             let got = s.spec_next()?;
             let c = got.len();
             if c == 0 {
@@ -992,6 +999,10 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
                 }
                 writeln!(evidence, "{}", serde_json::json!({"case": name, "pos": p, "inputs": inputs, "outputs": got}))?;
             }
+            if let (Some(d), Some(log)) = (df2, df2_log.as_mut()) {
+                let row = serde_json::json!({"case": name, "pos": p, "rank": d.rank, "cap": d.cap, "cand_i": d.cand_i, "cand_v": d.cand_v, "gate": d.gate, "chance": d.chance});
+                writeln!(log, "{row}")?;
+            }
             while let Some(l) = want.next_if(|&l| l <= p + c) {
                 let row = l - p - 1;
                 let bytes: Vec<u8> = rows[row].iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -1004,6 +1015,9 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     }
     if let Some(evidence) = evidence.as_mut() {
         evidence.flush()?;
+    }
+    if let Some(log) = df2_log.as_mut() {
+        log.flush()?;
     }
     std::fs::write(format!("{out}/verify{k}.tsv"), index)?;
     Ok(true)

@@ -1380,6 +1380,14 @@ impl Session {
         Ok(inputs.into_iter().map(|token| token as u32).collect())
     }
 
+    /// T54 diagnostics: the DFlash2 candidates behind the drafts that
+    /// [`Session::spec_next_inputs`] returns (none when the draft is not DFlash2).
+    pub fn spec_df2_snapshot(&self) -> Result<Option<crate::dflash2::Df2Snapshot>> {
+        let sp = self.spec.as_deref().ok_or_else(|| bad("spec_df2_snapshot: speculative decoding is not enabled".into()))?;
+        self.stream.synchronize()?;
+        sp.df2.as_deref().map(|d| d.snapshot(sp.policy.cur)).transpose()
+    }
+
     /// Diagnostics: the logits of every row of the last speculative verify pass (rows `0..=k`,
     /// unpadded vocabulary). Rows past the accepted prefix saw rejected drafts.
     pub fn spec_round_logits(&self) -> Result<Vec<Vec<f32>>> {
