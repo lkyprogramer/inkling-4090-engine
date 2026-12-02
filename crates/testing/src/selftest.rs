@@ -48,6 +48,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     split_k_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
     df2_select_cases(ctx, &mut out)?;
+    dsp_commit_cases(ctx, &mut out)?;
     Ok(out)
 }
 
@@ -225,6 +226,92 @@ fn df2_select_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
     let (g0, g1) = (prm_of(0.0, 42)?, prm_of(1.0, 42)?);
     let pass = greedy.0.iter().all(|&v| v == ids[0]) && draft(Some(&g0), 0.75, 1000)? == greedy && draft(Some(&g1), 0.0, 1000)? == greedy;
     out.push(exact("astral_df2_select", "greedy: no C1K, greedy prm and rho 0 agree bit for bit".into(), pass, None));
+    Ok(())
+}
+
+/// `astral_dsp_accept` then `astral_dsp_conv_commit` (KVX-03a). For k = 1..7 drafts with the first
+/// j matching (j = 0..k), accept must emit [j + 1, the j drafts, the target's pick after them], put
+/// that pick in token[0], set info = [n, j, n + j + 1] and pos = n + j + 1. conv_commit must then
+/// leave, in every channel of two table entries of different widths (one launch), the last three
+/// inputs of the channel's time series [old state; history rows 0..=j]. Values encode (entry,
+/// channel, time), so the oracle needs no index arithmetic. A second round from the committed
+/// state (j2 = k - j) must give the last three inputs over both rounds. Negative controls on the
+/// device: committing j rows (anchor left out) must miss the oracle in every case, and committing
+/// all k + 1 rows in every case with j < k.
+fn dsp_commit_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_gpu::Dev;
+    use astral_kernels::dspark::DsparkOps;
+    let reg = KernelRegistry::load(ctx)?;
+    let dops = DsparkOps::new(&reg)?;
+    let st = Stream::new(ctx)?;
+    // 300 channels span two 256-thread blocks.
+    let widths = [5usize, 300];
+    let val = |e: usize, c: usize, t: i64| (e * 1_000_000 + c * 1_000) as f32 + (t + 100) as f32;
+    // State after `total` inputs: per channel the inputs at times total - 3 .. total - 1 (times -3..-1 are the old state).
+    let state_at = |e: usize, w: usize, total: i64| -> Vec<f32> { (0..w).flat_map(|c| (0..3i64).map(move |i| val(e, c, total - 3 + i))).collect() };
+    let hist_from = |e: usize, w: usize, rows: usize, t0: i64| -> Vec<f32> { (0..rows).flat_map(|r| (0..w).map(move |c| val(e, c, t0 + r as i64))).collect() };
+    let fresh = || -> Result<Vec<DeviceBuffer<f32>>> { widths.iter().enumerate().map(|(e, &w)| DeviceBuffer::from_slice(ctx, &state_at(e, w, 0))).collect() };
+    // One round on `states`: accept k drafts of which the first j match, then commit. `commit_j`
+    // replaces info[1] for the commit (negative controls). Returns (accept as expected, states).
+    let round = |states: &[DeviceBuffer<f32>], k: usize, j: usize, n: i32, t0: i64, commit_j: Option<i32>| -> Result<(bool, Vec<Vec<f32>>)> {
+        let hist: Vec<DeviceBuffer<f32>> = widths.iter().enumerate().map(|(e, &w)| DeviceBuffer::from_slice(ctx, &hist_from(e, w, k + 1, t0))).collect::<Result<_>>()?;
+        let table: Vec<u64> = states.iter().zip(&hist).zip(widths).flat_map(|((s, h), w)| [s.dptr(), h.dptr(), w as u64]).collect();
+        let table = DeviceBuffer::from_slice(ctx, &table)?;
+        let next_all: Vec<i32> = (0..=k as i32).map(|i| 500 + 3 * i).collect();
+        let mut tok = vec![7i32; k + 1];
+        for (i, &v) in next_all[..k].iter().enumerate() {
+            tok[1 + i] = if i < j { v } else { v + 1 };
+        }
+        let next_b = DeviceBuffer::from_slice(ctx, &next_all)?;
+        let mut token = DeviceBuffer::from_slice(ctx, &tok)?;
+        let mut outb = DeviceBuffer::from_slice(ctx, &vec![-1i32; k + 2])?;
+        let mut info = DeviceBuffer::from_slice(ctx, &[-1i32; 3])?;
+        let mut pos = DeviceBuffer::from_slice(ctx, &[n])?;
+        dops.accept(&st, &next_b, &mut token, k as u32, &mut outb, &mut info, &mut pos, None)?;
+        st.synchronize()?;
+        let (o, tk, inf, p) = (outb.to_vec()?, token.to_vec()?, info.to_vec()?, pos.to_vec()?);
+        let mut want = vec![j as i32 + 1];
+        want.extend_from_slice(&tok[1..=j]);
+        want.push(next_all[j]);
+        let ok = o[..j + 2] == want[..] && o[j + 2..].iter().all(|&v| v == -1) && tk[0] == next_all[j] && inf == [n, j as i32, n + j as i32 + 1] && p == [n + j as i32 + 1];
+        let commit_info = match commit_j {
+            Some(x) => DeviceBuffer::from_slice(ctx, &[n, x, 0])?,
+            None => info,
+        };
+        dops.conv_commit(&st, &table, widths.len() as u32, 300, &commit_info)?;
+        st.synchronize()?;
+        Ok((ok, states.iter().map(|s| s.to_vec()).collect::<Result<_>>()?))
+    };
+    // Two rounds of at most 8 positions each stay below the KV8 context limit of 205,824.
+    let n0 = 205_807i32;
+    let (mut cases, mut acc_ok, mut r1_ok, mut r2_ok, mut omit_hit, mut all_hit, mut all_need) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for k in 1..=7usize {
+        for j in 0..=k {
+            cases += 1;
+            let t1 = j as i64 + 1;
+            let states = fresh()?;
+            let (a1, s1) = round(&states, k, j, n0, 0, None)?;
+            r1_ok += widths.iter().enumerate().all(|(e, &w)| s1[e] == state_at(e, w, t1)) as usize;
+            let j2 = k - j;
+            let (a2, s2) = round(&states, k, j2, n0 + j as i32 + 1, t1, None)?;
+            r2_ok += widths.iter().enumerate().all(|(e, &w)| s2[e] == state_at(e, w, t1 + j2 as i64 + 1)) as usize;
+            acc_ok += (a1 && a2) as usize;
+            let (_, so) = round(&fresh()?, k, j, n0, 0, Some(j as i32 - 1))?;
+            omit_hit += widths.iter().enumerate().any(|(e, &w)| so[e] != state_at(e, w, t1)) as usize;
+            if j < k {
+                all_need += 1;
+                let (_, sa) = round(&fresh()?, k, j, n0, 0, Some(k as i32))?;
+                all_hit += widths.iter().enumerate().any(|(e, &w)| sa[e] != state_at(e, w, t1)) as usize;
+            }
+        }
+    }
+    let pass = cases == 35 && acc_ok == cases && r1_ok == cases && r2_ok == cases && omit_hit == cases && all_hit == all_need;
+    out.push(exact(
+        "astral_dsp_conv_commit",
+        "accept + conv_commit: k 1..7, j 0..k, two rounds, widths 5 / 300".into(),
+        pass,
+        Some(format!("{cases} cases: accept {acc_ok}, round 1 {r1_ok}, round 2 {r2_ok}; controls: anchor left out {omit_hit}/{cases}, all rows {all_hit}/{all_need}")),
+    ));
     Ok(())
 }
 
