@@ -409,6 +409,10 @@ impl DraftWeights {
     }
 }
 
+/// T55 chance window: the selector-chance product a draft prefix must keep (in-sample best
+/// worst-bucket tau on T55 W with at least one draft per round, `tools/t55/results/t55c_tau.txt`).
+pub const CHANCE_TAU_DEFAULT: f64 = 0.65;
+
 /// Adaptive draft length. The draft always proposes `kmax` tokens; each round verifies the
 /// first `cur` of them. The policy keeps a decayed acceptance rate per draft position and the
 /// measured round time per verified length, and picks the length with the most expected
@@ -416,10 +420,6 @@ impl DraftWeights {
 /// much more often than later ones, and predictable stretches come in bursts), hence per
 /// position.
 #[derive(Debug, Clone)]
-/// T55 chance window: the selector-chance product a draft prefix must keep (in-sample best
-/// worst-bucket tau on T55 W with at least one draft per round, `tools/t55/results/t55c_tau.txt`).
-pub const CHANCE_TAU_DEFAULT: f64 = 0.65;
-
 pub struct Policy {
     pub adaptive: bool,
     pub kmin: usize,
