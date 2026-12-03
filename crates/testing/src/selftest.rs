@@ -46,10 +46,58 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     gemv_cases(ctx, &mut out)?;
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
+    q8_mma4_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
     df2_select_cases(ctx, &mut out)?;
     dsp_commit_cases(ctx, &mut out)?;
     Ok(out)
+}
+
+/// K22-E: `Gemv::launch_q8_mma4` (128 x 128 tile) against `Gemv::launch_mma` (mma3) bit for bit, on
+/// shapes where mma3 does not split K ((n / 64) x 64-token items >= 256, so `q8_mma4_exact` holds):
+/// full and partial 128-token items (600 = 4 x 128 + 88, 305 = 2 x 128 + 49 tokens) and a permuted
+/// output row map, so a wrong token or row index shows.
+fn q8_mma4_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{MmaWork, QAct};
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x22E);
+    for &(n, k, nt) in &[(2048usize, 256usize, 600usize), (4096, 128, 305)] {
+        let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let mut qa = QAct::with_f16(ctx, k as u32, nt as u32)?;
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut qa)?;
+        // gcd(7, nt) == 1: a permutation of the output rows.
+        let rows: Vec<(u32, u32)> = (0..nt as u32).map(|t| (t, (t * 7 + 3) % nt as u32)).collect();
+        let run = |chunk: usize| -> Result<Vec<f32>> {
+            let mut w = MmaWork::default();
+            w.push_chunked(0, &rows, chunk);
+            let (items, xidx, yidx) = (DeviceBuffer::from_slice(ctx, &w.items)?, DeviceBuffer::from_slice(ctx, &w.xidx)?, DeviceBuffer::from_slice(ctx, &w.yidx)?);
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+            let (ni, il) = (w.n_items(), w.xidx.len() as u32);
+            if chunk == 128 {
+                g.launch_q8_mma4(&stream, &m, &qa, nt as u32, &mut y, nt as u32, &items, ni, &xidx, &yidx, il)?;
+            } else {
+                g.launch_mma(&stream, &m, &qa, nt as u32, &mut y, nt as u32, &items, ni, &xidx, &yidx, il)?;
+            }
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let (y3, y4) = (run(64)?, run(128)?);
+        let same = y3.iter().zip(&y4).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+        let nz = y4.iter().filter(|v| **v != 0.0).count();
+        let exact_shape = g.q8_mma4_exact(&m, &qa, nt.div_ceil(64) as u32);
+        out.push(exact(
+            "gemm_q8_0_mma4",
+            format!("Q8_0 n{n} k{k} t{nt}: bit-identical to mma3"),
+            exact_shape && same == y3.len() && nz == y4.len(),
+            Some(format!("{same} of {} equal, {nz} nonzero, exact shape {exact_shape}", y3.len())),
+        ));
+    }
+    Ok(())
 }
 
 /// `astral_ink_sample`: frequencies over 262144 positions of one 24-token distribution against the
