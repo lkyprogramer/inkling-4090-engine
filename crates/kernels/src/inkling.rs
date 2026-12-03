@@ -255,10 +255,11 @@ impl InklingOps {
             attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             attn_prefill_h: f("astral_ink_attn_prefill_h")?,
             attn_prefill_kv8_h: f("astral_ink_attn_prefill_kv8_h")?,
-            // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 only the FP8 global K/V (ASTRAL_KV8, contexts above
-            // 65,536 by default).
+            // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 (the default) only the FP8 global K/V (ASTRAL_KV8,
+            // contexts above 65,536 by default), =0 neither.
             attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
-            attn_f16acc_kv8: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1" || v == "kv8"),
+            // K22-N3L default (step 1 KEEP, T44 KL check passed): on unless ASTRAL_ATTN_F16ACC=0.
+            attn_f16acc_kv8: !std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "0"),
             moe_group: f("astral_ink_moe_group")?,
             moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
