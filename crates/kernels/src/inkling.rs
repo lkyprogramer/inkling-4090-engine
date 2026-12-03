@@ -95,8 +95,11 @@ pub struct InklingOps {
     /// or `attn_f16acc_kv8` (FP8 global K/V, K22-N3L) is set.
     attn_prefill_h: Function,
     attn_prefill_kv8_h: Function,
+    /// K22-N4: `attn_prefill_kv8_h` with Q K^T accumulated in f16 as well, used when `attn_f16acc_kv8_qk` is set.
+    attn_prefill_kv8_hq: Function,
     attn_f16acc: bool,
     attn_f16acc_kv8: bool,
+    attn_f16acc_kv8_qk: bool,
     moe_group: Function,
     moe_group128: Function,
     moe_group_q: Function,
@@ -255,11 +258,14 @@ impl InklingOps {
             attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             attn_prefill_h: f("astral_ink_attn_prefill_h")?,
             attn_prefill_kv8_h: f("astral_ink_attn_prefill_kv8_h")?,
+            attn_prefill_kv8_hq: f("astral_ink_attn_prefill_kv8_hq")?,
             // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 (the default) only the FP8 global K/V (ASTRAL_KV8,
             // contexts above 65,536 by default), =0 neither.
             attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
             // K22-N3L default (step 1 KEEP, T44 KL check passed): on unless ASTRAL_ATTN_F16ACC=0.
             attn_f16acc_kv8: !std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "0"),
+            // K22-N4: ASTRAL_ATTN_F16ACC=kv8qk is the kv8 mode plus f16 accumulation of Q K^T.
+            attn_f16acc_kv8_qk: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "kv8qk"),
             moe_group: f("astral_ink_moe_group")?,
             moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
@@ -1516,6 +1522,7 @@ impl InklingOps {
             (false, false, _) => &self.attn_prefill,
             (false, true, _) => &self.attn_prefill_h,
             (true, _, false) => &self.attn_prefill_kv8,
+            (true, _, true) if self.attn_f16acc_kv8_qk => &self.attn_prefill_kv8_hq,
             (true, _, true) => &self.attn_prefill_kv8_h,
         };
         Self::go(f, s, LaunchConfig { grid: (ntok.div_ceil(64), a.heads, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)

@@ -1998,7 +1998,8 @@ __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
 
 // H (K22-N3, ASTRAL_ATTN_F16ACC=1): P V of each 64-key tile accumulates in f16 (as llama.cpp's mma flash
 // attention keeps VKQ in half2) and is added to the f32 output accumulator once per tile; S = Q K^T stays f32.
-template <bool KV8, bool H = false>
+// QH (K22-N4, ASTRAL_ATTN_F16ACC=kv8qk, used with KV8 and H only): S = Q K^T accumulates in f16 as well.
+template <bool KV8, bool H = false, bool QH = false>
 __device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
@@ -2120,13 +2121,32 @@ __device__ __forceinline__ void attn_prefill_body(
         const unsigned kfrag = (unsigned)__cvta_generic_to_shared(Ks + (lane & 7u) * FA_ROW + ((lane >> 3) & 1u) * 8u);
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) {
-            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            if constexpr (QH) {
+                // K22-N4: the 8 k-steps into f16 accumulators, widened once per key column block. |q . k| is at most
+                // qk_clip^2 * tau (512 x 1.49 at 1M positions), far inside the f16 range.
+                unsigned sh[2] = {0u, 0u};
 #pragma unroll
-            for (unsigned ks = 0; ks < 8; ++ks) {
-                unsigned b0, b1;
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                             : "=r"(b0), "=r"(b1) : "r"(kfrag + (nt * 8u * FA_ROW + ks * 16u) * 2u));
-                mma_f16(s[nt], qa[ks], b0, b1);
+                for (unsigned ks = 0; ks < 8; ++ks) {
+                    unsigned b0, b1;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                                 : "=r"(b0), "=r"(b1) : "r"(kfrag + (nt * 8u * FA_ROW + ks * 16u) * 2u));
+                    mma_f16h(sh, qa[ks], b0, b1);
+                }
+                const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&sh[0]));
+                const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&sh[1]));
+                s[nt][0] = lo.x;
+                s[nt][1] = lo.y;
+                s[nt][2] = hi.x;
+                s[nt][3] = hi.y;
+            } else {
+                s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+#pragma unroll
+                for (unsigned ks = 0; ks < 8; ++ks) {
+                    unsigned b0, b1;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                                 : "=r"(b0), "=r"(b1) : "r"(kfrag + (nt * 8u * FA_ROW + ks * 16u) * 2u));
+                    mma_f16(s[nt], qa[ks], b0, b1);
+                }
             }
         }
         // Logits with bias, sink and masks; tile row maxima. K22-A step 1b: a tile whose keys every real
@@ -2286,6 +2306,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_h(
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+// K22-N4: the KV8 kernel with Q K^T accumulated in f16 too.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hq(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)
