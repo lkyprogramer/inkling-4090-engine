@@ -1806,6 +1806,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile(
 #define FA_Q 64
 #define FA_K 64
 #define FA_ROW 136   // halves per smem row: 128 + 8 pad (conflict-free fragment / ldmatrix reads)
+#define FA_BLD 20    // floats per staged rel_bias row (K22-G): 16 + 4 pad, so a warp's float4 reads spread over the banks
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1831,6 +1832,9 @@ __device__ __forceinline__ void attn_prefill_body(
     constexpr unsigned HD = 128;
     __shared__ __align__(16) __half Ks[FA_K * FA_ROW];
     __shared__ __align__(16) __half Vs[FA_K * FA_ROW];
+    // K22-G (f16 kernel only; the KV8 kernel has no registers to spare): the rel_bias rows a tile's
+    // logits read, fewer than FA_Q + FA_K distances, staged per tile with the K / V tile.
+    __shared__ __align__(16) float Bs[KV8 ? 4 : (FA_Q + FA_K) * FA_BLD];
     const unsigned h = blockIdx.y, qt = blockIdx.x;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned kvh = h / (heads / kv_heads), width = kv_heads * HD;
@@ -1908,6 +1912,17 @@ __device__ __forceinline__ void attn_prefill_body(
                 kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
             }
         } else {
+            // K22-G: unless the tile takes the bulk path (no bias), stage rows dlo.. of rel_bias: every
+            // distance qp - key with qp in [first, last], key in [kb, kb + FA_K) and below extent. The
+            // logits read the same floats from Bs as from rel_bias before, in the same fmaf order.
+            const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
+            if (!(!window && kb + FA_K - 1u + extent <= first) && extent > 0u && dlo <= min(last - kb, extent - 1u)) {
+                const unsigned nv = n_rel >> 2, nc = (min(last - kb, extent - 1u) - dlo + 1u) * nv;
+                for (unsigned c = tid; c < nc; c += blockDim.x) {
+                    const unsigned row = c / nv, v = c - row * nv;
+                    cp_async16(Bs + row * FA_BLD + 4u * v, rel_bias + (u64)(dlo + row) * n_rel + 4u * v);
+                }
+            }
             for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
                 const unsigned row = c >> 4, part = c & 15u;
                 const unsigned kp = min(kb + row, last);
@@ -1968,12 +1983,14 @@ __device__ __forceinline__ void attn_prefill_body(
                     const unsigned dist = qp - key;
                     float bias = 0.0f;
                     if (dist < extent) {
-                        const float4* br = reinterpret_cast<const float4*>(rel_bias + (u64)dist * n_rel);
+                        const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
+                        const float4* br = KV8 ? reinterpret_cast<const float4*>(rel_bias + (u64)dist * n_rel)
+                                               : reinterpret_cast<const float4*>(Bs + (dist - dlo) * FA_BLD);   // K22-G
                         const float* rr = rowb ? rb : ra;
 #pragma unroll
                         for (unsigned v = 0; v < 4; ++v) {
                             if (v * 4u < n_rel) {
-                                const float4 b4 = __ldg(br + v);
+                                const float4 b4 = KV8 ? __ldg(br + v) : br[v];
                                 bias = fmaf(b4.x, rr[4 * v], bias);
                                 bias = fmaf(b4.y, rr[4 * v + 1], bias);
                                 bias = fmaf(b4.z, rr[4 * v + 2], bias);
