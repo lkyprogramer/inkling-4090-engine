@@ -1299,8 +1299,8 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
 
 // K22-N2: f16 accumulation (ASTRAL_F16ACC=1; off by default, lossy, judged by G2). Within each 64-wide K stage
 // every n-tile's four m16n8k16 accumulate in f16 from zero -- GeForce Ada runs f16-accumulating MMAs at twice
-// the f32-accumulating rate -- and the f16 sum is added to the f32 accumulator once per stage, so the f16
-// rounding never sees more than 64 products. NVFP4 weights enter as w * 2^-10 (|w| <= 6 * 448, so <= 2.625;
+// the f32-accumulating rate -- and the f16 sum is added to the f32 accumulator once per stage (Q8_0: once per
+// 32 k, to fit 128 registers), so the f16 rounding never sees more than 64 products. NVFP4 weights enter as w * 2^-10 (|w| <= 6 * 448, so <= 2.625;
 // exact except where w * 2^-10 falls below 2^-14) to keep a 64-term f16 sum far from 65504; the 2^10 goes
 // into the f32 matrix scale. Q8_0 weights (q * d) are used as they are.
 #define G4H_FP4_SHIFT 1024.0f
@@ -1317,22 +1317,24 @@ __device__ __forceinline__ void h_flush(float (&acc)[4], const unsigned (&h)[2])
     acc[2] += hi.x;
     acc[3] += hi.y;
 }
-// The MMAs of one stage of the v4 tile with f16 accumulation: a holds the A fragments of k-steps 0..3,
-// b the stage's swizzled token rows (as G4Stage::b), same ldmatrix roles as gemm_mma4.
-__device__ __forceinline__ void g4h_stage(float (&acc)[16][4], const unsigned (&a)[4][4], const __half* b, unsigned lm_q, unsigned lm_r,
-                                          unsigned npairs) {
+// The MMAs of NK k-steps (ks0 ..) of a stage of the v4 tile with f16 accumulation: a holds their A fragments,
+// b the stage's swizzled token rows (as G4Stage::b), same ldmatrix roles as gemm_mma4. NVFP4 runs the whole stage
+// (NK = 4); Q8_0 runs it as two halves (NK = 2, flushed every 32 k) to stay within 128 registers.
+template <unsigned NK>
+__device__ __forceinline__ void g4h_stage(float (&acc)[16][4], const unsigned (&a)[NK][4], const __half* b, unsigned lm_q, unsigned lm_r,
+                                          unsigned npairs, unsigned ks0) {
 #pragma unroll
     for (unsigned np = 0; np < 8; ++np) {
         if (np < npairs) {
             unsigned h0[2] = {0u, 0u}, h1[2] = {0u, 0u};
 #pragma unroll
-            for (unsigned ks = 0; ks < 4; ++ks) {
+            for (unsigned kk = 0; kk < NK; ++kk) {
                 const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
-                const unsigned chunk = ks * 2u + (lm_q & 1u);
+                const unsigned chunk = (ks0 + kk) * 2u + (lm_q & 1u);
                 unsigned b0, b1, b2, b3;
                 ldsm_x4(b0, b1, b2, b3, b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
-                mma_f16h(h0, a[ks], b0, b1);
-                mma_f16h(h1, a[ks], b2, b3);
+                mma_f16h(h0, a[kk], b0, b1);
+                mma_f16h(h1, a[kk], b2, b3);
             }
             h_flush(acc[2 * np], h0);
             h_flush(acc[2 * np + 1], h1);
@@ -1420,7 +1422,7 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
             static_assert(WT == 3, "K22-N2 f16 accumulation is wired for NVFP4 only");
             unsigned fh[4][4];
             g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
+            g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
         } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
@@ -1534,7 +1536,10 @@ __device__ __forceinline__ void q8_mma4_body(
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned j = (tid >> 3) + 32u * i, part = tid & 7u;
-            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xr[i] * K + k0 + part * 8u);
+            // K22-N2: the f16acc form re-reads its token rows each stage instead of holding xr (4 registers less:
+            // without that, ptxas spills at the 128-register cap of two blocks per SM).
+            const unsigned row = H ? min(__ldg(xidx + start + min(j, count - 1u)), x_rows - 1u) : xr[i];
+            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)row * K + k0 + part * 8u);
         }
     };
 
@@ -1548,30 +1553,37 @@ __device__ __forceinline__ void q8_mma4_body(
     const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
     for (unsigned kt = 0; kt < KT; ++kt) {
         unsigned ncl = 0, nch = 0;
+        // K22-N2: the f16acc form reads this stage's scales here instead of carrying them over (2 registers less).
+        const unsigned hcl = H ? __ldg(dlp + kt) : 0u, hch = H ? __ldg(dhp + kt) : 0u;
         if (kt + 1 < KT) {
             load((kt + 1) % G4_STAGES, kt + 1);
-            ncl = __ldg(dlp + kt + 1);
-            nch = __ldg(dhp + kt + 1);
+            if constexpr (!H) {
+                ncl = __ldg(dlp + kt + 1);
+                nch = __ldg(dhp + kt + 1);
+            }
         }
         cp_async_commit();
         cp_async_wait<1>();
         __syncthreads();
         const G4QStage& S = sm[kt % G4_STAGES];
         if constexpr (H) {
-            unsigned fh[4][4];
 #pragma unroll
-            for (unsigned ks = 0; ks < 4; ++ks) {
-                const unsigned kb = ks >> 1;
-                const __half2 dl = __half2half2(__ushort_as_half((unsigned short)(kb ? dcl >> 16 : dcl & 0xffffu)));
-                const __half2 dh = __half2half2(__ushort_as_half((unsigned short)(kb ? dch >> 16 : dch & 0xffffu)));
-                const unsigned char* pl = S.a + rl * 64u + ((ks ^ sw) * 16u) + 2u * t;
-                const unsigned char* ph = S.a + rh * 64u + ((ks ^ sw) * 16u) + 2u * t;
-                fh[ks][0] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl)), dl);
-                fh[ks][1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph)), dh);
-                fh[ks][2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl + 8)), dl);
-                fh[ks][3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph + 8)), dh);
+            for (unsigned kb = 0; kb < 2; ++kb) {   // one 32-value scale block per half
+                const __half2 dl = __half2half2(__ushort_as_half((unsigned short)(kb ? hcl >> 16 : hcl & 0xffffu)));
+                const __half2 dh = __half2half2(__ushort_as_half((unsigned short)(kb ? hch >> 16 : hch & 0xffffu)));
+                unsigned fh[2][4];
+#pragma unroll
+                for (unsigned u = 0; u < 2; ++u) {
+                    const unsigned ks = kb * 2u + u;
+                    const unsigned char* pl = S.a + rl * 64u + ((ks ^ sw) * 16u) + 2u * t;
+                    const unsigned char* ph = S.a + rh * 64u + ((ks ^ sw) * 16u) + 2u * t;
+                    fh[u][0] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl)), dl);
+                    fh[u][1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph)), dh);
+                    fh[u][2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl + 8)), dl);
+                    fh[u][3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph + 8)), dh);
+                }
+                g4h_stage<2>(acc, fh, S.b, lm_q, lm_r, npairs, kb * 2u);
             }
-            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
         } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
@@ -1727,7 +1739,7 @@ __device__ __forceinline__ void situ_mma4_body(
         if constexpr (H) {
             unsigned fh[4][4];
             g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
+            g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
         } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
