@@ -552,6 +552,14 @@ pub(crate) fn report(st: &Staged, a: &ReportIn) -> Result<Vec<Value>> {
                 at["recompute_rel_err"] = json!(err_max / scale);
                 upd("attn.out", err_max / scale);
             }
+            // K22-A step 2a, step 0: low-precision Q K^T forms against this step's exact attention (global layers).
+            if window == 0 && std::env::var_os("ASTRAL_TRACE_QK").is_some() {
+                let vq = match vr.as_ref() {
+                    Some(v) => v.clone(),
+                    None => (a.kv)(c.slot, lo, n, true)?,
+                };
+                at["qk_sim"] = qk_sim(q, r, sk, &kr, &vq, rb, h, kvh, hd, nr, pos, lo, cfg.rel_extent as usize, scale);
+            }
             rec["attn"] = at;
         }
         if let Some(o) = one("out") {
@@ -566,6 +574,171 @@ pub(crate) fn report(st: &Staged, a: &ReportIn) -> Result<Vec<Value>> {
         h["checks"] = worst;
     }
     Ok(out)
+}
+
+/// e4m3 (finite, as __NV_SATFINITE) of x, round to nearest even: 3 mantissa bits, subnormal step 2^-9, saturating at 448.
+pub(crate) fn e4m3(x: f64) -> f64 {
+    let a = x.abs();
+    if a == 0.0 || !a.is_finite() {
+        return 0.0;
+    }
+    let a = a.min(448.0);
+    let step = (a.log2().floor().max(-6.0) - 3.0).exp2();
+    ((a / step).round_ties_even() * step).min(448.0).copysign(x)
+}
+
+fn i8r(x: f64) -> f64 {
+    x.round_ties_even().clamp(-127.0, 127.0)
+}
+
+fn mean_max(x: &[f64]) -> Value {
+    json!({"mean": x.iter().sum::<f64>() / x.len().max(1) as f64, "max": x.iter().cloned().fold(0.0f64, f64::max)})
+}
+
+/// K22-A step 2a, step 0 (ASTRAL_TRACE_QK=1, global layers): this step's attention under the Q K^T forms a low-precision
+/// prefill kernel could use, against the exact (f64) logits over the f16 cache, V exact in every form. Forms: kv8 (K in
+/// e4m3 with one scale per row and kv head = amax / 448, as the KV8 cache), i8 (kv8's K re-quantised to int8 per row,
+/// amax / 127, Q to int8 per head), i8s (as i8 after subtracting the keys' per-channel mean of kv8's K; q . mean added
+/// back exactly), f8 (kv8's K, Q in e4m3 per head). Per form and head: KL(exact || form) over the keys and the sink,
+/// the relative error of the attention output, and the rms logit error (uniform, and weighted by the exact key
+/// probabilities). Also each kv head's K channel statistics (exact K).
+#[allow(clippy::too_many_arguments)]
+fn qk_sim(q: &[f32], r: &[f32], sk: &[f32], kr: &[u16], vr: &[u16], rb: &[f32], h: usize, kvh: usize, hd: usize, nr: usize, pos: usize, lo: usize, extent: usize, scale: f64) -> Value {
+    const FORMS: [&str; 4] = ["kv8", "i8", "i8s", "f8"];
+    let n = pos + 1 - lo;
+    let kv_w = kvh * hd;
+    let (mut kl, mut orel, mut lerr, mut lpw) = (vec![vec![0f64; h]; 4], vec![vec![0f64; h]; 4], vec![vec![0f64; h]; 4], vec![vec![0f64; h]; 4]);
+    let mut chan = Vec::new();
+    let amax = |x: &[f64]| x.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let soft = |l: &[f64]| -> (Vec<f64>, f64) {
+        let m = l.iter().cloned().fold(0f64, f64::max);
+        let e: Vec<f64> = l.iter().map(|x| (x - m).exp()).collect();
+        let z = e.iter().sum::<f64>() + (-m).exp();
+        (e.iter().map(|x| x / z).collect(), (-m).exp() / z)
+    };
+    for g in 0..kvh {
+        let at = |c: &[u16], i: usize| f16_to_f32(c[(i / hd) * kv_w + g * hd + i % hd]) as f64;
+        let k: Vec<f64> = (0..n * hd).map(|i| at(kr, i)).collect();
+        let v: Vec<f64> = (0..n * hd).map(|i| at(vr, i)).collect();
+        let (mut ke, mut ki) = (vec![0f64; n * hd], vec![0f64; n * hd]);
+        for t in 0..n {
+            let am = amax(&k[t * hd..(t + 1) * hd]);
+            let s = if am > 0.0 { am / 448.0 } else { 1.0 };
+            for i in t * hd..(t + 1) * hd {
+                ke[i] = e4m3(k[i] / s) * s;
+            }
+            let am8 = amax(&ke[t * hd..(t + 1) * hd]);
+            let s8 = if am8 > 0.0 { am8 / 127.0 } else { 1.0 };
+            for i in t * hd..(t + 1) * hd {
+                ki[i] = i8r(ke[i] / s8) * s8;
+            }
+        }
+        let mu: Vec<f64> = (0..hd).map(|c| (0..n).map(|t| ke[t * hd + c]).sum::<f64>() / n as f64).collect();
+        let mut kis = vec![0f64; n * hd];
+        for t in 0..n {
+            let am = (0..hd).fold(0f64, |m, c| m.max((ke[t * hd + c] - mu[c]).abs()));
+            let s = if am > 0.0 { am / 127.0 } else { 1.0 };
+            for c in 0..hd {
+                kis[t * hd + c] = i8r((ke[t * hd + c] - mu[c]) / s) * s;
+            }
+        }
+        let mut crms: Vec<f64> = (0..hd).map(|c| ((0..n).map(|t| k[t * hd + c].powi(2)).sum::<f64>() / n as f64).sqrt()).collect();
+        crms.sort_by(f64::total_cmp);
+        let mut crest: Vec<f64> = (0..n)
+            .map(|t| {
+                let row = &k[t * hd..(t + 1) * hd];
+                let rr = (row.iter().map(|x| x * x).sum::<f64>() / hd as f64).sqrt();
+                if rr > 0.0 {
+                    amax(row) / rr
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        crest.sort_by(f64::total_cmp);
+        let row_rms = (k.iter().map(|x| x * x).sum::<f64>() / (n * hd) as f64).sqrt();
+        let mu_rms = (mu.iter().map(|x| x * x).sum::<f64>() / hd as f64).sqrt();
+        chan.push(json!({"kv_head": g, "chan_rms_max_over_median": crms[hd - 1] / crms[hd / 2].max(1e-30), "chan_rms_max_over_min": crms[hd - 1] / crms[0].max(1e-30),
+            "row_crest_median": crest[n / 2], "row_crest_p99": crest[(n * 99) / 100], "mean_rms_over_rms": mu_rms / row_rms.max(1e-30)}));
+        for hh in g * (h / kvh)..(g + 1) * (h / kvh) {
+            let qh: Vec<f64> = q[hh * hd..(hh + 1) * hd].iter().map(|&x| x as f64).collect();
+            let qa = amax(&qh);
+            let (qs8, qs) = if qa > 0.0 { (qa / 127.0, qa / 448.0) } else { (1.0, 1.0) };
+            let qi: Vec<f64> = qh.iter().map(|x| i8r(x / qs8) * qs8).collect();
+            let qe: Vec<f64> = qh.iter().map(|x| e4m3(x / qs) * qs).collect();
+            let qmu: f64 = qh.iter().zip(&mu).map(|(a, b)| a * b).sum();
+            let rs = &r[hh * nr..(hh + 1) * nr];
+            let mut lgt = vec![[0f64; 5]; n];
+            for (t, lt) in lgt.iter_mut().enumerate() {
+                let dist = pos - (lo + t);
+                let b: f64 = if dist < extent { rb[dist * nr..(dist + 1) * nr].iter().zip(rs).map(|(&a, &b)| a as f64 * b as f64).sum() } else { 0.0 } - sk[hh] as f64;
+                let o = t * hd;
+                let mut d = [0f64; 5];
+                for c in 0..hd {
+                    d[0] += qh[c] * k[o + c];
+                    d[1] += qh[c] * ke[o + c];
+                    d[2] += qi[c] * ki[o + c];
+                    d[3] += qi[c] * kis[o + c];
+                    d[4] += qe[c] * ke[o + c];
+                }
+                d[3] += qmu;
+                *lt = d.map(|dv| scale * dv + b);
+            }
+            let lg: Vec<Vec<f64>> = (0..5).map(|f| lgt.iter().map(|x| x[f]).collect()).collect();
+            let (p0, s0) = soft(&lg[0]);
+            let o0: Vec<f64> = (0..hd).map(|c| (0..n).map(|t| p0[t] * v[t * hd + c]).sum::<f64>()).collect();
+            let n0 = o0.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+            for f in 0..4 {
+                let (pf, sf) = soft(&lg[f + 1]);
+                let mut kd = if s0 > 0.0 { s0 * (s0 / sf.max(1e-300)).ln() } else { 0.0 };
+                for t in 0..n {
+                    if p0[t] > 0.0 {
+                        kd += p0[t] * (p0[t] / pf[t].max(1e-300)).ln();
+                    }
+                }
+                kl[f][hh] = kd;
+                let of: Vec<f64> = (0..hd).map(|c| (0..n).map(|t| pf[t] * v[t * hd + c]).sum::<f64>()).collect();
+                orel[f][hh] = of.iter().zip(&o0).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() / n0;
+                let (mut se, mut sw) = (0f64, 0f64);
+                for t in 0..n {
+                    let e = lg[f + 1][t] - lg[0][t];
+                    se += e * e;
+                    sw += p0[t] * e * e;
+                }
+                lerr[f][hh] = (se / n as f64).sqrt();
+                lpw[f][hh] = (sw / (1.0 - s0).max(1e-30)).sqrt();
+            }
+        }
+    }
+    let mut forms = serde_json::Map::new();
+    for (f, name) in FORMS.iter().enumerate() {
+        forms.insert(
+            (*name).into(),
+            json!({"kl": mean_max(&kl[f]), "out_rel": mean_max(&orel[f]), "logit_rms": mean_max(&lerr[f]), "logit_rms_pw": mean_max(&lpw[f]),
+            "kl_per_head": kl[f], "out_rel_per_head": orel[f]}),
+        );
+    }
+    json!({"forms": forms, "k_channels": chan})
+}
+
+#[cfg(test)]
+mod qk_sim_tests {
+    use super::e4m3;
+
+    #[test]
+    fn e4m3_rounding() {
+        assert_eq!(e4m3(448.0), 448.0);
+        assert_eq!(e4m3(500.0), 448.0);
+        assert_eq!(e4m3(-1.0), -1.0);
+        assert_eq!(e4m3(1.0625), 1.0); // tie between 1.0 and 1.125: even mantissa
+        assert_eq!(e4m3(1.1875), 1.25); // tie between 1.125 and 1.25: even mantissa
+        assert_eq!(e4m3(1.07), 1.125);
+        assert_eq!(e4m3(2f64.powi(-9)), 2f64.powi(-9)); // smallest subnormal
+        assert_eq!(e4m3(2f64.powi(-10)), 0.0); // tie between 0 and 2^-9: even
+        assert_eq!(e4m3(0.0175), 0.017578125); // subnormal step 2^-9 below 2^-6
+        assert_eq!(e4m3(240.0), 240.0);
+        assert_eq!(e4m3(232.0), 224.0); // tie between 224 and 240: even mantissa
+    }
 }
 
 /// T28 dense shadow (ASTRAL_TRACE_SPARSE=1, global layers): which 64-token blocks of the far
