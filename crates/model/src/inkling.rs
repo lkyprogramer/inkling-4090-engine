@@ -1896,6 +1896,13 @@ fn moe_mma4() -> bool {
     *ON.get_or_init(|| std::env::var_os("ASTRAL_MOE_MMA4").is_none_or(|v| v != "0"))
 }
 
+/// K22-C: SiTU fused into the NVFP4 gate_up GEMM of prefill (on by default; `ASTRAL_MOE_SITU_FUSE=0` keeps
+/// the separate kernel).
+fn moe_situ_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_MOE_SITU_FUSE").is_none_or(|v| v != "0"))
+}
+
 /// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).
 fn prefill_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2400,8 +2407,14 @@ fn layer(
             ex.ops.moe_group(st, &s.ids, p32, k, cfg.n_expert as u32, (&mut w1.items, &mut w1.xidx, &mut w1.yidx), (&mut w2.items, &mut w2.xidx, &mut w2.yidx), max_items, tok)?;
             let (w1, w2) = (&s.work[1], &s.work[2]);
             if big {
-                ex.gemv.launch_mma4(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
-                ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+                // K22-C: SiTU and its quantisation in the gate_up GEMM's epilogue (bit-identical;
+                // ASTRAL_MOE_SITU_FUSE=0 keeps the separate astral_ink_situ_q8).
+                if moe_situ_fuse() && l.gate_up.n == 2 * s.qa_ff.k && s.qa_ff.k.is_multiple_of(64) {
+                    ex.gemv.launch_mma4_situ(st, &l.gate_up, &s.qa[0], nt, &mut s.qa_ff, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32, cfg.situ_beta, cfg.situ_lb)?;
+                } else {
+                    ex.gemv.launch_mma4(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
+                    ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+                }
                 ex.gemv.launch_mma4(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
             } else {
                 ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
