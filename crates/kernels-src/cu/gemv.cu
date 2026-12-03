@@ -1341,6 +1341,12 @@ __device__ __forceinline__ void g4h_stage(float (&acc)[16][4], const unsigned (&
         }
     }
 }
+// K22-N2c: an NVFP4 stage as two 32-k halves, each flushed to f32 (half the f16 accumulation length of g4h_stage<4>).
+__device__ __forceinline__ void g4h_stage_halves(float (&acc)[16][4], const unsigned (&fh)[4][4], const __half* b, unsigned lm_q,
+                                                 unsigned lm_r, unsigned npairs) {
+    g4h_stage<2>(acc, *reinterpret_cast<const unsigned (*)[2][4]>(&fh[0]), b, lm_q, lm_r, npairs, 0u);
+    g4h_stage<2>(acc, *reinterpret_cast<const unsigned (*)[2][4]>(&fh[2]), b, lm_q, lm_r, npairs, 2u);
+}
 // NVFP4 A fragments of k-steps 0..3 for tile rows rl / rh of a G4Stage<3>: gemm_mma4's dequantisation with
 // 2^4 in place of 2^14, i.e. w * 2^-10.
 template <unsigned AROW>
@@ -1360,7 +1366,8 @@ __device__ __forceinline__ void g4h_frag_fp4(unsigned (&a)[4][4], const unsigned
     }
 }
 
-template <int WT, bool H = false>
+// H: 0 f32 accumulation, 1 f16 per 64-k stage (K22-N2), 2 f16 per 32-k half stage (K22-N2c).
+template <int WT, int H = 0>
 __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,
                                           float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
                                           const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
@@ -1422,7 +1429,8 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
             static_assert(WT == 3, "K22-N2 f16 accumulation is wired for NVFP4 only");
             unsigned fh[4][4];
             g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
+            if constexpr (H == 2) g4h_stage_halves(acc, fh, S.b, lm_q, lm_r, npairs);
+            else g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
         } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
@@ -1658,8 +1666,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4h(
                       n_mats);                                                                                      \
     }
 // (Q8_0 would need 49 KB of static shared memory: dense Q8_0 prefill stays on v3.)
-GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4, 3, false)
-GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4h, 3, true)   // K22-N2 (ASTRAL_F16ACC=1)
+GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4, 3, 0)
+GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4h, 3, 1)   // K22-N2 (ASTRAL_F16ACC=1)
+GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4h32, 3, 2)   // K22-N2c (ASTRAL_F16ACC=fp4h32)
 
 // =============================================================================================
 // K22-C: gate_up GEMM of the NVFP4 experts with SiTU and the int8 / f16 quantisation of its output in
@@ -1683,7 +1692,7 @@ __device__ __forceinline__ float situ_g(float g, float u, float beta, float lb) 
     return a * (lb > 0.0f ? lb * tanhf(u / lb) : u);
 }
 #define G4S_LD 65u   // SiTU tile row stride in floats (128 tokens x 64 features, padded)
-template <bool H>
+template <int H>   // as gemm_mma4
 __device__ __forceinline__ void situ_mma4_body(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
     float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
@@ -1739,7 +1748,8 @@ __device__ __forceinline__ void situ_mma4_body(
         if constexpr (H) {
             unsigned fh[4][4];
             g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
+            if constexpr (H == 2) g4h_stage_halves(acc, fh, S.b, lm_q, lm_r, npairs);
+            else g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
         } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
@@ -1791,14 +1801,21 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
     float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
     const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
     unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
-    situ_mma4_body<false>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
+    situ_mma4_body<0>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
 }
 extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4h_situ(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
     float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
     const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
     unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
-    situ_mma4_body<true>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
+    situ_mma4_body<1>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4h32_situ(   // K22-N2c (ASTRAL_F16ACC=fp4h32)
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
+    float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
+    const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
+    situ_mma4_body<2>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
 }
 
 // =============================================================================================
