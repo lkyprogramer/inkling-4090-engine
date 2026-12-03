@@ -904,6 +904,11 @@ impl Gemv {
         self.f16acc_q8 = on;
     }
 
+    /// K22-N2c: switches the NVFP4 forms that flush every 32 k (the model turns them on by default).
+    pub fn set_f16acc_fp4_32(&mut self, on: bool) {
+        self.f16acc_fp4_32 = on;
+    }
+
     /// K22-E: whether [`Gemv::launch_q8_mma4`] gives exactly what [`Gemv::launch_mma`] gives for `m`
     /// over `n_items` items of up to 64 tokens: a Q8_0 matrix on the f16 path whose `m.n / 64` x
     /// `n_items` grid is big enough that `launch_mma` does not split K.

@@ -797,6 +797,11 @@ impl Session {
                 let mut g = Gemv::new(&reg)?;
                 g.reserve_split_workspace(ctx, SPLIT_WORKSPACE_FLOATS)?;
                 g.set_small_mma(small_q8_mma(ctx)?);
+                // K22-N2c: by default the NVFP4 prefill GEMMs accumulate in f16, flushed to f32 every 32 k; any
+                // ASTRAL_F16ACC value overrides it (0: f32 accumulation, fp4h32 / fp4 / q8 / 1 as Gemv::new reads them).
+                if std::env::var_os("ASTRAL_F16ACC").is_none() {
+                    g.set_f16acc_fp4_32(true);
+                }
                 g
             },
             ops: InklingOps::new(&reg)?,
