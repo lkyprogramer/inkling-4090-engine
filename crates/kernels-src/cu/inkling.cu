@@ -1921,6 +1921,21 @@ __device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], u
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// K22-N3: m16n8k16 accumulating in f16 (twice the f32-accumulating rate on sm_89). d[0] / d[1] hold rows g / g + 8 as
+// the half2 of columns 2t, 2t + 1 (the f32 accumulator's d[0..1] / d[2..3]); h_flush adds them to an f32 accumulator.
+__device__ __forceinline__ void mma_f16h(unsigned (&d)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void h_flush(float (&o)[4], const unsigned (&h)[2]) {
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+    o[0] += lo.x;
+    o[1] += lo.y;
+    o[2] += hi.x;
+    o[3] += hi.y;
+}
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -1931,7 +1946,9 @@ __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
     *reinterpret_cast<uint4*>(dst) = make_uint4(pack_h2(a.x * s, a.y * s), pack_h2(a.z * s, a.w * s), pack_h2(b.x * s, b.y * s), pack_h2(b.z * s, b.w * s));
 }
 
-template <bool KV8>
+// H (K22-N3, ASTRAL_ATTN_F16ACC=1): P V of each 64-key tile accumulates in f16 (as llama.cpp's mma flash
+// attention keeps VKQ in half2) and is added to the f32 output accumulator once per tile; S = Q K^T stays f32.
+template <bool KV8, bool H = false>
 __device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
@@ -2155,6 +2172,33 @@ __device__ __forceinline__ void attn_prefill_body(
 #pragma unroll
         for (unsigned dn = 0; dn < 16; ++dn) { o[dn][0] *= ca; o[dn][1] *= ca; o[dn][2] *= cb; o[dn][3] *= cb; }
         // O += P V: P (16 x 64) as A fragments straight from the S accumulators.
+        if constexpr (H) {
+            // K22-N3: per pair of output column blocks, the 4 k-steps of the tile into f16 accumulators, then one
+            // f32 add per element (the f16 sums hold at most 64 products of p <= 1 and a normalised V).
+            unsigned pa_[4][4];
+#pragma unroll
+            for (unsigned kk = 0; kk < 4; ++kk) {
+                pa_[kk][0] = pack_h2(s[2 * kk][0], s[2 * kk][1]);
+                pa_[kk][1] = pack_h2(s[2 * kk][2], s[2 * kk][3]);
+                pa_[kk][2] = pack_h2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+                pa_[kk][3] = pack_h2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+            }
+#pragma unroll
+            for (unsigned dn = 0; dn < 16; dn += 2) {
+                unsigned h0[2] = {0u, 0u}, h1[2] = {0u, 0u};
+#pragma unroll
+                for (unsigned kk = 0; kk < 4; ++kk) {
+                    unsigned b0, b1, b2, b3;
+                    const __half* vp = Vs + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
+                    const unsigned sp = (unsigned)__cvta_generic_to_shared(vp);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sp));
+                    mma_f16h(h0, pa_[kk], b0, b1);
+                    mma_f16h(h1, pa_[kk], b2, b3);
+                }
+                h_flush(o[dn], h0);
+                h_flush(o[dn + 1u], h1);
+            }
+        } else
 #pragma unroll
         for (unsigned kk = 0; kk < 4; ++kk) {
             const unsigned pa_[4] = {pack_h2(s[2 * kk][0], s[2 * kk][1]), pack_h2(s[2 * kk][2], s[2 * kk][3]),
@@ -2199,6 +2243,17 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8(
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+// K22-N3: the same two kernels with P V accumulated in f16 per tile.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_h(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<false, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_h(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)
