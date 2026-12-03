@@ -85,6 +85,7 @@ pub struct InklingOps {
     moe_combine_t: Function,
     rms2: Function,
     sgemm_tn: Function,
+    sgemm_tn2: Function,
     sum_splits: Function,
     ctrl_apply: Function,
     attn_prefill: Function,
@@ -166,6 +167,13 @@ pub struct AttnShape {
     pub kv8: bool,
 }
 
+/// K22-D: f32 GEMMs on `astral_ink_sgemm_tn2` where it applies (on by default; `ASTRAL_SGEMM2=0`
+/// keeps `astral_ink_sgemm_tn`).
+fn sgemm2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_SGEMM2").is_none_or(|v| v != "0"))
+}
+
 /// Rows per block of the split attention of a multi-token pass (a verify pass) on a global slot:
 /// each key is loaded once for that many rows. `ASTRAL_ATTN_ROWS` = 1 (one row per block, as a
 /// decode step), 4 (default) or 8; the output is bit-identical either way.
@@ -232,6 +240,7 @@ impl InklingOps {
             moe_combine_t: f("astral_ink_moe_combine_t")?,
             rms2: f("astral_ink_rms2")?,
             sgemm_tn: f("astral_ink_sgemm_tn")?,
+            sgemm_tn2: f("astral_ink_sgemm_tn2")?,
             sum_splits: f("astral_ink_sum_splits")?,
             ctrl_apply: f("astral_ink_ctrl_apply")?,
             attn_prefill: f("astral_ink_attn_prefill")?,
@@ -1319,6 +1328,25 @@ impl InklingOps {
             param(&mut at),
         ];
         let splits = k.div_ceil(k_per_split);
+        // K22-D: the register-blocked kernel (same fmaf chain per output, bit-identical) where its
+        // whole-32-block K splits and 16-byte rows hold and N fills its 64-wide tile.
+        let al = |p: DevicePtr| p.is_multiple_of(16);
+        let tn2 = sgemm2()
+            && mode != 1
+            && n >= 64
+            && k.is_multiple_of(32)
+            && k_per_split.is_multiple_of(32)
+            && k_split.is_multiple_of(4)
+            && lda.is_multiple_of(4)
+            && ldw.is_multiple_of(4)
+            && ldc.is_multiple_of(4)
+            && al(a0)
+            && al(w)
+            && al(c)
+            && (k_split >= k || (lda1.is_multiple_of(4) && al(a1)));
+        if tn2 {
+            return Self::go(&self.sgemm_tn2, s, LaunchConfig { grid: (n.div_ceil(64), m.div_ceil(32), splits), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p);
+        }
         Self::go(&self.sgemm_tn, s, LaunchConfig { grid: (n.div_ceil(32), m.div_ceil(32), splits), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 

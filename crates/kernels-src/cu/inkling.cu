@@ -1767,6 +1767,114 @@ extern "C" __global__ void __launch_bounds__(256) astral_ink_sgemm_tn(const floa
     }
 }
 
+// K22-D: register-blocked astral_ink_sgemm_tn for modes 0 and 2 when every K split is whole 32-blocks:
+// 32 x 64 tile, BK 32, 128 threads with 4 x 4 outputs each, the next tile loaded into registers while
+// the current one is used. Every output is the same fmaf chain as in astral_ink_sgemm_tn: over k
+// ascending from 0.0f within its split, with A(m, k) = a * row scale rounded before use, so the
+// results are bit-identical. Needs K % 32 == 0, k_per_split % 32 == 0, k_split % 4 == 0 and 16-byte
+// aligned rows (checked by the host). grid = (ceil(N / 64), ceil(M / 32), splits).
+extern "C" __global__ void __launch_bounds__(128) astral_ink_sgemm_tn2(const float* __restrict__ a0, const float* __restrict__ a1,
+                                                                       unsigned lda, unsigned lda1, unsigned k_split, const float* __restrict__ row_scale,
+                                                                       const float* __restrict__ w, unsigned ldw, float* __restrict__ c,
+                                                                       unsigned ldc, unsigned M, unsigned N, unsigned K,
+                                                                       unsigned k_per_split, unsigned atomic) { PDL_WAIT();
+    __shared__ __align__(16) float As[2][32][32];   // [k][m]
+    __shared__ __align__(16) float Ws[2][32][64];   // [k][n]
+    const unsigned tid = threadIdx.x, tx = tid & 15u, ty = tid >> 4;
+    const unsigned m0 = blockIdx.y * 32u, n0 = blockIdx.x * 64u;
+    const unsigned kbeg = blockIdx.z * k_per_split, kend = min(K, kbeg + k_per_split);
+    if (atomic == 2u) c += (u64)blockIdx.z * M * ldc;
+    float4 ra[2], rw[4];
+    // Lane -> row (32 rows of A, 64 of W), warp -> 4-value k quad, so the transposed stores are conflict free.
+    auto gload = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned idx = tid + i * 128u, r = idx & 31u, k = k0 + (idx >> 5) * 4u, m = m0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m < M) {
+                float s;
+                if (k < k_split) {
+                    v = *reinterpret_cast<const float4*>(a0 + (u64)m * lda + k);
+                    s = row_scale ? row_scale[2 * m] : 1.0f;
+                } else {
+                    v = *reinterpret_cast<const float4*>(a1 + (u64)m * lda1 + (k - k_split));
+                    s = row_scale ? row_scale[2 * m + 1] : 1.0f;
+                }
+                v.x = v.x * s;
+                v.y = v.y * s;
+                v.z = v.z * s;
+                v.w = v.w * s;
+            }
+            ra[i] = v;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned idx = tid + i * 128u, n = n0 + (idx & 63u), k = k0 + (idx >> 6) * 4u;
+            rw[i] = n < N ? *reinterpret_cast<const float4*>(w + (u64)n * ldw + k) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    auto sstore = [&](unsigned b) {
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned idx = tid + i * 128u, r = idx & 31u, q = (idx >> 5) * 4u;
+            As[b][q][r] = ra[i].x;
+            As[b][q + 1][r] = ra[i].y;
+            As[b][q + 2][r] = ra[i].z;
+            As[b][q + 3][r] = ra[i].w;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned idx = tid + i * 128u, n = idx & 63u, q = (idx >> 6) * 4u;
+            Ws[b][q][n] = rw[i].x;
+            Ws[b][q + 1][n] = rw[i].y;
+            Ws[b][q + 2][n] = rw[i].z;
+            Ws[b][q + 3][n] = rw[i].w;
+        }
+    };
+    float acc[4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    if (kbeg < kend) {
+        gload(kbeg);
+        sstore(0);
+    }
+    __syncthreads();
+    unsigned b = 0;
+    for (unsigned k0 = kbeg; k0 < kend; k0 += 32u) {
+        const bool more = k0 + 32u < kend;
+        if (more) gload(k0 + 32u);
+#pragma unroll 8
+        for (unsigned kk = 0; kk < 32u; ++kk) {
+            const float4 x = *reinterpret_cast<const float4*>(&As[b][kk][ty * 4u]);
+            const float4 y = *reinterpret_cast<const float4*>(&Ws[b][kk][tx * 4u]);
+            const float xs[4] = {x.x, x.y, x.z, x.w}, ys[4] = {y.x, y.y, y.z, y.w};
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) acc[i][j] = fmaf(xs[i], ys[j], acc[i][j]);
+        }
+        if (more) {
+            sstore(b ^ 1u);   // buffer b ^ 1 was last read before the previous barrier
+            __syncthreads();
+            b ^= 1u;
+        }
+    }
+    const unsigned n = n0 + tx * 4u;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned m = m0 + ty * 4u + i;
+        if (m >= M) continue;
+        float* cr = c + (u64)m * ldc + n;
+        if (n + 3u < N) {
+            *reinterpret_cast<float4*>(cr) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                if (n + j < N) cr[j] = acc[i][j];
+        }
+    }
+}
+
 // c[i] = ws[0][i] + ... + ws[splits - 1][i] in split order (slices n apart): the second half of the
 // deterministic split-K in astral_ink_sgemm_tn.
 extern "C" __global__ void astral_ink_sum_splits(const float* __restrict__ ws, float* __restrict__ c, unsigned n, unsigned splits) { PDL_WAIT();
