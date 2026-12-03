@@ -993,6 +993,23 @@ GEMM_MMA2_ENTRY(astral_gemm_nvfp4_mma2, 3)
 #define G4I_ROWS 128
 #define G4I_TOK 128
 
+// K22-N1: the int32 accumulator starts at 0x4B400000 (the bits of 1.5 * 2^23), so D = 0x4B400000 + c with the exact
+// block product |c| < 2^22 (Q8_0: 32 * 128 * 128; NVFP4: 16 * 12 * 128) stays inside that binade and reads as the float
+// 12582912 + c; one FADD then gives c exactly, i.e. (float)c, without I2F (16 per clock per SM on sm_89 against 128
+// for FADD). Same value as mma2's (float)c for every c in range, so the fmaf sequence and the outputs do not change.
+#define G4I_MAGIC 0x4B400000
+__device__ __forceinline__ float g4i_f(int d) { return __int_as_float(d) - 12582912.0f; }
+__device__ __forceinline__ void mma_k32_m(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                 : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(G4I_MAGIC), "r"(G4I_MAGIC), "r"(G4I_MAGIC), "r"(G4I_MAGIC));
+}
+__device__ __forceinline__ void mma_k16_m(int (&c)[4], unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                 : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(G4I_MAGIC), "r"(G4I_MAGIC), "r"(G4I_MAGIC), "r"(G4I_MAGIC));
+}
+
 template <int WT>
 struct G4IStage {
     static constexpr unsigned A_BYTES = G4I_ROWS * (WT == 2 ? G2_ROWB : G2_AROWB_FP4);
@@ -1077,12 +1094,12 @@ __device__ __forceinline__ void gemm_mma4i(const u8* __restrict__ qs, const u8* 
                     if (nt < ntiles) {
                         const signed char* br = S.b + (nt * 8u + g) * G2_ROWB + kb * 32u + 4u * t;
                         int c[4];
-                        mma_k32(c, a0, a1, a2, a3, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 16));
+                        mma_k32_m(c, a0, a1, a2, a3, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 16));
                         const float x0 = S.db[(nt * 8u + 2u * t) * 2u + kb], x1 = S.db[(nt * 8u + 2u * t + 1u) * 2u + kb];
-                        acc[nt][0] = fmaf((float)c[0], d_lo * x0, acc[nt][0]);
-                        acc[nt][1] = fmaf((float)c[1], d_lo * x1, acc[nt][1]);
-                        acc[nt][2] = fmaf((float)c[2], d_hi * x0, acc[nt][2]);
-                        acc[nt][3] = fmaf((float)c[3], d_hi * x1, acc[nt][3]);
+                        acc[nt][0] = fmaf(g4i_f(c[0]), d_lo * x0, acc[nt][0]);
+                        acc[nt][1] = fmaf(g4i_f(c[1]), d_lo * x1, acc[nt][1]);
+                        acc[nt][2] = fmaf(g4i_f(c[2]), d_hi * x0, acc[nt][2]);
+                        acc[nt][3] = fmaf(g4i_f(c[3]), d_hi * x1, acc[nt][3]);
                     }
                 }
             }
@@ -1101,12 +1118,12 @@ __device__ __forceinline__ void gemm_mma4i(const u8* __restrict__ qs, const u8* 
                     if (nt < ntiles) {
                         const unsigned b0 = *reinterpret_cast<const unsigned*>(S.b + (nt * 8u + g) * G2_ROWB + sb * 16u + 4u * t);
                         int c[4];
-                        mma_k16(c, a0, a1, b0);
+                        mma_k16_m(c, a0, a1, b0);
                         const float x0 = S.db[(nt * 8u + 2u * t) * 2u + kb], x1 = S.db[(nt * 8u + 2u * t + 1u) * 2u + kb];
-                        acc[nt][0] = fmaf((float)c[0], d_lo * x0, acc[nt][0]);
-                        acc[nt][1] = fmaf((float)c[1], d_lo * x1, acc[nt][1]);
-                        acc[nt][2] = fmaf((float)c[2], d_hi * x0, acc[nt][2]);
-                        acc[nt][3] = fmaf((float)c[3], d_hi * x1, acc[nt][3]);
+                        acc[nt][0] = fmaf(g4i_f(c[0]), d_lo * x0, acc[nt][0]);
+                        acc[nt][1] = fmaf(g4i_f(c[1]), d_lo * x1, acc[nt][1]);
+                        acc[nt][2] = fmaf(g4i_f(c[2]), d_hi * x0, acc[nt][2]);
+                        acc[nt][3] = fmaf(g4i_f(c[3]), d_hi * x1, acc[nt][3]);
                     }
                 }
             }
