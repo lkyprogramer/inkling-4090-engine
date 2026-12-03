@@ -984,6 +984,168 @@ GEMM_MMA2_ENTRY(astral_gemm_q8_0_mma2, 2)
 GEMM_MMA2_ENTRY(astral_gemm_nvfp4_mma2, 3)
 
 // =============================================================================================
+// K22-N1 step 1: gemm_mma2 on a 128 x 128 tile. 8 warps, each 16 weight rows x up to 128 tokens
+// (16 n-tiles, one A fragment per k-block shared by all of them); 2 stages of 64-wide K. Per output the same fragments,
+// the same exact int32 products per 32-block (Q8_0, m16n8k32) or 16-block (NVFP4, m16n8k16), the same
+// fmaf((float)c, d_w * x_d, acc) over k ascending and the same final multiply by the matrix scale as gemm_mma2, so the
+// outputs are bit-identical to it. Work items of up to 128 tokens. N % 128 == 0, K % 64 == 0.
+// grid = (N / 128, n_items), 256 threads. Shared memory: Q8_0 2 x 22,016 + 512 B, NVFP4 2 x 17,920 + 512 B.
+#define G4I_ROWS 128
+#define G4I_TOK 128
+
+template <int WT>
+struct G4IStage {
+    static constexpr unsigned A_BYTES = G4I_ROWS * (WT == 2 ? G2_ROWB : G2_AROWB_FP4);
+    unsigned char a[A_BYTES];
+    unsigned char da[G4I_ROWS * 4];
+    signed char b[G4I_TOK * G2_ROWB];
+    float db[G4I_TOK * 2];
+};
+
+template <int WT>
+__device__ __forceinline__ void gemm_mma4i(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+                                           const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
+                                           u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+                                           const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,
+                                           const float* __restrict__ mat_scale, unsigned n_mats) {
+    __shared__ __align__(16) G4IStage<WT> sm[2];
+    __shared__ unsigned xrow[G4I_TOK];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G4I_ROWS;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)G4I_TOK), idx_len - start);
+    if (count == 0 || row0 >= N) return;
+    if (tid < G4I_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    __syncthreads();
+    const unsigned ntiles = (count + 7u) / 8u;
+    const unsigned kb32 = K >> 5;
+    const u8* wbase = qs + e * mat_qs;
+    const u8* abase = aux + e * mat_aux;
+    const unsigned KT = K / 64u;
+
+    auto load = [&](unsigned stage, unsigned kt) {
+        G4IStage<WT>& S = sm[stage];
+        const unsigned k0 = kt * 64u;
+        if constexpr (WT == 2) {
+            for (unsigned c = tid; c < G4I_ROWS * 4u; c += blockDim.x) {
+                const unsigned r = c >> 2, part = c & 3u;
+                cp_async16(S.a + r * G2_ROWB + part * 16u, wbase + (u64)(row0 + r) * K + k0 + part * 16u);
+            }
+            if (tid < G4I_ROWS) cp_async4(S.da + tid * 4u, abase + ((u64)(row0 + tid) * kb32 + (k0 >> 5)) * 2u);
+        } else {
+            for (unsigned c = tid; c < G4I_ROWS * 2u; c += blockDim.x) {
+                const unsigned r = c >> 1, part = c & 1u;
+                cp_async16(S.a + r * G2_AROWB_FP4 + part * 16u, wbase + (u64)(row0 + r) * (K >> 1) + (k0 >> 1) + part * 16u);
+            }
+            if (tid < G4I_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4));
+        }
+        for (unsigned c = tid; c < G4I_TOK * 4u; c += blockDim.x) {
+            const unsigned j = c >> 2, part = c & 3u;
+            cp_async16(S.b + j * G2_ROWB + part * 16u, xq + (u64)xrow[j] * K + k0 + part * 16u);
+        }
+        if (tid >= 128u && tid < 128u + G4I_TOK) {
+            const unsigned j = tid - 128u;
+            cp_async8(S.db + j * 2u, xd + (u64)xrow[j] * kb32 + (k0 >> 5));
+        }
+    };
+
+    float acc[16][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    load(0, 0);
+    cp_async_commit();
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    for (unsigned kt = 0; kt < KT; ++kt) {
+        if (kt + 1u < KT) load((kt + 1u) & 1u, kt + 1u);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const G4IStage<WT>& S = sm[kt & 1u];
+        if constexpr (WT == 2) {
+#pragma unroll
+            for (unsigned kb = 0; kb < 2; ++kb) {
+                const unsigned char* al = S.a + rl * G2_ROWB + kb * 32u + 4u * t;
+                const unsigned char* ah = S.a + rh * G2_ROWB + kb * 32u + 4u * t;
+                const unsigned a0 = *reinterpret_cast<const unsigned*>(al), a2 = *reinterpret_cast<const unsigned*>(al + 16);
+                const unsigned a1 = *reinterpret_cast<const unsigned*>(ah), a3 = *reinterpret_cast<const unsigned*>(ah + 16);
+                const float d_lo = __half2float(reinterpret_cast<const __half*>(S.da)[rl * 2u + kb]);
+                const float d_hi = __half2float(reinterpret_cast<const __half*>(S.da)[rh * 2u + kb]);
+#pragma unroll
+                for (unsigned nt = 0; nt < 16; ++nt) {
+                    if (nt < ntiles) {
+                        const signed char* br = S.b + (nt * 8u + g) * G2_ROWB + kb * 32u + 4u * t;
+                        int c[4];
+                        mma_k32(c, a0, a1, a2, a3, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 16));
+                        const float x0 = S.db[(nt * 8u + 2u * t) * 2u + kb], x1 = S.db[(nt * 8u + 2u * t + 1u) * 2u + kb];
+                        acc[nt][0] = fmaf((float)c[0], d_lo * x0, acc[nt][0]);
+                        acc[nt][1] = fmaf((float)c[1], d_lo * x1, acc[nt][1]);
+                        acc[nt][2] = fmaf((float)c[2], d_hi * x0, acc[nt][2]);
+                        acc[nt][3] = fmaf((float)c[3], d_hi * x1, acc[nt][3]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned sb = 0; sb < 4; ++sb) {
+                const unsigned wl = *reinterpret_cast<const unsigned*>(S.a + rl * G2_AROWB_FP4 + sb * 8u + (t & 1u) * 4u);
+                const unsigned wh = *reinterpret_cast<const unsigned*>(S.a + rh * G2_AROWB_FP4 + sb * 8u + (t & 1u) * 4u);
+                const int2 tl = table16((int)wl, k_e2m1x2), th = table16((int)wh, k_e2m1x2);
+                const unsigned a0 = (unsigned)(t < 2u ? tl.x : tl.y), a1 = (unsigned)(t < 2u ? th.x : th.y);
+                const float d_lo = __half2float(__ushort_as_half((unsigned short)((unsigned)S.da[rl * 4u + sb] << 7)));
+                const float d_hi = __half2float(__ushort_as_half((unsigned short)((unsigned)S.da[rh * 4u + sb] << 7)));
+                const unsigned kb = sb >> 1;
+#pragma unroll
+                for (unsigned nt = 0; nt < 16; ++nt) {
+                    if (nt < ntiles) {
+                        const unsigned b0 = *reinterpret_cast<const unsigned*>(S.b + (nt * 8u + g) * G2_ROWB + sb * 16u + 4u * t);
+                        int c[4];
+                        mma_k16(c, a0, a1, b0);
+                        const float x0 = S.db[(nt * 8u + 2u * t) * 2u + kb], x1 = S.db[(nt * 8u + 2u * t + 1u) * 2u + kb];
+                        acc[nt][0] = fmaf((float)c[0], d_lo * x0, acc[nt][0]);
+                        acc[nt][1] = fmaf((float)c[1], d_lo * x1, acc[nt][1]);
+                        acc[nt][2] = fmaf((float)c[2], d_hi * x0, acc[nt][2]);
+                        acc[nt][3] = fmaf((float)c[3], d_hi * x1, acc[nt][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();   // the next iteration loads into the stage read here
+    }
+    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (WT == 2 ? 1.0f : 128.0f);
+    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) {
+        if (nt < ntiles) {
+            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+            if (j0 < count) {
+                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+                yr[r_lo] = acc[nt][0] * ms;
+                yr[r_hi] = acc[nt][2] * ms;
+            }
+            if (j1 < count) {
+                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+                yr[r_lo] = acc[nt][1] * ms;
+                yr[r_hi] = acc[nt][3] * ms;
+            }
+        }
+    }
+}
+
+#define GEMM_MMA4I_ENTRY(NAME, WT)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                         \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,                  \
+        const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,       \
+        const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,   \
+        unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats) { PDL_WAIT(); \
+        gemm_mma4i<WT>(qs, aux, xq, xd, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows,     \
+                       mat_scale, n_mats);                                                                          \
+    }
+GEMM_MMA4I_ENTRY(astral_gemm_q8_0_mma4i, 2)
+GEMM_MMA4I_ENTRY(astral_gemm_nvfp4_mma4i, 3)
+
+// =============================================================================================
 // Tensor-core GEMM v3 (prefill): weights dequantised to f16 in registers, f16 activations, f16
 // mma m16n8k16 accumulating in f32 straight through K (no per-block rescaling). Same tiles,
 // pipeline and work items as v2 (3 stages: the f16 activation tile is twice the int8 one).

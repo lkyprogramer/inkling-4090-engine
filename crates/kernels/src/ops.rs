@@ -398,6 +398,7 @@ pub struct Gemv {
     items1: Function,
     mma: [Function; 2],
     mma2: [Function; 2],
+    mma4i: [Function; 2],
     mma3: [Function; 2],
     mma4: Function,
     mma4_situ: Function,
@@ -600,6 +601,13 @@ impl Gemv {
             items1: f("astral_gemm_nvfp4_items1")?,
             mma: [f("astral_gemm_q8_0_mma")?, f("astral_gemm_nvfp4_mma")?],
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
+            mma4i: {
+                let (fq, ff) = (f("astral_gemm_q8_0_mma4i")?, f("astral_gemm_nvfp4_mma4i")?);
+                // Two 44.5 KB blocks per SM need the large shared-memory carveout (a hint).
+                let _ = fq.set_carveout(100);
+                let _ = ff.set_carveout(100);
+                [fq, ff]
+            },
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -856,6 +864,69 @@ impl Gemv {
         // planes validated at upload, the work lists cover n_items / idx_len, y covers y_rows,
         // and the kernels clamp every index (v2 also needs n % 64 == 0 and k % 64 == 0).
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// K22-N1: the int8-activation tensor-core GEMM (mma2's maths) on a 128 x 128 tile, for work items of
+    /// up to 128 tokens ([`MmaWork::push_chunked`]). Per output the same exact int32 block products and
+    /// the same `fmaf` sequence as the int8 branch of [`Gemv::launch_mma`], so the outputs equal it bit
+    /// for bit. Q8_0 or NVFP4, `m.n % 128 == 0`, `m.k % 64 == 0`; reads the int8 planes of `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mma4i(
+        &self,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        y: &mut dyn DevMut<f32>,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+    ) -> Result<()> {
+        let fi = match m.ty {
+            GemvType::Q8_0 => 0,
+            GemvType::Nvfp4 => 1,
+            t => return Err(invalid(format!("launch_mma4i: {t:?} has no int8 128 x 128 kernel"))),
+        };
+        if !m.n.is_multiple_of(128) || !m.k.is_multiple_of(64) || m.k != x.k || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || x_rows > x.max_slots {
+            return Err(invalid(format!("launch_mma4i: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
+            return Err(invalid("launch_mma4i: work lists or y too small".into()));
+        }
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        let (mut pq, mut pa, mut px, mut pd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), y.dptr());
+        let (mut n, mut k) = (m.n, m.k);
+        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
+        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut nm = m.n_mats;
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut px),
+            param(&mut pd),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut ma),
+            param(&mut pi),
+            param(&mut pxi),
+            param(&mut pyi),
+            param(&mut il),
+            param(&mut xr),
+            param(&mut yr),
+            param(&mut psc),
+            param(&mut nm),
+        ];
+        let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match GEMM_MMA4I_ENTRY in gemv.cu (the GEMM_MMA2_ENTRY signature); planes validated at
+        // upload, the int8 planes hold max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, y
+        // covers y_rows, the kernel clamps every index; n % 128 and k % 64 checked above.
+        unsafe { self.mma4i[fi].launch(cfg, stream, &mut params) }
     }
 
     /// Big-tile tensor-core GEMM for dense NVFP4 layers (prefill): like the f16 path of
