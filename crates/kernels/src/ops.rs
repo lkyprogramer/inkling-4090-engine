@@ -634,7 +634,7 @@ impl Gemv {
                 let _ = fq.set_carveout(100);
                 fq
             },
-            f16acc: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1"),
+            f16acc: false,
             split_ws: None,
         })
     }
@@ -880,8 +880,8 @@ impl Gemv {
     }
 
     /// K22-N2: whether [`Gemv::launch_mma4`], [`Gemv::launch_mma4_situ`] and [`Gemv::launch_q8_mma4`] accumulate
-    /// each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; set from
-    /// `ASTRAL_F16ACC=1` when the `Gemv` is made, off by default.
+    /// each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; off in a new `Gemv`
+    /// (the self-test and benches compare against f32 accumulation); the Inkling model switches it on.
     pub fn f16acc(&self) -> bool {
         self.f16acc
     }

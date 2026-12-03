@@ -797,6 +797,9 @@ impl Session {
                 let mut g = Gemv::new(&reg)?;
                 g.reserve_split_workspace(ctx, SPLIT_WORKSPACE_FLOATS)?;
                 g.set_small_mma(small_q8_mma(ctx)?);
+                // K22-N2: f16 accumulation in the mma4 prefill GEMMs by default (G2 and num-4L passed);
+                // ASTRAL_F16ACC=0 keeps f32 accumulation.
+                g.set_f16acc(!std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "0"));
                 g
             },
             ops: InklingOps::new(&reg)?,
