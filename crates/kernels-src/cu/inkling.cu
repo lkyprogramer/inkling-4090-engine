@@ -2006,44 +2006,57 @@ __device__ __forceinline__ void attn_prefill_body(
             vsc[i] = vscl[pr * kv_heads + kvh];
         }
     };
+    // f16 tiles (K22-H): K (with its rel_bias rows) and V load as separate cp.async groups, V of a tile
+    // while its S = Q K^T and softmax run, K of the next tile while its P V runs (the FlashAttention-2
+    // order). Same tiles, same arithmetic, so the output is bit-identical to the load-then-wait loop.
+    auto f16_load_k = [&](unsigned kb) {
+        // K22-G: unless the tile takes the bulk path (no bias), stage rows dlo.. of rel_bias: every
+        // distance qp - key with qp in [first, last], key in [kb, kb + FA_K) and below extent. The
+        // logits read the same floats from Bs as from rel_bias before, in the same fmaf order.
+        const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
+        if (!(!window && kb + FA_K - 1u + extent <= first) && extent > 0u && dlo <= min(last - kb, extent - 1u)) {
+            const unsigned nv = n_rel >> 2, nc = (min(last - kb, extent - 1u) - dlo + 1u) * nv;
+            for (unsigned c = tid; c < nc; c += blockDim.x) {
+                const unsigned row = c / nv, v = c - row * nv;
+                cp_async16(Bs + row * FA_BLD + 4u * v, rel_bias + (u64)(dlo + row) * n_rel + 4u * v);
+            }
+        }
+        for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
+            const unsigned row = c >> 4, part = c & 15u;
+            const u64 src = kv_row(min(kb + row, last), rows) * width + (u64)kvh * HD + part * 8u;
+            cp_async16(Ks + row * FA_ROW + part * 8u, kc + src);
+        }
+        cp_async_commit();
+    };
+    auto f16_load_v = [&](unsigned kb) {
+        for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
+            const unsigned row = c >> 4, part = c & 15u;
+            const u64 src = kv_row(min(kb + row, last), rows) * width + (u64)kvh * HD + part * 8u;
+            cp_async16(Vs + row * FA_ROW + part * 8u, vc + src);
+        }
+        cp_async_commit();
+    };
     unsigned kb = kbeg & ~(FA_K - 1u);
     if constexpr (KV8) {
         if (blockDim.x != 128u) __trap();
         if (kb <= last) kv8_load(kb);
+    } else {
+        if (kb <= last) f16_load_k(kb);
     }
     for (; kb <= last; kb += FA_K) {
-        __syncthreads();
         if constexpr (KV8) {
+            __syncthreads();
 #pragma unroll
             for (unsigned i = 0; i < KV8_N; ++i) {
                 kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
                 kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
             }
-        } else {
-            // K22-G: unless the tile takes the bulk path (no bias), stage rows dlo.. of rel_bias: every
-            // distance qp - key with qp in [first, last], key in [kb, kb + FA_K) and below extent. The
-            // logits read the same floats from Bs as from rel_bias before, in the same fmaf order.
-            const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
-            if (!(!window && kb + FA_K - 1u + extent <= first) && extent > 0u && dlo <= min(last - kb, extent - 1u)) {
-                const unsigned nv = n_rel >> 2, nc = (min(last - kb, extent - 1u) - dlo + 1u) * nv;
-                for (unsigned c = tid; c < nc; c += blockDim.x) {
-                    const unsigned row = c / nv, v = c - row * nv;
-                    cp_async16(Bs + row * FA_BLD + 4u * v, rel_bias + (u64)(dlo + row) * n_rel + 4u * v);
-                }
-            }
-            for (unsigned c = tid; c < FA_K * 16u; c += blockDim.x) {
-                const unsigned row = c >> 4, part = c & 15u;
-                const unsigned kp = min(kb + row, last);
-                const u64 src = kv_row(kp, rows) * width + (u64)kvh * HD + part * 8u;
-                cp_async16(Ks + row * FA_ROW + part * 8u, kc + src);
-                cp_async16(Vs + row * FA_ROW + part * 8u, vc + src);
-            }
-            cp_async_commit();
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-        if constexpr (KV8) {
+            __syncthreads();
             if (kb + FA_K <= last) kv8_load(kb + FA_K);
+        } else {
+            cp_async_wait<0>();   // this thread's copies of K (and Bs) for this tile
+            __syncthreads();      // every thread's copies landed; every warp is past the last tile's P V
+            f16_load_v(kb);
         }
         // S = Q K^T for this warp's 16 queries x 64 keys. K22-A step 1b: one ldmatrix.x2 per k-step gives
         // the B fragments (lanes 0..7 address the rows of the low 8 dims, lanes 8..15 the high 8); they are
@@ -2116,6 +2129,11 @@ __device__ __forceinline__ void attn_prefill_body(
         tma = fmaxf(tma, __shfl_xor_sync(0xffffffffu, tma, 2));
         tmb = fmaxf(tmb, __shfl_xor_sync(0xffffffffu, tmb, 1));
         tmb = fmaxf(tmb, __shfl_xor_sync(0xffffffffu, tmb, 2));
+        if constexpr (!KV8) {
+            cp_async_wait<0>();   // this thread's copies of V
+            __syncthreads();      // V landed; every warp is done with Ks and Bs of this tile
+            if (kb + FA_K <= last) f16_load_k(kb + FA_K);
+        }
         const float na = fmaxf(ma, tma), nb = fmaxf(mb, tmb);
         const float ca = expf(ma - na), cb = expf(mb - nb);
         ma = na;
