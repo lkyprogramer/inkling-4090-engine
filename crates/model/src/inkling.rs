@@ -2036,6 +2036,11 @@ fn layer(
     let n_in = if loop_i.is_some() || !l.swa { 3 } else { 1 };
     // Outside the loop the mix feeds the input norms directly: one fused kernel.
     let fuse_in = fuse_mix() && loop_i.is_none() && nq == n_in && s.dbg.is_none();
+    // K22-I: normed[j] is read only for j = 0 (sink, taps) and by the K / V conv-tap projections (normed[ik],
+    // normed[iv]); the other norms go only to their quantised activations.
+    let keep_normed = |j: usize| j == 0 || (l.k_conv_proj.is_some() && l.v_conv_proj.is_some());
+    // K22-I: prefill loop controllers (ctrl_t) end in ctrl_rms_q8 instead of ctrl_apply + rms_q8.
+    let fuse_ctrl = loop_i.is_some() && !(ntok == 1 || small_batch(ntok)) && s.dbg.is_none();
     if let Some(qry) = &l.attn_res_query {
         if fuse_in {
             let norms: Vec<&DeviceBuffer<f32>> = (0..n_in)
@@ -2047,10 +2052,12 @@ fn layer(
                 .collect::<Result<_>>()?;
             let Scratch { bank, cur, mixed, normed, qa, .. } = &mut *s;
             let mut outs: Vec<(&dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct)> = Vec::with_capacity(n_in);
-            for ((w, y), a) in norms.iter().zip(normed.iter_mut()).zip(qa.iter_mut()).take(n_in) {
-                outs.push((*w as &dyn Dev<f32>, Some(y as &mut dyn DevMut<f32>), a));
+            for (j, ((w, y), a)) in norms.iter().zip(normed.iter_mut()).zip(qa.iter_mut()).take(n_in).enumerate() {
+                outs.push((*w as &dyn Dev<f32>, keep_normed(j).then_some(y as &mut dyn DevMut<f32>), a));
             }
-            ex.ops.mix_rms_q8(st, &*bank, blocks, rs, &*cur, qry, Some(mixed as &mut dyn DevMut<f32>), du, nt, &mut outs, cfg.rms_eps)?;
+            // K22-I: the mixed rows only for the probe (armed when decoding).
+            let mixed = (ntok == 1).then_some(mixed as &mut dyn DevMut<f32>);
+            ex.ops.mix_rms_q8(st, &*bank, blocks, rs, &*cur, qry, mixed, du, nt, &mut outs, cfg.rms_eps)?;
         } else {
             ex.ops.mix(st, &s.bank, blocks, rs, &s.cur, qry, nq as u32, &mut s.mixed, du, nt)?;
         }
@@ -2103,13 +2110,23 @@ fn layer(
             if ntok == 1 || small_batch(ntok) {
                 ex.ops.ctrl_down(st, &lp.down[j], &x, x_stride, &msg, 4 * d, &mut s.cd, du, nt)?;
                 ex.ops.ctrl_combine(st, &lp.gain_forget[j], &s.cd, &x, x_stride, &msg, 4 * d, &mut s.inputs[j], du, nt)?;
+            } else if fuse_ctrl {
+                // K22-I: the controller's apply and the input norm in one launch (inputs[j] is not stored).
+                let nw: &DeviceBuffer<f32> = match (&l.attn_norm, &l.qkv_inp_norm) {
+                    (Some(an), _) => an,
+                    (None, Some(qkv)) => &qkv[j],
+                    _ => return Err(bad(format!("layer {ip}: no attention norm"))),
+                };
+                ex.ops.ctrl_t_gf(st, &lp.down[j], &lp.gain_forget[j], &x, x_stride, &msg, 4 * d, &mut s.crms, &mut s.cd, &mut s.gu, du, nt)?;
+                let y = keep_normed(j).then_some(&mut s.normed[j] as &mut dyn DevMut<f32>);
+                ex.ops.ctrl_rms_q8(st, &s.gu, &x, x_stride, &msg, 4 * d, Some(nw), y, &mut s.qa[j], nt, cfg.rms_eps)?;
             } else {
                 ex.ops.ctrl_t(st, &lp.down[j], &lp.gain_forget[j], &x, x_stride, &msg, 4 * d, &mut s.crms, &mut s.cd, &mut s.gu, &mut s.inputs[j], du, nt)?;
             }
         }
     }
     for j in 0..n_in {
-        if (fuse_in && nq > 0) || (loop_i.is_some() && batched_ctrl) {
+        if (fuse_in && nq > 0) || (loop_i.is_some() && batched_ctrl) || fuse_ctrl {
             break;
         }
         let nw: &DeviceBuffer<f32> = match (&l.attn_norm, &l.qkv_inp_norm) {
@@ -2124,7 +2141,8 @@ fn layer(
         } else {
             (s.cur.view(0, s.cur.len())?, d)
         };
-        ex.ops.rms_q8(st, &x, xs, Some(nw), Some(&mut s.normed[j]), &mut s.qa[j], nt, cfg.rms_eps)?;
+        let y = keep_normed(j).then_some(&mut s.normed[j] as &mut dyn DevMut<f32>);
+        ex.ops.rms_q8(st, &x, xs, Some(nw), y, &mut s.qa[j], nt, cfg.rms_eps)?;
     }
     if armed
         && batched_ctrl
@@ -2345,10 +2363,14 @@ fn layer(
 
     // MoE.
     let fuse_ffn = fuse_mix() && loop_i.is_none() && s.dbg.is_none();
+    // K22-I: the prefill FFN controller (ctrl_t) ends in ctrl_rms_q8 instead of ctrl_apply + rms_q8.
+    let fuse_fctrl = loop_i.is_some() && !(ntok == 1 || small_batch(ntok)) && s.dbg.is_none();
     if fuse_ffn {
         let Scratch { bank, cur, m, mn, qa, .. } = &mut *s;
         let mut outs: [(&dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct); 1] = [(&l.ffn_norm, Some(mn as &mut dyn DevMut<f32>), &mut qa[0])];
-        ex.ops.mix_rms_q8(st, &*bank, blocks, rs, &*cur, &l.ffn_res_query, Some(m as &mut dyn DevMut<f32>), du, nt, &mut outs, cfg.rms_eps)?;
+        // K22-I: the mixed row only for the probe (armed when decoding).
+        let m = (ntok == 1).then_some(m as &mut dyn DevMut<f32>);
+        ex.ops.mix_rms_q8(st, &*bank, blocks, rs, &*cur, &l.ffn_res_query, m, du, nt, &mut outs, cfg.rms_eps)?;
     } else {
         ex.ops.mix(st, &s.bank, blocks, rs, &s.cur, &l.ffn_res_query, 1, &mut s.m, du, nt)?;
     }
@@ -2362,6 +2384,10 @@ fn layer(
         if ntok == 1 || small_batch(ntok) {
             ex.ops.ctrl_down(st, &lp.down[3], &s.m, d, &msg, 4 * d, &mut s.cd, du, nt)?;
             ex.ops.ctrl_combine(st, &lp.gain_forget[3], &s.cd, &s.m, d, &msg, 4 * d, &mut s.ctmp, du, nt)?;
+        } else if fuse_fctrl {
+            // K22-I: apply and the FFN norm in one launch (ctmp is not stored).
+            ex.ops.ctrl_t_gf(st, &lp.down[3], &lp.gain_forget[3], &s.m, d, &msg, 4 * d, &mut s.crms, &mut s.cd, &mut s.gu, du, nt)?;
+            ex.ops.ctrl_rms_q8(st, &s.gu, &s.m, d, &msg, 4 * d, Some(&l.ffn_norm), Some(&mut s.mn), &mut s.qa[0], nt, cfg.rms_eps)?;
         } else {
             ex.ops.ctrl_t(st, &lp.down[3], &lp.gain_forget[3], &s.m, d, &msg, 4 * d, &mut s.crms, &mut s.cd, &mut s.gu, &mut s.ctmp, du, nt)?;
         }
@@ -2370,7 +2396,7 @@ fn layer(
             p.f(st, "ffn_ctrl.out", &s.ctmp, 0, d, Vec::new())?;
         }
     }
-    if !fuse_ffn {
+    if !fuse_ffn && !fuse_fctrl {
         let ffn_x: &DeviceBuffer<f32> = if loop_i.is_some() { &s.ctmp } else { &s.m };
         ex.ops.rms_q8(st, ffn_x, d, Some(&l.ffn_norm), Some(&mut s.mn), &mut s.qa[0], nt, cfg.rms_eps)?;
     }

@@ -47,6 +47,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
+    ctrl_rms_q8_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
     df2_select_cases(ctx, &mut out)?;
     dsp_commit_cases(ctx, &mut out)?;
@@ -360,6 +361,38 @@ fn dsp_commit_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         pass,
         Some(format!("{cases} cases: accept {acc_ok}, round 1 {r1_ok}, round 2 {r2_ok}; controls: anchor left out {omit_hit}/{cases}, all rows {all_hit}/{all_need}")),
     ));
+    Ok(())
+}
+
+/// K22-I: `InklingOps::ctrl_rms_q8` against `ctrl_apply` followed by `rms_q8`, bit for bit (normalised rows,
+/// int8 values and scales): Inkling's hidden size with the strides of the prefill controllers (x rows of a
+/// three-query mix, msg rows of four), unit strides without a weight, and a width that leaves threads idle.
+fn ctrl_rms_q8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::inkling::InklingOps;
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let ops = InklingOps::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x22F1);
+    for &(dim, nt, xs, ms, weighted) in &[(2304usize, 37usize, 3 * 2304usize, 4 * 2304usize, true), (2304, 5, 2304, 2304, false), (1056, 9, 1056, 2112, true)] {
+        let gf = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * 2 * dim, 2.0))?;
+        let x = DeviceBuffer::from_slice(ctx, &rng.vec_f32((nt - 1) * xs + dim, 1.0))?;
+        let msg = DeviceBuffer::from_slice(ctx, &rng.vec_f32((nt - 1) * ms + dim, 1.0))?;
+        let w = DeviceBuffer::from_slice(ctx, &rng.vec_f32(dim, 1.5))?;
+        let wo = weighted.then_some(&w as &dyn astral_gpu::Dev<f32>);
+        let mut c = DeviceBuffer::<f32>::zeroed(ctx, nt * dim)?;
+        let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, nt * dim)?, DeviceBuffer::<f32>::zeroed(ctx, nt * dim)?);
+        let (mut q0, mut q1) = (QAct::with_f16(ctx, dim as u32, nt as u32)?, QAct::with_f16(ctx, dim as u32, nt as u32)?);
+        ops.ctrl_apply(&stream, &gf, &x, xs, &msg, ms, &mut c, dim as u32, nt as u32)?;
+        ops.rms_q8(&stream, &c, dim, wo, Some(&mut y0), &mut q0, nt as u32, 1e-6)?;
+        ops.ctrl_rms_q8(&stream, &gf, &x, xs, &msg, ms, wo, Some(&mut y1), &mut q1, nt as u32, 1e-6)?;
+        stream.synchronize()?;
+        let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+        let ((qv0, d0), (qv1, d1)) = (q0.to_host()?, q1.to_host()?);
+        let bits = |u: &[f32], v: &[f32]| u.len() == v.len() && u.iter().zip(v).all(|(p, q)| p.to_bits() == q.to_bits());
+        let same = bits(&a, &b) && qv0 == qv1 && bits(&d0, &d1);
+        out.push(exact("ctrl_rms_q8", format!("dim {dim} tokens {nt} strides {xs} / {ms}{}", if weighted { " weighted" } else { "" }), same, None));
+    }
     Ok(())
 }
 

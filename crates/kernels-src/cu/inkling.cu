@@ -826,7 +826,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
         for (unsigned i = t, j = 0; i < hd && j < 2; i += blockDim.x, ++j) {
             const unsigned c = h * hd + i;
             const float o = val[j] * f;
-            x[c] = o;
+            if (do_conv) x[c] = o;   // K22-I: see the f16 store below
             b8[base + c] = __nv_cvt_float_to_fp8(o * inv, __NV_SATFINITE, __NV_E4M3);
         }
         if (t == 0) kv8_scales(cache, rows, width)[prow * kv_heads + h] = sc;
@@ -835,7 +835,9 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
     for (unsigned i = t, j = 0; i < hd && j < 2; i += blockDim.x, ++j) {
         const unsigned c = h * hd + i;
         const float o = val[j] * f;
-        x[c] = o;
+        // K22-I: the f32 copy only when decoding (do_conv); with several tokens k / v are the attention output
+        // and output projection buffers, which overwrite it before anything reads it.
+        if (do_conv) x[c] = o;
         cache[base + c] = __float2half_rn(o);
     }
 }
@@ -1894,6 +1896,54 @@ extern "C" __global__ void astral_ink_ctrl_apply(const float* __restrict__ gf, c
     const float g = gf[(u64)t * 2u * dim + n], f = gf[(u64)t * 2u * dim + dim + n];
     const float c = x[(u64)t * x_stride + n];
     out[(u64)t * dim + n] = (c - tanhf(f) * c) + tanhf(g) * msg[(u64)t * msg_stride + n];
+}
+
+// K22-I: astral_ink_ctrl_apply followed by astral_ink_rms_q8 in one launch (the prefill loop controller and the
+// input norm after it). Row t of the control output, (c - tanh(f) c) + tanh(g) msg as in ctrl_apply, stays in
+// registers: thread tid holds columns tid + k * blockDim, the columns both loops of rms_q8 give it, so the sum of
+// squares, block_sum, the scale and the q8 blocks are rms_q8's in the same order (bit-identical to the two
+// launches). Grid (ntok); block as rms_q8 ((dim / 4) rounded up to 32, at most 1024); dim <= 4 * blockDim and
+// dim % 32 == 0. gf rows [gain (dim), forget (dim)], y optional ([t][dim]), (xq, xd, xh) token-major.
+#define CTRL_RMS_PER 4
+extern "C" __global__ void __launch_bounds__(1024) astral_ink_ctrl_rms_q8(const float* __restrict__ gf, const float* __restrict__ x,
+                                                                           unsigned x_stride, const float* __restrict__ msg,
+                                                                           unsigned msg_stride, const float* __restrict__ w,
+                                                                           float* __restrict__ y, signed char* __restrict__ xq,
+                                                                           float* __restrict__ xd, __half* __restrict__ xh, unsigned dim,
+                                                                           float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x;
+    gf += (u64)t * 2u * dim;
+    x += (u64)t * x_stride;
+    msg += (u64)t * msg_stride;
+    if (y) y += (u64)t * dim;
+    xq += (u64)t * dim;
+    xd += (u64)t * (dim >> 5);
+    if (xh) xh += (u64)t * dim;
+    float cv[CTRL_RMS_PER];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned k = 0; k < CTRL_RMS_PER; ++k) {
+        const unsigned n = threadIdx.x + k * blockDim.x;
+        cv[k] = 0.0f;
+        if (n < dim) {
+            const float g = gf[n], f = gf[dim + n];
+            const float c = x[n];
+            cv[k] = (c - tanhf(f) * c) + tanhf(g) * msg[n];
+            ss = fmaf(cv[k], cv[k], ss);
+        }
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float)dim + eps);
+    const unsigned lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
+#pragma unroll
+    for (unsigned k = 0; k < CTRL_RMS_PER; ++k) {
+        const unsigned b = (threadIdx.x >> 5) + k * nw;   // warp-uniform; column b * 32 + lane = tid + k * blockDim
+        if (b < (dim >> 5)) {
+            const unsigned i = b * 32u + lane;
+            const float v = cv[k] * inv * (w ? w[i] : 1.0f);
+            if (y) y[i] = v;
+            q8_store(v, xq, xd, b, lane, xh);
+        }
+    }
 }
 
 // =============================================================================================

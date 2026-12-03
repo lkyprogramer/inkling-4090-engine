@@ -88,6 +88,7 @@ pub struct InklingOps {
     sgemm_tn2: Function,
     sum_splits: Function,
     ctrl_apply: Function,
+    ctrl_rms_q8: Function,
     attn_prefill: Function,
     attn_prefill_kv8: Function,
     moe_group: Function,
@@ -243,6 +244,7 @@ impl InklingOps {
             sgemm_tn2: f("astral_ink_sgemm_tn2")?,
             sum_splits: f("astral_ink_sum_splits")?,
             ctrl_apply: f("astral_ink_ctrl_apply")?,
+            ctrl_rms_q8: f("astral_ink_ctrl_rms_q8")?,
             attn_prefill: f("astral_ink_attn_prefill")?,
             attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             moe_group: f("astral_ink_moe_group")?,
@@ -1225,6 +1227,29 @@ impl InklingOps {
         dim: u32,
         ntok: u32,
     ) -> Result<()> {
+        need("ctrl_t out", out.dlen(), ntok as usize * dim as usize)?;
+        self.ctrl_t_gf(s, wd, wgf, x, x_stride, msg, msg_stride, rms, cd, gf, dim, ntok)?;
+        self.ctrl_apply(s, &*gf, x, x_stride, msg, msg_stride, out, dim, ntok)
+    }
+
+    /// The two GEMMs of [`InklingOps::ctrl_t`] without its apply: `gf` = [gain, forget] rows of `ntok` tokens,
+    /// for [`InklingOps::ctrl_apply`] or [`InklingOps::ctrl_rms_q8`] (K22-I).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctrl_t_gf(
+        &self,
+        s: &Stream,
+        wd: &GemvMatrix,
+        wgf: &GemvMatrix,
+        x: &dyn Dev<f32>,
+        x_stride: usize,
+        msg: &dyn Dev<f32>,
+        msg_stride: usize,
+        rms: &mut dyn DevMut<f32>,
+        cd: &mut crate::DeviceBufferF32,
+        gf: &mut dyn DevMut<f32>,
+        dim: u32,
+        ntok: u32,
+    ) -> Result<()> {
         Self::f32_mat(wd, wd.n, 2 * dim, "ctrl_t down")?;
         Self::f32_mat(wgf, 2 * dim, wd.n, "ctrl_t gain/forget")?;
         let (d, nt, rank) = (dim as usize, ntok as usize, wd.n);
@@ -1237,7 +1262,6 @@ impl InklingOps {
         // cd holds the result (nt * rank) followed by one slice of partial sums per K split.
         need("ctrl_t cd", cd.len(), nt * rank as usize * (1 + CTRL_T_SPLITS as usize))?;
         need("ctrl_t gf", gf.dlen(), nt * 2 * d)?;
-        need("ctrl_t out", out.dlen(), nt * d)?;
         let (mut px, mut xs, mut pm, mut ms, mut pr, mut dd) = (x.dptr(), x_stride as u32, msg.dptr(), msg_stride as u32, rms.dptr(), dim);
         let mut p = [param(&mut px), param(&mut xs), param(&mut pm), param(&mut ms), param(&mut pr), param(&mut dd)];
         Self::go(&self.rms2, s, LaunchConfig { grid: (ntok, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
@@ -1254,10 +1278,82 @@ impl InklingOps {
         let mut sp = [param(&mut pw), param(&mut pc), param(&mut nn), param(&mut ns)];
         Self::go(&self.sum_splits, s, LaunchConfig { grid: ((n_cd as u32).div_ceil(256), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut sp)?;
         // gf = cd . W_gf^T (gain rows then forget rows).
-        self.sgemm(s, cd.device_ptr(), 0, rank, rank, rank, 0, wgf.qs.device_ptr(), rank, gf.dptr(), 2 * dim, ntok, 2 * dim, rank, rank.next_multiple_of(32), 0)?;
+        self.sgemm(s, cd.device_ptr(), 0, rank, rank, rank, 0, wgf.qs.device_ptr(), rank, gf.dptr(), 2 * dim, ntok, 2 * dim, rank, rank.next_multiple_of(32), 0)
+    }
+
+    /// `out[t] = x[t] - tanh(forget[t]) x[t] + tanh(gain[t]) msg[t]` for `ntok` tokens, `gf` from
+    /// [`InklingOps::ctrl_t_gf`] (the last step of [`InklingOps::ctrl_t`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctrl_apply(&self, s: &Stream, gf: &dyn Dev<f32>, x: &dyn Dev<f32>, x_stride: usize, msg: &dyn Dev<f32>, msg_stride: usize, out: &mut dyn DevMut<f32>, dim: u32, ntok: u32) -> Result<()> {
+        let (d, nt) = (dim as usize, ntok as usize);
+        if nt == 0 || x_stride < d || msg_stride < d {
+            return Err(invalid("ctrl_apply: need tokens > 0 and strides >= dim".into()));
+        }
+        need("ctrl_apply gf", gf.dlen(), nt * 2 * d)?;
+        need("ctrl_apply x", x.dlen(), (nt - 1) * x_stride + d)?;
+        need("ctrl_apply msg", msg.dlen(), (nt - 1) * msg_stride + d)?;
+        need("ctrl_apply out", out.dlen(), nt * d)?;
         let (mut pg, mut px, mut xs, mut pm, mut ms, mut po, mut dd, mut n) = (gf.dptr(), x.dptr(), x_stride as u32, msg.dptr(), msg_stride as u32, out.dptr(), dim, ntok);
         let mut p = [param(&mut pg), param(&mut px), param(&mut xs), param(&mut pm), param(&mut ms), param(&mut po), param(&mut dd), param(&mut n)];
         Self::go(&self.ctrl_apply, s, LaunchConfig { grid: (dim.div_ceil(256), ntok, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
+    }
+
+    /// K22-I: [`InklingOps::ctrl_apply`] and [`InklingOps::rms_q8`] of its output in one launch, bit-identical to
+    /// the two (the control output is not stored): `y[t] = rms_norm(control(x[t], msg[t])) * w` (`y` optional),
+    /// quantised into `qa`. Needs `qa.k == dim` and `dim <= 4096`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctrl_rms_q8(
+        &self,
+        s: &Stream,
+        gf: &dyn Dev<f32>,
+        x: &dyn Dev<f32>,
+        x_stride: usize,
+        msg: &dyn Dev<f32>,
+        msg_stride: usize,
+        w: Option<&dyn Dev<f32>>,
+        y: Option<&mut dyn DevMut<f32>>,
+        qa: &mut QAct,
+        ntok: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let dim = qa.k;
+        let (d, nt) = (dim as usize, ntok as usize);
+        // The kernel holds CTRL_RMS_PER = 4 columns per thread of a (dim / 4)-thread block (at most 1024).
+        if nt == 0 || dim > 4096 || x_stride < d || msg_stride < d {
+            return Err(invalid(format!("ctrl_rms_q8: {nt} tokens, dim {dim}, strides {x_stride} / {msg_stride}")));
+        }
+        need("ctrl_rms_q8 gf", gf.dlen(), nt * 2 * d)?;
+        need("ctrl_rms_q8 x", x.dlen(), (nt - 1) * x_stride + d)?;
+        need("ctrl_rms_q8 msg", msg.dlen(), (nt - 1) * msg_stride + d)?;
+        if let Some(w) = w {
+            need("ctrl_rms_q8 w", w.dlen(), d)?;
+        }
+        let py = match y {
+            Some(y) => {
+                need("ctrl_rms_q8 y", y.dlen(), nt * d)?;
+                y.dptr()
+            }
+            None => 0,
+        };
+        let (mut pq, mut pd, mut ph) = qa.planes_for(ntok)?;
+        let (mut pg, mut px, mut xs, mut pm, mut ms, mut pw, mut py, mut dd, mut e) = (gf.dptr(), x.dptr(), x_stride as u32, msg.dptr(), msg_stride as u32, w.map_or(0, |w| w.dptr()), py, dim, eps);
+        let mut p = [
+            param(&mut pg),
+            param(&mut px),
+            param(&mut xs),
+            param(&mut pm),
+            param(&mut ms),
+            param(&mut pw),
+            param(&mut py),
+            param(&mut pq),
+            param(&mut pd),
+            param(&mut ph),
+            param(&mut dd),
+            param(&mut e),
+        ];
+        // Same block as rms_q8 (the sum order follows the block).
+        let block = (dim / 4).next_multiple_of(32).clamp(32, 1024);
+        Self::go(&self.ctrl_rms_q8, s, LaunchConfig { grid: (ntok, 1, 1), block: (block, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     /// `c[m][n] = sum_k a[m][k] * w[n][k]` in f32 (`a` rows `lda` apart, `w` an F32 matrix,
