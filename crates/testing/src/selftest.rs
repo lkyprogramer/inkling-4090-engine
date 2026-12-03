@@ -821,6 +821,25 @@ fn split_k_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let same = c1.iter().zip(&c2).all(|(a, b)| a.to_bits() == b.to_bits());
     let l1 = vec![1.0f64; c1.len()];
     out.push(CaseResult { kernel: "ctrl_t split-K", case: format!("dim{dim} rank{rank} t{nt}: repeat bit-identical"), error: err_vs_l1(&c2, &c1, &l1), tolerance: 0.0, pass: same, info: None });
+    // K22-F: the fused gain / forget + apply path against the GEMM and astral_ink_ctrl_apply, bit for
+    // bit, on whole and partial 32-token tiles.
+    for nt in [64usize, 45] {
+        let x = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * dim, 1.0))?;
+        let msg = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * dim, 1.0))?;
+        let run = |fuse: bool| -> Result<Vec<f32>> {
+            let mut rms = DeviceBuffer::<f32>::zeroed(ctx, 2 * nt)?;
+            let mut cd = DeviceBuffer::<f32>::zeroed(ctx, (1 + CTRL_T_SPLITS as usize) * nt * rank)?;
+            let mut gf = DeviceBuffer::<f32>::zeroed(ctx, nt * 2 * dim)?;
+            let mut o = DeviceBuffer::<f32>::zeroed(ctx, nt * dim)?;
+            ops.ctrl_t_mode(&stream, &wd, &wgf, &x, dim, &msg, dim, &mut rms, &mut cd, &mut gf, &mut o, dim as u32, nt as u32, fuse)?;
+            stream.synchronize()?;
+            o.to_vec()
+        };
+        let (u, f) = (run(false)?, run(true)?);
+        let same = u.iter().zip(&f).all(|(a, b)| a.to_bits() == b.to_bits());
+        let l1 = vec![1.0f64; u.len()];
+        out.push(CaseResult { kernel: "ctrl_t fused apply (K22-F)", case: format!("dim{dim} rank{rank} t{nt}: bit-identical to GEMM + apply"), error: err_vs_l1(&f, &u, &l1), tolerance: 0.0, pass: same, info: None });
+    }
     Ok(())
 }
 

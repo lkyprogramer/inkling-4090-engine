@@ -88,6 +88,7 @@ pub struct InklingOps {
     sgemm_tn2: Function,
     sum_splits: Function,
     ctrl_apply: Function,
+    ctrl_gf2: Function,
     attn_prefill: Function,
     attn_prefill_kv8: Function,
     moe_group: Function,
@@ -174,6 +175,14 @@ fn sgemm2() -> bool {
     *ON.get_or_init(|| std::env::var_os("ASTRAL_SGEMM2").is_none_or(|v| v != "0"))
 }
 
+/// K22-F: the gain / forget GEMM of [`InklingOps::ctrl_t`] fused with its apply step on
+/// `astral_ink_ctrl_gf2` where it applies (on by default; it also needs the K22-D kernels).
+/// `ASTRAL_CTRL_FUSE=0` keeps the GEMM and `astral_ink_ctrl_apply`.
+fn ctrl_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ASTRAL_CTRL_FUSE").is_none_or(|v| v != "0"))
+}
+
 /// Rows per block of the split attention of a multi-token pass (a verify pass) on a global slot:
 /// each key is loaded once for that many rows. `ASTRAL_ATTN_ROWS` = 1 (one row per block, as a
 /// decode step), 4 (default) or 8; the output is bit-identical either way.
@@ -243,6 +252,7 @@ impl InklingOps {
             sgemm_tn2: f("astral_ink_sgemm_tn2")?,
             sum_splits: f("astral_ink_sum_splits")?,
             ctrl_apply: f("astral_ink_ctrl_apply")?,
+            ctrl_gf2: f("astral_ink_ctrl_gf2")?,
             attn_prefill: f("astral_ink_attn_prefill")?,
             attn_prefill_kv8: f("astral_ink_attn_prefill_kv8")?,
             moe_group: f("astral_ink_moe_group")?,
@@ -1225,6 +1235,29 @@ impl InklingOps {
         dim: u32,
         ntok: u32,
     ) -> Result<()> {
+        self.ctrl_t_mode(s, wd, wgf, x, x_stride, msg, msg_stride, rms, cd, gf, out, dim, ntok, ctrl_fuse())
+    }
+
+    /// [`Self::ctrl_t`] with the K22-F fusion chosen by the caller (`fuse`; it also needs the K22-D
+    /// kernels, whole 32-blocks of features and rank, and aligned rows): the selftest runs both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctrl_t_mode(
+        &self,
+        s: &Stream,
+        wd: &GemvMatrix,
+        wgf: &GemvMatrix,
+        x: &dyn Dev<f32>,
+        x_stride: usize,
+        msg: &dyn Dev<f32>,
+        msg_stride: usize,
+        rms: &mut dyn DevMut<f32>,
+        cd: &mut crate::DeviceBufferF32,
+        gf: &mut dyn DevMut<f32>,
+        out: &mut dyn DevMut<f32>,
+        dim: u32,
+        ntok: u32,
+        fuse: bool,
+    ) -> Result<()> {
         Self::f32_mat(wd, wd.n, 2 * dim, "ctrl_t down")?;
         Self::f32_mat(wgf, 2 * dim, wd.n, "ctrl_t gain/forget")?;
         let (d, nt, rank) = (dim as usize, ntok as usize, wd.n);
@@ -1253,6 +1286,27 @@ impl InklingOps {
         let (mut pw, mut pc, mut nn, mut ns) = (ws, cd.device_ptr(), n_cd as u32, splits);
         let mut sp = [param(&mut pw), param(&mut pc), param(&mut nn), param(&mut ns)];
         Self::go(&self.sum_splits, s, LaunchConfig { grid: ((n_cd as u32).div_ceil(256), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut sp)?;
+        // K22-F: gain / forget for 32 features x 32 tokens per block with the apply in the epilogue
+        // (per value the fmaf chain of sgemm_tn2, then the apply expression of ctrl_apply); gf unused.
+        if fuse && sgemm2() && dim.is_multiple_of(32) && rank.is_multiple_of(32) && cd.device_ptr().is_multiple_of(16) && wgf.qs.device_ptr().is_multiple_of(16) {
+            let (mut pa, mut la, mut pw, mut lw, mut px, mut xs, mut pm, mut ms, mut po, mut dd, mut mm, mut kk) =
+                (cd.device_ptr(), rank, wgf.qs.device_ptr(), rank, x.dptr(), x_stride as u32, msg.dptr(), msg_stride as u32, out.dptr(), dim, ntok, rank);
+            let mut p = [
+                param(&mut pa),
+                param(&mut la),
+                param(&mut pw),
+                param(&mut lw),
+                param(&mut px),
+                param(&mut xs),
+                param(&mut pm),
+                param(&mut ms),
+                param(&mut po),
+                param(&mut dd),
+                param(&mut mm),
+                param(&mut kk),
+            ];
+            return Self::go(&self.ctrl_gf2, s, LaunchConfig { grid: (dim / 32, ntok.div_ceil(32), 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p);
+        }
         // gf = cd . W_gf^T (gain rows then forget rows).
         self.sgemm(s, cd.device_ptr(), 0, rank, rank, rank, 0, wgf.qs.device_ptr(), rank, gf.dptr(), 2 * dim, ntok, 2 * dim, rank, rank.next_multiple_of(32), 0)?;
         let (mut pg, mut px, mut xs, mut pm, mut ms, mut po, mut dd, mut n) = (gf.dptr(), x.dptr(), x_stride as u32, msg.dptr(), msg_stride as u32, out.dptr(), dim, ntok);

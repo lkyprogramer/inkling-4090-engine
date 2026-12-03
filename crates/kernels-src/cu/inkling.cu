@@ -1896,6 +1896,97 @@ extern "C" __global__ void astral_ink_ctrl_apply(const float* __restrict__ gf, c
     out[(u64)t * dim + n] = (c - tanhf(f) * c) + tanhf(g) * msg[(u64)t * msg_stride + n];
 }
 
+// K22-F: the gain / forget GEMM of the prefill controller (ctrl_t) fused with astral_ink_ctrl_apply. Per gain / forget
+// value the same loads and fmaf chain as astral_ink_sgemm_tn2 in mode 0 with one K split (gf = cd . W_gf^T, k ascending
+// from 0.0f; the row scale of 1.0f is exact and left out), but tile column c holds gain row f and, for c & 2, forget row
+// dim + f, of feature f = 32 blockIdx.x + 2 (c / 4) + (c & 1). Each thread's 4 x 4 outputs are then the gain and forget
+// of two features for four tokens, and the epilogue applies out = (c - tanh(f) c) + tanh(g) msg with the expression of
+// astral_ink_ctrl_apply; gf is not stored. Needs K % 32 == 0, dim % 32 == 0 and 16-byte aligned rows of cd and W
+// (checked by the host). grid = (dim / 32, ceil(M / 32)), 128 threads.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_ctrl_gf2(const float* __restrict__ a, unsigned lda, const float* __restrict__ w,
+                                                                      unsigned ldw, const float* __restrict__ x, unsigned x_stride,
+                                                                      const float* __restrict__ msg, unsigned msg_stride, float* __restrict__ out,
+                                                                      unsigned dim, unsigned M, unsigned K) { PDL_WAIT();
+    __shared__ __align__(16) float As[2][32][32];   // [k][m]
+    __shared__ __align__(16) float Ws[2][32][64];   // [k][tile column]
+    const unsigned tid = threadIdx.x, tx = tid & 15u, ty = tid >> 4;
+    const unsigned m0 = blockIdx.y * 32u, f0 = blockIdx.x * 32u;
+    float4 ra[2], rw[4];
+    auto gload = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned idx = tid + i * 128u, r = idx & 31u, k = k0 + (idx >> 5) * 4u, m = m0 + r;
+            ra[i] = m < M ? *reinterpret_cast<const float4*>(a + (u64)m * lda + k) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned idx = tid + i * 128u, c = idx & 63u, k = k0 + (idx >> 6) * 4u;
+            const unsigned f = f0 + (c >> 2) * 2u + (c & 1u), row = f + ((c & 2u) ? dim : 0u);
+            rw[i] = f < dim ? *reinterpret_cast<const float4*>(w + (u64)row * ldw + k) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    auto sstore = [&](unsigned b) {
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned idx = tid + i * 128u, r = idx & 31u, q = (idx >> 5) * 4u;
+            As[b][q][r] = ra[i].x;
+            As[b][q + 1][r] = ra[i].y;
+            As[b][q + 2][r] = ra[i].z;
+            As[b][q + 3][r] = ra[i].w;
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned idx = tid + i * 128u, c = idx & 63u, q = (idx >> 6) * 4u;
+            Ws[b][q][c] = rw[i].x;
+            Ws[b][q + 1][c] = rw[i].y;
+            Ws[b][q + 2][c] = rw[i].z;
+            Ws[b][q + 3][c] = rw[i].w;
+        }
+    };
+    float acc[4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    if (K > 0) {
+        gload(0);
+        sstore(0);
+    }
+    __syncthreads();
+    unsigned b = 0;
+    for (unsigned k0 = 0; k0 < K; k0 += 32u) {
+        const bool more = k0 + 32u < K;
+        if (more) gload(k0 + 32u);
+#pragma unroll 8
+        for (unsigned kk = 0; kk < 32u; ++kk) {
+            const float4 xv = *reinterpret_cast<const float4*>(&As[b][kk][ty * 4u]);
+            const float4 yv = *reinterpret_cast<const float4*>(&Ws[b][kk][tx * 4u]);
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w}, ys[4] = {yv.x, yv.y, yv.z, yv.w};
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) acc[i][j] = fmaf(xs[i], ys[j], acc[i][j]);
+        }
+        if (more) {
+            sstore(b ^ 1u);   // buffer b ^ 1 was last read before the previous barrier
+            __syncthreads();
+            b ^= 1u;
+        }
+    }
+    const unsigned fb = f0 + tx * 2u;   // columns tx * 4 .. + 3: gain fb, fb + 1, forget fb, fb + 1
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned t = m0 + ty * 4u + i;
+        if (t >= M) continue;
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+            const unsigned n = fb + j;
+            if (n >= dim) continue;
+            const float g = acc[i][j], f = acc[i][2 + j];
+            const float c = x[(u64)t * x_stride + n];
+            out[(u64)t * dim + n] = (c - tanhf(f) * c) + tanhf(g) * msg[(u64)t * msg_stride + n];
+        }
+    }
+}
+
 // =============================================================================================
 // Flash-attention prefill (tensor cores, sm_80+). Same maths as astral_ink_attn_decode for
 // every query token t (position pos[0] + t), causal over the cache:
