@@ -400,6 +400,7 @@ pub struct Gemv {
     mma2: [Function; 2],
     mma3: [Function; 2],
     mma4: Function,
+    mma4_situ: Function,
     mma5: Function,
     wgmma: Function,
     wgmma2: Function,
@@ -601,6 +602,7 @@ impl Gemv {
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
+            mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
             mma5: f("astral_gemm_nvfp4_mma5")?,
             wgmma: f("astral_gemm_nvfp4_wgmma")?,
             wgmma2: {
@@ -911,6 +913,83 @@ impl Gemv {
         // plane holds max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, y
         // covers y_rows, the kernel clamps every index; n % 128 and k % 64 checked above.
         unsafe { self.mma4.launch(cfg, stream, &mut params) }
+    }
+
+    /// K22-C: [`Gemv::launch_mma4`] on an NVFP4 gate_up matrix (`m.n = 2 * out.k`, gate rows first)
+    /// with SiTU (`beta`, `lb`) and the int8 / f16 quantisation of the result written straight into
+    /// `out` (row `yidx[i]` per pair), as `astral_ink_situ_q8` would from the f32 gate_up output.
+    /// Needs `out.k % 64 == 0`, `m.k % 64 == 0` and f16 copies on both sides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mma4_situ(
+        &self,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        out: &mut QAct,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+        beta: f32,
+        lb: f32,
+    ) -> Result<()> {
+        let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma4_situ: activations have no f16 copy".into())) };
+        let n_ff = out.k;
+        if m.ty != GemvType::Nvfp4
+            || m.n != 2 * n_ff
+            || !n_ff.is_multiple_of(64)
+            || !m.k.is_multiple_of(64)
+            || m.k != x.k
+            || out.h.is_none()
+            || n_items == 0
+            || x_rows == 0
+            || y_rows == 0
+            || idx_len == 0
+            || x_rows > x.max_slots
+        {
+            return Err(invalid(format!("launch_mma4_situ: {:?} n {} k {} (activations k {}, out k {})", m.ty, m.n, m.k, x.k, n_ff)));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize {
+            return Err(invalid("launch_mma4_situ: work lists too small".into()));
+        }
+        let (mut oq, mut od, mut oh) = out.planes_for(y_rows)?;
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        let (mut pq, mut pa, mut ph) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr());
+        let (mut n, mut k) = (n_ff, m.k);
+        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
+        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let (mut nm, mut be, mut l) = (m.n_mats, beta, lb);
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut ph),
+            param(&mut oq),
+            param(&mut od),
+            param(&mut oh),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut ma),
+            param(&mut pi),
+            param(&mut pxi),
+            param(&mut pyi),
+            param(&mut il),
+            param(&mut xr),
+            param(&mut yr),
+            param(&mut psc),
+            param(&mut nm),
+            param(&mut be),
+            param(&mut l),
+        ];
+        let cfg = LaunchConfig { grid: (n_ff / 64, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemm_nvfp4_mma4_situ in gemv.cu; planes validated at upload, the f16
+        // plane holds max_slots >= x_rows rows of k, out holds y_rows (checked by planes_for) rows of n_ff
+        // with an f16 plane, the work lists cover n_items / idx_len, the kernel clamps every index.
+        unsafe { self.mma4_situ.launch(cfg, stream, &mut params) }
     }
 
     /// Tensor-core GEMM on the fragment layout ([`GemvMatrix::add_frag`]) for prefill: items of

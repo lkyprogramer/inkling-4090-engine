@@ -1424,6 +1424,124 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
 GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4, 3)
 
 // =============================================================================================
+// K22-C: gate_up GEMM of the NVFP4 experts with SiTU and the int8 / f16 quantisation of its output in
+// the epilogue (replaces gemm_nvfp4_mma4 on gate_up + astral_ink_situ_q8: no f32 gate_up round trip).
+// Block = 8 warps = 64 features x 128 tokens. Tile rows 0..63 hold gate rows f0..f0+63 and rows
+// 64..127 the up rows n_ff+f0.., so warp w's MMA rows g / g+8 are gate / up of feature f0 + 8w + g.
+// Each gate / up output is computed exactly as in gemm_mma4 (same f16 dequantisation, m16n8k16 sequence
+// over K from a zero accumulator, final matrix scale), then SiTU and q8_store exactly as in inkling.cu.
+// grid = (n_ff / 64, n_items), 256 threads; n_ff % 64 == 0, K % 64 == 0.
+__device__ __forceinline__ void q8_store_g(float v, signed char* __restrict__ xq, float* __restrict__ xd, unsigned blk, unsigned lane,
+                                           __half* __restrict__ xh) {   // = q8_store in inkling.cu
+    if (xh) xh[blk * 32u + lane] = __float2half_rn(v);
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a * (1.0f / 127.0f);
+    xq[blk * 32u + lane] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+    if (lane == 0) xd[blk] = d;
+}
+__device__ __forceinline__ float situ_g(float g, float u, float beta, float lb) {   // = astral_ink_situ_q8
+    const float a = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
+    return a * (lb > 0.0f ? lb * tanhf(u / lb) : u);
+}
+#define G4S_LD 65u   // SiTU tile row stride in floats (128 tokens x 64 features, padded)
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
+    float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
+    const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
+    __shared__ __align__(128) G4Stage<3> sm[G4_STAGES];
+    __shared__ unsigned xrow[G4_TOK];
+    static_assert(sizeof(G4Stage<3>) * G4_STAGES >= G4_TOK * G4S_LD * sizeof(float), "SiTU tile must fit the stage buffers");
+    constexpr unsigned AROW = G4Stage<3>::AROW;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned f0 = blockIdx.x * 64u;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)G4_TOK), idx_len - start);
+    if (count == 0 || f0 >= n_ff) return;
+    if (tid < G4_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    __syncthreads();
+    const unsigned npairs = (count + 15u) / 16u;
+    const u8* wbase = qs + e * mat_qs;
+    const u8* abase = aux + e * mat_aux;
+    const unsigned KT = K / 64u;
+    auto wrow = [&](unsigned r) { return r < 64u ? f0 + r : n_ff + f0 + (r - 64u); };   // tile row -> weight row
+    auto load = [&](unsigned stage, unsigned kt) {
+        G4Stage<3>& S = sm[stage];
+        const unsigned k0 = kt * 64u;
+        constexpr unsigned CPR = AROW / 16u;
+        for (unsigned c = tid; c < G4_ROWS * CPR; c += blockDim.x) {
+            const unsigned r = c / CPR, part = c % CPR;
+            cp_async16(S.a + r * AROW + part * 16u, wbase + (u64)wrow(r) * (K >> 1) + (k0 >> 1) + part * 16u);
+        }
+        if (tid < G4_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)wrow(tid) * (K >> 4) + (k0 >> 4));
+        for (unsigned c = tid; c < G4_TOK * 8u; c += blockDim.x) {
+            const unsigned j = c >> 3, part = c & 7u;
+            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xrow[j] * K + k0 + part * 8u);
+        }
+    };
+
+    float acc[16][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    load(0, 0);
+    cp_async_commit();
+    const unsigned rl = warp * 8u + g, rh = 64u + warp * 8u + g;   // gate / up tile rows of feature f0 + rl
+    const __half2 k14 = __float2half2_rn(16384.0f), k8 = __float2half2_rn(256.0f);
+    const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
+    for (unsigned kt = 0; kt < KT; ++kt) {
+        if (kt + 1 < KT) load((kt + 1) % G4_STAGES, kt + 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const G4Stage<3>& S = sm[kt % G4_STAGES];
+#pragma unroll
+        for (unsigned ks = 0; ks < 4; ++ks) {
+            unsigned a[4];
+            const unsigned wl = *reinterpret_cast<const unsigned*>(S.a + rl * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+            const unsigned wh = *reinterpret_cast<const unsigned*>(S.a + rh * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+            const unsigned short sl = (unsigned short)((unsigned)S.da[rl * 4u + ks] << 7), sh = (unsigned short)((unsigned)S.da[rh * 4u + ks] << 7);
+            const __half2 dl = __hmul2(__half2half2(__ushort_as_half(sl)), k8), dh = __hmul2(__half2half2(__ushort_as_half(sh)), k8);
+            a[0] = hmul2u(hmul2u(nib2_to_h2(wl & 0x0f0fu), k14), dl);
+            a[1] = hmul2u(hmul2u(nib2_to_h2(wh & 0x0f0fu), k14), dh);
+            a[2] = hmul2u(hmul2u(nib2_to_h2((wl >> 4) & 0x0f0fu), k14), dl);
+            a[3] = hmul2u(hmul2u(nib2_to_h2((wh >> 4) & 0x0f0fu), k14), dh);
+#pragma unroll
+            for (unsigned np = 0; np < 8; ++np) {
+                if (np < npairs) {
+                    const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
+                    const unsigned chunk = ks * 2u + (lm_q & 1u);
+                    unsigned b0, b1, b2, b3;
+                    ldsm_x4(b0, b1, b2, b3, S.b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
+                    mma_f16(acc[2 * np], a, b0, b1);
+                    mma_f16(acc[2 * np + 1], a, b2, b3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    cp_async_wait<0>();
+    __syncthreads();   // the stage buffers now hold the SiTU tile
+    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    float* sv = reinterpret_cast<float*>(&sm[0]);
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) {
+        const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+        if (j0 < count) sv[j0 * G4S_LD + rl] = situ_g(acc[nt][0] * ms, acc[nt][2] * ms, beta, lb);
+        if (j1 < count) sv[j1 * G4S_LD + rl] = situ_g(acc[nt][1] * ms, acc[nt][3] * ms, beta, lb);
+    }
+    __syncthreads();
+    // One warp per (token, 32-feature block), as astral_ink_situ_q8 quantises.
+    for (unsigned task = warp; task < count * 2u; task += 8u) {
+        const unsigned j = task >> 1, b = task & 1u;
+        const u64 p = min(yidx[start + j], y_rows - 1u);
+        q8_store_g(sv[j * G4S_LD + b * 32u + lane], oq + p * n_ff, od + p * (n_ff >> 5), (f0 >> 5) + b, lane, oh ? oh + p * n_ff : nullptr);
+    }
+}
+
+// =============================================================================================
 // Tensor-core GEMM v5 (prefill, NVFP4 in the fragment layout of astral_quant::nvfp4_frag_layout).
 // Block = 8 warps = 128 rows x 128 tokens; warp w owns row tile w (16 rows) x all 128 tokens.
 // Per 64-column stage a lane reads one 16-byte word quad (its A fragments for 4 k-steps) and 8
