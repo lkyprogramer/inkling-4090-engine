@@ -413,8 +413,12 @@ pub struct Gemv {
     mma4h: Function,
     mma4h_situ: Function,
     q8_mma4h: Function,
+    /// K22-N2c: `mma4h` / `mma4h_situ` flushing every 32 k, used when `f16acc_fp4_32` is set (ASTRAL_F16ACC=fp4h32).
+    mma4h32: Function,
+    mma4h32_situ: Function,
     f16acc: bool,
     f16acc_q8: bool,
+    f16acc_fp4_32: bool,
     /// Workspace for deterministic split-K in [`Gemv::launch_mma`] ([`Gemv::reserve_split_workspace`]).
     split_ws: Option<astral_gpu::DeviceBuffer<f32>>,
 }
@@ -631,6 +635,8 @@ impl Gemv {
             },
             mma4h: f("astral_gemm_nvfp4_mma4h")?,
             mma4h_situ: f("astral_gemm_nvfp4_mma4h_situ")?,
+            mma4h32: f("astral_gemm_nvfp4_mma4h32")?,
+            mma4h32_situ: f("astral_gemm_nvfp4_mma4h32_situ")?,
             q8_mma4h: {
                 let fq = f("astral_gemm_q8_0_mma4h")?;
                 let _ = fq.set_carveout(100);
@@ -639,6 +645,8 @@ impl Gemv {
             // K22-N2b: ASTRAL_F16ACC=1 turns on both families, =fp4 only NVFP4 (mma4, mma4_situ), =q8 only Q8_0.
             f16acc: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "fp4"),
             f16acc_q8: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "q8"),
+            // K22-N2c: =fp4h32, NVFP4 only, flushed to f32 every 32 k.
+            f16acc_fp4_32: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "fp4h32"),
             split_ws: None,
         })
     }
@@ -887,7 +895,7 @@ impl Gemv {
     /// (Q8_0) accumulate each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; set from
     /// `ASTRAL_F16ACC` when the `Gemv` is made (`1` both families, `fp4` or `q8` one, K22-N2b), off by default.
     pub fn f16acc(&self) -> bool {
-        self.f16acc || self.f16acc_q8
+        self.f16acc || self.f16acc_q8 || self.f16acc_fp4_32
     }
 
     /// K22-N2: switches [`Gemv::f16acc`] (the self-test runs both forms on the same inputs).
@@ -1020,7 +1028,13 @@ impl Gemv {
             param(&mut nm),
         ];
         let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        let f = if self.f16acc { &self.mma4h } else { &self.mma4 };
+        let f = if self.f16acc_fp4_32 {
+            &self.mma4h32
+        } else if self.f16acc {
+            &self.mma4h
+        } else {
+            &self.mma4
+        };
         // SAFETY: params match GEMM_MMA4_ENTRY in gemv.cu; planes validated at upload, the f16
         // plane holds max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, y
         // covers y_rows, the kernel clamps every index; n % 128 and k % 64 checked above. The f16acc
@@ -1099,7 +1113,13 @@ impl Gemv {
             param(&mut l),
         ];
         let cfg = LaunchConfig { grid: (n_ff / 64, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        let f = if self.f16acc { &self.mma4h_situ } else { &self.mma4_situ };
+        let f = if self.f16acc_fp4_32 {
+            &self.mma4h32_situ
+        } else if self.f16acc {
+            &self.mma4h_situ
+        } else {
+            &self.mma4_situ
+        };
         // SAFETY: params match astral_gemm_nvfp4_mma4_situ in gemv.cu; planes validated at upload, the f16
         // plane holds max_slots >= x_rows rows of k, out holds y_rows (checked by planes_for) rows of n_ff
         // with an f16 plane, the work lists cover n_items / idx_len, the kernel clamps every index.
