@@ -408,11 +408,13 @@ pub struct Gemv {
     sum_splits: Function,
     /// K22-E: dense Q8_0 prefill GEMM on the 128 x 128 tile.
     q8_mma4: Function,
-    /// K22-N2: the f16-accumulating forms of `mma4`, `mma4_situ` and `q8_mma4`, used when `f16acc` is set.
+    /// K22-N2: the f16-accumulating forms of `mma4` and `mma4_situ` (used when `f16acc` is set) and of `q8_mma4`
+    /// (used when `f16acc_q8` is set).
     mma4h: Function,
     mma4h_situ: Function,
     q8_mma4h: Function,
     f16acc: bool,
+    f16acc_q8: bool,
     /// Workspace for deterministic split-K in [`Gemv::launch_mma`] ([`Gemv::reserve_split_workspace`]).
     split_ws: Option<astral_gpu::DeviceBuffer<f32>>,
 }
@@ -634,7 +636,9 @@ impl Gemv {
                 let _ = fq.set_carveout(100);
                 fq
             },
-            f16acc: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1"),
+            // K22-N2b: ASTRAL_F16ACC=1 turns on both families, =fp4 only NVFP4 (mma4, mma4_situ), =q8 only Q8_0.
+            f16acc: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "fp4"),
+            f16acc_q8: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "q8"),
             split_ws: None,
         })
     }
@@ -879,16 +883,17 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
-    /// K22-N2: whether [`Gemv::launch_mma4`], [`Gemv::launch_mma4_situ`] and [`Gemv::launch_q8_mma4`] accumulate
-    /// each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; set from
-    /// `ASTRAL_F16ACC=1` when the `Gemv` is made, off by default.
+    /// K22-N2: whether any of [`Gemv::launch_mma4`], [`Gemv::launch_mma4_situ`] (NVFP4) and [`Gemv::launch_q8_mma4`]
+    /// (Q8_0) accumulate each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; set from
+    /// `ASTRAL_F16ACC` when the `Gemv` is made (`1` both families, `fp4` or `q8` one, K22-N2b), off by default.
     pub fn f16acc(&self) -> bool {
-        self.f16acc
+        self.f16acc || self.f16acc_q8
     }
 
     /// K22-N2: switches [`Gemv::f16acc`] (the self-test runs both forms on the same inputs).
     pub fn set_f16acc(&mut self, on: bool) {
         self.f16acc = on;
+        self.f16acc_q8 = on;
     }
 
     /// K22-E: whether [`Gemv::launch_q8_mma4`] gives exactly what [`Gemv::launch_mma`] gives for `m`
@@ -956,7 +961,7 @@ impl Gemv {
             param(&mut nm),
         ];
         let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        let f = if self.f16acc { &self.q8_mma4h } else { &self.q8_mma4 };
+        let f = if self.f16acc_q8 { &self.q8_mma4h } else { &self.q8_mma4 };
         // SAFETY: params match astral_gemm_q8_0_mma4 in gemv.cu; planes validated at upload (Q8_0 scale
         // rows of k / 16 bytes, 4-byte aligned since k % 64 == 0), the f16 plane holds max_slots >= x_rows
         // rows of k, the work lists cover n_items / idx_len, y covers y_rows, the kernel clamps every
