@@ -1297,7 +1297,68 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 
-template <int WT>
+// K22-N2: f16 accumulation (ASTRAL_F16ACC=1; off by default, lossy, judged by G2). Within each 64-wide K stage
+// every n-tile's four m16n8k16 accumulate in f16 from zero -- GeForce Ada runs f16-accumulating MMAs at twice
+// the f32-accumulating rate -- and the f16 sum is added to the f32 accumulator once per stage, so the f16
+// rounding never sees more than 64 products. NVFP4 weights enter as w * 2^-10 (|w| <= 6 * 448, so <= 2.625;
+// exact except where w * 2^-10 falls below 2^-14) to keep a 64-term f16 sum far from 65504; the 2^10 goes
+// into the f32 matrix scale. Q8_0 weights (q * d) are used as they are.
+#define G4H_FP4_SHIFT 1024.0f
+__device__ __forceinline__ void mma_f16h(unsigned (&d)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void h_flush(float (&acc)[4], const unsigned (&h)[2]) {   // f16 C fragment -> f32 one
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+    acc[0] += lo.x;
+    acc[1] += lo.y;
+    acc[2] += hi.x;
+    acc[3] += hi.y;
+}
+// The MMAs of one stage of the v4 tile with f16 accumulation: a holds the A fragments of k-steps 0..3,
+// b the stage's swizzled token rows (as G4Stage::b), same ldmatrix roles as gemm_mma4.
+__device__ __forceinline__ void g4h_stage(float (&acc)[16][4], const unsigned (&a)[4][4], const __half* b, unsigned lm_q, unsigned lm_r,
+                                          unsigned npairs) {
+#pragma unroll
+    for (unsigned np = 0; np < 8; ++np) {
+        if (np < npairs) {
+            unsigned h0[2] = {0u, 0u}, h1[2] = {0u, 0u};
+#pragma unroll
+            for (unsigned ks = 0; ks < 4; ++ks) {
+                const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
+                const unsigned chunk = ks * 2u + (lm_q & 1u);
+                unsigned b0, b1, b2, b3;
+                ldsm_x4(b0, b1, b2, b3, b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
+                mma_f16h(h0, a[ks], b0, b1);
+                mma_f16h(h1, a[ks], b2, b3);
+            }
+            h_flush(acc[2 * np], h0);
+            h_flush(acc[2 * np + 1], h1);
+        }
+    }
+}
+// NVFP4 A fragments of k-steps 0..3 for tile rows rl / rh of a G4Stage<3>: gemm_mma4's dequantisation with
+// 2^4 in place of 2^14, i.e. w * 2^-10.
+template <unsigned AROW>
+__device__ __forceinline__ void g4h_frag_fp4(unsigned (&a)[4][4], const unsigned char* sa, const unsigned char* sda, unsigned rl, unsigned rh,
+                                             unsigned t) {
+    const __half2 k4 = __float2half2_rn(16.0f), k8 = __float2half2_rn(256.0f);
+#pragma unroll
+    for (unsigned ks = 0; ks < 4; ++ks) {
+        const unsigned wl = *reinterpret_cast<const unsigned*>(sa + rl * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+        const unsigned wh = *reinterpret_cast<const unsigned*>(sa + rh * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+        const unsigned short sl = (unsigned short)((unsigned)sda[rl * 4u + ks] << 7), sh = (unsigned short)((unsigned)sda[rh * 4u + ks] << 7);
+        const __half2 dl = __hmul2(__half2half2(__ushort_as_half(sl)), k8), dh = __hmul2(__half2half2(__ushort_as_half(sh)), k8);
+        a[ks][0] = hmul2u(hmul2u(nib2_to_h2(wl & 0x0f0fu), k4), dl);
+        a[ks][1] = hmul2u(hmul2u(nib2_to_h2(wh & 0x0f0fu), k4), dh);
+        a[ks][2] = hmul2u(hmul2u(nib2_to_h2((wl >> 4) & 0x0f0fu), k4), dl);
+        a[ks][3] = hmul2u(hmul2u(nib2_to_h2((wh >> 4) & 0x0f0fu), k4), dh);
+    }
+}
+
+template <int WT, bool H = false>
 __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,
                                           float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
                                           const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
@@ -1355,6 +1416,12 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
         cp_async_wait<1>();
         __syncthreads();
         const G4Stage<WT>& S = sm[kt % G4_STAGES];
+        if constexpr (H) {
+            static_assert(WT == 3, "K22-N2 f16 accumulation is wired for NVFP4 only");
+            unsigned fh[4][4];
+            g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
+            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
+        } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
             unsigned a[4];
@@ -1390,10 +1457,11 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
                 }
             }
         }
+        }
         __syncthreads();
     }
     cp_async_wait<0>();
-    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
     const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
 #pragma unroll
     for (unsigned nt = 0; nt < 16; ++nt) {
@@ -1426,11 +1494,12 @@ struct G4QStage {
     __half b[G4_TOK * 64];   // swizzled as in G4Stage
 };
 
-extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
+template <bool H>
+__device__ __forceinline__ void q8_mma4_body(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
     unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
     const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
-    unsigned n_mats) { PDL_WAIT();
+    unsigned n_mats) {
     __shared__ __align__(128) G4QStage sm[G4_STAGES];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G4_ROWS;
@@ -1488,6 +1557,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
         cp_async_wait<1>();
         __syncthreads();
         const G4QStage& S = sm[kt % G4_STAGES];
+        if constexpr (H) {
+            unsigned fh[4][4];
+#pragma unroll
+            for (unsigned ks = 0; ks < 4; ++ks) {
+                const unsigned kb = ks >> 1;
+                const __half2 dl = __half2half2(__ushort_as_half((unsigned short)(kb ? dcl >> 16 : dcl & 0xffffu)));
+                const __half2 dh = __half2half2(__ushort_as_half((unsigned short)(kb ? dch >> 16 : dch & 0xffffu)));
+                const unsigned char* pl = S.a + rl * 64u + ((ks ^ sw) * 16u) + 2u * t;
+                const unsigned char* ph = S.a + rh * 64u + ((ks ^ sw) * 16u) + 2u * t;
+                fh[ks][0] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl)), dl);
+                fh[ks][1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph)), dh);
+                fh[ks][2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(pl + 8)), dl);
+                fh[ks][3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ph + 8)), dh);
+            }
+            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
+        } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
             const unsigned kb = ks >> 1;
@@ -1512,6 +1597,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
                 }
             }
         }
+        }
         __syncthreads();
         dcl = ncl;
         dch = nch;
@@ -1534,18 +1620,34 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
         }
     }
 }
+// K22-N2: the f32-accumulating (default) and f16-accumulating (ASTRAL_F16ACC=1) entries.
+extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+    const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
+    unsigned n_mats) { PDL_WAIT();
+    q8_mma4_body<false>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4h(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+    const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
+    unsigned n_mats) { PDL_WAIT();
+    q8_mma4_body<true>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats);
+}
 
-#define GEMM_MMA4_ENTRY(NAME, WT)                                                                                   \
+#define GEMM_MMA4_ENTRY(NAME, WT, H)                                                                                \
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                         \
         const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,                       \
         float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, \
         const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows,     \
         unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats) { PDL_WAIT();                                    \
-        gemm_mma4<WT>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, \
+        gemm_mma4<WT, H>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, \
                       n_mats);                                                                                      \
     }
 // (Q8_0 would need 49 KB of static shared memory: dense Q8_0 prefill stays on v3.)
-GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4, 3)
+GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4, 3, false)
+GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4h, 3, true)   // K22-N2 (ASTRAL_F16ACC=1)
 
 // =============================================================================================
 // K22-C: gate_up GEMM of the NVFP4 experts with SiTU and the int8 / f16 quantisation of its output in
@@ -1569,11 +1671,12 @@ __device__ __forceinline__ float situ_g(float g, float u, float beta, float lb) 
     return a * (lb > 0.0f ? lb * tanhf(u / lb) : u);
 }
 #define G4S_LD 65u   // SiTU tile row stride in floats (128 tokens x 64 features, padded)
-extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
+template <bool H>
+__device__ __forceinline__ void situ_mma4_body(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
     float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
     const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
-    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
+    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) {
     __shared__ __align__(128) G4Stage<3> sm[G4_STAGES];
     __shared__ unsigned xrow[G4_TOK];
     static_assert(sizeof(G4Stage<3>) * G4_STAGES >= G4_TOK * G4S_LD * sizeof(float), "SiTU tile must fit the stage buffers");
@@ -1621,6 +1724,11 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
         cp_async_wait<1>();
         __syncthreads();
         const G4Stage<3>& S = sm[kt % G4_STAGES];
+        if constexpr (H) {
+            unsigned fh[4][4];
+            g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
+            g4h_stage(acc, fh, S.b, lm_q, lm_r, npairs);
+        } else {
 #pragma unroll
         for (unsigned ks = 0; ks < 4; ++ks) {
             unsigned a[4];
@@ -1644,11 +1752,12 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
                 }
             }
         }
+        }
         __syncthreads();
     }
     cp_async_wait<0>();
     __syncthreads();   // the stage buffers now hold the SiTU tile
-    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
     float* sv = reinterpret_cast<float*>(&sm[0]);
 #pragma unroll
     for (unsigned nt = 0; nt < 16; ++nt) {
@@ -1663,6 +1772,21 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
         const u64 p = min(yidx[start + j], y_rows - 1u);
         q8_store_g(sv[j * G4S_LD + b * 32u + lane], oq + p * n_ff, od + p * (n_ff >> 5), (f0 >> 5) + b, lane, oh ? oh + p * n_ff : nullptr);
     }
+}
+// K22-N2: the f32-accumulating (default) and f16-accumulating (ASTRAL_F16ACC=1) entries.
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4_situ(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
+    float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
+    const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
+    situ_mma4_body<false>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_mma4h_situ(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, signed char* __restrict__ oq,
+    float* __restrict__ od, __half* __restrict__ oh, unsigned n_ff, unsigned K, u64 mat_qs, u64 mat_aux,
+    const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+    unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, float beta, float lb) { PDL_WAIT();
+    situ_mma4_body<true>(qs, aux, xh, oq, od, oh, n_ff, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, beta, lb);
 }
 
 // =============================================================================================
@@ -2311,3 +2435,4 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
     }
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w2, 2)
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w4, 4)
+

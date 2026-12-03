@@ -47,6 +47,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
+    f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
     df2_select_cases(ctx, &mut out)?;
     dsp_commit_cases(ctx, &mut out)?;
@@ -96,6 +97,67 @@ fn q8_mma4_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             exact_shape && same == y3.len() && nz == y4.len(),
             Some(format!("{same} of {} equal, {nz} nonzero, exact shape {exact_shape}", y3.len())),
         ));
+    }
+    Ok(())
+}
+
+/// K22-N2: the f16-accumulating mma4 kernels (`Gemv::set_f16acc`) against the f32-accumulating ones on the
+/// same inputs, Q8_0 (`launch_q8_mma4`) and NVFP4 (`launch_mma4`), k = 2304 (36 stages), whole and partial
+/// 128-token items and permuted output rows. Lossy by design: the RMS of the difference must stay within
+/// 2e-3 of the RMS of the f32 outputs and the largest difference within 2e-2 of it (f16 accumulation per
+/// 64-wide stage gives about 3e-4; a wrong fragment, token or row gives order 1), every output finite.
+fn f16acc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{MmaWork, QAct};
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x22F2);
+    for &(ty, n, k, nt) in &[(GemvType::Q8_0, 2048usize, 2304usize, 600usize), (GemvType::Nvfp4, 2304, 2304, 305)] {
+        let raw = random_ggml(&mut rng, ty, 1, n, k);
+        let (qs, aux) = if ty == GemvType::Q8_0 { astral_quant::repack_q8_0(&raw)? } else { astral_quant::repack_nvfp4(&raw)? };
+        let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, 1, &qs, &aux, None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let mut qa = QAct::with_f16(ctx, k as u32, nt as u32)?;
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut qa)?;
+        // gcd(7, nt) == 1: a permutation of the output rows.
+        let rows: Vec<(u32, u32)> = (0..nt as u32).map(|t| (t, (t * 7 + 3) % nt as u32)).collect();
+        let mut w = MmaWork::default();
+        w.push_chunked(0, &rows, 128);
+        let (items, xidx, yidx) = (DeviceBuffer::from_slice(ctx, &w.items)?, DeviceBuffer::from_slice(ctx, &w.xidx)?, DeviceBuffer::from_slice(ctx, &w.yidx)?);
+        let (ni, il) = (w.n_items(), w.xidx.len() as u32);
+        let mut run = |h: bool| -> Result<Vec<f32>> {
+            g.set_f16acc(h);
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+            if ty == GemvType::Q8_0 {
+                g.launch_q8_mma4(&stream, &m, &qa, nt as u32, &mut y, nt as u32, &items, ni, &xidx, &yidx, il)?;
+            } else {
+                g.launch_mma4(&stream, &m, &qa, nt as u32, &mut y, nt as u32, &items, ni, &xidx, &yidx, il)?;
+            }
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let (yf, yh) = (run(false)?, run(true)?);
+        g.set_f16acc(false);
+        let rms = (yf.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / yf.len() as f64).sqrt();
+        let mut error = ErrorStats { max_abs: 0.0, max_scaled: 0.0, worst_index: 0 };
+        let mut ss = 0.0f64;
+        for (i, (a, b)) in yf.iter().zip(&yh).enumerate() {
+            let d = (f64::from(*a) - f64::from(*b)).abs();
+            ss += d * d;
+            if d > error.max_abs {
+                error = ErrorStats { max_abs: d, max_scaled: d / rms, worst_index: i };
+            }
+        }
+        let rel = (ss / yf.len() as f64).sqrt() / rms;
+        let finite = yh.iter().all(|v| v.is_finite());
+        out.push(CaseResult {
+            kernel: "gemm_mma4 f16 accumulation",
+            case: format!("{ty:?} n{n} k{k} t{nt}: vs f32 accumulation"),
+            error,
+            tolerance: 2e-2,
+            pass: finite && rms > 0.0 && rel <= 2e-3 && error.max_scaled <= 2e-2,
+            info: Some(format!("rms of the difference / rms {rel:.2e}, largest / rms {:.2e}, finite {finite}", error.max_scaled)),
+        });
     }
     Ok(())
 }
