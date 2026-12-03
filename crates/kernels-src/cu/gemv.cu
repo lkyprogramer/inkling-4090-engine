@@ -1411,6 +1411,130 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
     }
 }
 
+// =============================================================================================
+// K22-E: dense Q8_0 prefill on the v4 tile. gemm_mma4<2> would need 49 KB of static shared memory
+// (padded weight rows, staged block scales and token rows); this kernel keeps two stages of 128 x 64
+// weight bytes and 128 x 64 f16 activations (48 KB, so two blocks fit an sm_89 SM) and holds the
+// rest in registers: chunk c (16 bytes) of weight row r is stored at c ^ ((r >> 1) & 3), which makes
+// the fragment reads conflict-free without padding; each lane reads the two f16 block scales of its
+// rows from global memory one stage ahead; the token row of every activation chunk a thread copies
+// stays in a register. Dequantisation, MMAs, K order and matrix scale per output are those of
+// gemm_mma3<2>, so the outputs are bit-identical to v3 wherever v3 does not split K.
+// grid = (N / 128, n_items), 256 threads; N % 128 == 0, K % 64 == 0, items of <= 128 tokens.
+struct G4QStage {
+    unsigned char a[G4_ROWS * 64];
+    __half b[G4_TOK * 64];   // swizzled as in G4Stage
+};
+
+extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+    const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
+    unsigned n_mats) { PDL_WAIT();
+    __shared__ __align__(128) G4QStage sm[G4_STAGES];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G4_ROWS;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)G4_TOK), idx_len - start);
+    if (count == 0 || row0 >= N) return;
+    // Activation chunk c = tid + 256 i holds token row c / 8 = tid / 8 + 32 i (rows past count repeat the last).
+    unsigned xr[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) xr[i] = min(xidx[start + min((tid >> 3) + 32u * i, count - 1u)], x_rows - 1u);
+    const unsigned npairs = (count + 15u) / 16u;   // pairs of n-tiles with real tokens
+    const unsigned kb32 = K >> 5;
+    const u8* wbase = qs + e * mat_qs;
+    const u8* abase = aux + e * mat_aux;
+    const unsigned KT = K / 64u;
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    const unsigned sw = (g >> 1) & 3u;   // chunk swizzle of rows rl and rh
+    // The two f16 scales (32-value blocks) of a row for stage kt: word kt of the row's scales (K % 64 == 0).
+    const unsigned* dlp = reinterpret_cast<const unsigned*>(abase + (u64)(row0 + rl) * kb32 * 2u);
+    const unsigned* dhp = reinterpret_cast<const unsigned*>(abase + (u64)(row0 + rh) * kb32 * 2u);
+
+    auto load = [&](unsigned stage, unsigned kt) {
+        G4QStage& S = sm[stage];
+        const unsigned k0 = kt * 64u;
+#pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned c = tid + 256u * i, r = c >> 2, part = c & 3u;
+            cp_async16(S.a + r * 64u + ((part ^ ((r >> 1) & 3u)) * 16u), wbase + (u64)(row0 + r) * K + k0 + part * 16u);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned j = (tid >> 3) + 32u * i, part = tid & 7u;
+            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xr[i] * K + k0 + part * 8u);
+        }
+    };
+
+    float acc[16][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    unsigned dcl = __ldg(dlp), dch = __ldg(dhp);
+    load(0, 0);
+    cp_async_commit();
+    // ldmatrix.x4 lane roles: matrix q = lane / 8 -> (n-tile offset q / 2, k half q % 2), row lane % 8.
+    const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
+    for (unsigned kt = 0; kt < KT; ++kt) {
+        unsigned ncl = 0, nch = 0;
+        if (kt + 1 < KT) {
+            load((kt + 1) % G4_STAGES, kt + 1);
+            ncl = __ldg(dlp + kt + 1);
+            nch = __ldg(dhp + kt + 1);
+        }
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const G4QStage& S = sm[kt % G4_STAGES];
+#pragma unroll
+        for (unsigned ks = 0; ks < 4; ++ks) {
+            const unsigned kb = ks >> 1;
+            const __half2 dl = __half2half2(__ushort_as_half((unsigned short)(kb ? dcl >> 16 : dcl & 0xffffu)));
+            const __half2 dh = __half2half2(__ushort_as_half((unsigned short)(kb ? dch >> 16 : dch & 0xffffu)));
+            const unsigned char* al = S.a + rl * 64u + ((ks ^ sw) * 16u) + 2u * t;
+            const unsigned char* ah = S.a + rh * 64u + ((ks ^ sw) * 16u) + 2u * t;
+            unsigned a[4];
+            a[0] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(al)), dl);
+            a[1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah)), dh);
+            a[2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(al + 8)), dl);
+            a[3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah + 8)), dh);
+#pragma unroll
+            for (unsigned np = 0; np < 8; ++np) {
+                if (np < npairs) {
+                    const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
+                    const unsigned chunk = ks * 2u + (lm_q & 1u);
+                    unsigned b0, b1, b2, b3;
+                    ldsm_x4(b0, b1, b2, b3, S.b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
+                    mma_f16(acc[2 * np], a, b0, b1);
+                    mma_f16(acc[2 * np + 1], a, b2, b3);
+                }
+            }
+        }
+        __syncthreads();
+        dcl = ncl;
+        dch = nch;
+    }
+    cp_async_wait<0>();
+    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) {
+        const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+        if (j0 < count) {
+            float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+            yr[r_lo] = acc[nt][0] * ms;
+            yr[r_hi] = acc[nt][2] * ms;
+        }
+        if (j1 < count) {
+            float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+            yr[r_lo] = acc[nt][1] * ms;
+            yr[r_hi] = acc[nt][3] * ms;
+        }
+    }
+}
+
 #define GEMM_MMA4_ENTRY(NAME, WT)                                                                                   \
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                         \
         const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,                       \

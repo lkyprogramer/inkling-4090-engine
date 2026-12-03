@@ -462,6 +462,8 @@ struct Scratch {
     items_dn: DeviceBuffer<u32>,
     /// Tensor-core prefill work lists: dense rows, MoE gate_up and MoE down.
     work: [DevWork; 3],
+    /// K22-E: the dense rows of work[0] in items of up to 128 tokens (kept in step with work[0]).
+    work4: DevWork,
     /// Layer intermediates (name, values), collected on decode steps when set (verification).
     dbg: Option<Vec<(&'static str, Vec<f32>)>>,
     /// Read-only probes of the next decode step ([`Session::arm_probe`]).
@@ -538,8 +540,10 @@ struct Exec<'a> {
 
 impl Exec<'_> {
     /// `y = W x` for `ntok` quantised rows in `qa`: the int8 GEMV for one token, the grouped
-    /// GEMM over the dense items for more.
-    fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: &DeviceBuffer<u32>, work: &DevWork) -> Result<()> {
+    /// GEMM over the dense items for more. `work4` (K22-E): the same rows as `work` in items of up
+    /// to 128 tokens, for the 128 x 128 tile Q8_0 GEMM.
+    #[allow(clippy::too_many_arguments)]
+    fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: &DeviceBuffer<u32>, work: &DevWork, work4: Option<&DevWork>) -> Result<()> {
         if ntok == 1 {
             let mut it = [MultiItem { m, x: qa, y }];
             if decode_mt() && Gemv::multi_t_ok(&it, 1) {
@@ -558,6 +562,15 @@ impl Exec<'_> {
             self.gemv.launch_items(self.st, m, qa, ntok as u32, y, ntok as u32, dense, 1)
         } else if use_mma() && m.n.is_multiple_of(16) {
             let n = ntok as u32;
+            // K22-E: Q8_0 on the 128 x 128 tile where launch_mma would not split K (bit-identical) and
+            // the grid has at least q8_mma4_min() blocks.
+            if let (Some(w4), Some(min)) = (work4, q8_mma4_min())
+                && w4.idx_len == work.idx_len
+                && self.gemv.q8_mma4_exact(m, qa, work.n_items)
+                && u64::from(m.n / 128) * u64::from(w4.n_items) >= u64::from(min)
+            {
+                return self.gemv.launch_q8_mma4(self.st, m, qa, n, y, n, &w4.items, w4.n_items, &w4.xidx, &w4.yidx, w4.idx_len);
+            }
             self.gemv.launch_mma(self.st, m, qa, n, y, n, &work.items, work.n_items, &work.xidx, &work.yidx, work.idx_len)
         } else {
             let items = ntok.div_ceil(QITEM_ROWS) as u32;
@@ -766,6 +779,7 @@ impl Session {
                 let (mi, mx) = (t + c.n_expert + 1, t * ke);
                 [DevWork::new(ctx, mi, mx)?, DevWork::new(ctx, mi, mx)?, DevWork::new(ctx, mi, mx)?]
             },
+            work4: DevWork::new(ctx, t + 1, t)?,
             dbg: None,
             probe: None,
             decode_mma: decode_q8_mma(),
@@ -963,6 +977,9 @@ impl Session {
                 let rows: Vec<(u32, u32)> = (0..t as u32).map(|r| (r, r)).collect();
                 dense.push(0, &rows);
                 s.work[0].upload(&dense)?;
+                let mut dense4 = MmaWork::default();
+                dense4.push_chunked(0, &rows, 128);
+                s.work4.upload(&dense4)?;
             }
             let ex = Exec { st: stream, gemv, ops, rms };
             if let Some(k) = std::env::var("ASTRAL_EAGER_DIAG").ok().and_then(|v| v.parse().ok()) {
@@ -1223,6 +1240,9 @@ impl Session {
         let mut dense = MmaWork::default();
         dense.push(0, &(0..vmax as u32).map(|r| (r, r)).collect::<Vec<_>>());
         s.work[0].upload(&dense)?;
+        let mut dense4 = MmaWork::default();
+        dense4.push_chunked(0, &(0..vmax as u32).map(|r| (r, r)).collect::<Vec<_>>(), 128);
+        s.work4.upload(&dense4)?;
         let mut words = QItem::words(&QItem::dense(vmax as u32));
         words.resize(s.items_dense.len(), 0);
         s.items_dense.copy_from_slice(&words)?;
@@ -1716,7 +1736,7 @@ fn forward(
         }
         if let Some((lg, na)) = io.all.as_mut() {
             let vp = w.output.n as usize;
-            ex.mm(&w.output, &s.qa[0], lg, ntok, &s.items_dense, &s.work[0])?;
+            ex.mm(&w.output, &s.qa[0], lg, ntok, &s.items_dense, &s.work[0], None)?;
             if cfg.softcap != 0.0 {
                 ex.ops.softcap(ex.st, &mut **lg, (vp * ntok) as u32, cfg.softcap)?;
             }
@@ -1917,6 +1937,19 @@ fn host_group() -> bool {
 /// Prefill GEMMs on tensor cores (default) or the dp4a grouped kernel (`ASTRAL_PREFILL_DP4A=1`).
 fn use_mma() -> bool {
     std::env::var_os("ASTRAL_PREFILL_DP4A").is_none()
+}
+
+/// K22-E: the fewest blocks a dense Q8_0 GEMM of prefill must have to take the 128 x 128 tile
+/// (`ASTRAL_Q8_MMA4_MIN`, default 256: one wave at two blocks per SM on the 4090); `None` with
+/// `ASTRAL_Q8_MMA4=0` (every dense GEMM stays on mma3).
+fn q8_mma4_min() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if std::env::var_os("ASTRAL_Q8_MMA4").is_some_and(|v| v == "0") {
+            return None;
+        }
+        Some(std::env::var("ASTRAL_Q8_MMA4_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+    })
 }
 
 /// Device floats reserved for deterministic split-K in the prefill GEMMs (16 MiB). Launches that
@@ -2145,11 +2178,11 @@ fn layer(
         }
         side_fused = side;
     } else {
-        ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, &s.items_dense, &s.work[0])?;
-        ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, &s.items_dense, &s.work[0])?;
-        ex.mm(&l.wrel, &s.qa[0], &mut s.r, ntok, &s.items_dense, &s.work[0])?;
-        ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, &s.items_dense, &s.work[0])?;
-        ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, &s.items_dense, &s.work[0])?;
+        ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        ex.mm(&l.wrel, &s.qa[0], &mut s.r, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
     }
     let (kp, vp) = (l.k_conv_proj.as_ref(), l.v_conv_proj.as_ref());
     if !side_fused {
@@ -2280,7 +2313,7 @@ fn layer(
     if armed && let Some(p) = s.probe.as_deref_mut() {
         p.f(st, "attn.out", &s.attn, 0, cfg.heads * cfg.head_dim, Vec::new())?;
     }
-    ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, &s.items_dense, &s.work[0])?;
+    ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
     let starts_block = ip % cfg.attn_res_block == 0;
     if starts_block && *next_row >= cfg.bank_rows() {
         return Err(bad("attention-residual bank full".into()));

@@ -406,6 +406,8 @@ pub struct Gemv {
     wgmma2: Function,
     zero: Function,
     sum_splits: Function,
+    /// K22-E: dense Q8_0 prefill GEMM on the 128 x 128 tile.
+    q8_mma4: Function,
     /// Workspace for deterministic split-K in [`Gemv::launch_mma`] ([`Gemv::reserve_split_workspace`]).
     split_ws: Option<astral_gpu::DeviceBuffer<f32>>,
 }
@@ -614,6 +616,12 @@ impl Gemv {
             },
             zero: f("astral_zero_f32")?,
             sum_splits: f("astral_sum_splits_f32")?,
+            q8_mma4: {
+                // Two 48 KB blocks per SM need the whole 100 KB carveout (a hint; the driver may pick it anyway).
+                let fq = f("astral_gemm_q8_0_mma4")?;
+                let _ = fq.set_carveout(100);
+                fq
+            },
             split_ws: None,
         })
     }
@@ -856,6 +864,78 @@ impl Gemv {
         // planes validated at upload, the work lists cover n_items / idx_len, y covers y_rows,
         // and the kernels clamp every index (v2 also needs n % 64 == 0 and k % 64 == 0).
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// K22-E: whether [`Gemv::launch_q8_mma4`] gives exactly what [`Gemv::launch_mma`] gives for `m`
+    /// over `n_items` items of up to 64 tokens: a Q8_0 matrix on the f16 path whose `m.n / 64` x
+    /// `n_items` grid is big enough that `launch_mma` does not split K.
+    pub fn q8_mma4_exact(&self, m: &GemvMatrix, x: &QAct, n_items: u32) -> bool {
+        m.ty == GemvType::Q8_0
+            && x.h.is_some()
+            && m.n.is_multiple_of(128)
+            && m.k.is_multiple_of(64)
+            && m.k == x.k
+            && u64::from(m.n / 64) * u64::from(n_items) >= 256
+            && std::env::var_os("ASTRAL_MMA_INT8").is_none()
+    }
+
+    /// K22-E: dense Q8_0 GEMM of prefill on the 128 x 128 tile (`astral_gemm_q8_0_mma4`), items of
+    /// up to 128 tokens ([`MmaWork::push_chunked`]). Where [`Gemv::q8_mma4_exact`] holds for the
+    /// same rows in 64-token items, the outputs equal [`Gemv::launch_mma`]'s bit for bit. Needs
+    /// `m.n % 128 == 0`, `m.k % 64 == 0` and activations with an f16 copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q8_mma4(
+        &self,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        y: &mut dyn DevMut<f32>,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+    ) -> Result<()> {
+        let Some(h) = x.h.as_ref() else { return Err(invalid("launch_q8_mma4: activations have no f16 copy".into())) };
+        if m.ty != GemvType::Q8_0 || !m.n.is_multiple_of(128) || !m.k.is_multiple_of(64) || m.k != x.k || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || x_rows > x.max_slots {
+            return Err(invalid(format!("launch_q8_mma4: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
+            return Err(invalid("launch_q8_mma4: work lists or y too small".into()));
+        }
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        let (mut pq, mut pa, mut ph, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr(), y.dptr());
+        let (mut n, mut k) = (m.n, m.k);
+        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
+        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut nm = m.n_mats;
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut ph),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut ma),
+            param(&mut pi),
+            param(&mut pxi),
+            param(&mut pyi),
+            param(&mut il),
+            param(&mut xr),
+            param(&mut yr),
+            param(&mut psc),
+            param(&mut nm),
+        ];
+        let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemm_q8_0_mma4 in gemv.cu; planes validated at upload (Q8_0 scale
+        // rows of k / 16 bytes, 4-byte aligned since k % 64 == 0), the f16 plane holds max_slots >= x_rows
+        // rows of k, the work lists cover n_items / idx_len, y covers y_rows, the kernel clamps every
+        // index; n % 128 and k % 64 checked above.
+        unsafe { self.q8_mma4.launch(cfg, stream, &mut params) }
     }
 
     /// Big-tile tensor-core GEMM for dense NVFP4 layers (prefill): like the f16 path of
