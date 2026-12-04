@@ -710,11 +710,11 @@ fn cmd_ls_diag(path: &str, first: &str, ids: &[String]) -> Result<bool> {
         let mut v = Vec::new();
         for l in std::fs::read_to_string(man)?.lines().filter(|l| !l.trim().is_empty()) {
             let f: Vec<&str> = l.split_whitespace().collect();
-            let [name, fi, gen, file] = f[..] else { return Err(bad(format!("ls-diag list: bad line {l:?}"))) };
+            let [name, fi, ngen, file] = f[..] else { return Err(bad(format!("ls-diag list: bad line {l:?}"))) };
             let prompt = read_ids(&[format!("@{file}")])?;
             let fi: usize = fi.parse().ok().filter(|&x: &usize| x >= 1 && x < prompt.len()).ok_or_else(|| bad(format!("{name}: first must be in 1..{}", prompt.len())))?;
-            let gen: usize = gen.parse().map_err(|_| bad(format!("{name}: bad gen {gen:?}")))?;
-            v.push((name.to_string(), prompt, fi, gen));
+            let ngen: usize = ngen.parse().map_err(|_| bad(format!("{name}: bad gen {ngen:?}")))?;
+            v.push((name.to_string(), prompt, fi, ngen));
         }
         v
     } else {
