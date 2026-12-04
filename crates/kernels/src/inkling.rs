@@ -53,6 +53,10 @@ struct DepthIdx {
     v: [u32; MAX_DEPTH],
 }
 
+/// K22-A3: dynamic shared memory of `astral_ink_attn_prefill_kv8_hi8q` (FA3_SMEM in inkling.cu): two int8 K tiles of
+/// 64 x 144 bytes, two f16 V tiles of 64 x 136 halves, two rows of 64 K scales.
+const ATTN_A3_SMEM: u32 = 2 * 64 * 144 + 2 * 64 * 136 * 2 + 2 * 64 * 4;
+
 pub struct InklingOps {
     embed: Function,
     clip: Function,
@@ -97,6 +101,12 @@ pub struct InklingOps {
     attn_prefill_kv8_h: Function,
     /// K22-A 2a: the KV8 kernel of `attn_prefill_kv8_h` with int8 Q K^T, used when `attn_qk_i8` is set as well.
     attn_prefill_kv8_hi8: Function,
+    /// K22-A3: `attn_prefill_kv8_hi8` with the int8 K rounding by an f32 add (`_hi8f`), and that kernel with 128-row
+    /// blocks and double-buffered tiles (`_hi8q`, ATTN_A3_SMEM bytes of dynamic shared memory); both bit-identical.
+    attn_prefill_kv8_hi8f: Function,
+    attn_prefill_kv8_hi8q: Function,
+    /// K22-A3: ASTRAL_ATTN_Q=0 the 2a kernel, =f `_hi8f`, otherwise (the candidate's default) `_hi8q`.
+    attn_q: u8,
     attn_f16acc: bool,
     attn_f16acc_kv8: bool,
     attn_qk_i8: bool,
@@ -259,6 +269,17 @@ impl InklingOps {
             attn_prefill_h: f("astral_ink_attn_prefill_h")?,
             attn_prefill_kv8_h: f("astral_ink_attn_prefill_kv8_h")?,
             attn_prefill_kv8_hi8: f("astral_ink_attn_prefill_kv8_hi8")?,
+            attn_prefill_kv8_hi8f: f("astral_ink_attn_prefill_kv8_hi8f")?,
+            attn_prefill_kv8_hi8q: {
+                let fq = f("astral_ink_attn_prefill_kv8_hi8q")?;
+                fq.set_max_dynamic_shared(ATTN_A3_SMEM)?;
+                fq
+            },
+            attn_q: match std::env::var("ASTRAL_ATTN_Q").as_deref() {
+                Ok("0") => 0,
+                Ok("f") => 1,
+                _ => 2,
+            },
             // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 (the default) only the FP8 global K/V (ASTRAL_KV8,
             // contexts above 65,536 by default), =0 neither.
             attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
@@ -1519,14 +1540,17 @@ impl InklingOps {
             param(&mut cap),
             param(&mut rows),
         ];
-        let f = match (a.kv8, self.attn_f16acc, self.attn_f16acc_kv8) {
-            (false, false, _) => &self.attn_prefill,
-            (false, true, _) => &self.attn_prefill_h,
-            (true, _, false) => &self.attn_prefill_kv8,
-            (true, _, true) if self.attn_qk_i8 => &self.attn_prefill_kv8_hi8,
-            (true, _, true) => &self.attn_prefill_kv8_h,
+        // (kernel, query rows per block, dynamic shared memory); 16 rows per warp.
+        let (f, fq, smem) = match (a.kv8, self.attn_f16acc, self.attn_f16acc_kv8) {
+            (false, false, _) => (&self.attn_prefill, 64, 0),
+            (false, true, _) => (&self.attn_prefill_h, 64, 0),
+            (true, _, false) => (&self.attn_prefill_kv8, 64, 0),
+            (true, _, true) if self.attn_qk_i8 && self.attn_q == 2 => (&self.attn_prefill_kv8_hi8q, 128, ATTN_A3_SMEM),
+            (true, _, true) if self.attn_qk_i8 && self.attn_q == 1 => (&self.attn_prefill_kv8_hi8f, 64, 0),
+            (true, _, true) if self.attn_qk_i8 => (&self.attn_prefill_kv8_hi8, 64, 0),
+            (true, _, true) => (&self.attn_prefill_kv8_h, 64, 0),
         };
-        Self::go(f, s, LaunchConfig { grid: (ntok.div_ceil(64), a.heads, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
+        Self::go(f, s, LaunchConfig { grid: (ntok.div_ceil(fq), a.heads, 1), block: (2 * fq, 1, 1), shared_mem_bytes: smem }, &mut p)
     }
 
     /// Groups the `p = ntok * k` router picks in `ids` by expert into tensor-core GEMM work

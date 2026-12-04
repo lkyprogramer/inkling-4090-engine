@@ -2002,6 +2002,20 @@ __device__ __forceinline__ unsigned s8x4(float4 v, float s) {
     return ((unsigned)a & 0xffu) | (((unsigned)b & 0xffu) << 8) | (((unsigned)c & 0xffu) << 16) | ((unsigned)d << 24);
 }
 #define FA_ROW8 144  // bytes per int8 K smem row: 128 + 16 pad (the 8 rows of an ldmatrix hit distinct banks)
+// K22-A3: s8x4 with the rounding done by an f32 add instead of F2I: x + 1.5 * 2^23 is exact up to the rounding of x
+// to an integer (round to nearest even, as __float2int_rn) for |x| < 2^22, and its low byte is that integer's low
+// byte (two's complement). __fmul_rn keeps the product a separate rounding (no FMA with the add), as in s8x4.
+__device__ __forceinline__ unsigned s8x4f(float4 v, float s) {
+    constexpr float M = 12582912.0f;
+    const unsigned a = __float_as_uint(__fadd_rn(__fmul_rn(v.x, s), M)), b = __float_as_uint(__fadd_rn(__fmul_rn(v.y, s), M));
+    const unsigned c = __float_as_uint(__fadd_rn(__fmul_rn(v.z, s), M)), d = __float_as_uint(__fadd_rn(__fmul_rn(v.w, s), M));
+    return __byte_perm(__byte_perm(a, b, 0x0040u), __byte_perm(c, d, 0x0040u), 0x5410u);
+}
+// K22-A3 (FQ = 128): dynamic shared memory of the double-buffered KV8 int8 kernel: two int8 K tiles, two f16 V tiles,
+// two K scale rows.
+#define FA3_K8 (FA_K * FA_ROW8)
+#define FA3_V (FA_K * FA_ROW * 2)
+#define FA3_SMEM (2 * FA3_K8 + 2 * FA3_V + 2 * FA_K * 4)
 
 // Eight e4m3 (w, byte i = element i) times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
 __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
@@ -2014,18 +2028,27 @@ __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
 // QI8 (K22-A 2a, KV8 only, ASTRAL_ATTN_QK=i8): S = Q K^T in int8 with s32 accumulation. Q per (token, head) at
 // amax / 127; each K tile re-quantised from the e4m3 cache per row, int8 = rn(e4m3 * 127 / 448), so the row scale
 // is the KV8 scale times 448 / 127 (the KV8 row's amax encodes to 448). S = acc * q scale * K row scale.
-template <bool KV8, bool H = false, bool QI8 = false>
+// K22-A3: KF rounds the int8 K tile with s8x4f (bit-identical to s8x4). FQ = 128 (KV8 int8 only): 8 warps and 128 query
+// rows per block, so each K / V tile is loaded and converted once for twice the rows; the tiles are double-buffered in
+// dynamic shared memory (FA3_SMEM) and converted one tile ahead, with one barrier per tile. Each warp keeps the key
+// tiles, the first-row bound of the bulk path and the skipped tiles of its 64-row half, so every row runs the
+// arithmetic of the 64-row kernel on the same values.
+template <bool KV8, bool H = false, bool QI8 = false, unsigned FQ = FA_Q, bool KF = false>
 __device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { PDL_WAIT();
     static_assert(!QI8 || KV8, "int8 Q K^T reads the KV8 cache");
+    static_assert(FQ == FA_Q || (FQ == 2 * FA_Q && KV8 && QI8 && KF), "128-row blocks only in the KV8 int8 kernel");
+    constexpr bool DB = FQ != FA_Q;
+    constexpr unsigned NTH = 2u * FQ;   // 16 rows per warp
     constexpr unsigned HD = 128;
     __shared__ __align__(16) __half Ks[QI8 ? 8 : FA_K * FA_ROW];
-    __shared__ __align__(16) unsigned char Ks8[QI8 ? FA_K * FA_ROW8 : 16];
-    __shared__ __align__(16) float Ksc[QI8 ? FA_K : 4];
-    __shared__ __align__(16) __half Vs[FA_K * FA_ROW];
+    __shared__ __align__(16) unsigned char Ks8[QI8 && !DB ? FA_K * FA_ROW8 : 16];
+    __shared__ __align__(16) float Ksc[QI8 && !DB ? FA_K : 4];
+    __shared__ __align__(16) __half Vs[DB ? 8 : FA_K * FA_ROW];
+    extern __shared__ __align__(16) unsigned char a3smem[];
     // K22-G (f16 kernel only; the KV8 kernel has no registers to spare): the rel_bias rows a tile's
     // logits read, fewer than FA_Q + FA_K distances, staged per tile with the K / V tile.
     __shared__ __align__(16) float Bs[KV8 ? 4 : (FA_Q + FA_K) * FA_BLD];
@@ -2035,7 +2058,7 @@ __device__ __forceinline__ void attn_prefill_body(
     const unsigned cap = capacity;
     const unsigned pos0 = (unsigned)pos_p[0];
     // This lane's two query rows (token indices), clamped for loads; `ok` marks real rows.
-    const unsigned ta = qt * FA_Q + warp * 16u + g, tb = ta + 8u;
+    const unsigned ta = qt * FQ + warp * 16u + g, tb = ta + 8u;
     const bool oka = ta < ntok, okb = tb < ntok;
     const unsigned la = min(ta, ntok - 1u), lb = min(tb, ntok - 1u);
     const unsigned pa = min(pos0 + la, cap - 1u), pb = min(pos0 + lb, cap - 1u);
@@ -2086,7 +2109,7 @@ __device__ __forceinline__ void attn_prefill_body(
     float ra[16], rb[16];
     // QI8: the 16 relative-bias coefficients of the block's rows live in smem instead (the int8 Q K^T needs the
     // registers); the same values, read in the same order. Each warp reads only its own 16 rows.
-    __shared__ __align__(16) float Rs[QI8 ? FA_Q * 16 : 4];
+    __shared__ __align__(16) float Rs[QI8 ? FQ * 16 : 4];
     if constexpr (QI8) {
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
@@ -2104,9 +2127,15 @@ __device__ __forceinline__ void attn_prefill_body(
     }
     const float ska = sink[(u64)la * heads + h], skb = sink[(u64)lb * heads + h];
     // Key range of the whole block.
-    const unsigned first = min(pos0 + qt * FA_Q, cap - 1u);
-    const unsigned last = min(pos0 + min(qt * FA_Q + FA_Q - 1u, ntok - 1u), cap - 1u);
+    const unsigned first = min(pos0 + qt * FQ, cap - 1u);
+    const unsigned last = min(pos0 + min(qt * FQ + FQ - 1u, ntok - 1u), cap - 1u);
     const unsigned kbeg = (window && first + 1u > window) ? first + 1u - window : 0u;
+    // K22-A3: this warp's 64-row half (the whole block when FQ = 64): its first / last key and its first tile.
+    const unsigned q64 = qt * (FQ / FA_Q) + warp / 4u;
+    const unsigned first64 = DB ? min(pos0 + q64 * FA_Q, cap - 1u) : first;
+    const unsigned last64 = DB ? min(pos0 + min(q64 * FA_Q + FA_Q - 1u, ntok - 1u), cap - 1u) : last;
+    const unsigned kb64 = (DB ? ((window && first64 + 1u > window) ? first64 + 1u - window : 0u) : kbeg) & ~(FA_K - 1u);
+    const bool live64 = !DB || q64 * FA_Q < ntok;
     float ma = -1e30f, mb = -1e30f, sa = 0.0f, sb = 0.0f;
     float o[16][4];
 #pragma unroll
@@ -2116,7 +2145,7 @@ __device__ __forceinline__ void attn_prefill_body(
     // current tile is in the MMAs, then dequantised into Ks / Vs with kv8_put8 (the arithmetic the
     // synchronous loop used, so tiles and output are bit-identical). With 128 threads, thread tid
     // owns column part tid & 15 of rows (tid >> 4) + 8 i, i < 8 (the old loop's c = tid + 128 i).
-    constexpr unsigned KV8_N = FA_K * 16u / 128u;
+    constexpr unsigned KV8_N = FA_K * 16u / NTH;
     uint2 kw[KV8_N], vw[KV8_N];
     float ksc[KV8_N], vsc[KV8_N];
     const unsigned part8 = (tid & 15u) * 8u, row0 = tid >> 4;
@@ -2127,7 +2156,7 @@ __device__ __forceinline__ void attn_prefill_body(
         const float* vscl = kv8_scales(vc, rows, width);
 #pragma unroll
         for (unsigned i = 0; i < KV8_N; ++i) {
-            const u64 pr = kv_row(min(kb + row0 + 8u * i, last), rows);
+            const u64 pr = kv_row(min(kb + row0 + (NTH / 16u) * i, last), rows);
             const u64 src = pr * width + (u64)kvh * HD + part8;
             kw[i] = *reinterpret_cast<const uint2*>(kc8 + src);
             vw[i] = *reinterpret_cast<const uint2*>(vc8 + src);
@@ -2135,26 +2164,57 @@ __device__ __forceinline__ void attn_prefill_body(
             vsc[i] = vscl[pr * kv_heads + kvh];
         }
     };
+    // The prefetched tile from registers into shared memory: int8 K (QI8) or f16 K, f16 V, K row scales (QI8).
+    auto kv8_store = [&](unsigned char* k8, float* ks, __half* vs) {
+#pragma unroll
+        for (unsigned i = 0; i < KV8_N; ++i) {
+            const unsigned row = row0 + (NTH / 16u) * i;
+            if constexpr (QI8) {
+                constexpr float KI8 = 127.0f / 448.0f;
+                const float4 a = e4m3x4(kw[i].x), b = e4m3x4(kw[i].y);
+                if constexpr (KF) *reinterpret_cast<uint2*>(k8 + row * FA_ROW8 + part8) = make_uint2(s8x4f(a, KI8), s8x4f(b, KI8));
+                else *reinterpret_cast<uint2*>(k8 + row * FA_ROW8 + part8) = make_uint2(s8x4(a, KI8), s8x4(b, KI8));
+                if (part8 == 0u) ks[row] = ksc[i] * (448.0f / 127.0f);
+            } else {
+                kv8_put8(Ks + row * FA_ROW + part8, kw[i], ksc[i]);
+            }
+            kv8_put8(vs + row * FA_ROW + part8, vw[i], vsc[i]);
+        }
+    };
+    // The tile the MMAs read: the static tiles, or buffer cur of a3smem (DB).
+    auto k8_buf = [&](unsigned b) { return a3smem + b * FA3_K8; };
+    auto v_buf = [&](unsigned b) { return reinterpret_cast<__half*>(a3smem + 2u * FA3_K8 + b * FA3_V); };
+    auto ks_buf = [&](unsigned b) { return reinterpret_cast<float*>(a3smem + 2u * FA3_K8 + 2u * FA3_V + b * FA_K * 4u); };
+    unsigned char* K8t = Ks8;
+    float* Kst = Ksc;
+    __half* Vt = Vs;
     unsigned kb = kbeg & ~(FA_K - 1u);
     if constexpr (KV8) {
-        if (blockDim.x != 128u) __trap();
+        if (blockDim.x != NTH) __trap();
         if (kb <= last) kv8_load(kb);
-    }
-    for (; kb <= last; kb += FA_K) {
-        __syncthreads();
-        if constexpr (KV8) {
-#pragma unroll
-            for (unsigned i = 0; i < KV8_N; ++i) {
-                if constexpr (QI8) {
-                    constexpr float KI8 = 127.0f / 448.0f;
-                    const float4 a = e4m3x4(kw[i].x), b = e4m3x4(kw[i].y);
-                    *reinterpret_cast<uint2*>(Ks8 + (row0 + 8u * i) * FA_ROW8 + part8) = make_uint2(s8x4(a, KI8), s8x4(b, KI8));
-                    if (part8 == 0u) Ksc[row0 + 8u * i] = ksc[i] * (448.0f / 127.0f);
-                } else {
-                    kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
-                }
-                kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
+        if constexpr (DB) {
+            if (kb <= last) {
+                kv8_store(k8_buf(0), ks_buf(0), v_buf(0));
+                if (kb + FA_K <= last) kv8_load(kb + FA_K);
             }
+        }
+    }
+    unsigned cur = 0;
+    for (; kb <= last; kb += FA_K, cur ^= 1u) {
+        __syncthreads();
+        if constexpr (DB) {
+            // Tile kb is in buffer cur (stored before the barrier); store tile kb + FA_K into the other buffer, which
+            // every warp finished reading before the barrier, and prefetch tile kb + 2 FA_K into registers.
+            K8t = k8_buf(cur);
+            Kst = ks_buf(cur);
+            Vt = v_buf(cur);
+            if (kb + FA_K <= last) {
+                kv8_store(k8_buf(cur ^ 1u), ks_buf(cur ^ 1u), v_buf(cur ^ 1u));
+                if (kb + 2u * FA_K <= last) kv8_load(kb + 2u * FA_K);
+            }
+            if (kb < kb64 || kb > last64 || !live64) continue;
+        } else if constexpr (KV8) {
+            kv8_store(Ks8, Ksc, Vs);
         } else {
             // K22-G: unless the tile takes the bulk path (no bias), stage rows dlo.. of rel_bias: every
             // distance qp - key with qp in [first, last], key in [kb, kb + FA_K) and below extent. The
@@ -2177,9 +2237,11 @@ __device__ __forceinline__ void attn_prefill_body(
             cp_async_commit();
             cp_async_wait<0>();
         }
-        __syncthreads();
-        if constexpr (KV8) {
-            if (kb + FA_K <= last) kv8_load(kb + FA_K);
+        if constexpr (!DB) {
+            __syncthreads();
+            if constexpr (KV8) {
+                if (kb + FA_K <= last) kv8_load(kb + FA_K);
+            }
         }
         // S = Q K^T for this warp's 16 queries x 64 keys. K22-A step 1b: one ldmatrix.x2 per k-step gives
         // the B fragments (lanes 0..7 address the rows of the low 8 dims, lanes 8..15 the high 8); they are
@@ -2189,7 +2251,7 @@ __device__ __forceinline__ void attn_prefill_body(
         if constexpr (QI8) {
             // K22-A 2a: one ldmatrix.x4 gives the B fragments of two k-steps (matrices 0 / 1: bytes 0..15 / 16..31 of
             // k-step 2 kp, 2 / 3 of k-step 2 kp + 1; thread (g, t) gets key g's bytes 4t..4t + 3 of each).
-            const unsigned kfrag8 = (unsigned)__cvta_generic_to_shared(Ks8 + (lane & 7u) * FA_ROW8 + (lane >> 3) * 16u);
+            const unsigned kfrag8 = (unsigned)__cvta_generic_to_shared(K8t + (lane & 7u) * FA_ROW8 + (lane >> 3) * 16u);
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
                 int si[4] = {0, 0, 0, 0};
@@ -2201,7 +2263,7 @@ __device__ __forceinline__ void attn_prefill_body(
                     mma_s8(si, qi[2 * kp], b0, b1);
                     mma_s8(si, qi[2 * kp + 1], b2, b3);
                 }
-                const float2 kq = *reinterpret_cast<const float2*>(Ksc + nt * 8u + 2u * t);
+                const float2 kq = *reinterpret_cast<const float2*>(Kst + nt * 8u + 2u * t);
                 s[nt][0] = (float)si[0] * qsa * kq.x;
                 s[nt][1] = (float)si[1] * qsa * kq.y;
                 s[nt][2] = (float)si[2] * qsb * kq.x;
@@ -2225,7 +2287,7 @@ __device__ __forceinline__ void attn_prefill_body(
         // row sees (no window) at distances past the bias extent takes the same arithmetic without the
         // per-key tests (bias stays 0.0f there, as in the general path).
         float tma = -INFINITY, tmb = -INFINITY;
-        if (!window && kb + FA_K - 1u + extent <= first) {
+        if (!window && kb + FA_K - 1u + extent <= first64) {
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
 #pragma unroll
@@ -2250,7 +2312,7 @@ __device__ __forceinline__ void attn_prefill_body(
                     const unsigned dist = qp - key;
                     float bias = 0.0f;
                     if (dist < extent) {
-                        const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
+                        const unsigned dlo = first64 > kb + FA_K - 1u ? first64 - (kb + FA_K - 1u) : 0u;
                         const float4* br = KV8 ? reinterpret_cast<const float4*>(rel_bias + (u64)dist * n_rel)
                                                : reinterpret_cast<const float4*>(Bs + (dist - dlo) * FA_BLD);   // K22-G
                         const float* rr;
@@ -2315,7 +2377,7 @@ __device__ __forceinline__ void attn_prefill_body(
 #pragma unroll
                 for (unsigned kk = 0; kk < 4; ++kk) {
                     unsigned b0, b1, b2, b3;
-                    const __half* vp = Vs + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
+                    const __half* vp = Vt + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
                     const unsigned sp = (unsigned)__cvta_generic_to_shared(vp);
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sp));
                     mma_f16h(h0, pa_[kk], b0, b1);
@@ -2334,7 +2396,7 @@ __device__ __forceinline__ void attn_prefill_body(
 #pragma unroll
             for (unsigned dn = 0; dn < 16; dn += 2) {
                 unsigned b0, b1, b2, b3;
-                const __half* vp = Vs + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
+                const __half* vp = Vt + (kk * 16u + (lane & 15u)) * FA_ROW + (dn + (lane >> 4)) * 8u;
                 const unsigned sp = (unsigned)__cvta_generic_to_shared(vp);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sp));
                 mma_f16(o[dn], pa_, b0, b1);
@@ -2386,6 +2448,18 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hi
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+// K22-A3: the 2a kernel with the int8 K rounding by an f32 add (ASTRAL_ATTN_Q=f), and that kernel with 128-row
+// blocks of 8 warps and double-buffered tiles (the default; FA3_SMEM bytes of dynamic shared memory). Bit-identical.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hi8f(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true, FA_Q, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+extern "C" __global__ void __launch_bounds__(256) astral_ink_attn_prefill_kv8_hi8q(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true, 2 * FA_Q, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)
