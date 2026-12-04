@@ -6,9 +6,11 @@
 //!                         cached bandwidth result for this GPU/driver/clocks, --bench-fresh re-measures
 //!   astral selftest       run every GPU kernel against its CPU reference
 //!   astral gguf-info <model> [--tensors]   summarise model weights (metadata, types, layout)
+//!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
+//!   astral xm-score <model> <jobs.jsonl> <out.jsonl>   XM-01 byte-window loss and timing with run receipts
 //!   astral serve <model> [--checkpoint <dir>] [options]   the OpenAI-compatible server
 //!
 //! `<model>` is a `.gguf` file or a safetensors checkpoint directory.
@@ -21,7 +23,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,10 +37,12 @@ fn main() -> ExitCode {
         }),
         Some("selftest") => cmd_selftest(),
         Some("gguf-info") if args.len() >= 2 => cmd_gguf_info(&args[1], args.iter().any(|a| a == "--tensors")),
+        Some("qwen4-inspect") if args.len() >= 2 => cmd_qwen4_inspect(&args[1], &args[2..]),
         Some("verify-embd") if args.len() >= 3 => cmd_verify_embd(&args[1], &args[2]),
         Some("verify-model") if args.len() >= 3 => cmd_verify_model(&args[1], &args[2]),
         Some("score") if args.len() >= 3 => cmd_score(&args[1], &args[2..]),
         Some("dump-logits") if args.len() >= 4 => cmd_dump_logits(&args[1], &args[2], &args[3]),
+        Some("xm-score") if args.len() >= 4 => cmd_xm_score(&args[1], &args[2], &args[3]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
         Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
@@ -104,6 +108,27 @@ fn cmd_selftest() -> Result<bool> {
     }
     println!("{} / {} cases passed", results.iter().filter(|r| r.pass).count(), results.len());
     Ok(all)
+}
+
+/// `qwen4-inspect <dir> [--capacity 8192,32768,...] [--chunk 1024] [--verify 16]`: spec, tensor
+/// catalog and memory plans of a Qwen4 checkpoint directory, as JSON. Reads headers only.
+fn cmd_qwen4_inspect(dir: &str, opts: &[String]) -> Result<bool> {
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-inspect: {m}"));
+    let (mut caps, mut chunk, mut verify) = (vec![8192u64, 32_768, 131_072, 204_800], 1024u64, 16u64);
+    let mut it = opts.iter();
+    while let Some(o) = it.next() {
+        let v = it.next().ok_or_else(|| bad(format!("{o} needs a value")))?;
+        let num = |s: &str| s.parse::<u64>().map_err(|_| bad(format!("{o}: {s:?} is not a number")));
+        match o.as_str() {
+            "--capacity" => caps = v.split(',').map(num).collect::<Result<_>>()?,
+            "--chunk" => chunk = num(v)?,
+            "--verify" => verify = num(v)?,
+            _ => return Err(bad(format!("unknown option {o}"))),
+        }
+    }
+    let out = astral_model::qwen4::inspect(std::path::Path::new(dir), &caps, chunk, verify)?;
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(true)
 }
 
 fn cmd_gguf_info(path: &str, list_tensors: bool) -> Result<bool> {
@@ -420,6 +445,162 @@ fn encode_log_probs(logits: &[f32], rec: &mut [u16]) {
             *r = if v > min { (inv * (v - min)).round_ties_even() as u16 } else { 0 };
         }
     }
+}
+
+/// `xm-score <model> <jobs.jsonl> <out.jsonl>`: XM-01, the Astral scorer of the XM base (CodexGame
+/// lab package `tools/xm`, contract XM-00). The runner tokenizes each plan item and writes one job per
+/// line: `item`, `kind` (`e1s`, `e1l` or `e3`), `ids`, `prompt_bytes`, and for E1 `first` (the first
+/// scored token) and `scored_bytes`, for E3 `decode_tokens`; `row` holds the fields passed through to
+/// the output line. E1 prefills `ids[..first]` and scores every later token with decode steps: exact
+/// nll from the logits (log-sum-exp in f64). E3 times a prefill of all ids and `decode_tokens` greedy
+/// steps, EOS ignored. Each output line is the job's `row` plus an `astral.run_receipt.v1` `receipt`
+/// (`astral-obs`) whose identity is read from XM_ENGINE_COMMIT, XM_BINARY_SHA256, XM_MODEL_ID,
+/// XM_ASSET_SHA256, XM_PROFILE and XM_TOKENIZER_SHA256; nothing is scored when that identity is
+/// incomplete. Nothing else in the engine changes.
+fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
+    use serde_json::{json, Value};
+    use std::io::Write;
+    let bad = |m: String| astral_core::AstralError::Invalid(m);
+    if std::env::var_os("ASTRAL_SAMPLE").is_some() {
+        return Err(bad("xm-score decodes greedily: unset ASTRAL_SAMPLE".into()));
+    }
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let identity = astral_obs::Identity {
+        engine_commit: var("XM_ENGINE_COMMIT"),
+        binary_sha256: var("XM_BINARY_SHA256"),
+        model_id: var("XM_MODEL_ID"),
+        asset_manifest_sha256: var("XM_ASSET_SHA256"),
+        numerics_profile: var("XM_PROFILE"),
+        tokenizer_sha256: var("XM_TOKENIZER_SHA256"),
+        template_sha256: None,
+        sampling: "greedy".into(),
+        effort: None,
+    };
+    let probe = astral_obs::RunReceipt { identity: identity.clone(), workload: astral_obs::Workload { suite: "xm".into(), case_id: "identity".into(), ..Default::default() }, ..Default::default() };
+    if !probe.problems().is_empty() {
+        return Err(bad(format!("xm-score: incomplete identity: {}", probe.problems().join("; "))));
+    }
+    struct Job {
+        item: String,
+        e3: bool,
+        ids: Vec<u32>,
+        first: usize,
+        decode: usize,
+        prompt_bytes: u64,
+        scored_bytes: u64,
+        row: serde_json::Map<String, Value>,
+    }
+    let text = std::fs::read_to_string(jobs_path)?;
+    let mut jobs = Vec::new();
+    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let at = |m: &str| bad(format!("{jobs_path}:{}: {m}", n + 1));
+        let v: Value = serde_json::from_str(line).map_err(|e| at(&e.to_string()))?;
+        let num = |k: &str| v.get(k).and_then(Value::as_u64).ok_or_else(|| at(&format!("{k}: expected an unsigned integer")));
+        let item = v.get("item").and_then(Value::as_str).ok_or_else(|| at("item"))?.to_string();
+        let kind = v.get("kind").and_then(Value::as_str).ok_or_else(|| at("kind"))?;
+        let ids = v
+            .get("ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| at("ids"))?
+            .iter()
+            .map(|x| x.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| at("ids: expected token ids")))
+            .collect::<Result<Vec<u32>>>()?;
+        let row = v.get("row").and_then(Value::as_object).ok_or_else(|| at("row"))?.clone();
+        let (e3, first, decode, scored_bytes) = match kind {
+            "e3" => (true, 0, num("decode_tokens")? as usize, 0),
+            "e1s" | "e1l" => (false, num("first")? as usize, 0, num("scored_bytes")?),
+            other => return Err(at(&format!("kind {other:?}"))),
+        };
+        if ids.is_empty() || (!e3 && !(1..ids.len()).contains(&first)) || (e3 && decode == 0) {
+            return Err(at("needs ids, 1 <= first < len(ids) for E1, decode_tokens >= 1 for E3"));
+        }
+        jobs.push(Job { item, e3, ids, first, decode, prompt_bytes: num("prompt_bytes")?, scored_bytes, row });
+    }
+    if jobs.is_empty() {
+        return Err(bad(format!("{jobs_path}: no jobs")));
+    }
+    let cap = jobs.iter().map(|j| j.ids.len() + j.decode + 1).max().unwrap_or(1);
+    let mut s = load_session(path, u32::try_from(cap).map_err(|_| bad(format!("capacity {cap}")))?)?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| bad(format!("{out}: {e}")))?);
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let t_all = std::time::Instant::now();
+    for (n, j) in jobs.iter().enumerate() {
+        s.reset()?;
+        let suite = if j.e3 { "xm-e3" } else { "xm-e1" };
+        let mut r = astral_obs::RunReceipt {
+            identity: identity.clone(),
+            workload: astral_obs::Workload { suite: suite.into(), case_id: j.item.clone(), prompt_bytes: j.prompt_bytes, prompt_tokens: j.ids.len() as u64, output_tokens: 0 },
+            ..Default::default()
+        };
+        let mut row = j.row.clone();
+        if j.e3 {
+            let t0 = std::time::Instant::now();
+            let mut next = s.prefill(&j.ids)?;
+            let tp = ms(t0);
+            let mut ids = vec![next];
+            let t1 = std::time::Instant::now();
+            for _ in 1..j.decode {
+                next = s.step(next)?;
+                ids.push(next);
+            }
+            r.phases = vec![("prefill".into(), tp), ("ttft".into(), tp), ("decode".into(), ms(t1))];
+            r.workload.output_tokens = j.decode as u64;
+            row.insert("output_ids".into(), json!(ids));
+        } else {
+            // The logits after ids[..k] predict ids[k]: prefill up to the first scored token, then
+            // one decode step per scored token after it.
+            let t0 = std::time::Instant::now();
+            s.prefill(&j.ids[..j.first])?;
+            let tp = ms(t0);
+            let t1 = std::time::Instant::now();
+            let mut nll = Vec::with_capacity(j.ids.len() - j.first);
+            for k in j.first..j.ids.len() {
+                if k > j.first {
+                    s.step(j.ids[k - 1])?;
+                }
+                let l = s.logits()?;
+                nll.push(token_nll(&l, j.ids[k]).ok_or_else(|| bad(format!("{}: token {k} (id {}): non-finite logits or id outside the vocabulary", j.item, j.ids[k])))?);
+            }
+            r.phases = vec![("prefill".into(), tp), ("score".into(), ms(t1))];
+            r.quality = Some(astral_obs::Quality { nll_nats: nll.iter().sum(), scored_tokens: nll.len() as u64, scored_bytes: j.scored_bytes });
+            row.insert("token_nll".into(), json!(nll));
+        }
+        let p = r.problems();
+        if !p.is_empty() {
+            return Err(bad(format!("{}: receipt rejected: {}", j.item, p.join("; "))));
+        }
+        row.insert("receipt".into(), r.to_json());
+        writeln!(w, "{}", Value::Object(row)).map_err(|e| bad(format!("{out}: {e}")))?;
+        eprintln!("xm-score {}/{} {} ({:.0} s)", n + 1, jobs.len(), j.item, t_all.elapsed().as_secs_f64());
+    }
+    w.flush().map_err(|e| bad(format!("{out}: {e}")))?;
+    Ok(true)
+}
+
+/// `-ln softmax(logits)[t]` in f64, or None when a logit is not finite or `t` is outside the vocabulary.
+fn token_nll(logits: &[f32], t: u32) -> Option<f64> {
+    let want = *logits.get(t as usize)? as f64;
+    // A masked logit of -inf contributes nothing; NaN or +inf anywhere, or a -inf target, is rejected.
+    if !want.is_finite() || logits.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
+        return None;
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+    Some(max + sum.ln() - want)
+}
+
+#[cfg(test)]
+#[test]
+fn xm_token_nll_is_exact_and_rejects_bad_logits() {
+    assert!((token_nll(&[0.0; 4], 2).unwrap() - 4f64.ln()).abs() < 1e-12);
+    // Large logits do not overflow: p(1) = 1 / (e + 1).
+    let n = token_nll(&[1000.0, 999.0], 1).unwrap();
+    assert!((n - (1.0 + (1.0 + (-1.0f64).exp()).ln())).abs() < 1e-9, "{n}");
+    assert!((token_nll(&[0.0, f32::NEG_INFINITY], 0).unwrap()).abs() < 1e-12);
+    assert!(token_nll(&[0.0, f32::NEG_INFINITY], 1).is_none());
+    assert!(token_nll(&[0.0, f32::NAN], 0).is_none());
+    assert!(token_nll(&[0.0, f32::INFINITY], 0).is_none());
+    assert!(token_nll(&[0.0; 4], 4).is_none());
 }
 
 fn cmd_qwen_generate(dir: &str, n: &str, ids: &[String]) -> Result<bool> {
