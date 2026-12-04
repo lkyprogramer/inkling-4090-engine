@@ -877,6 +877,142 @@ pub fn mxfp4_ct_reorder(packed: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
     Ok(qs)
 }
 
+/// The value of an OCP E4M3 (`float8_e4m3fn`) byte: bias 7, no infinities, `S.1111.111` is NaN.
+pub fn e4m3fn_value(x: u8) -> f32 {
+    let (e, m) = (((x >> 3) & 0xf) as i32, (x & 7) as f32);
+    let v = if e == 15 && x & 7 == 7 {
+        f32::NAN
+    } else if e == 0 {
+        m / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + m / 8.0) * 2f32.powi(e - 7)
+    };
+    if x & 0x80 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// An NVFP4 matrix in the planes of [`repack_nvfp4`] plus its per-matrix factor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nvfp4Planes {
+    /// K/2 bytes per row; per 16-value sub-block, low nibble = value j, high = value j + 8.
+    pub qs: Vec<u8>,
+    /// One UE4M3 scale byte per 16 values (K/16 per row).
+    pub aux: Vec<u8>,
+    pub mat_scale: f32,
+}
+
+/// Converts a ModelOpt NVFP4 matrix (`weight` U8 [n][k/2] with value 2i in the low nibble,
+/// `weight_scale` E4M3 [n][k/16], `weight_scale_2` F32) to [`Nvfp4Planes`]. Lossless: the E2M1
+/// codes only move between nibbles, a positive E4M3 byte decodes exactly as the UE4M3 byte of
+/// [`ue4m3_scale_ggml`] (times the 2 it removes against the doubled table), and
+/// `weight_scale_2` becomes `mat_scale`. Refuses negative or NaN block scales and a
+/// non-finite or non-positive `weight_scale_2` instead of guessing.
+pub fn modelopt_nvfp4_to_planes(weight: &[u8], weight_scale: &[u8], weight_scale_2: f32, n: usize, k: usize) -> Result<Nvfp4Planes> {
+    if !k.is_multiple_of(16) || weight.len() != n * k / 2 || weight_scale.len() != n * k / 16 {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4: n {n} k {k}: {} weight / {} scale bytes", weight.len(), weight_scale.len())));
+    }
+    if !(weight_scale_2.is_finite() && weight_scale_2 > 0.0) {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4: weight_scale_2 {weight_scale_2}")));
+    }
+    if let Some(i) = weight_scale.iter().position(|&x| x & 0x80 != 0 || x == 0x7f) {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4: block scale {i} is 0x{:02x} (negative or NaN)", weight_scale[i])));
+    }
+    let mut qs = vec![0u8; weight.len()];
+    for (src, dst) in weight.as_chunks::<8>().0.iter().zip(qs.as_chunks_mut::<8>().0.iter_mut()) {
+        let mut vals = [0u8; 16];
+        for (i, &b) in src.iter().enumerate() {
+            vals[2 * i] = b & 0x0f;
+            vals[2 * i + 1] = b >> 4;
+        }
+        for j in 0..8 {
+            dst[j] = vals[j] | (vals[j + 8] << 4);
+        }
+    }
+    Ok(Nvfp4Planes { qs, aux: weight_scale.to_vec(), mat_scale: weight_scale_2 })
+}
+
+/// Stacks matrices with the same `k` and `mat_scale` row-wise (ModelOpt's separate expert
+/// `gate_proj` and `up_proj` into one `gate_up` matrix). Different factors cannot share one
+/// `mat_scale` without re-rounding, so they are refused with both values.
+pub fn stack_nvfp4_rows(parts: &[&Nvfp4Planes]) -> Result<Nvfp4Planes> {
+    let first = parts.first().ok_or_else(|| AstralError::Invalid("stack nvfp4: no matrices".into()))?;
+    if let Some(p) = parts.iter().find(|p| p.mat_scale.to_bits() != first.mat_scale.to_bits()) {
+        return Err(AstralError::Invalid(format!("stack nvfp4: mat_scale {} and {} differ", first.mat_scale, p.mat_scale)));
+    }
+    if parts.iter().any(|p| p.qs.len() * 2 != p.aux.len() * 16) {
+        return Err(AstralError::Invalid("stack nvfp4: value and scale planes disagree".into()));
+    }
+    Ok(Nvfp4Planes { qs: parts.iter().flat_map(|p| p.qs.iter().copied()).collect(), aux: parts.iter().flat_map(|p| p.aux.iter().copied()).collect(), mat_scale: first.mat_scale })
+}
+
+#[cfg(test)]
+mod modelopt_tests {
+    use super::*;
+
+    fn lcg(s: &mut u64) -> u64 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *s >> 33
+    }
+
+    #[test]
+    fn e4m3fn_reference_points() {
+        assert_eq!(e4m3fn_value(0x38), 1.0);
+        assert_eq!(e4m3fn_value(0x7e), 448.0);
+        assert_eq!(e4m3fn_value(0x01), 2f32.powi(-9));
+        assert_eq!(e4m3fn_value(0xb8), -1.0);
+        assert!(e4m3fn_value(0x7f).is_nan() && e4m3fn_value(0xff).is_nan());
+        // Every positive, non-NaN byte decodes the same through the ggml UE4M3 path.
+        for x in 0u8..0x7f {
+            assert_eq!(e4m3fn_value(x), 2.0 * ue4m3_scale_ggml(x), "0x{x:02x}");
+        }
+    }
+
+    #[test]
+    fn conversion_is_bit_exact() {
+        let (n, k) = (24usize, 96usize);
+        let mut s = 7u64;
+        let weight: Vec<u8> = (0..n * k / 2).map(|_| lcg(&mut s) as u8).collect();
+        let scales: Vec<u8> = (0..n * k / 16).map(|_| (lcg(&mut s) % 0x7f) as u8).collect();
+        let s2 = 3.7e-4f32;
+        let p = modelopt_nvfp4_to_planes(&weight, &scales, s2, n, k).unwrap();
+        for r in 0..n {
+            for c in 0..k {
+                // ModelOpt definition: value 2i low nibble, 2i+1 high nibble; E4M3 per 16; global factor.
+                let b = weight[r * k / 2 + c / 2];
+                let code = if c % 2 == 0 { b & 0x0f } else { b >> 4 };
+                let want = e2m1_value(code) * e4m3fn_value(scales[r * k / 16 + c / 16]) * s2;
+                // Engine definition: repack_nvfp4 planes decoded as dequant_nvfp4 does.
+                let (sb, j) = (c / 16, c % 16);
+                let q = p.qs[r * k / 2 + sb * 8 + j % 8];
+                let ecode = if j < 8 { q & 0x0f } else { q >> 4 };
+                let got = KVALUES_FP4[ecode as usize] as f32 * ue4m3_scale_ggml(p.aux[r * k / 16 + sb]) * p.mat_scale;
+                // E2M1 code 8 is -0 in ModelOpt and +0 in the engine table: equal values, so a product
+                // adds the same to any accumulator (only an all-zero dot product can differ in the sign of 0).
+                assert!(got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0), "row {r} col {c}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_bad_scales_and_stacks_equal_factors() {
+        let w = vec![0u8; 16];
+        assert!(modelopt_nvfp4_to_planes(&w, &[0x38, 0x80], 1.0, 1, 32).is_err());
+        assert!(modelopt_nvfp4_to_planes(&w, &[0x38, 0x7f], 1.0, 1, 32).is_err());
+        assert!(modelopt_nvfp4_to_planes(&w, &[0x38, 0x38], 0.0, 1, 32).is_err());
+        assert!(modelopt_nvfp4_to_planes(&w, &[0x38, 0x38], f32::NAN, 1, 32).is_err());
+        assert!(modelopt_nvfp4_to_planes(&w[..8], &[0x38, 0x38], 1.0, 1, 32).is_err());
+        let a = modelopt_nvfp4_to_planes(&w, &[0x38, 0x30], 0.5, 1, 32).unwrap();
+        let b = modelopt_nvfp4_to_planes(&[0x21; 16], &[0x40, 0x38], 0.5, 1, 32).unwrap();
+        let g = stack_nvfp4_rows(&[&a, &b]).unwrap();
+        assert_eq!((g.qs.len(), g.aux, g.mat_scale), (32, vec![0x38, 0x30, 0x40, 0x38], 0.5));
+        let c = modelopt_nvfp4_to_planes(&w, &[0x38, 0x38], 0.25, 1, 32).unwrap();
+        assert!(stack_nvfp4_rows(&[&a, &c]).is_err());
+    }
+}
+
 /// Quantises f32 values (k % 64 == 0 per row; any number of rows) to GGML NVFP4 blocks (36
 /// bytes per 64 values: four ue4m3 sub-block scales, then e2m1 nibbles over the doubled
 /// [`KVALUES_FP4`] table), the input of [`repack_nvfp4`]. Each 16-value sub-block takes the
