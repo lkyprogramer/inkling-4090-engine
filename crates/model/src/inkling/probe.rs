@@ -560,6 +560,14 @@ pub(crate) fn report(st: &Staged, a: &ReportIn) -> Result<Vec<Value>> {
                 };
                 at["qk_sim"] = qk_sim(q, r, sk, &kr, &vq, rb, h, kvh, hd, nr, pos, lo, cfg.rel_extent as usize, scale);
             }
+            // K22-A step 2b, step 0: FP8 P V forms against this step's exact attention (global layers).
+            if window == 0 && std::env::var_os("ASTRAL_TRACE_PV").is_some() {
+                let vq = match vr.as_ref() {
+                    Some(v) => v.clone(),
+                    None => (a.kv)(c.slot, lo, n, true)?,
+                };
+                at["pv_sim"] = pv_sim(q, r, sk, &kr, &vq, rb, h, kvh, hd, nr, pos, lo, cfg.rel_extent as usize, scale);
+            }
             rec["attn"] = at;
         }
         if let Some(o) = one("out") {
@@ -738,6 +746,234 @@ mod qk_sim_tests {
         assert_eq!(e4m3(0.0175), 0.017578125); // subnormal step 2^-9 below 2^-6
         assert_eq!(e4m3(240.0), 240.0);
         assert_eq!(e4m3(232.0), 224.0); // tie between 224 and 240: even mantissa
+    }
+}
+
+/// f16 of x: round to nearest even, subnormal step 2^-24; magnitudes that round above 65504 give infinity.
+fn f16r(x: f64) -> f64 {
+    let a = x.abs();
+    if a == 0.0 || !a.is_finite() {
+        return x;
+    }
+    let step = (a.log2().floor().max(-14.0) - 10.0).exp2();
+    let y = (a / step).round_ties_even() * step;
+    if y > 65504.0 {
+        f64::INFINITY.copysign(x)
+    } else {
+        y.copysign(x)
+    }
+}
+
+/// An f16 accumulator after one k-step: overflow is counted and saturated so the simulation goes on.
+fn f16acc(x: f64, ovf: &mut usize) -> f64 {
+    let y = f16r(x);
+    if y.is_finite() {
+        y
+    } else {
+        *ovf += 1;
+        65504f64.copysign(x)
+    }
+}
+
+/// The FP22 accumulator SageAttention2 reports for Ada's FP8 mma with f32 accumulation (8 exponent and 13 mantissa
+/// bits), modelled as truncation toward zero.
+fn f22t(x: f64) -> f64 {
+    let a = x.abs();
+    if a == 0.0 || !a.is_finite() {
+        return x;
+    }
+    let step = (a.log2().floor() - 13.0).exp2();
+    ((a / step).trunc() * step).copysign(x)
+}
+
+/// K22-A step 2b, step 0 (ASTRAL_TRACE_PV=1, global layers): this step's attention output under the P V forms a
+/// low-precision prefill kernel could use, against the exact (f64) attention over the f16 cache. The logits are exact in
+/// every form, so only P V differs. The kernel's order is simulated: 64-key tiles at multiples of 64 from key 0, online
+/// softmax from a running max of -1e30, the row sum exact. V cache: e4m3 values b = e4m3(v / s), s = amax / 448 per row
+/// and kv head. Forms: v8 (b s with P exact: the KV8 cache alone), h16 (K22-N3L as in main: P and b s rounded to f16, f16
+/// accumulation rounded after each 16-key k-step, added to the output once per tile), p8s (P in e4m3 at 448 s / smax
+/// against the running max, as SageAttention2; smax the tile's largest s; exact accumulation), p8t (as p8s against each
+/// tile's own row max, e^(tile max - running max) applied with the tile's sum), p8t_h (p8t with b times 2^-8 in e4m3 and
+/// f16 accumulation rounded after each 32-key k-step), p8t_22 (p8t with the accumulator truncated to 13 mantissa bits
+/// after each 32-key k-step). Per form and head: the output's relative error, its distance from v8's output (relative
+/// to the exact output), the signed relative error of the effective weight mass (P only), and f16 overflows.
+#[allow(clippy::too_many_arguments)]
+fn pv_sim(q: &[f32], r: &[f32], sk: &[f32], kr: &[u16], vr: &[u16], rb: &[f32], h: usize, kvh: usize, hd: usize, nr: usize, pos: usize, lo: usize, extent: usize, scale: f64) -> Value {
+    const FORMS: [&str; 6] = ["v8", "h16", "p8s", "p8t", "p8t_h", "p8t_22"];
+    let n = pos + 1 - lo;
+    let kv_w = kvh * hd;
+    let (mut orel, mut ov8, mut merr) = (vec![vec![0f64; h]; 6], vec![vec![0f64; h]; 6], vec![vec![0f64; h]; 6]);
+    let mut ovf = [0usize; 6];
+    for g in 0..kvh {
+        let at = |c: &[u16], i: usize| f16_to_f32(c[(i / hd) * kv_w + g * hd + i % hd]) as f64;
+        let k: Vec<f64> = (0..n * hd).map(|i| at(kr, i)).collect();
+        let v: Vec<f64> = (0..n * hd).map(|i| at(vr, i)).collect();
+        let mut s = vec![1f64; n];
+        let (mut b, mut b8, mut v16) = (vec![0f64; n * hd], vec![0f64; n * hd], vec![0f64; n * hd]);
+        for (t, st) in s.iter_mut().enumerate() {
+            let am = v[t * hd..(t + 1) * hd].iter().fold(0f64, |m, x| m.max(x.abs()));
+            if am > 0.0 {
+                *st = am / 448.0;
+            }
+            for i in t * hd..(t + 1) * hd {
+                b[i] = e4m3(v[i] / *st);
+                b8[i] = e4m3(b[i] / 256.0);
+                v16[i] = f16r(b[i] * *st);
+            }
+        }
+        for hh in g * (h / kvh)..(g + 1) * (h / kvh) {
+            let qh: Vec<f64> = q[hh * hd..(hh + 1) * hd].iter().map(|&x| x as f64).collect();
+            let rs = &r[hh * nr..(hh + 1) * nr];
+            let lg: Vec<f64> = (0..n)
+                .map(|t| {
+                    let dist = pos - (lo + t);
+                    let bias: f64 = if dist < extent { rb[dist * nr..(dist + 1) * nr].iter().zip(rs).map(|(&a, &b)| a as f64 * b as f64).sum() } else { 0.0 };
+                    let dot: f64 = qh.iter().zip(&k[t * hd..(t + 1) * hd]).map(|(a, b)| a * b).sum();
+                    scale * dot + bias - sk[hh] as f64
+                })
+                .collect();
+            // Exact: softmax over the keys and the zero sink logit.
+            let m0 = lg.iter().cloned().fold(0f64, f64::max);
+            let z0 = lg.iter().map(|x| (x - m0).exp()).sum::<f64>() + (-m0).exp();
+            let mut oe = vec![0f64; hd];
+            let mut pm = 0f64;
+            for (t, l) in lg.iter().enumerate() {
+                let p = (l - m0).exp() / z0;
+                pm += p;
+                for (o, x) in oe.iter_mut().zip(&v[t * hd..(t + 1) * hd]) {
+                    *o += p * x;
+                }
+            }
+            let ne = oe.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+            // Kernel order.
+            let mut o = vec![vec![0f64; hd]; 6];
+            let mut mass = [0f64; 6];
+            let (mut m, mut sum) = (-1e30f64, 0f64);
+            let mut t0 = 0usize;
+            while t0 < n {
+                let t1 = (((lo + t0) / 64 + 1) * 64 - lo).min(n);
+                let tm = lg[t0..t1].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let na = m.max(tm);
+                let cf = (m - na).exp();
+                m = na;
+                let e: Vec<f64> = lg[t0..t1].iter().map(|x| (x - na).exp()).collect();
+                sum = sum * cf + e.iter().sum::<f64>();
+                for (of, mf) in o.iter_mut().zip(mass.iter_mut()) {
+                    *mf *= cf;
+                    of.iter_mut().for_each(|x| *x *= cf);
+                }
+                let smax = s[t0..t1].iter().cloned().fold(0f64, f64::max);
+                let ft = (tm - na).exp();
+                let (mut a0, mut a2, mut a3) = (vec![0f64; hd], vec![0f64; hd], vec![0f64; hd]);
+                let (mut h16, mut g16, mut ah, mut gh, mut a22, mut g22) = (vec![0f64; hd], vec![0f64; hd], vec![0f64; hd], vec![0f64; hd], vec![0f64; hd], vec![0f64; hd]);
+                for t in t0..t1 {
+                    let et = e[t - t0];
+                    let p16 = f16r(et);
+                    let p8s = e4m3(et * 448.0 * s[t] / smax);
+                    let p8t = e4m3((lg[t] - tm).exp() * 448.0 * s[t] / smax);
+                    mass[0] += et;
+                    mass[1] += p16;
+                    mass[2] += p8s * smax / (448.0 * s[t]);
+                    let w = ft * p8t * smax / (448.0 * s[t]);
+                    mass[3] += w;
+                    mass[4] += w;
+                    mass[5] += w;
+                    let row = t * hd..(t + 1) * hd;
+                    for (c, ((&bi, &b8i), &v16i)) in b[row.clone()].iter().zip(&b8[row.clone()]).zip(&v16[row]).enumerate() {
+                        a0[c] += et * bi * s[t];
+                        a2[c] += p8s * bi;
+                        a3[c] += p8t * bi;
+                        g16[c] += p16 * v16i;
+                        gh[c] += p8t * b8i;
+                        g22[c] += p8t * bi;
+                    }
+                    let key = lo + t;
+                    if (key + 1) % 16 == 0 || t + 1 == t1 {
+                        for c in 0..hd {
+                            h16[c] = f16acc(h16[c] + g16[c], &mut ovf[1]);
+                            g16[c] = 0.0;
+                        }
+                    }
+                    if (key + 1) % 32 == 0 || t + 1 == t1 {
+                        for c in 0..hd {
+                            ah[c] = f16acc(ah[c] + gh[c], &mut ovf[4]);
+                            a22[c] = f22t(a22[c] + g22[c]);
+                            gh[c] = 0.0;
+                            g22[c] = 0.0;
+                        }
+                    }
+                }
+                let (u, uf) = (smax / 448.0, ft * smax / 448.0);
+                for c in 0..hd {
+                    o[0][c] += a0[c];
+                    o[1][c] += h16[c];
+                    o[2][c] += u * a2[c];
+                    o[3][c] += uf * a3[c];
+                    o[4][c] += uf * 256.0 * ah[c];
+                    o[5][c] += uf * a22[c];
+                }
+                t0 = t1;
+            }
+            let z = sum + (-m).exp();
+            for f in 0..6 {
+                orel[f][hh] = o[f].iter().zip(&oe).map(|(a, b)| (a / z - b).powi(2)).sum::<f64>().sqrt() / ne;
+                ov8[f][hh] = o[f].iter().zip(&o[0]).map(|(a, b)| ((a - b) / z).powi(2)).sum::<f64>().sqrt() / ne;
+                merr[f][hh] = (mass[f] / z - pm) / pm.max(1e-300);
+            }
+        }
+    }
+    let mut forms = serde_json::Map::new();
+    for (f, name) in FORMS.iter().enumerate() {
+        forms.insert(
+            (*name).into(),
+            json!({"out_rel": mean_max(&orel[f]), "out_rel_per_head": orel[f], "vs_v8_per_head": ov8[f], "mass_err_per_head": merr[f], "f16_overflows": ovf[f]}),
+        );
+    }
+    json!({"forms": forms})
+}
+
+#[cfg(test)]
+mod pv_sim_tests {
+    use super::{f16r, f22t, pv_sim};
+
+    #[test]
+    fn f16_and_f22_rounding() {
+        assert_eq!(f16r(65504.0), 65504.0);
+        assert_eq!(f16r(65519.0), 65504.0);
+        assert!(f16r(65520.0).is_infinite());
+        assert_eq!(f16r(1.0 + 2f64.powi(-11)), 1.0); // tie: even mantissa
+        assert_eq!(f16r(1.0 + 3.0 * 2f64.powi(-11)), 1.0 + 2f64.powi(-9));
+        assert_eq!(f16r(2f64.powi(-24)), 2f64.powi(-24)); // smallest subnormal
+        assert_eq!(f16r(2f64.powi(-25)), 0.0); // tie between 0 and 2^-24: even
+        assert_eq!(f16r(-3.0), -3.0);
+        assert_eq!(f22t(1.0 + 2f64.powi(-13)), 1.0 + 2f64.powi(-13));
+        assert_eq!(f22t(1.0 + 2f64.powi(-14)), 1.0);
+        assert_eq!(f22t(-(1.0 + 2f64.powi(-14))), -1.0);
+    }
+
+    #[test]
+    fn pv_forms_on_exact_values() {
+        // 130 keys (three tiles), one kv head of dim 4 shared by two heads; V in {1, 0.5, -1, 2} is exact in e4m3 at
+        // amax / 448, so v8 matches the exact output to rounding and every form stays close.
+        let (h, kvh, hd, nr, n) = (2usize, 1usize, 4usize, 1usize, 130usize);
+        let vals = [0x3C00u16, 0x3800, 0xBC00, 0x4000];
+        let kr: Vec<u16> = (0..n * hd).map(|i| vals[(i * 7 + i / hd) % 4]).collect();
+        let vr: Vec<u16> = (0..n * hd).map(|i| vals[(i * 3 + i / hd) % 4]).collect();
+        let q: Vec<f32> = (0..h * hd).map(|i| [0.3f32, -0.2, 0.5, 0.1][i % 4] * (1 + i / hd) as f32).collect();
+        let (r, sk, rb) = (vec![0f32; h * nr], vec![0.5f32; h], vec![0f32; nr]);
+        let out = pv_sim(&q, &r, &sk, &kr, &vr, &rb, h, kvh, hd, nr, n - 1, 0, 0, 1.0);
+        let f = &out["forms"];
+        for hh in 0..h {
+            assert!(f["v8"]["out_rel_per_head"][hh].as_f64().unwrap() < 1e-12);
+            assert!(f["v8"]["mass_err_per_head"][hh].as_f64().unwrap().abs() < 1e-12);
+            for name in ["h16", "p8s", "p8t", "p8t_h", "p8t_22"] {
+                assert!(f[name]["out_rel_per_head"][hh].as_f64().unwrap() < 0.05, "{name}");
+                assert!(f[name]["mass_err_per_head"][hh].as_f64().unwrap().abs() < 0.05, "{name}");
+            }
+        }
+        for name in ["h16", "p8t_h"] {
+            assert_eq!(f[name]["f16_overflows"].as_u64(), Some(0));
+        }
     }
 }
 
