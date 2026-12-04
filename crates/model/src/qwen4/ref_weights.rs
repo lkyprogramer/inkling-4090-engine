@@ -126,13 +126,15 @@ pub struct RefRun {
 
 pub struct Checkpoint {
     pub spec: Qwen4Spec,
+    /// Negative control: run without the PLE layer.
+    pub no_ple: bool,
     set: Arc<SafetensorsSet>,
 }
 
 impl Checkpoint {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        Ok(Checkpoint { spec: Qwen4Spec::from_file(dir.join("config.json"))?, set: Arc::new(SafetensorsSet::open(dir)?) })
+        Ok(Checkpoint { spec: Qwen4Spec::from_file(dir.join("config.json"))?, no_ple: false, set: Arc::new(SafetensorsSet::open(dir)?) })
     }
 
     fn t(&self, name: &str) -> Result<Vec<f64>> {
@@ -222,7 +224,7 @@ impl Checkpoint {
                 })
             }
         };
-        let ple = if li as u32 == s.ple.layer {
+        let ple = if !self.no_ple && li as u32 == s.ple.layer {
             let p = &s.ple;
             let e = format!("{b}.ple.ple_embedding");
             let hash = PleHash {

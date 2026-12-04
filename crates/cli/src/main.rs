@@ -7,7 +7,7 @@
 //!   astral selftest       run every GPU kernel against its CPU reference
 //!   astral gguf-info <model> [--tensors]   summarise model weights (metadata, types, layout)
 //!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
-//!   astral qwen4-ref <dir> <out> <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
+//!   astral qwen4-ref <dir> <out> [--no-ple] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
@@ -24,7 +24,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -112,15 +112,17 @@ fn cmd_selftest() -> Result<bool> {
     Ok(all)
 }
 
-/// `qwen4-ref <dir> <out> <ids...|@file>`: the Q4-08 CPU reference on a Qwen4 release checkpoint
+/// `qwen4-ref <dir> <out> [--no-ple] <ids...|@file>`: the Q4-08 CPU reference on a Qwen4 release checkpoint
 /// (f64, ModelOpt NVFP4 experts dequantised, one layer in memory at a time; minutes per token).
 /// Writes `<out>.json` (per position the top 10 logits, the log-sum-exp and the next token's NLL;
 /// per layer the RMS of the output streams; QSA kept-position counts) and `<out>.logits.f32`
-/// (`[tokens][vocab]`, little-endian).
+/// (`[tokens][vocab]`, little-endian). `--no-ple` drops the PLE layer (a negative control).
 fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
     use serde_json::json;
-    let toks: Vec<i64> = read_ids(ids)?.into_iter().map(i64::from).collect();
-    let ck = astral_model::qwen4::ref_weights::Checkpoint::open(dir)?;
+    let no_ple = ids.first().is_some_and(|a| a == "--no-ple");
+    let toks: Vec<i64> = read_ids(&ids[usize::from(no_ple)..])?.into_iter().map(i64::from).collect();
+    let mut ck = astral_model::qwen4::ref_weights::Checkpoint::open(dir)?;
+    ck.no_ple = no_ple;
     let t0 = std::time::Instant::now();
     let run = ck.forward(&toks, |i| eprintln!("qwen4-ref layer {i} ({:.0} s)", t0.elapsed().as_secs_f64()))?;
     let v = ck.spec.vocab as usize;
@@ -136,7 +138,7 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
         positions.push(json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next}));
     }
     let kept: Vec<_> = run.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
-    let report = json!({"dir": dir, "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": positions, "layer_rms": run.layer_rms, "qsa_kept": kept});
+    let report = json!({"dir": dir, "no_ple": no_ple, "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": positions, "layer_rms": run.layer_rms, "qsa_kept": kept});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     let bytes: Vec<u8> = run.logits.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.logits.f32"), bytes)?;
