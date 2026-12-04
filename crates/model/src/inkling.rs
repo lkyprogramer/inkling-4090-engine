@@ -922,9 +922,11 @@ impl Session {
     }
 
     /// Records the one-token forward pass as a CUDA graph (nothing runs), so the first decode
-    /// step does not pay for capture and instantiation. No-op with `ASTRAL_NO_GRAPH=1`.
+    /// step does not pay for capture and instantiation. No-op with `ASTRAL_NO_GRAPH=1`, and with
+    /// LsDiag on: its steps run eager, and its one-token pass reads exits back to the host, which a
+    /// capture rejects (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED).
     fn capture_graph(&mut self) -> Result<()> {
-        if self.graph.is_some() || std::env::var_os("ASTRAL_NO_GRAPH").is_some() {
+        if self.graph.is_some() || self.s.ls.is_some() || std::env::var_os("ASTRAL_NO_GRAPH").is_some() {
             return Ok(());
         }
         let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, graph, .. } = self;
@@ -1078,7 +1080,8 @@ impl Session {
             // Prefill runs as a one-off CUDA graph: bursts of eager launches (or memsets) leave the
             // process's later graph replays ~6% slower on this driver (measured: decode 135 vs 144
             // tok/s), so a serving process makes none. ASTRAL_PREFILL_EAGER=1 launches eagerly.
-            let graph = std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture;
+            // LsDiag syncs inside a one-token pass (T58), so its prefill chunks run eager as well.
+            let graph = std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture && s.ls.is_none();
             // K24: a full block (`t == tmax`) on the flash path replays the last captured graph when
             // the same draft is active (the graph reads the position, tokens and item lists from
             // device buffers; only a `tmax`-row capture and the active draft's buffers are fixed).
