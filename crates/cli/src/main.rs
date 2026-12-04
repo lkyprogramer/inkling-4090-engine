@@ -673,7 +673,12 @@ fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
         return Err(bad(format!("{jobs_path}: no jobs")));
     }
     let cap = jobs.iter().map(|j| j.ids.len() + j.decode + 1).max().unwrap_or(1);
-    let mut s = load_session(path, u32::try_from(cap).map_err(|_| bad(format!("capacity {cap}")))?)?;
+    let cap = u32::try_from(cap).map_err(|_| bad(format!("capacity {cap}")))?;
+    // ASTRAL_Q4_PROFILE (XM profile `qwen4/astral/*`) selects the Qwen4 session; otherwise Inkling.
+    let mut s: Box<dyn XmScorer> = match std::env::var("ASTRAL_Q4_PROFILE") {
+        Ok(p) => Box::new(Q4Xm::load(path, cap, &p)?),
+        Err(_) => Box::new(load_session(path, cap)?),
+    };
     let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| bad(format!("{out}: {e}")))?);
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     let t_all = std::time::Instant::now();
@@ -688,33 +693,27 @@ fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
         let mut row = j.row.clone();
         if j.e3 {
             let t0 = std::time::Instant::now();
-            let mut next = s.prefill(&j.ids)?;
+            let mut next = s.prefill_next(&j.ids)?;
             let tp = ms(t0);
             let mut ids = vec![next];
             let t1 = std::time::Instant::now();
             for _ in 1..j.decode {
-                next = s.step(next)?;
+                next = s.step_next(next)?;
                 ids.push(next);
             }
             r.phases = vec![("prefill".into(), tp), ("ttft".into(), tp), ("decode".into(), ms(t1))];
             r.workload.output_tokens = j.decode as u64;
             row.insert("output_ids".into(), json!(ids));
         } else {
-            // The logits after ids[..k] predict ids[k]: prefill up to the first scored token, then
-            // one decode step per scored token after it.
+            // The logits after ids[..k] predict ids[k] (see XmScorer::score).
             let t0 = std::time::Instant::now();
-            s.prefill(&j.ids[..j.first])?;
-            let tp = ms(t0);
-            let t1 = std::time::Instant::now();
-            let mut nll = Vec::with_capacity(j.ids.len() - j.first);
-            for k in j.first..j.ids.len() {
-                if k > j.first {
-                    s.step(j.ids[k - 1])?;
-                }
-                let l = s.logits()?;
-                nll.push(token_nll(&l, j.ids[k]).ok_or_else(|| bad(format!("{}: token {k} (id {}): non-finite logits or id outside the vocabulary", j.item, j.ids[k])))?);
+            let (scores, tp) = s.score(&j.ids, j.first)?;
+            let total = ms(t0);
+            let mut nll = Vec::with_capacity(scores.len());
+            for (k, v) in (j.first..).zip(scores) {
+                nll.push(v.ok_or_else(|| bad(format!("{}: token {k} (id {}): non-finite logits or id outside the vocabulary", j.item, j.ids[k])))?);
             }
-            r.phases = vec![("prefill".into(), tp), ("score".into(), ms(t1))];
+            r.phases = vec![("prefill".into(), tp), ("score".into(), total - tp)];
             r.quality = Some(astral_obs::Quality { nll_nats: nll.iter().sum(), scored_tokens: nll.len() as u64, scored_bytes: j.scored_bytes });
             row.insert("token_nll".into(), json!(nll));
         }
@@ -728,6 +727,96 @@ fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
     }
     w.flush().map_err(|e| bad(format!("{out}: {e}")))?;
     Ok(true)
+}
+
+/// What `xm-score` needs from a model session.
+trait XmScorer {
+    fn reset(&mut self) -> Result<()>;
+    /// Prefill `ids` from a reset state; the greedy next token.
+    fn prefill_next(&mut self, ids: &[u32]) -> Result<u32>;
+    /// One token; the greedy next token.
+    fn step_next(&mut self, id: u32) -> Result<u32>;
+    /// From a reset state, the nll of `ids[k]` for every `k` in `first..ids.len()` (None: non-finite
+    /// logits or an id outside the vocabulary), and the milliseconds until the first one's logits.
+    fn score(&mut self, ids: &[u32], first: usize) -> Result<(Vec<Option<f64>>, f64)>;
+}
+
+/// Inkling: prefill up to the first scored token, then one decode step per scored token after it.
+impl XmScorer for astral_model::inkling::Session {
+    fn reset(&mut self) -> Result<()> {
+        astral_model::inkling::Session::reset(self)
+    }
+    fn prefill_next(&mut self, ids: &[u32]) -> Result<u32> {
+        self.prefill(ids)
+    }
+    fn step_next(&mut self, id: u32) -> Result<u32> {
+        self.step(id)
+    }
+    fn score(&mut self, ids: &[u32], first: usize) -> Result<(Vec<Option<f64>>, f64)> {
+        let t0 = std::time::Instant::now();
+        self.prefill(&ids[..first])?;
+        let tp = t0.elapsed().as_secs_f64() * 1e3;
+        let mut nll = Vec::with_capacity(ids.len() - first);
+        for k in first..ids.len() {
+            if k > first {
+                self.step(ids[k - 1])?;
+            }
+            nll.push(token_nll(&self.logits()?, ids[k]));
+        }
+        Ok((nll, tp))
+    }
+}
+
+/// Qwen4 (`qwen4/astral/P0`): the Q4-08 session, numerics profile P0. E1 scores in launches of
+/// `ASTRAL_Q4_TMAX` tokens (default 128) with every scored position's logits from the same launch,
+/// not one decode step per token: the same kernels as prefill (decode-path agreement is the
+/// one-token-per-launch check of `qwen4-gpu`).
+struct Q4Xm(astral_model::qwen4::session::Session);
+
+impl Q4Xm {
+    fn load(path: &str, capacity: u32, profile: &str) -> Result<Self> {
+        use astral_model::qwen4::session::{Session, Weights};
+        if profile != "P0" {
+            return Err(astral_core::AstralError::Invalid(format!("xm-score: ASTRAL_Q4_PROFILE {profile:?}: only P0 exists")));
+        }
+        let tmax = match std::env::var("ASTRAL_Q4_TMAX") {
+            Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=1024).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
+            Err(_) => 128,
+        };
+        let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+        let t0 = std::time::Instant::now();
+        let w = Weights::load(&ctx, std::path::Path::new(path), |_| {})?;
+        eprintln!("loaded {:.2} GB of weights in {:.1} s (qwen4 P0, launches of {tmax})", w.bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+        let capacity = capacity.next_multiple_of(w.spec.qsa.compress);
+        Ok(Self(Session::new(&ctx, w, capacity, tmax, tmax)?))
+    }
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32
+}
+
+impl XmScorer for Q4Xm {
+    fn reset(&mut self) -> Result<()> {
+        self.0.reset()
+    }
+    fn prefill_next(&mut self, ids: &[u32]) -> Result<u32> {
+        Ok(argmax(&self.0.prefill(ids)?))
+    }
+    fn step_next(&mut self, id: u32) -> Result<u32> {
+        Ok(argmax(&self.0.step(id)?))
+    }
+    fn score(&mut self, ids: &[u32], first: usize) -> Result<(Vec<Option<f64>>, f64)> {
+        let t0 = std::time::Instant::now();
+        let mut tp = None;
+        let mut nll = Vec::with_capacity(ids.len() - first);
+        self.0.score(ids, first, |k, l| {
+            tp.get_or_insert_with(|| t0.elapsed().as_secs_f64() * 1e3);
+            nll.push(token_nll(l, ids[k]));
+            Ok(())
+        })?;
+        Ok((nll, tp.unwrap_or(0.0)))
+    }
 }
 
 /// `-ln softmax(logits)[t]` in f64, or None when a logit is not finite or `t` is outside the vocabulary.

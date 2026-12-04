@@ -602,12 +602,14 @@ impl Session {
             }
         }
         // Final mixer and the LM head for the last nl tokens.
-        let fh = &w.final_hc;
-        ops.q4.rms_groups(stream, &s.x, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
-        mm(ops, stream, &fh.dz, &s.n, &mut s.dz, t, &s.zero_ids)?;
-        ops.q4.hc_mix(stream, &s.n, &s.dz, fh.dz.n as usize, &fh.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
-        let last = s.inp.view((t - nl) * h as usize, nl * h as usize)?;
-        mm(ops, stream, &w.lm_head, &last, &mut s.logits, nl, &s.zero_ids)?;
+        if nl > 0 {
+            let fh = &w.final_hc;
+            ops.q4.rms_groups(stream, &s.x, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+            mm(ops, stream, &fh.dz, &s.n, &mut s.dz, t, &s.zero_ids)?;
+            ops.q4.hc_mix(stream, &s.n, &s.dz, fh.dz.n as usize, &fh.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
+            let last = s.inp.view((t - nl) * h as usize, nl * h as usize)?;
+            mm(ops, stream, &w.lm_head, &last, &mut s.logits, nl, &s.zero_ids)?;
+        }
         stream.synchronize()?;
         self.pos += nt;
         Ok(())
@@ -628,6 +630,34 @@ impl Session {
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.launch(&[token], 1, None, None)?;
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+    }
+
+    /// Scoring from the current position: runs `ids[..ids.len() - 1]` in launches of `tmax` and calls
+    /// `f(k, logits)` with the logits that predict `ids[k]`, for every `k` in `first..ids.len()`,
+    /// in order. Needs `lmax == tmax` for full launches of scored positions.
+    pub fn score(&mut self, ids: &[u32], first: usize, mut f: impl FnMut(usize, &[f32]) -> Result<()>) -> Result<()> {
+        if first == 0 || first >= ids.len() {
+            return Err(bad(format!("score: first {first} of {} ids", ids.len())));
+        }
+        let v = self.w.spec.vocab as usize;
+        let body = &ids[..ids.len() - 1];
+        let mut a = 0;
+        while a < body.len() {
+            let b = (a + self.s.tmax).min(body.len());
+            let nl = b.saturating_sub(a.max(first - 1));
+            if nl > self.s.lmax {
+                return Err(bad(format!("score: {nl} scored positions in one launch, lmax {}", self.s.lmax)));
+            }
+            self.launch(&body[a..b], nl, None, None)?;
+            if nl > 0 {
+                let l = self.s.logits.to_vec_range(0, nl * v)?;
+                for (i, row) in l.chunks(v).enumerate() {
+                    f(b - nl + i + 1, row)?;
+                }
+            }
+            a = b;
+        }
+        Ok(())
     }
 
     /// A whole prompt in one launch from the current position, with every position's logits and
