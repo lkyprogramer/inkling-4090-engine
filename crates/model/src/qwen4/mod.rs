@@ -12,6 +12,7 @@ pub mod gdn_ref;
 pub mod memory;
 pub mod plan;
 pub mod ple_hash;
+pub mod qsa_ref;
 pub mod reference;
 pub mod weights;
 
