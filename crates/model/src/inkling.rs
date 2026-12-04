@@ -407,6 +407,10 @@ impl Weights {
 /// Most prompt tokens one forward pass takes (prefill chunk).
 pub const PREFILL_TMAX: usize = 2048;
 
+/// K22-T: the largest prefill chunk `ASTRAL_TMAX` may ask for (exploration; the default stays [`PREFILL_TMAX`]).
+/// Every scratch buffer, work list and sliding-window ring is sized from the session's `tmax`.
+pub const PREFILL_TMAX_MAX: usize = 4096;
+
 /// Scratch buffers for up to `tmax` tokens per forward pass, all token-major (decode uses row
 /// 0). The attention-residual bank holds `Config::bank_rows` rows of `[tmax][dim]`.
 struct Scratch {
@@ -712,7 +716,7 @@ impl Session {
         let kv8 = kv8() || capacity > MAX_CONTEXT;
         let reg = KernelRegistry::load(ctx)?;
         let c = &w.cfg;
-        let tmax = std::env::var("ASTRAL_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_TMAX).clamp(1, PREFILL_TMAX).min(capacity as usize);
+        let tmax = std::env::var("ASTRAL_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_TMAX).clamp(1, PREFILL_TMAX_MAX).min(capacity as usize);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
         let (d, kvw, slots, t, ke) = (c.dim, c.kv_width(), c.n_slots(), tmax, c.n_expert_used);
         let mut kc = Vec::with_capacity(slots);
