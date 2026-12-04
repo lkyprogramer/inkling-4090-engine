@@ -264,8 +264,9 @@ impl InklingOps {
             attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
             // K22-N3L default (step 1 KEEP, T44 KL check passed): on unless ASTRAL_ATTN_F16ACC=0.
             attn_f16acc_kv8: !std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "0"),
-            // K22-A 2a (research): ASTRAL_ATTN_QK=i8 runs Q K^T in int8 on the FP8 global K/V (with the f16 P V above).
-            attn_qk_i8: std::env::var_os("ASTRAL_ATTN_QK").is_some_and(|v| v == "i8"),
+            // K22-A 2a: Q K^T in int8 on the FP8 global K/V (with the f16 P V above), the default since steps 1 and 1b
+            // (T44 KL check, paired flips); ASTRAL_ATTN_QK=0 opts out.
+            attn_qk_i8: !std::env::var_os("ASTRAL_ATTN_QK").is_some_and(|v| v == "0"),
             moe_group: f("astral_ink_moe_group")?,
             moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
