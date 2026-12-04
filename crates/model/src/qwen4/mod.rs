@@ -11,6 +11,7 @@ pub mod config;
 pub mod memory;
 pub mod plan;
 pub mod ple_hash;
+pub mod reference;
 pub mod weights;
 
 use astral_core::{AstralError, Result};
