@@ -888,13 +888,13 @@ fn pv_sim(q: &[f32], r: &[f32], sk: &[f32], kr: &[u16], vr: &[u16], rb: &[f32], 
                         g22[c] += p8t * bi;
                     }
                     let key = lo + t;
-                    if (key + 1) % 16 == 0 || t + 1 == t1 {
+                    if (key + 1).is_multiple_of(16) || t + 1 == t1 {
                         for c in 0..hd {
                             h16[c] = f16acc(h16[c] + g16[c], &mut ovf[1]);
                             g16[c] = 0.0;
                         }
                     }
-                    if (key + 1) % 32 == 0 || t + 1 == t1 {
+                    if (key + 1).is_multiple_of(32) || t + 1 == t1 {
                         for c in 0..hd {
                             ah[c] = f16acc(ah[c] + gh[c], &mut ovf[4]);
                             a22[c] = f22t(a22[c] + g22[c]);
@@ -924,10 +924,7 @@ fn pv_sim(q: &[f32], r: &[f32], sk: &[f32], kr: &[u16], vr: &[u16], rb: &[f32], 
     }
     let mut forms = serde_json::Map::new();
     for (f, name) in FORMS.iter().enumerate() {
-        forms.insert(
-            (*name).into(),
-            json!({"out_rel": mean_max(&orel[f]), "out_rel_per_head": orel[f], "vs_v8_per_head": ov8[f], "mass_err_per_head": merr[f], "f16_overflows": ovf[f]}),
-        );
+        forms.insert((*name).into(), json!({"out_rel": mean_max(&orel[f]), "out_rel_per_head": orel[f], "vs_v8_per_head": ov8[f], "mass_err_per_head": merr[f], "f16_overflows": ovf[f]}));
     }
     json!({"forms": forms})
 }
