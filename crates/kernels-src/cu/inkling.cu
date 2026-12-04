@@ -2003,6 +2003,54 @@ __device__ __forceinline__ unsigned s8x4(float4 v, float s) {
 }
 #define FA_ROW8 144  // bytes per int8 K smem row: 128 + 16 pad (the 8 rows of an ldmatrix hit distinct banks)
 
+// K22-A 2b: m16n8k32 with e4m3 A / B and f32 accumulation (on Ada the accumulator keeps 13 mantissa bits, so it is used
+// for one 64-key tile at a time and then added to the f32 output).
+__device__ __forceinline__ void mma_f8(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// Four floats to e4m3 (round to nearest even, saturating at 448), byte i = element i.
+__device__ __forceinline__ unsigned f8x4(float a, float b, float c, float d) {
+    unsigned short lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo) : "f"(b), "f"(a));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi) : "f"(d), "f"(c));
+    return (unsigned)lo | ((unsigned)hi << 16);
+}
+// 4 x 4 byte transpose: byte m of result d is byte d of w_m.
+__device__ __forceinline__ uint4 tr4(unsigned w0, unsigned w1, unsigned w2, unsigned w3) {
+    const unsigned t0 = __byte_perm(w0, w1, 0x5140), t1 = __byte_perm(w0, w1, 0x7362);
+    const unsigned t2 = __byte_perm(w2, w3, 0x5140), t3 = __byte_perm(w2, w3, 0x7362);
+    return make_uint4(__byte_perm(t0, t2, 0x5410), __byte_perm(t0, t2, 0x7632), __byte_perm(t1, t3, 0x5410), __byte_perm(t1, t3, 0x7632));
+}
+// K22-A 2b: the tile key whose V bytes thread group r (= tid >> 4) loads i-th; it lands in key slot 8 r + i. Within each
+// 16 keys, slot 4 t + 2 h + b holds key 8 h + 2 t + b: the order of the S accumulators (thread t holds keys 2 t, 2 t + 1
+// of each 8), which is the order m16n8k32's A fragment wants (4 consecutive k per thread).
+__device__ __forceinline__ unsigned pv8_key(unsigned r, unsigned i) {
+    return 16u * (r >> 1) + 4u * (r & 1u) + 2u * (i >> 2) + 8u * ((i >> 1) & 1u) + (i & 1u);
+}
+// K22-A 2b: thread (r, part8) holds the V bytes of keys pv8_key(r, 0..7) at dims part8..part8 + 7 and writes them to key
+// slots 8 r .. 8 r + 7 of those dims' rows of Vt8, and the keys' row scales to Vsc (by key). Rows are 64 B; segment s
+// (16 B) of row d sits at s ^ (((d >> 1) ^ (d >> 4)) & 3), so the 8 rows of an ldmatrix hit distinct banks; odd parts
+// write their dims in pair-swapped order (2-way store conflicts instead of 4-way).
+__device__ __forceinline__ void pv8_stage(unsigned char* Vt8, float* Vsc, const uint2 (&vw)[8], const float (&vsc)[8], unsigned r, unsigned part8) {
+    const uint4 l0 = tr4(vw[0].x, vw[1].x, vw[2].x, vw[3].x), l1 = tr4(vw[0].y, vw[1].y, vw[2].y, vw[3].y);
+    const uint4 h0 = tr4(vw[4].x, vw[5].x, vw[6].x, vw[7].x), h1 = tr4(vw[4].y, vw[5].y, vw[6].y, vw[7].y);
+    const unsigned lo[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+    const unsigned hi[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+    const bool odd = (part8 >> 3) & 1u;
+#pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        const unsigned d = part8 + (odd ? k ^ 1u : k);
+        const unsigned seg = (r >> 1) ^ (((d >> 1) ^ (d >> 4)) & 3u);
+        *reinterpret_cast<uint2*>(Vt8 + d * 64u + seg * 16u + (r & 1u) * 8u) = make_uint2(odd ? lo[k ^ 1u] : lo[k], odd ? hi[k ^ 1u] : hi[k]);
+    }
+    if (part8 == 0u) {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) Vsc[pv8_key(r, i)] = vsc[i];
+    }
+}
+
 // Eight e4m3 (w, byte i = element i) times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
 __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
     const float4 a = e4m3x4(w.x), b = e4m3x4(w.y);
@@ -2014,18 +2062,26 @@ __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
 // QI8 (K22-A 2a, KV8 only, ASTRAL_ATTN_QK=i8): S = Q K^T in int8 with s32 accumulation. Q per (token, head) at
 // amax / 127; each K tile re-quantised from the e4m3 cache per row, int8 = rn(e4m3 * 127 / 448), so the row scale
 // is the KV8 scale times 448 / 127 (the KV8 row's amax encodes to 448). S = acc * q scale * K row scale.
-template <bool KV8, bool H = false, bool QI8 = false>
+// PV8 (K22-A 2b, on QI8, ASTRAL_ATTN_PV=f8): P V in e4m3 with f32 accumulation per tile. V's cache bytes go to smem
+// dim-major (pv8_stage) without decoding; each row's P is taken against its own tile maximum, times the key's V row
+// scale over the tile's largest and 448, so the largest weight of each row and tile is exact; the tile's sum is added
+// to o with e^(tile max - running max) * vmax / 448.
+template <bool KV8, bool H = false, bool QI8 = false, bool PV8 = false>
 __device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { PDL_WAIT();
     static_assert(!QI8 || KV8, "int8 Q K^T reads the KV8 cache");
+    static_assert(!PV8 || (QI8 && H), "FP8 P V is built on the 2a kernel");
     constexpr unsigned HD = 128;
     __shared__ __align__(16) __half Ks[QI8 ? 8 : FA_K * FA_ROW];
     __shared__ __align__(16) unsigned char Ks8[QI8 ? FA_K * FA_ROW8 : 16];
     __shared__ __align__(16) float Ksc[QI8 ? FA_K : 4];
-    __shared__ __align__(16) __half Vs[FA_K * FA_ROW];
+    __shared__ __align__(16) __half Vs[PV8 ? 8 : FA_K * FA_ROW];
+    // PV8: V's e4m3 bytes, one 64-byte row of key slots per dim (pv8_stage), and the tile's V row scales by key.
+    __shared__ __align__(16) unsigned char Vt8[PV8 ? HD * FA_K : 16];
+    __shared__ __align__(16) float Vsc[PV8 ? FA_K : 4];
     // K22-G (f16 kernel only; the KV8 kernel has no registers to spare): the rel_bias rows a tile's
     // logits read, fewer than FA_Q + FA_K distances, staged per tile with the K / V tile.
     __shared__ __align__(16) float Bs[KV8 ? 4 : (FA_Q + FA_K) * FA_BLD];
@@ -2117,6 +2173,7 @@ __device__ __forceinline__ void attn_prefill_body(
     // synchronous loop used, so tiles and output are bit-identical). With 128 threads, thread tid
     // owns column part tid & 15 of rows (tid >> 4) + 8 i, i < 8 (the old loop's c = tid + 128 i).
     constexpr unsigned KV8_N = FA_K * 16u / 128u;
+    static_assert(!PV8 || KV8_N == 8u, "pv8_stage transposes 8 rows per thread");
     uint2 kw[KV8_N], vw[KV8_N];
     float ksc[KV8_N], vsc[KV8_N];
     const unsigned part8 = (tid & 15u) * 8u, row0 = tid >> 4;
@@ -2130,9 +2187,11 @@ __device__ __forceinline__ void attn_prefill_body(
             const u64 pr = kv_row(min(kb + row0 + 8u * i, last), rows);
             const u64 src = pr * width + (u64)kvh * HD + part8;
             kw[i] = *reinterpret_cast<const uint2*>(kc8 + src);
-            vw[i] = *reinterpret_cast<const uint2*>(vc8 + src);
             ksc[i] = kscl[pr * kv_heads + kvh];
-            vsc[i] = vscl[pr * kv_heads + kvh];
+            // PV8: V rows in the order pv8_stage transposes them.
+            const u64 pv = PV8 ? kv_row(min(kb + pv8_key(row0, i), last), rows) : pr;
+            vw[i] = *reinterpret_cast<const uint2*>(vc8 + pv * width + (u64)kvh * HD + part8);
+            vsc[i] = vscl[pv * kv_heads + kvh];
         }
     };
     unsigned kb = kbeg & ~(FA_K - 1u);
@@ -2153,8 +2212,9 @@ __device__ __forceinline__ void attn_prefill_body(
                 } else {
                     kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
                 }
-                kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
+                if constexpr (!PV8) kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
             }
+            if constexpr (PV8) pv8_stage(Vt8, Vsc, vw, vsc, row0, part8);
         } else {
             // K22-G: unless the tile takes the bulk path (no bias), stage rows dlo.. of rel_bias: every
             // distance qp - key with qp in [first, last], key in [kb, kb + FA_K) and below extent. The
@@ -2281,6 +2341,63 @@ __device__ __forceinline__ void attn_prefill_body(
         const float ca = expf(ma - na), cb = expf(mb - nb);
         ma = na;
         mb = nb;
+        if constexpr (PV8) {
+            float vm = fmaxf(Vsc[lane], Vsc[lane + 32u]);
+#pragma unroll
+            for (unsigned x = 16; x > 0; x >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, x));
+            const float wi = vm > 0.0f ? 448.0f / vm : 0.0f;
+            const float za = tma == -INFINITY ? na : tma, zb = tmb == -INFINITY ? nb : tmb;
+            float psa = 0.0f, psb = 0.0f;
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                s[nt][0] = expf(s[nt][0] - za); s[nt][1] = expf(s[nt][1] - za);
+                s[nt][2] = expf(s[nt][2] - zb); s[nt][3] = expf(s[nt][3] - zb);
+                psa += s[nt][0] + s[nt][1];
+                psb += s[nt][2] + s[nt][3];
+            }
+            psa += __shfl_xor_sync(0xffffffffu, psa, 1);
+            psa += __shfl_xor_sync(0xffffffffu, psa, 2);
+            psb += __shfl_xor_sync(0xffffffffu, psb, 1);
+            psb += __shfl_xor_sync(0xffffffffu, psb, 2);
+            const float ea = expf(za - na), eb = expf(zb - nb);
+            sa = sa * ca + psa * ea;
+            sb = sb * cb + psb * eb;
+#pragma unroll
+            for (unsigned dn = 0; dn < 16; ++dn) { o[dn][0] *= ca; o[dn][1] *= ca; o[dn][2] *= cb; o[dn][3] *= cb; }
+            // A fragments of the two 32-key k-steps: thread (g, t) holds rows g / g + 8 at keys 32 j + 16 hh + {2 t,
+            // 2 t + 1, 8 + 2 t, 9 + 2 t} (slots 32 j + 16 hh + 4 t .. + 3).
+            unsigned p8[2][4];
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+#pragma unroll
+                for (unsigned hh = 0; hh < 2; ++hh) {
+                    const unsigned n0 = 4u * j + 2u * hh, n1 = n0 + 1u;
+                    const float2 w0 = *reinterpret_cast<const float2*>(Vsc + n0 * 8u + 2u * t);
+                    const float2 w1 = *reinterpret_cast<const float2*>(Vsc + n1 * 8u + 2u * t);
+                    const float u0 = w0.x * wi, u1 = w0.y * wi, u2 = w1.x * wi, u3 = w1.y * wi;
+                    p8[j][2u * hh] = f8x4(s[n0][0] * u0, s[n0][1] * u1, s[n1][0] * u2, s[n1][1] * u3);
+                    p8[j][2u * hh + 1u] = f8x4(s[n0][2] * u0, s[n0][3] * u1, s[n1][2] * u2, s[n1][3] * u3);
+                }
+            }
+            // B fragments: one ldmatrix.x4 per 8 dims gives the 4 key segments (matrices 0 / 1: k-step 0, 2 / 3: k-step 1).
+            const float fa = ea * vm * (1.0f / 448.0f), fb = eb * vm * (1.0f / 448.0f);
+            const unsigned vrow = lane & 7u, vx = (lane >> 3) ^ ((vrow >> 1) & 3u);
+            const unsigned vbase = (unsigned)__cvta_generic_to_shared(Vt8 + vrow * 64u);
+#pragma unroll
+            for (unsigned dn = 0; dn < 16; ++dn) {
+                unsigned b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(vbase + dn * 512u + 16u * (vx ^ ((dn >> 1) & 3u))));
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                mma_f8(acc, p8[0], b0, b1);
+                mma_f8(acc, p8[1], b2, b3);
+                o[dn][0] = fmaf(fa, acc[0], o[dn][0]);
+                o[dn][1] = fmaf(fa, acc[1], o[dn][1]);
+                o[dn][2] = fmaf(fb, acc[2], o[dn][2]);
+                o[dn][3] = fmaf(fb, acc[3], o[dn][3]);
+            }
+            continue;
+        }
         float psa = 0.0f, psb = 0.0f;
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) {
@@ -2386,6 +2503,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hi
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+// K22-A 2b (ASTRAL_ATTN_PV=f8): the 2a kernel with FP8 P V.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hi8p(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)

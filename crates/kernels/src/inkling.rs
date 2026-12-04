@@ -97,9 +97,12 @@ pub struct InklingOps {
     attn_prefill_kv8_h: Function,
     /// K22-A 2a: the KV8 kernel of `attn_prefill_kv8_h` with int8 Q K^T, used when `attn_qk_i8` is set as well.
     attn_prefill_kv8_hi8: Function,
+    /// K22-A 2b: the 2a kernel with FP8 P V, used when `attn_pv8` is set as well.
+    attn_prefill_kv8_hi8p: Function,
     attn_f16acc: bool,
     attn_f16acc_kv8: bool,
     attn_qk_i8: bool,
+    attn_pv8: bool,
     moe_group: Function,
     moe_group128: Function,
     moe_group_q: Function,
@@ -259,6 +262,7 @@ impl InklingOps {
             attn_prefill_h: f("astral_ink_attn_prefill_h")?,
             attn_prefill_kv8_h: f("astral_ink_attn_prefill_kv8_h")?,
             attn_prefill_kv8_hi8: f("astral_ink_attn_prefill_kv8_hi8")?,
+            attn_prefill_kv8_hi8p: f("astral_ink_attn_prefill_kv8_hi8p")?,
             // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 (the default) only the FP8 global K/V (ASTRAL_KV8,
             // contexts above 65,536 by default), =0 neither.
             attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
@@ -267,6 +271,8 @@ impl InklingOps {
             // K22-A 2a: Q K^T in int8 on the FP8 global K/V (with the f16 P V above), the default since steps 1 and 1b
             // (T44 KL check, paired flips); ASTRAL_ATTN_QK=0 opts out.
             attn_qk_i8: !std::env::var_os("ASTRAL_ATTN_QK").is_some_and(|v| v == "0"),
+            // K22-A 2b (research): ASTRAL_ATTN_PV=f8 runs P V in e4m3 with f32 accumulation (with the int8 Q K^T of 2a only).
+            attn_pv8: std::env::var_os("ASTRAL_ATTN_PV").is_some_and(|v| v == "f8"),
             moe_group: f("astral_ink_moe_group")?,
             moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,
@@ -1523,6 +1529,7 @@ impl InklingOps {
             (false, false, _) => &self.attn_prefill,
             (false, true, _) => &self.attn_prefill_h,
             (true, _, false) => &self.attn_prefill_kv8,
+            (true, _, true) if self.attn_qk_i8 && self.attn_pv8 => &self.attn_prefill_kv8_hi8p,
             (true, _, true) if self.attn_qk_i8 => &self.attn_prefill_kv8_hi8,
             (true, _, true) => &self.attn_prefill_kv8_h,
         };
