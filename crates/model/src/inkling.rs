@@ -539,6 +539,25 @@ struct Exec<'a> {
 }
 
 impl Exec<'_> {
+    /// K22-P: the prefill GEMMs in `mats` (same token rows) as one grouped 128 x 128 tile launch when every one of
+    /// them is a single Q8_0 matrix that [`Gemv::q8_mma4_exact`] accepts (so each output equals [`Exec::mm`]'s bit
+    /// for bit, whether `mm` would pick mma4 or mma3) and the group has at least `q8_mma4_min()` blocks.
+    /// Returns false, having launched nothing, otherwise (the caller runs `mm` per matrix).
+    fn mm_group(&self, mats: &mut [MultiItem<'_>], ntok: usize, work: &DevWork, w4: &DevWork) -> Result<bool> {
+        if ntok == 1 || small_batch(ntok) || !use_mma() || !q8_group() || self.gemv.f16acc_q8() || w4.idx_len != work.idx_len {
+            return Ok(false);
+        }
+        let Some(min) = q8_mma4_min() else { return Ok(false) };
+        let ok = mats.iter().all(|it| it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == mats[0].m.k && self.gemv.q8_mma4_exact(it.m, it.x, work.n_items));
+        let tiles: u64 = mats.iter().map(|it| u64::from(it.m.n / 128)).sum();
+        if !ok || mats.is_empty() || mats.len() > 4 || tiles * u64::from(w4.n_items) < u64::from(min) {
+            return Ok(false);
+        }
+        let n = ntok as u32;
+        self.gemv.launch_q8_mma4_group(self.st, mats, n, n, &w4.items, w4.n_items, &w4.xidx, &w4.yidx, w4.idx_len)?;
+        Ok(true)
+    }
+
     /// `y = W x` for `ntok` quantised rows in `qa`: the int8 GEMV for one token, the grouped
     /// GEMM over the dense items for more. `work4` (K22-E): the same rows as `work` in items of up
     /// to 128 tokens, for the 128 x 128 tile Q8_0 GEMM.
@@ -1944,6 +1963,13 @@ fn use_mma() -> bool {
     std::env::var_os("ASTRAL_PREFILL_DP4A").is_none()
 }
 
+/// K22-P: group the prefill wq, wgate, wk and wv GEMMs into one launch (`Exec::mm_group`); `ASTRAL_Q8_GROUP=0`
+/// launches them one by one as before.
+fn q8_group() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var_os("ASTRAL_Q8_GROUP").is_some_and(|v| v == "0"))
+}
+
 /// K22-E: the fewest blocks a dense Q8_0 GEMM of prefill must have to take the 128 x 128 tile
 /// (`ASTRAL_Q8_MMA4_MIN`, default 256: one wave at two blocks per SM on the 4090); `None` with
 /// `ASTRAL_Q8_MMA4=0` (every dense GEMM stays on mma3).
@@ -2201,11 +2227,24 @@ fn layer(
         }
         side_fused = side;
     } else {
-        ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        // K22-P: wq, wgate, wk and wv in one launch where that is bit-identical (Exec::mm_group); wrel (mma3
+        // splits its K) stays on mm.
+        let mut grp = [
+            MultiItem { m: &l.wq, x: &s.qa[0], y: &mut s.q },
+            MultiItem { m: &l.wgate, x: &s.qa[0], y: &mut s.gate },
+            MultiItem { m: &l.wk, x: &s.qa[ik], y: &mut s.k },
+            MultiItem { m: &l.wv, x: &s.qa[iv], y: &mut s.v },
+        ];
+        let grouped = ex.mm_group(&mut grp, ntok, &s.work[0], &s.work4)?;
+        if !grouped {
+            ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+            ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        }
         ex.mm(&l.wrel, &s.qa[0], &mut s.r, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        if !grouped {
+            ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+            ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        }
     }
     let (kp, vp) = (l.k_conv_proj.as_ref(), l.v_conv_proj.as_ref());
     if !side_fused {

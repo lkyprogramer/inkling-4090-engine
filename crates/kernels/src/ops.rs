@@ -413,6 +413,8 @@ pub struct Gemv {
     mma4h: Function,
     mma4h_situ: Function,
     q8_mma4h: Function,
+    /// K22-P: up to four dense Q8_0 GEMMs over the same token rows in one 128 x 128 tile launch.
+    q8_mma4g: Function,
     /// K22-N2c: `mma4h` / `mma4h_situ` flushing every 32 k, used when `f16acc_fp4_32` is set (ASTRAL_F16ACC=fp4h32).
     mma4h32: Function,
     mma4h32_situ: Function,
@@ -635,6 +637,11 @@ impl Gemv {
             },
             mma4h: f("astral_gemm_nvfp4_mma4h")?,
             mma4h_situ: f("astral_gemm_nvfp4_mma4h_situ")?,
+            q8_mma4g: {
+                let fq = f("astral_gemm_q8_0_mma4g")?;
+                let _ = fq.set_carveout(100);
+                fq
+            },
             mma4h32: f("astral_gemm_nvfp4_mma4h32")?,
             mma4h32_situ: f("astral_gemm_nvfp4_mma4h32_situ")?,
             q8_mma4h: {
@@ -898,6 +905,12 @@ impl Gemv {
         self.f16acc || self.f16acc_q8 || self.f16acc_fp4_32
     }
 
+    /// K22-P: whether dense Q8_0 GEMMs accumulate in f16 (`ASTRAL_F16ACC=1` or `q8`); the grouped launch
+    /// ([`Gemv::launch_q8_mma4_group`]) has only the f32-accumulating form.
+    pub fn f16acc_q8(&self) -> bool {
+        self.f16acc_q8
+    }
+
     /// K22-N2: switches [`Gemv::f16acc`] (the self-test runs both forms on the same inputs).
     pub fn set_f16acc(&mut self, on: bool) {
         self.f16acc = on;
@@ -980,6 +993,69 @@ impl Gemv {
         // rows of k, the work lists cover n_items / idx_len, y covers y_rows, the kernel clamps every
         // index; n % 128 and k % 64 checked above. astral_gemm_q8_0_mma4h takes the same parameters.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// K22-P: up to four dense Q8_0 GEMMs over the same token rows in one launch of the 128 x 128 tile
+    /// (`astral_gemm_q8_0_mma4g`): each output equals [`Gemv::launch_q8_mma4`]'s for its matrix bit for bit
+    /// (same block code), so where [`Gemv::q8_mma4_exact`] holds it also equals [`Gemv::launch_mma`]'s. Every
+    /// matrix as for `launch_q8_mma4` (Q8_0, `n % 128 == 0`, activations with an f16 copy), all with the same
+    /// `k`, one matrix each (no matrix scale); f32 accumulation only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q8_mma4_group(
+        &self,
+        stream: &Stream,
+        mats: &mut [MultiItem<'_>],
+        x_rows: u32,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+    ) -> Result<()> {
+        /// `struct Q8Group` in gemv.cu.
+        #[repr(C)]
+        struct Q8Group {
+            qs: [u64; 4],
+            aux: [u64; 4],
+            xh: [u64; 4],
+            y: [u64; 4],
+            n: [u32; 4],
+        }
+        let Some(k) = mats.first().map(|it| it.m.k) else { return Err(invalid("launch_q8_mma4_group: no matrices".into())) };
+        if mats.len() > 4 || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || !k.is_multiple_of(64) {
+            return Err(invalid(format!("launch_q8_mma4_group: {} matrices, k {k}", mats.len())));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize {
+            return Err(invalid("launch_q8_mma4_group: work lists too small".into()));
+        }
+        let mut g = Q8Group { qs: [0; 4], aux: [0; 4], xh: [0; 4], y: [0; 4], n: [0; 4] };
+        let mut blocks = 0u32;
+        for (i, it) in mats.iter_mut().enumerate() {
+            let (m, x) = (it.m, it.x);
+            let Some(h) = x.h.as_ref() else { return Err(invalid("launch_q8_mma4_group: activations have no f16 copy".into())) };
+            if m.ty != GemvType::Q8_0
+                || !m.n.is_multiple_of(128)
+                || m.k != k
+                || x.k != k
+                || m.n_mats != 1
+                || m.mat_scale.is_some()
+                || x_rows > x.max_slots
+                || it.y.dlen() < y_rows as usize * m.n as usize
+            {
+                return Err(invalid(format!("launch_q8_mma4_group: matrix {i}: {:?} n {} k {} mats {} (activations k {})", m.ty, m.n, m.k, m.n_mats, x.k)));
+            }
+            (g.qs[i], g.aux[i], g.xh[i], g.y[i], g.n[i]) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr(), it.y.dptr(), m.n);
+            blocks += m.n / 128;
+        }
+        let (mut kk, mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (k, items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
+        let mut params = [param(&mut g), param(&mut kk), param(&mut pi), param(&mut pxi), param(&mut pyi), param(&mut il), param(&mut xr), param(&mut yr)];
+        let cfg = LaunchConfig { grid: (blocks, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemm_q8_0_mma4g in gemv.cu (Q8Group is its struct, 144 bytes, pointers then
+        // n); each matrix is checked as in launch_q8_mma4 (planes validated at upload, f16 plane of max_slots >=
+        // x_rows rows of k, y of y_rows rows of n), the grid is the sum of the matrices' 128-row tiles, so every
+        // block maps to one matrix, and the kernel clamps every index.
+        unsafe { self.q8_mma4g.launch(cfg, stream, &mut params) }
     }
 
     /// Big-tile tensor-core GEMM for dense NVFP4 layers (prefill): like the f16 path of

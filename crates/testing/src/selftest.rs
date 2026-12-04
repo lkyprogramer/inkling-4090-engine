@@ -47,6 +47,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
+    q8_group_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -97,6 +98,62 @@ fn q8_mma4_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             format!("Q8_0 n{n} k{k} t{nt}: bit-identical to mma3"),
             exact_shape && same == y3.len() && nz == y4.len(),
             Some(format!("{same} of {} equal, {nz} nonzero, exact shape {exact_shape}", y3.len())),
+        ));
+    }
+    Ok(())
+}
+
+/// K22-P: `Gemv::launch_q8_mma4_group` against one `Gemv::launch_q8_mma4` per matrix, bit for bit: four
+/// matrices (n 256, 128, 384, 128) reading three different activation sets, and two matrices (unused group
+/// entries), on 600 tokens (4 x 128 + 88) with a permuted output row map.
+fn q8_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{MmaWork, MultiItem, QAct};
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x22F0);
+    let (k, nt) = (256usize, 600usize);
+    let mut qa = Vec::new();
+    for _ in 0..3 {
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let mut a = QAct::with_f16(ctx, k as u32, nt as u32)?;
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut a)?;
+        qa.push(a);
+    }
+    let mut mats = Vec::new();
+    for n in [256usize, 128, 384, 128] {
+        let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        mats.push(GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?);
+    }
+    // gcd(7, nt) == 1: a permutation of the output rows.
+    let rows: Vec<(u32, u32)> = (0..nt as u32).map(|t| (t, (t * 7 + 3) % nt as u32)).collect();
+    let mut w = MmaWork::default();
+    w.push_chunked(0, &rows, 128);
+    let (items, xidx, yidx) = (DeviceBuffer::from_slice(ctx, &w.items)?, DeviceBuffer::from_slice(ctx, &w.xidx)?, DeviceBuffer::from_slice(ctx, &w.yidx)?);
+    let (ni, il) = (w.n_items(), w.xidx.len() as u32);
+    for (label, sel) in [("4 matrices, 3 activation sets", vec![(0usize, 0usize), (1, 0), (2, 1), (3, 2)]), ("2 matrices", vec![(2, 2), (1, 1)])] {
+        let mut ys: Vec<DeviceBuffer<f32>> = sel.iter().map(|&(m, _)| DeviceBuffer::<f32>::zeroed(ctx, nt * mats[m].n as usize)).collect::<Result<_>>()?;
+        {
+            let mut grp: Vec<MultiItem> = sel.iter().zip(ys.iter_mut()).map(|(&(m, x), y)| MultiItem { m: &mats[m], x: &qa[x], y }).collect();
+            g.launch_q8_mma4_group(&stream, &mut grp, nt as u32, nt as u32, &items, ni, &xidx, &yidx, il)?;
+        }
+        stream.synchronize()?;
+        let (mut same, mut total, mut nz) = (0usize, 0usize, 0usize);
+        for (&(m, x), yg) in sel.iter().zip(&ys) {
+            let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, nt * mats[m].n as usize)?;
+            g.launch_q8_mma4(&stream, &mats[m], &qa[x], nt as u32, &mut y1, nt as u32, &items, ni, &xidx, &yidx, il)?;
+            stream.synchronize()?;
+            let (a, b) = (yg.to_vec()?, y1.to_vec()?);
+            same += a.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+            nz += a.iter().filter(|v| **v != 0.0).count();
+            total += a.len();
+        }
+        out.push(exact(
+            "gemm_q8_0_mma4g",
+            format!("Q8_0 group k{k} t{nt}, {label}: bit-identical to one mma4 launch per matrix"),
+            same == total && nz == total,
+            Some(format!("{same} of {total} equal, {nz} nonzero")),
         ));
     }
     Ok(())

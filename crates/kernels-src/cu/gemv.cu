@@ -1509,10 +1509,10 @@ __device__ __forceinline__ void q8_mma4_body(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
     unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
     const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
-    unsigned n_mats) {
+    unsigned n_mats, unsigned bx) {   // bx: the block's 128-row tile (blockIdx.x, or its place in a K22-P group)
     __shared__ __align__(128) G4QStage sm[G4_STAGES];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
-    const unsigned row0 = blockIdx.x * G4_ROWS;
+    const unsigned row0 = bx * G4_ROWS;
     const unsigned* it = items + 3u * blockIdx.y;
     const unsigned e = min(it[0], n_mats - 1u);
     const unsigned start = min(it[1], idx_len);
@@ -1646,14 +1646,55 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
     unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
     const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
     unsigned n_mats) { PDL_WAIT();
-    q8_mma4_body<false>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats);
+    q8_mma4_body<false>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4h(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
     unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
     const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
     unsigned n_mats) { PDL_WAIT();
-    q8_mma4_body<true>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats);
+    q8_mma4_body<true>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats, blockIdx.x);
+}
+// K22-P: up to four dense Q8_0 GEMMs over the same token rows (prefill wq, wgate, wk, wv) in one launch. Block x
+// walks the matrices' 128-row tiles in order and runs exactly the block of astral_gemm_q8_0_mma4 for its matrix
+// (same tile, K order and scale, so the outputs are bit-identical to one launch per matrix); wk and wv (n = 1024,
+// 128 blocks on a 2,048-token chunk, under one wave at two blocks per SM) then leave mma3, and the four matrices
+// make 1,024 blocks, four full waves. Single matrices only (n_mats 1, no matrix scale); unused entries have n 0.
+#define Q8G_MAX 4
+struct Q8Group {
+    const u8* qs[Q8G_MAX];
+    const u8* aux[Q8G_MAX];
+    const __half* xh[Q8G_MAX];
+    float* y[Q8G_MAX];
+    unsigned n[Q8G_MAX];
+};
+extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4g(
+    const Q8Group g, unsigned K, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+    const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows) { PDL_WAIT();
+    unsigned bx = blockIdx.x, m = 0;
+#pragma unroll
+    for (unsigned i = 0; i + 1 < Q8G_MAX; ++i) {
+        if (m == i && bx >= g.n[i] / G4_ROWS) {
+            bx -= g.n[i] / G4_ROWS;
+            m = i + 1;
+        }
+    }
+    const u8* qs = g.qs[0];
+    const u8* aux = g.aux[0];
+    const __half* xh = g.xh[0];
+    float* y = g.y[0];
+    unsigned n = g.n[0];
+#pragma unroll
+    for (unsigned i = 1; i < Q8G_MAX; ++i) {
+        if (m == i) {
+            qs = g.qs[i];
+            aux = g.aux[i];
+            xh = g.xh[i];
+            y = g.y[i];
+            n = g.n[i];
+        }
+    }
+    q8_mma4_body<false>(qs, aux, xh, y, n, K, 0, 0, items, xidx, yidx, idx_len, x_rows, y_rows, nullptr, 1u, bx);
 }
 
 #define GEMM_MMA4_ENTRY(NAME, WT, H)                                                                                \
