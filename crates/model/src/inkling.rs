@@ -474,6 +474,69 @@ struct Scratch {
     ls: Option<Box<LsDiag>>,
 }
 
+/// LsDiag: the depth mix over `blocks`, final norm, LM head and softcap of one token (into
+/// `s.logits`).
+fn ls_head(ex: &Exec, w: &Weights, s: &mut Scratch, blocks: &[u32]) -> Result<()> {
+    let (cfg, d) = (&w.cfg, w.cfg.dim);
+    let rs = s.tmax * d;
+    ex.ops.mix(ex.st, &s.bank, blocks, rs, &s.cur, &w.output_res_query, 1, &mut s.m, d as u32, 1)?;
+    ex.ops.rms_q8(ex.st, &s.m, d, Some(&w.output_norm), Some(&mut s.mn), &mut s.qa_last, 1, cfg.rms_eps)?;
+    match w.output.ty {
+        GemvType::Q8_0 | GemvType::Nvfp4 => ex.gemv.launch_q(ex.st, &w.output, &s.qa_last, &mut s.logits, None)?,
+        _ => ex.gemv.launch(ex.st, &w.output, &s.mn, 0, &mut s.logits)?,
+    }
+    if cfg.softcap != 0.0 {
+        ex.ops.softcap(ex.st, &mut s.logits, w.output.n, cfg.softcap)?;
+    }
+    Ok(())
+}
+
+/// T58: `ASTRAL_LS_OMEGA=w1,w2,...` (LoopCD-Hidden weights of the extra exits), empty when unset.
+fn ls_omegas() -> Result<Vec<f32>> {
+    let Ok(v) = std::env::var("ASTRAL_LS_OMEGA") else { return Ok(Vec::new()) };
+    v.split(',').map(|x| x.trim().parse::<f32>().map_err(|_| bad(format!("ASTRAL_LS_OMEGA: bad weight {x:?}")))).collect()
+}
+
+/// T58: the log-softmax of `lg` (f64), its top-1 minus top-2 margin and its first argmax.
+fn logit_stats(lg: &[f32]) -> (Vec<f64>, f64, u32) {
+    let (mut b1, mut b2, mut i1) = (f64::NEG_INFINITY, f64::NEG_INFINITY, 0usize);
+    for (i, &v) in lg.iter().enumerate() {
+        let v = f64::from(v);
+        if v > b1 {
+            (b2, b1, i1) = (b1, v, i);
+        } else if v > b2 {
+            b2 = v;
+        }
+    }
+    let z = b1 + lg.iter().map(|&v| (f64::from(v) - b1).exp()).sum::<f64>().ln();
+    (lg.iter().map(|&v| f64::from(v) - z).collect(), b1 - b2, i1 as u32)
+}
+
+/// T58: the L0 statistics of three cross-pass states (see [`Session::ls_report`]).
+fn loop_stats(x1: &[f32], x2: &[f32], x3: &[f32]) -> serde_json::Value {
+    let (mut d21, mut d32, mut dot, mut n1, mut n2, mut c12) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    for ((&a, &b), &c) in x1.iter().zip(x2).zip(x3) {
+        let (a, b, c) = (f64::from(a), f64::from(b), f64::from(c));
+        let (u, v) = (b - a, c - b);
+        d21 += u * u;
+        d32 += v * v;
+        dot += u * v;
+        n1 += a * a;
+        n2 += b * b;
+        c12 += a * b;
+    }
+    let div = |p: f64, q: f64| if q > 0.0 { p / q } else { 0.0 };
+    serde_json::json!({
+        "cos21_32": div(dot, (d21 * d32).sqrt()),
+        "omega_star": div(dot, d21),
+        "n21": d21.sqrt(),
+        "n32": d32.sqrt(),
+        "n2": n2.sqrt(),
+        "rel21": div(d21.sqrt(), n2.sqrt()),
+        "cos12": div(c12, (n1 * n2).sqrt()),
+    })
+}
+
 /// Loop self-speculation diagnosis (T32): on each eager decode step, after every core pass but
 /// the last, the coda and the LM head also run on that pass's output (the draft of a model with
 /// fewer passes, reading the real history of the coda slots) and the greedy pick is kept per pass.
@@ -483,6 +546,16 @@ struct LsDiag {
     cur: DeviceBuffer<f32>,
     conv: DeviceBuffer<f32>,
     next: DeviceBuffer<i32>,
+    /// T58: LoopCD-Hidden weights w of the extra exits after pass 2 and later
+    /// (`ASTRAL_LS_OMEGA=w,w,...`): the coda and head on (1 + w) x_r - w x_(r-1).
+    omegas: Vec<f32>,
+    /// T58: device staging for one extrapolated cross-pass state.
+    tmp: DeviceBuffer<f32>,
+    /// T58: per pass of the last step, its cross-pass state on the host: the bank rows the pass
+    /// pushed after its first core block, then its output stream (`dim` floats each).
+    states: Vec<Vec<f32>>,
+    /// T58: per exit of the last step, (pass index, w, logits over the vocabulary) on the host.
+    exits: Vec<(usize, f32, Vec<f32>)>,
 }
 
 /// A [`MmaWork`] on the device (fixed-size buffers, rewritten per use).
@@ -784,7 +857,15 @@ impl Session {
             probe: None,
             decode_mma: decode_q8_mma(),
             ls: if std::env::var_os("ASTRAL_LS_DIAG").is_some() {
-                Some(Box::new(LsDiag { cur: z(d)?, conv: z(3 * c.conv_channels())?, next: DeviceBuffer::<i32>::zeroed(ctx, MAX_PASSES)? }))
+                Some(Box::new(LsDiag {
+                    cur: z(d)?,
+                    conv: z(3 * c.conv_channels())?,
+                    next: DeviceBuffer::<i32>::zeroed(ctx, MAX_PASSES)?,
+                    omegas: ls_omegas()?,
+                    tmp: z((c.bank_rows() + 1) * d)?,
+                    states: Vec::new(),
+                    exits: Vec::new(),
+                }))
             } else {
                 None
             },
@@ -885,7 +966,8 @@ impl Session {
         s.token.copy_from_slice(&tok)?;
         s.pos.copy_from_slice(&[*pos as i32])?;
         let t1 = std::time::Instant::now();
-        let eager = *capture || s.dbg.is_some() || s.probe.as_ref().is_some_and(|p| p.armed) || std::env::var_os("ASTRAL_NO_GRAPH").is_some();
+        // LsDiag reads its exits back to the host inside the pass, so it runs eager.
+        let eager = *capture || s.dbg.is_some() || s.ls.is_some() || s.probe.as_ref().is_some_and(|p| p.armed) || std::env::var_os("ASTRAL_NO_GRAPH").is_some();
         if eager {
             captured.clear();
             let ex = Exec { st: stream, gemv, ops, rms };
@@ -1462,6 +1544,40 @@ impl Session {
         Ok(Some(ls.next.to_vec()?[..n].iter().map(|&v| v as u32).collect()))
     }
 
+    /// T58 (`ASTRAL_LS_DIAG=1`): statistics of the last decode step, or None when off. Per exit
+    /// (pass, w): the greedy pick, the top-1 minus top-2 logit margin and KL(full depth || exit)
+    /// over the vocabulary; the full-depth pick and margin; and with three passes or more, over
+    /// the cross-pass states x_1..x_3 (`a`: the bank rows, `cur`: the stream, `all`: both)
+    /// cos(x2 - x1, x3 - x2), the least-squares weight <x3 - x2, x2 - x1> / |x2 - x1|^2, the
+    /// norms, and the change visible after pass 2 (|x2 - x1| / |x2|, cos(x1, x2)).
+    pub fn ls_report(&self) -> Result<Option<serde_json::Value>> {
+        let Some(ls) = self.s.ls.as_ref() else { return Ok(None) };
+        let (fl, fm, fp) = logit_stats(&self.logits()?);
+        let pf: Vec<f64> = fl.iter().map(|a| a.exp()).collect();
+        let exits: Vec<serde_json::Value> = ls
+            .exits
+            .iter()
+            .map(|(p, om, lg)| {
+                let (el, em, ep) = logit_stats(lg);
+                let kl: f64 = pf.iter().zip(&fl).zip(&el).map(|((&q, &a), &b)| q * (a - b)).sum();
+                serde_json::json!({"pass": p + 1, "omega": om, "pick": ep, "margin": em, "kl": kl})
+            })
+            .collect();
+        let d = self.w.cfg.dim;
+        let x = &ls.states;
+        let l0 = if x.len() >= 3 && x[0].len() > d && x.iter().all(|v| v.len() == x[0].len()) {
+            let n = x[0].len();
+            let mut m = serde_json::Map::new();
+            for (name, lo, hi) in [("a", 0, n - d), ("cur", n - d, n), ("all", 0, n)] {
+                m.insert(name.into(), loop_stats(&x[0][lo..hi], &x[1][lo..hi], &x[2][lo..hi]));
+            }
+            serde_json::Value::Object(m)
+        } else {
+            serde_json::Value::Null
+        };
+        Ok(Some(serde_json::json!({"final_pick": fp, "final_margin": fm, "exits": exits, "l0": l0})))
+    }
+
     pub fn logits(&self) -> Result<Vec<f32>> {
         let mut v = self.s.logits.to_vec()?;
         v.truncate(self.w.cfg.vocab);
@@ -1702,6 +1818,22 @@ fn forward(
             }
             run(cfg.n_layer + (pass - 1) * core + li, ip, Some(li), &mut blocks, &mut next_row, s, false)?;
         }
+        // T58: this pass's cross-pass state on the host (the bank rows it pushed after its first
+        // core block, then its output stream), for the L0 statistics and the extrapolated exits.
+        if ntok == 1 && s.ls.is_some() {
+            ex.st.synchronize()?;
+            let mut x = Vec::new();
+            for &r in blocks.get(prelude_blocks.len() + 1..).unwrap_or_default() {
+                x.extend(s.bank.to_vec_range(r as usize * rs, d)?);
+            }
+            x.extend(s.cur.to_vec_range(0, d)?);
+            let ls = s.ls.as_mut().expect("checked");
+            if pass == 0 {
+                ls.states.clear();
+                ls.exits.clear();
+            }
+            ls.states.push(x);
+        }
         // Loop self-speculation diagnosis: the coda and head on this pass's output (LsDiag).
         if ntok == 1 && pass + 1 < cfg.passes && s.ls.is_some() {
             {
@@ -1712,19 +1844,61 @@ fn forward(
             for ip in end..cfg.n_layer {
                 run(ip, ip, None, &mut bc, &mut nr, s, true)?;
             }
-            ex.ops.mix(ex.st, &s.bank, &bc, rs, &s.cur, &w.output_res_query, 1, &mut s.m, d as u32, 1)?;
-            ex.ops.rms_q8(ex.st, &s.m, d, Some(&w.output_norm), Some(&mut s.mn), &mut s.qa_last, 1, cfg.rms_eps)?;
-            match w.output.ty {
-                GemvType::Q8_0 | GemvType::Nvfp4 => ex.gemv.launch_q(ex.st, &w.output, &s.qa_last, &mut s.logits, None)?,
-                _ => ex.gemv.launch(ex.st, &w.output, &s.mn, 0, &mut s.logits)?,
+            ls_head(ex, w, s, &bc)?;
+            {
+                let Scratch { ls, logits, cur, .. } = &mut *s;
+                let ls = ls.as_mut().expect("checked");
+                ex.ops.argmax(ex.st, &*logits, cfg.vocab as u32, &mut ls.next.view_mut(pass, 1)?)?;
+                cur.copy_range_from_async(0, &ls.cur, 0, d, ex.st)?;
             }
-            if cfg.softcap != 0.0 {
-                ex.ops.softcap(ex.st, &mut s.logits, w.output.n, cfg.softcap)?;
+            // T58: this exit's logits on the host.
+            ex.st.synchronize()?;
+            let lg = s.logits.to_vec_range(0, cfg.vocab)?;
+            s.ls.as_mut().expect("checked").exits.push((pass, 0.0, lg));
+            // T58: LoopCD-Hidden exits after pass 2 and later: the coda and head on
+            // (1 + w) x_r - w x_(r-1), for both this pass's bank rows and its stream (raw values).
+            let omegas = s.ls.as_ref().expect("checked").omegas.clone();
+            let first = prelude_blocks.len() + 1;
+            let nrows = blocks.len().saturating_sub(first);
+            if pass >= 1 && !omegas.is_empty() {
+                let coda_blocks = (end..cfg.n_layer).filter(|ip| ip % cfg.attn_res_block == 0).count();
+                if next_row + nrows + coda_blocks > cfg.bank_rows() {
+                    return Err(bad("ls omega: attention-residual bank full".into()));
+                }
+                for &om in &omegas {
+                    {
+                        let ls = s.ls.as_mut().expect("checked");
+                        let (x1, x2) = (&ls.states[pass - 1], &ls.states[pass]);
+                        if x1.len() != x2.len() || x2.len() != (nrows + 1) * d {
+                            return Err(bad("ls omega: cross-pass states differ in shape".into()));
+                        }
+                        let mut h = vec![0f32; ls.tmp.len()];
+                        for ((o, &a), &b) in h.iter_mut().zip(x2).zip(x1) {
+                            *o = (1.0 + om) * a - om * b;
+                        }
+                        ls.tmp.copy_from_slice(&h)?;
+                    }
+                    // The extrapolated rows go to free bank rows; the real ones stay for pass r + 1.
+                    let mut bc = blocks.clone();
+                    for (i, b) in bc[first..].iter_mut().enumerate() {
+                        let row = next_row + i;
+                        s.bank.copy_range_from_async(row * rs, &s.ls.as_ref().expect("checked").tmp, i * d, d, ex.st)?;
+                        *b = row as u32;
+                    }
+                    s.cur.copy_range_from_async(0, &s.ls.as_ref().expect("checked").tmp, nrows * d, d, ex.st)?;
+                    let mut nr = next_row + nrows;
+                    for ip in end..cfg.n_layer {
+                        run(ip, ip, None, &mut bc, &mut nr, s, true)?;
+                    }
+                    ls_head(ex, w, s, &bc)?;
+                    ex.st.synchronize()?;
+                    let lg = s.logits.to_vec_range(0, cfg.vocab)?;
+                    let Scratch { ls, cur, .. } = &mut *s;
+                    let ls = ls.as_mut().expect("checked");
+                    ls.exits.push((pass, om, lg));
+                    cur.copy_range_from_async(0, &ls.cur, 0, d, ex.st)?;
+                }
             }
-            let Scratch { ls, logits, cur, .. } = &mut *s;
-            let ls = ls.as_mut().expect("checked");
-            ex.ops.argmax(ex.st, &*logits, cfg.vocab as u32, &mut ls.next.view_mut(pass, 1)?)?;
-            cur.copy_range_from_async(0, &ls.cur, 0, d, ex.st)?;
         }
     }
     for ip in end..cfg.n_layer {

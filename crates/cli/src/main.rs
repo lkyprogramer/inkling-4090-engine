@@ -21,7 +21,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first|list> <ids...|@file|manifest> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -699,37 +699,66 @@ fn cmd_t45_diff(path: &str, p: &str, k: &str, ids: &[String]) -> Result<bool> {
 /// step at a time; per step one JSON line with the position, the full-depth greedy pick, the pick
 /// after each earlier pass (coda and head on that pass's output, real coda history) and the next
 /// token of the sequence (`ASTRAL_LS_GEN=n`: then n more steps fed with the full-depth picks).
-/// Ends with the agreement of each pass's pick with the full-depth one.
+/// Ends with the agreement of each pass's pick with the full-depth one. T58: each line also carries
+/// `ls` (`Session::ls_report`: per-exit margin and KL, cross-pass state statistics), and
+/// `ls-diag <model> list <manifest>` runs every manifest line `name first gen idsfile` in one
+/// session, reset between sequences (`seq` = name; `gen` replaces `ASTRAL_LS_GEN`).
 fn cmd_ls_diag(path: &str, first: &str, ids: &[String]) -> Result<bool> {
     let bad = |m: String| astral_core::AstralError::Invalid(m);
-    let prompt = read_ids(ids)?;
-    let first: usize = first.parse().ok().filter(|&f: &usize| f >= 1 && f < prompt.len()).ok_or_else(|| bad(format!("first must be in 1..{}", prompt.len())))?;
-    // ASTRAL_LS_GEN=n: after the sequence, n more steps on the full-depth greedy picks.
-    let extra: usize = std::env::var("ASTRAL_LS_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut s = load_session(path, (prompt.len() + extra + 8) as u32)?;
-    s.prefill(&prompt[..first])?;
+    let seqs: Vec<(String, Vec<u32>, usize, usize)> = if first == "list" {
+        let [man] = ids else { return Err(bad("ls-diag list: one manifest path".into())) };
+        let mut v = Vec::new();
+        for l in std::fs::read_to_string(man)?.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let [name, fi, gen, file] = f[..] else { return Err(bad(format!("ls-diag list: bad line {l:?}"))) };
+            let prompt = read_ids(&[format!("@{file}")])?;
+            let fi: usize = fi.parse().ok().filter(|&x: &usize| x >= 1 && x < prompt.len()).ok_or_else(|| bad(format!("{name}: first must be in 1..{}", prompt.len())))?;
+            let gen: usize = gen.parse().map_err(|_| bad(format!("{name}: bad gen {gen:?}")))?;
+            v.push((name.to_string(), prompt, fi, gen));
+        }
+        v
+    } else {
+        let prompt = read_ids(ids)?;
+        let fi: usize = first.parse().ok().filter(|&f: &usize| f >= 1 && f < prompt.len()).ok_or_else(|| bad(format!("first must be in 1..{}", prompt.len())))?;
+        // ASTRAL_LS_GEN=n: after the sequence, n more steps on the full-depth greedy picks.
+        let extra: usize = std::env::var("ASTRAL_LS_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        vec![(String::new(), prompt, fi, extra)]
+    };
+    let cap = seqs.iter().map(|(_, p, _, g)| p.len() + g + 8).max().unwrap_or(8);
+    let mut s = load_session(path, cap as u32)?;
     let (mut n, mut agree) = (0usize, Vec::<usize>::new());
     let t0 = std::time::Instant::now();
-    let (mut t, mut tok) = (first, prompt[first]);
-    loop {
-        let r = s.step(tok)?;
-        let picks = s.ls_picks()?.unwrap_or_default();
-        agree.resize(picks.len(), 0);
-        for (a, &p) in agree.iter_mut().zip(&picks) {
-            *a += usize::from(p == r);
+    for (k, (name, prompt, first, extra)) in seqs.iter().enumerate() {
+        if k > 0 {
+            s.reset()?;
         }
-        n += 1;
-        let next = if t + 1 < prompt.len() {
-            Some(prompt[t + 1])
-        } else if t + 1 < prompt.len() + extra {
-            Some(r)
-        } else {
-            None
-        };
-        println!("{{\"pos\":{t},\"final\":{r},\"picks\":{picks:?},\"next\":{},\"generated\":{}}}", next.map_or("null".into(), |v| v.to_string()), t >= prompt.len());
-        match next {
-            Some(x) => (t, tok) = (t + 1, x),
-            None => break,
+        s.prefill(&prompt[..*first])?;
+        let (mut t, mut tok) = (*first, prompt[*first]);
+        loop {
+            let r = s.step(tok)?;
+            let picks = s.ls_picks()?.unwrap_or_default();
+            agree.resize(picks.len(), 0);
+            for (a, &p) in agree.iter_mut().zip(&picks) {
+                *a += usize::from(p == r);
+            }
+            n += 1;
+            let next = if t + 1 < prompt.len() {
+                Some(prompt[t + 1])
+            } else if t + 1 < prompt.len() + extra {
+                Some(r)
+            } else {
+                None
+            };
+            let ls = s.ls_report()?.map_or("null".into(), |v| v.to_string());
+            println!(
+                "{{\"seq\":{name:?},\"pos\":{t},\"final\":{r},\"picks\":{picks:?},\"next\":{},\"generated\":{},\"ls\":{ls}}}",
+                next.map_or("null".into(), |v| v.to_string()),
+                t >= prompt.len()
+            );
+            match next {
+                Some(x) => (t, tok) = (t + 1, x),
+                None => break,
+            }
         }
     }
     let rates: Vec<String> = agree.iter().map(|&a| format!("{:.4}", a as f64 / n.max(1) as f64)).collect();
