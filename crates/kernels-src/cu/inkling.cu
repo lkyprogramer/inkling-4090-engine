@@ -2381,7 +2381,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_h(
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 // K22-A 2a (ASTRAL_ATTN_QK=i8): the KV8 kernel with f16-accumulated P V (K22-N3L) and int8 Q K^T.
-extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hq(
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hi8(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
