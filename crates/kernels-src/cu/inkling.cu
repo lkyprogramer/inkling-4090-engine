@@ -1990,6 +1990,19 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
+// K22-A 2a: m16n8k32 int8 MMA with s32 accumulation (four times the f16 / f32-accumulating rate on sm_89).
+__device__ __forceinline__ void mma_s8(int (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// Four floats times s, rounded to nearest even, as four int8 (byte i = element i). |v * s| <= 127 by construction.
+__device__ __forceinline__ unsigned s8x4(float4 v, float s) {
+    const int a = __float2int_rn(v.x * s), b = __float2int_rn(v.y * s), c = __float2int_rn(v.z * s), d = __float2int_rn(v.w * s);
+    return ((unsigned)a & 0xffu) | (((unsigned)b & 0xffu) << 8) | (((unsigned)c & 0xffu) << 16) | ((unsigned)d << 24);
+}
+#define FA_ROW8 144  // bytes per int8 K smem row: 128 + 16 pad (the 8 rows of an ldmatrix hit distinct banks)
+
 // Eight e4m3 (w, byte i = element i) times s into eight f16 at dst (16-byte aligned): a KV8 tile row part.
 __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
     const float4 a = e4m3x4(w.x), b = e4m3x4(w.y);
@@ -1998,14 +2011,20 @@ __device__ __forceinline__ void kv8_put8(__half* dst, uint2 w, float s) {
 
 // H (K22-N3, ASTRAL_ATTN_F16ACC=1): P V of each 64-key tile accumulates in f16 (as llama.cpp's mma flash
 // attention keeps VKQ in half2) and is added to the f32 output accumulator once per tile; S = Q K^T stays f32.
-template <bool KV8, bool H = false>
+// QI8 (K22-A 2a, KV8 only, ASTRAL_ATTN_QK=i8): S = Q K^T in int8 with s32 accumulation. Q per (token, head) at
+// amax / 127; each K tile re-quantised from the e4m3 cache per row, int8 = rn(e4m3 * 127 / 448), so the row scale
+// is the KV8 scale times 448 / 127 (the KV8 row's amax encodes to 448). S = acc * q scale * K row scale.
+template <bool KV8, bool H = false, bool QI8 = false>
 __device__ __forceinline__ void attn_prefill_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { PDL_WAIT();
+    static_assert(!QI8 || KV8, "int8 Q K^T reads the KV8 cache");
     constexpr unsigned HD = 128;
-    __shared__ __align__(16) __half Ks[FA_K * FA_ROW];
+    __shared__ __align__(16) __half Ks[QI8 ? 8 : FA_K * FA_ROW];
+    __shared__ __align__(16) unsigned char Ks8[QI8 ? FA_K * FA_ROW8 : 16];
+    __shared__ __align__(16) float Ksc[QI8 ? FA_K : 4];
     __shared__ __align__(16) __half Vs[FA_K * FA_ROW];
     // K22-G (f16 kernel only; the KV8 kernel has no registers to spare): the rel_bias rows a tile's
     // logits read, fewer than FA_Q + FA_K distances, staged per tile with the K / V tile.
@@ -2022,7 +2041,37 @@ __device__ __forceinline__ void attn_prefill_body(
     const unsigned pa = min(pos0 + la, cap - 1u), pb = min(pos0 + lb, cap - 1u);
     // Q fragments (A operand) for the 8 k-steps of 16 dims.
     unsigned qa[8][4];
-    {
+    // QI8: the int8 A fragments of the 4 k-steps of 32 dims (rows g / g + 8, dims 32 kk + 4t.. and 32 kk + 16 + 4t..).
+    unsigned qi[4][4];
+    float qsa = 0.0f, qsb = 0.0f;
+    if constexpr (QI8) {
+        const float* qra = q + ((u64)la * heads + h) * HD;
+        const float* qrb = q + ((u64)lb * heads + h) * HD;
+        float4 va[8], vb[8];
+        float ama = 0.0f, amb = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned c = (j >> 1) * 32u + (j & 1u) * 16u + 4u * t;
+            va[j] = *reinterpret_cast<const float4*>(qra + c);
+            vb[j] = *reinterpret_cast<const float4*>(qrb + c);
+            ama = fmaxf(ama, fmaxf(fmaxf(fabsf(va[j].x), fabsf(va[j].y)), fmaxf(fabsf(va[j].z), fabsf(va[j].w))));
+            amb = fmaxf(amb, fmaxf(fmaxf(fabsf(vb[j].x), fabsf(vb[j].y)), fmaxf(fabsf(vb[j].z), fabsf(vb[j].w))));
+        }
+        ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 1));
+        ama = fmaxf(ama, __shfl_xor_sync(0xffffffffu, ama, 2));
+        amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 1));
+        amb = fmaxf(amb, __shfl_xor_sync(0xffffffffu, amb, 2));
+        qsa = ama / 127.0f;
+        qsb = amb / 127.0f;
+        const float ia = ama > 0.0f ? 127.0f / ama : 0.0f, ib = amb > 0.0f ? 127.0f / amb : 0.0f;
+#pragma unroll
+        for (unsigned kk = 0; kk < 4; ++kk) {
+            qi[kk][0] = s8x4(va[2 * kk], ia);
+            qi[kk][1] = s8x4(vb[2 * kk], ib);
+            qi[kk][2] = s8x4(va[2 * kk + 1], ia);
+            qi[kk][3] = s8x4(vb[2 * kk + 1], ib);
+        }
+    } else {
         const float* qra = q + ((u64)la * heads + h) * HD;
         const float* qrb = q + ((u64)lb * heads + h) * HD;
 #pragma unroll
@@ -2083,7 +2132,14 @@ __device__ __forceinline__ void attn_prefill_body(
         if constexpr (KV8) {
 #pragma unroll
             for (unsigned i = 0; i < KV8_N; ++i) {
-                kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
+                if constexpr (QI8) {
+                    constexpr float KI8 = 127.0f / 448.0f;
+                    const float4 a = e4m3x4(kw[i].x), b = e4m3x4(kw[i].y);
+                    *reinterpret_cast<uint2*>(Ks8 + (row0 + 8u * i) * FA_ROW8 + part8) = make_uint2(s8x4(a, KI8), s8x4(b, KI8));
+                    if (part8 == 0u) Ksc[row0 + 8u * i] = ksc[i] * (448.0f / 127.0f);
+                } else {
+                    kv8_put8(Ks + (row0 + 8u * i) * FA_ROW + part8, kw[i], ksc[i]);
+                }
                 kv8_put8(Vs + (row0 + 8u * i) * FA_ROW + part8, vw[i], vsc[i]);
             }
         } else {
@@ -2117,6 +2173,28 @@ __device__ __forceinline__ void attn_prefill_body(
         // the halves the two 32-bit loads read, and the MMAs keep their order. (An x4 over two k-steps
         // spills in the KV8 kernel, which holds the next tile's prefetch in registers.)
         float s[8][4];
+        if constexpr (QI8) {
+            // K22-A 2a: one ldmatrix.x4 gives the B fragments of two k-steps (matrices 0 / 1: bytes 0..15 / 16..31 of
+            // k-step 2 kp, 2 / 3 of k-step 2 kp + 1; thread (g, t) gets key g's bytes 4t..4t + 3 of each).
+            const unsigned kfrag8 = (unsigned)__cvta_generic_to_shared(Ks8 + (lane & 7u) * FA_ROW8 + (lane >> 3) * 16u);
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                int si[4] = {0, 0, 0, 0};
+#pragma unroll
+                for (unsigned kp = 0; kp < 2; ++kp) {
+                    unsigned b0, b1, b2, b3;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kfrag8 + nt * 8u * FA_ROW8 + kp * 64u));
+                    mma_s8(si, qi[2 * kp], b0, b1);
+                    mma_s8(si, qi[2 * kp + 1], b2, b3);
+                }
+                const float2 kq = *reinterpret_cast<const float2*>(Ksc + nt * 8u + 2u * t);
+                s[nt][0] = (float)si[0] * qsa * kq.x;
+                s[nt][1] = (float)si[1] * qsa * kq.y;
+                s[nt][2] = (float)si[2] * qsb * kq.x;
+                s[nt][3] = (float)si[3] * qsb * kq.y;
+            }
+        } else {
         const unsigned kfrag = (unsigned)__cvta_generic_to_shared(Ks + (lane & 7u) * FA_ROW + ((lane >> 3) & 1u) * 8u);
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) {
@@ -2128,6 +2206,7 @@ __device__ __forceinline__ void attn_prefill_body(
                              : "=r"(b0), "=r"(b1) : "r"(kfrag + (nt * 8u * FA_ROW + ks * 16u) * 2u));
                 mma_f16(s[nt], qa[ks], b0, b1);
             }
+        }
         }
         // Logits with bias, sink and masks; tile row maxima. K22-A step 1b: a tile whose keys every real
         // row sees (no window) at distances past the bias extent takes the same arithmetic without the
@@ -2286,6 +2365,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_h(
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
     unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
+// K22-A 2a (ASTRAL_ATTN_QK=i8): the KV8 kernel with f16-accumulated P V (K22-N3L) and int8 Q K^T.
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prefill_kv8_hq(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
+    float* __restrict__ out, const int* __restrict__ pos_p, unsigned ntok, unsigned heads, unsigned kv_heads,
+    unsigned n_rel, unsigned extent, unsigned window, float scale, unsigned capacity, unsigned rows) { attn_prefill_body<true, true, true>(q, r, sink, kc, vc, rel_bias, out, pos_p, ntok, heads, kv_heads, n_rel, extent, window, scale, capacity, rows); }
 
 // =============================================================================================
 #define MMA_TOK_G 64u   // tokens per GEMM work item (MMA_TOK in gemv.cu)
