@@ -17,16 +17,16 @@
 
 use super::ple_hash::PleHash;
 
-fn silu(x: f64) -> f64 {
+pub(crate) fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
-fn sigmoid(x: f64) -> f64 {
+pub(crate) fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
 /// `W x` for a row-major `[out][x.len()]` weight.
-fn matvec(w: &[f64], x: &[f64], out: usize) -> Vec<f64> {
+pub(crate) fn matvec(w: &[f64], x: &[f64], out: usize) -> Vec<f64> {
     let n = x.len();
     assert_eq!(w.len(), out * n, "weight is not [{out}][{n}]");
     w.chunks(n).map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum()).collect()

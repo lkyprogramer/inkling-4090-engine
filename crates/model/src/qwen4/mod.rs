@@ -8,6 +8,7 @@
 //! directory without reading any weight data.
 
 pub mod config;
+pub mod gdn_ref;
 pub mod memory;
 pub mod plan;
 pub mod ple_hash;
