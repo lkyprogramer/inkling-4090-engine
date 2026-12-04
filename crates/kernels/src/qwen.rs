@@ -55,6 +55,8 @@ pub struct QwenOps {
     gdn_chunk: Function,
     gdn_prep2: Function,
     gdn_scan2: Function,
+    /// (chunked, two-pass) delta rule launchable on this device; see [`QwenOps::gdn_paths`].
+    gdn_smem: std::sync::OnceLock<(bool, bool)>,
     gated_norm: Function,
     attn_prep: Function,
     attn_split: Function,
@@ -94,21 +96,11 @@ impl QwenOps {
             conv_state: f("astral_qw_conv_state")?,
             gdn_prep: f("astral_qw_gdn_prep")?,
             gdn_recur: f("astral_qw_gdn_recur")?,
-            gdn_prep2: {
-                let fp = f("astral_qw_gdn_prep2")?;
-                fp.set_max_dynamic_shared(GDN_PREP2_SMEM)?;
-                fp
-            },
-            gdn_scan2: {
-                let fs = f("astral_qw_gdn_scan2")?;
-                fs.set_max_dynamic_shared(GDN_SCAN2_SMEM)?;
-                fs
-            },
-            gdn_chunk: {
-                let fc = f("astral_qw_gdn_chunk")?;
-                fc.set_max_dynamic_shared(GDN_CHUNK_SMEM)?;
-                fc
-            },
+            // Their dynamic shared memory is allowed at first use, where the device grants it (gdn_paths).
+            gdn_prep2: f("astral_qw_gdn_prep2")?,
+            gdn_scan2: f("astral_qw_gdn_scan2")?,
+            gdn_chunk: f("astral_qw_gdn_chunk")?,
+            gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
             attn_split: f("astral_qw_attn_split")?,
@@ -213,9 +205,10 @@ impl QwenOps {
         Self::go(&self.gdn_prep, s, LaunchConfig { grid: (sh.k_heads, ntok, 1), block: (sh.head_dim, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
         let (mut pq, mut qs, mut pbe, mut pg, mut pst, mut po, mut nn, mut kh, mut vhh) = (qkv.dptr(), sh.qkv_width(), beta.dptr(), g.dptr(), state.dptr(), out.dptr(), ntok, sh.k_heads, sh.v_heads);
         let mut p = [param(&mut pq), param(&mut qs), param(&mut pbe), param(&mut pg), param(&mut pst), param(&mut po), param(&mut nn), param(&mut kh), param(&mut vhh)];
+        let (chunk_ok, two_ok) = self.gdn_paths(s)?;
         // Two-phase (parallel prep + sequential scan) measured slower than one pass on H100
         // (scan 632 us vs one pass 507 us per 512-token layer): opt-in only.
-        if ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() && std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
+        if two_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() && std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
             let sc = scratch.expect("checked");
             need("gdn scratch", sc.dlen(), gdn_scratch(ntok, sh.v_heads))?;
             let nch = ntok.div_ceil(64);
@@ -245,11 +238,32 @@ impl QwenOps {
                 param(&mut nc),
             ];
             Self::go(&self.gdn_scan2, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_SCAN2_SMEM }, &mut p)
-        } else if ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
+        } else if chunk_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
+    }
+
+    /// Which delta-rule kernels this device can launch: (chunked, two-pass). Their dynamic shared
+    /// memory (`GDN_CHUNK_SMEM`, `GDN_PREP2_SMEM`, `GDN_SCAN2_SMEM`) is allowed on first use where the
+    /// device grants that much to one block. sm_86 / sm_89 grant 99 KiB, less than either needs, so
+    /// there `gdn` takes the recurrent kernel at every token count.
+    fn gdn_paths(&self, s: &Stream) -> Result<(bool, bool)> {
+        if let Some(&v) = self.gdn_smem.get() {
+            return Ok(v);
+        }
+        let optin = u32::try_from(s.context().device().attribute(astral_gpu::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?).unwrap_or(0);
+        let chunk = GDN_CHUNK_SMEM <= optin;
+        let two = GDN_PREP2_SMEM.max(GDN_SCAN2_SMEM) <= optin;
+        if chunk {
+            self.gdn_chunk.set_max_dynamic_shared(GDN_CHUNK_SMEM)?;
+        }
+        if two {
+            self.gdn_prep2.set_max_dynamic_shared(GDN_PREP2_SMEM)?;
+            self.gdn_scan2.set_max_dynamic_shared(GDN_SCAN2_SMEM)?;
+        }
+        Ok(*self.gdn_smem.get_or_init(|| (chunk, two)))
     }
 
     /// `y = rms_norm(x_h) * w * silu(z_h)` per value head, quantised into `qa` (`qa.k = vh * dv`).

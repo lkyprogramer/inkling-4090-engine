@@ -335,6 +335,20 @@ impl Checkpoint {
         let kept = kept.into_iter().enumerate().filter_map(|(i, k)| k.map(|k| (i, k))).collect();
         Ok(RefRun { logits, layer_rms, layer_out: outs, kept })
     }
+
+    /// Layer `li` alone over the input streams `x` (`[tokens][streams * hidden]`, updated in place) from
+    /// an empty state, the tokens at positions 0.. (the layer-isolated oracle of a GPU dump). Returns
+    /// a QSA layer's kept positions per token.
+    pub fn forward_layer(&self, li: usize, x: &mut [f64], tokens: &[i64]) -> Result<Option<Vec<Vec<usize>>>> {
+        let s = &self.spec;
+        if li >= s.layers.len() || x.len() != tokens.len() * (s.hc.streams * s.hidden) as usize {
+            return Err(bad(format!("forward_layer: layer {li}, {} values for {} tokens", x.len(), tokens.len())));
+        }
+        let d = Dims { streams: s.hc.streams as usize, hidden: s.hidden as usize };
+        let mut st = ModelState::new(1);
+        let (_, mut kept) = forward_layers(|_| self.layer(li).map(Cow::Owned), 1, d, &mut st, x, tokens)?;
+        Ok(kept.pop().flatten())
+    }
 }
 
 #[cfg(test)]

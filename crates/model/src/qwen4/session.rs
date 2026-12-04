@@ -6,9 +6,11 @@
 //! prefill fragment planes, `weight_scale_2` as the per-expert matrix scale; gate and up share it,
 //! checked on load), every other matrix stays BF16; the embedding table and the FP8 PLE table stay
 //! in host memory and are read by rows. Every GEMV takes f32 activations and accumulates in f32,
-//! so this session differs from the CPU reference ([`super::ref_weights`]) only by f32 rounding;
+//! and the QSA K/V cache holds f16 (the indexer's raw and block keys stay f32), so this session
+//! differs from the CPU reference ([`super::ref_weights`]) by f32 rounding and the f16 K/V;
 //! faster profiles (int8 / f16 activations, tensor-core prefill, graphs) are later work with their
-//! own gates.
+//! own gates. On sm_86 / sm_89 the GDN delta rule runs its recurrent kernel at every token count
+//! (the chunked kernels need more shared memory than one block gets there).
 //!
 //! One request at a time: [`Session::prefill`] / [`Session::step`] advance `pos`; [`Session::reset`]
 //! clears every state (GDN conv and recurrence, QSA K/V and indexer keys, PLE conv rows and token
@@ -385,6 +387,16 @@ struct Ops {
     q4: Qwen4Ops,
 }
 
+/// One layer's input and output streams over a whole prompt (`[tokens][streams * hidden]`) and,
+/// for a QSA layer, every token's kept blocks (ascending): what [`Session::dump`] returns.
+#[derive(Debug, Clone, Default)]
+pub struct LayerDump {
+    pub layer: usize,
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
+    pub kept: Vec<Vec<u32>>,
+}
+
 /// What a [`Session::trace`] run returns.
 #[derive(Debug, Clone, Default)]
 pub struct Trace {
@@ -554,8 +566,9 @@ impl Session {
     }
 
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
-    /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`).
-    fn launch(&mut self, tokens: &[u32], nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>) -> Result<()> {
+    /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`); with
+    /// `dump`, the listed layers' inputs, outputs and kept blocks appended.
+    fn launch(&mut self, tokens: &[u32], nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, mut dump: Option<&mut [LayerDump]>) -> Result<()> {
         let t = tokens.len();
         if t == 0 || t > self.s.tmax || nl > t || nl > self.s.lmax || self.pos as usize + t > self.capacity as usize {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
@@ -579,21 +592,33 @@ impl Session {
                 v.resize(s.x.len(), 0.0);
                 s.x.copy_from_slice(&v)?;
             }
+            let mut entry = dump.as_deref_mut().and_then(|d| d.iter_mut().find(|e| e.layer == li));
+            if let Some(e) = entry.as_deref_mut() {
+                stream.synchronize()?;
+                e.input.extend(s.x.to_vec_range(0, t * shw)?);
+            }
             layer_forward(ops, stream, sp, layer, state, s, *capacity, nt)?;
+            let qsa = matches!(layer.mixer, Mixer::Qsa { .. });
+            if let Some(e) = entry {
+                stream.synchronize()?;
+                e.output.extend(s.x.to_vec_range(0, t * shw)?);
+                if qsa {
+                    e.kept.extend(kept_blocks(s, sp, t)?);
+                }
+            }
             if let Some(tr) = trace.as_deref_mut() {
                 stream.synchronize()?;
                 tr.layer_out.push(s.x.to_vec_range(0, t * shw)?);
-                if matches!(layer.mixer, Mixer::Qsa { .. }) {
-                    let kb = sp.qsa.block_topk() as usize;
-                    let (kept, nk) = (s.kept.to_vec_range(0, t * kb)?, s.nkept.to_vec_range(0, t)?);
+                if qsa {
                     let c = sp.qsa.compress as usize;
                     let p0 = (s.pos.to_vec()?[0]) as usize;
-                    let lists = (0..t)
-                        .map(|j| {
+                    let lists = kept_blocks(s, sp, t)?
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, blocks)| {
                             let p = p0 + j;
-                            let nb = (p + 1) / c;
-                            let mut v: Vec<usize> = kept[j * kb..j * kb + nk[j] as usize].iter().flat_map(|&b| (b as usize * c)..(b as usize * c + c)).collect();
-                            v.extend(nb * c..=p);
+                            let mut v: Vec<usize> = blocks.iter().flat_map(|&b| (b as usize * c)..(b as usize * c + c)).collect();
+                            v.extend((p + 1) / c * c..=p);
                             v
                         })
                         .collect();
@@ -621,15 +646,27 @@ impl Session {
             return Err(bad("empty prompt".into()));
         }
         for chunk in tokens.chunks(self.s.tmax) {
-            self.launch(chunk, 1, None, None)?;
+            self.launch(chunk, 1, None, None, None)?;
         }
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
     /// One token; returns the logits after it.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.launch(&[token], 1, None, None)?;
+        self.launch(&[token], 1, None, None, None)?;
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+    }
+
+    /// The prompt in launches of `tmax` from the current position, capturing the listed layers (no logits).
+    pub fn dump(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
+        if let Some(l) = layers.iter().find(|&&l| l >= self.w.layers.len()) {
+            return Err(bad(format!("dump: layer {l} of {}", self.w.layers.len())));
+        }
+        let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, ..Default::default() }).collect();
+        for chunk in tokens.chunks(self.s.tmax) {
+            self.launch(chunk, 0, None, None, Some(&mut d))?;
+        }
+        Ok(d)
     }
 
     /// Scoring from the current position: runs `ids[..ids.len() - 1]` in launches of `tmax` and calls
@@ -648,7 +685,7 @@ impl Session {
             if nl > self.s.lmax {
                 return Err(bad(format!("score: {nl} scored positions in one launch, lmax {}", self.s.lmax)));
             }
-            self.launch(&body[a..b], nl, None, None)?;
+            self.launch(&body[a..b], nl, None, None, None)?;
             if nl > 0 {
                 let l = self.s.logits.to_vec_range(0, nl * v)?;
                 for (i, row) in l.chunks(v).enumerate() {
@@ -664,10 +701,24 @@ impl Session {
     /// every layer's output; `teacher(layer)` (layers >= 1) replaces that layer's input streams.
     pub fn trace(&mut self, tokens: &[u32], teacher: Option<&dyn Fn(usize) -> Vec<f32>>) -> Result<Trace> {
         let mut tr = Trace::default();
-        self.launch(tokens, tokens.len(), Some(&mut tr), teacher)?;
+        self.launch(tokens, tokens.len(), Some(&mut tr), teacher, None)?;
         tr.logits = self.s.logits.to_vec_range(0, tokens.len() * self.w.spec.vocab as usize)?;
         Ok(tr)
     }
+}
+
+/// The kept blocks of the last QSA launch, per token, ascending.
+fn kept_blocks(s: &Scratch, sp: &Qwen4Spec, t: usize) -> Result<Vec<Vec<u32>>> {
+    let kb = sp.qsa.block_topk() as usize;
+    let (kept, nk) = (s.kept.to_vec_range(0, t * kb)?, s.nkept.to_vec_range(0, t)?);
+    (0..t)
+        .map(|j| {
+            let n = usize::try_from(nk[j]).ok().filter(|&n| n <= kb).ok_or_else(|| bad(format!("kept count {}", nk[j])))?;
+            let mut v: Vec<u32> = kept[j * kb..j * kb + n].iter().map(|&b| b as u32).collect();
+            v.sort_unstable();
+            Ok(v)
+        })
+        .collect()
 }
 
 /// `y = W x` for `nt` rows (f32 activations, f32 accumulation).
