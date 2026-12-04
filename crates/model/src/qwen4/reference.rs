@@ -16,6 +16,7 @@
 //! belongs to the numerics profiles, not here.
 
 use super::ple_hash::PleHash;
+use std::sync::Arc;
 
 pub(crate) fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
@@ -94,6 +95,25 @@ pub fn inject(x: &mut [f64], out: &[f64], w: &[f64]) {
     }
 }
 
+/// Rows of the PLE n-gram table: in memory for fixtures, read on demand for the release's 160M rows.
+pub trait TableRows: std::fmt::Debug + Send + Sync {
+    /// Row `r` (`head_dim` values).
+    fn row(&self, r: usize) -> Vec<f64>;
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseTable {
+    pub head_dim: usize,
+    /// `[rows][head_dim]`.
+    pub data: Vec<f64>,
+}
+
+impl TableRows for DenseTable {
+    fn row(&self, r: usize) -> Vec<f64> {
+        self.data[r * self.head_dim..(r + 1) * self.head_dim].to_vec()
+    }
+}
+
 /// `Qwen4MoeTextPLELayer` with its n-gram embedding.
 #[derive(Debug, Clone)]
 pub struct PleLayer {
@@ -104,7 +124,7 @@ pub struct PleLayer {
     /// Width of one table row (`ple_embed_dim / heads`).
     pub head_dim: usize,
     /// `ngram_embedding.weight`, `[rows][head_dim]`.
-    pub table: Vec<f64>,
+    pub table: Arc<dyn TableRows>,
     /// `key_proj.weight`, `[streams * hidden][embed]`.
     pub key_proj: Vec<f64>,
     /// `value_proj.weight`, `[hidden][embed]`.
@@ -145,8 +165,9 @@ impl PleLayer {
         let d = self.head_dim;
         let mut e = Vec::with_capacity(tokens.len() * self.embed());
         for r in self.hash.ids(&mut state.history, tokens) {
-            let r = usize::try_from(r).expect("PLE row id is negative");
-            e.extend_from_slice(&self.table[r * d..(r + 1) * d]);
+            let row = self.table.row(usize::try_from(r).expect("PLE row id is negative"));
+            assert_eq!(row.len(), d, "PLE row {r}");
+            e.extend(row);
         }
         e
     }
@@ -251,7 +272,7 @@ mod tests {
             eps: c["rms_norm_eps"].as_f64().unwrap(),
             hash,
             head_dim,
-            table: f(p, "table"),
+            table: Arc::new(DenseTable { head_dim, data: f(p, "table") }),
             key_proj: f(p, "key_proj"),
             value_proj: f(p, "value_proj"),
             norm_key: f(p, "norm_key"),
@@ -281,7 +302,7 @@ mod tests {
         let p = ple(&o);
         assert_eq!((p.kernel, p.dilation, p.hash.ngram), (4, 3, 3), "release structure: kernel 4, dilation = ngram_size = 3");
         assert_eq!(p.hash.heads() * p.head_dim, u(&o["config"], "ple_embed_dim"));
-        assert_eq!(p.table.len(), u(&o["ple"], "rows") * p.head_dim);
+        assert_eq!(f(&o["ple"], "table").len(), u(&o["ple"], "rows") * p.head_dim);
         assert!(p.hash.problems(40, u(&o["ple"], "rows") as u64, 8).is_empty(), "{:?}", p.hash.problems(40, u(&o["ple"], "rows") as u64, 8));
         // The stored constants are the ones derive() computes for this configuration.
         assert_eq!(super::super::ple_hash::derive(40, 3, 2, 0, 1234, 31, 7), p.hash);

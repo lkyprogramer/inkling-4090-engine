@@ -12,6 +12,36 @@
 use super::gdn_ref::{Gdn, GdnState};
 use super::qsa_ref::{Qsa, QsaState};
 use super::reference::{inject, matvec, sigmoid, silu, GatedResidual, PleLayer, PleState};
+use astral_core::Result;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// One expert: `[gate inter | up inter][hidden]` and `[hidden][inter]`.
+pub type ExpertWeights = (Vec<f64>, Vec<f64>);
+
+/// Routed expert weights: in memory for fixtures, dequantised on demand for a real checkpoint.
+pub trait ExpertSource: std::fmt::Debug + Send + Sync {
+    /// Expert `e`: `[gate inter | up inter][hidden]` and `[hidden][inter]`.
+    fn expert(&self, e: usize) -> Arc<ExpertWeights>;
+}
+
+/// All experts in two arrays (`experts.gate_up_proj`, `experts.down_proj`).
+#[derive(Debug, Clone)]
+pub struct DenseExperts {
+    pub inter: usize,
+    pub hidden: usize,
+    /// `[experts][gate inter | up inter][hidden]`.
+    pub gate_up: Vec<f64>,
+    /// `[experts][hidden][inter]`.
+    pub down: Vec<f64>,
+}
+
+impl ExpertSource for DenseExperts {
+    fn expert(&self, e: usize) -> Arc<ExpertWeights> {
+        let (i, h) = (self.inter, self.hidden);
+        Arc::new((self.gate_up[e * 2 * i * h..(e + 1) * 2 * i * h].to_vec(), self.down[e * h * i..(e + 1) * h * i].to_vec()))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Moe {
@@ -21,10 +51,7 @@ pub struct Moe {
     pub norm_topk_prob: bool,
     /// `gate.weight`, `[experts][hidden]`.
     pub router: Vec<f64>,
-    /// `experts.gate_up_proj`, `[experts][gate inter | up inter][hidden]`.
-    pub gate_up: Vec<f64>,
-    /// `experts.down_proj`, `[experts][hidden][inter]`.
-    pub down: Vec<f64>,
+    pub weights: Arc<dyn ExpertSource>,
     pub shared_inter: usize,
     pub shared_gate_proj: Vec<f64>,
     pub shared_up: Vec<f64>,
@@ -55,8 +82,9 @@ impl Moe {
         let swiglu = |gu: &[f64], n: usize| -> Vec<f64> { (0..n).map(|j| silu(gu[j]) * gu[n + j]).collect() };
         let mut out = vec![0.0; h];
         for (e, w) in self.route(x) {
-            let a = swiglu(&matvec(&self.gate_up[e * 2 * i * h..(e + 1) * 2 * i * h], x, 2 * i), i);
-            for (o, y) in out.iter_mut().zip(matvec(&self.down[e * h * i..(e + 1) * h * i], &a, h)) {
+            let ew = self.weights.expert(e);
+            let a = swiglu(&matvec(&ew.0, x, 2 * i), i);
+            for (o, y) in out.iter_mut().zip(matvec(&ew.1, &a, h)) {
                 *o += w * y;
             }
         }
@@ -107,10 +135,17 @@ pub struct Model {
     pub lm_head: Vec<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Per-layer session state, created on a layer's first call.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelState {
     pub ple: Vec<Option<PleState>>,
-    pub mixers: Vec<MixerState>,
+    pub mixers: Vec<Option<MixerState>>,
+}
+
+impl ModelState {
+    pub fn new(layers: usize) -> Self {
+        ModelState { ple: vec![None; layers], mixers: vec![None; layers] }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,19 +168,101 @@ enum Fault {
     InjectNormalised,
 }
 
-impl Model {
-    pub fn new_state(&self) -> ModelState {
-        ModelState {
-            ple: self.layers.iter().map(|l| l.ple.as_ref().map(|p| p.new_state())).collect(),
-            mixers: self
-                .layers
-                .iter()
-                .map(|l| match &l.mixer {
-                    Mixer::Gdn(g) => MixerState::Gdn(g.new_state()),
-                    Mixer::Qsa(_) => MixerState::Qsa(QsaState::default()),
-                })
-                .collect(),
+/// Width of a token's streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dims {
+    pub streams: usize,
+    pub hidden: usize,
+}
+
+/// The initial streams: each token's embedding row (`[tokens][hidden]`) repeated into every stream.
+pub fn embed_streams(rows: &[f64], d: Dims) -> Vec<f64> {
+    rows.chunks(d.hidden).flat_map(|r| r.repeat(d.streams)).collect()
+}
+
+/// The final mixer's output for every token, `[tokens][hidden]`.
+pub fn final_hidden(mix: &GatedResidual, x: &[f64]) -> Vec<f64> {
+    x.chunks(mix.streams * mix.hidden).flat_map(|t| mix.forward(t).input).collect()
+}
+
+fn hc_step(hc: &GatedResidual, d: Dims, x: &mut [f64], f: impl FnOnce(&[f64]) -> Vec<f64>, fault: Fault) {
+    let c = d.streams * d.hidden;
+    let mixed: Vec<_> = x.chunks(c).map(|t| hc.forward(t)).collect();
+    let input: Vec<f64> = mixed.iter().flat_map(|m| m.input.iter().copied()).collect();
+    let y = f(&input);
+    for ((xt, m), yt) in x.chunks_mut(c).zip(&mixed).zip(y.chunks(d.hidden)) {
+        if fault == Fault::InjectNormalised {
+            let n = super::reference::rms_norm_groups(xt, &hc.norm, d.hidden, hc.eps);
+            xt.copy_from_slice(&n);
         }
+        inject(xt, yt, m.inject.as_ref().expect("a layer's gated residual has inject weights"));
+    }
+}
+
+/// Each layer's output streams and, for QSA layers, every token's kept positions.
+pub type LayerOutputs = (Vec<Vec<f64>>, Vec<Option<Vec<Vec<usize>>>>);
+
+/// Runs layers `0..n` over the streams `x` (`[tokens][streams * hidden]`) in place, `layer(i)`
+/// providing layer i (borrowed, or loaded one at a time). Returns each layer's output and QSA kept positions.
+pub fn forward_layers<'a>(layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, n: usize, d: Dims, st: &mut ModelState, x: &mut [f64], tokens: &[i64]) -> Result<LayerOutputs> {
+    forward_layers_with(layer, n, d, st, x, tokens, Fault::None)
+}
+
+fn forward_layers_with<'a>(mut layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, n: usize, d: Dims, st: &mut ModelState, x: &mut [f64], tokens: &[i64], fault: Fault) -> Result<LayerOutputs> {
+    assert!(st.ple.len() == n && st.mixers.len() == n, "state for {} layers, model has {n}", st.mixers.len());
+    assert_eq!(x.len(), tokens.len() * d.streams * d.hidden);
+    let (mut outs, mut kepts) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for li in 0..n {
+        let layer = layer(li)?;
+        let layer: &Layer = &layer;
+        let ple_add = |x: &mut [f64], st: &mut ModelState| {
+            if let Some(p) = &layer.ple {
+                let add = p.forward(st.ple[li].get_or_insert_with(|| p.new_state()), x, tokens);
+                if fault != Fault::NoPle {
+                    x.iter_mut().zip(add).for_each(|(a, b)| *a += b);
+                }
+            }
+        };
+        if fault != Fault::PleAfterMixer {
+            ple_add(x, st);
+        }
+        let mut kept = None;
+        let ms = st.mixers[li].get_or_insert_with(|| match &layer.mixer {
+            Mixer::Gdn(g) => MixerState::Gdn(g.new_state()),
+            Mixer::Qsa(_) => MixerState::Qsa(QsaState::default()),
+        });
+        hc_step(
+            &layer.attn_hc,
+            d,
+            x,
+            |inp| match (&layer.mixer, ms) {
+                (Mixer::Gdn(g), MixerState::Gdn(s)) => g.forward(s, inp),
+                (Mixer::Qsa(q), MixerState::Qsa(s)) => {
+                    let (y, k) = q.forward_kept(s, inp);
+                    kept = Some(k);
+                    y
+                }
+                _ => panic!("layer {li}: mixer and state kinds differ"),
+            },
+            fault,
+        );
+        if fault == Fault::PleAfterMixer {
+            ple_add(x, st);
+        }
+        hc_step(&layer.mlp_hc, d, x, |inp| inp.chunks(d.hidden).flat_map(|t| layer.moe.forward(t)).collect(), fault);
+        outs.push(x.to_vec());
+        kepts.push(kept);
+    }
+    Ok((outs, kepts))
+}
+
+impl Model {
+    pub fn dims(&self) -> Dims {
+        Dims { streams: self.streams, hidden: self.hidden }
+    }
+
+    pub fn new_state(&self) -> ModelState {
+        ModelState::new(self.layers.len())
     }
 
     /// Logits for `tokens` following those already in `st`; calls may split a sequence anywhere.
@@ -153,70 +270,20 @@ impl Model {
         self.forward_with(st, tokens, Fault::None)
     }
 
-    fn hc_step(&self, hc: &GatedResidual, x: &mut [f64], f: impl FnOnce(&[f64]) -> Vec<f64>, fault: Fault) {
-        let c = self.streams * self.hidden;
-        let mixed: Vec<_> = x.chunks(c).map(|t| hc.forward(t)).collect();
-        let input: Vec<f64> = mixed.iter().flat_map(|m| m.input.iter().copied()).collect();
-        let y = f(&input);
-        for ((xt, m), yt) in x.chunks_mut(c).zip(&mixed).zip(y.chunks(self.hidden)) {
-            if fault == Fault::InjectNormalised {
-                let n = super::reference::rms_norm_groups(xt, &hc.norm, self.hidden, hc.eps);
-                xt.copy_from_slice(&n);
-            }
-            inject(xt, yt, m.inject.as_ref().expect("a layer's gated residual has inject weights"));
-        }
-    }
-
     fn forward_with(&self, st: &mut ModelState, tokens: &[i64], fault: Fault) -> Forward {
-        let (h, c) = (self.hidden, self.streams * self.hidden);
-        let mut x: Vec<f64> = tokens
+        let h = self.hidden;
+        let rows: Vec<f64> = tokens
             .iter()
             .flat_map(|&t| {
                 let t = usize::try_from(t).expect("token id");
                 assert!(t < self.vocab, "token {t} outside the vocabulary");
-                self.embed[t * h..(t + 1) * h].repeat(self.streams)
+                self.embed[t * h..(t + 1) * h].iter().copied()
             })
             .collect();
-        let mut fw = Forward::default();
-        for (li, layer) in self.layers.iter().enumerate() {
-            let ple_add = |x: &mut Vec<f64>, st: &mut ModelState| {
-                if let (Some(p), Some(ps)) = (&layer.ple, st.ple[li].as_mut()) {
-                    let add = p.forward(ps, x, tokens);
-                    if fault != Fault::NoPle {
-                        x.iter_mut().zip(add).for_each(|(a, b)| *a += b);
-                    }
-                }
-            };
-            if fault != Fault::PleAfterMixer {
-                ple_add(&mut x, st);
-            }
-            let mut kept = None;
-            let ms = &mut st.mixers[li];
-            self.hc_step(
-                &layer.attn_hc,
-                &mut x,
-                |inp| match (&layer.mixer, ms) {
-                    (Mixer::Gdn(g), MixerState::Gdn(s)) => g.forward(s, inp),
-                    (Mixer::Qsa(q), MixerState::Qsa(s)) => {
-                        let (y, k) = q.forward_kept(s, inp);
-                        kept = Some(k);
-                        y
-                    }
-                    _ => panic!("layer {li}: mixer and state kinds differ"),
-                },
-                fault,
-            );
-            if fault == Fault::PleAfterMixer {
-                ple_add(&mut x, st);
-            }
-            self.hc_step(&layer.mlp_hc, &mut x, |inp| inp.chunks(h).flat_map(|t| layer.moe.forward(t)).collect(), fault);
-            fw.layer_out.push(x.clone());
-            fw.kept.push(kept);
-        }
-        for xt in x.chunks(c) {
-            fw.logits.extend(matvec(&self.lm_head, &self.final_mix.forward(xt).input, self.vocab));
-        }
-        fw
+        let mut x = embed_streams(&rows, self.dims());
+        let (layer_out, kept) = forward_layers_with(|i| Ok(Cow::Borrowed(&self.layers[i])), self.layers.len(), self.dims(), st, &mut x, tokens, fault).expect("in-memory layers");
+        let logits = final_hidden(&self.final_mix, &x).chunks(h).flat_map(|t| matvec(&self.lm_head, t, self.vocab)).collect();
+        Forward { logits, layer_out, kept }
     }
 }
 
@@ -224,6 +291,7 @@ impl Model {
 mod tests {
     use super::super::config::GateKind;
     use super::super::ple_hash::PleHash;
+    use super::super::reference::DenseTable;
     use super::*;
     use serde_json::Value;
 
@@ -340,13 +408,14 @@ mod tests {
                             head_offsets: self.ints(&format!("{e}.ngram_heads_offsets")),
                         };
                         let conv = self.t(&format!("{p}.ple.conv1d.weight"));
+                        let head_dim = self.c("ple_embed_dim") / hash.heads();
                         PleLayer {
                             streams: s,
                             hidden: h,
                             eps,
-                            head_dim: self.c("ple_embed_dim") / hash.heads(),
+                            head_dim,
                             hash,
-                            table: self.t(&format!("{e}.ngram_embedding.weight")),
+                            table: Arc::new(DenseTable { head_dim, data: self.t(&format!("{e}.ngram_embedding.weight")) }),
                             key_proj: self.t(&format!("{p}.ple.key_proj.weight")),
                             value_proj: self.t(&format!("{p}.ple.value_proj.weight")),
                             norm_key: self.t(&format!("{p}.ple.norm_key.weight")),
@@ -368,8 +437,12 @@ mod tests {
                             inter: self.c("moe_intermediate_size"),
                             norm_topk_prob: cfg["norm_topk_prob"].as_bool().unwrap(),
                             router: self.t(&format!("{p}.mlp.gate.weight")),
-                            gate_up: self.t(&format!("{p}.mlp.experts.gate_up_proj")),
-                            down: self.t(&format!("{p}.mlp.experts.down_proj")),
+                            weights: Arc::new(DenseExperts {
+                                inter: self.c("moe_intermediate_size"),
+                                hidden: h,
+                                gate_up: self.t(&format!("{p}.mlp.experts.gate_up_proj")),
+                                down: self.t(&format!("{p}.mlp.experts.down_proj")),
+                            }),
                             shared_inter: self.c("shared_expert_intermediate_size"),
                             shared_gate_proj: self.t(&format!("{p}.mlp.shared_expert.gate_proj.weight")),
                             shared_up: self.t(&format!("{p}.mlp.shared_expert.up_proj.weight")),

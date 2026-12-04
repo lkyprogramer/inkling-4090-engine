@@ -14,6 +14,7 @@ pub mod model_ref;
 pub mod plan;
 pub mod ple_hash;
 pub mod qsa_ref;
+pub mod ref_weights;
 pub mod reference;
 pub mod weights;
 
