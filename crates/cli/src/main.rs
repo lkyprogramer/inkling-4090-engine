@@ -750,11 +750,7 @@ fn cmd_ls_diag(path: &str, first: &str, ids: &[String]) -> Result<bool> {
                 None
             };
             let ls = s.ls_report()?.map_or("null".into(), |v| v.to_string());
-            println!(
-                "{{\"seq\":{name:?},\"pos\":{t},\"final\":{r},\"picks\":{picks:?},\"next\":{},\"generated\":{},\"ls\":{ls}}}",
-                next.map_or("null".into(), |v| v.to_string()),
-                t >= prompt.len()
-            );
+            println!("{{\"seq\":{name:?},\"pos\":{t},\"final\":{r},\"picks\":{picks:?},\"next\":{},\"generated\":{},\"ls\":{ls}}}", next.map_or("null".into(), |v| v.to_string()), t >= prompt.len());
             match next {
                 Some(x) => (t, tok) = (t + 1, x),
                 None => break,

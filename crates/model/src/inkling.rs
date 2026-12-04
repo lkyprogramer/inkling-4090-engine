@@ -1827,12 +1827,13 @@ fn forward(
                 x.extend(s.bank.to_vec_range(r as usize * rs, d)?);
             }
             x.extend(s.cur.to_vec_range(0, d)?);
-            let ls = s.ls.as_mut().expect("checked");
-            if pass == 0 {
-                ls.states.clear();
-                ls.exits.clear();
+            if let Some(ls) = s.ls.as_mut() {
+                if pass == 0 {
+                    ls.states.clear();
+                    ls.exits.clear();
+                }
+                ls.states.push(x);
             }
-            ls.states.push(x);
         }
         // Loop self-speculation diagnosis: the coda and head on this pass's output (LsDiag).
         if ntok == 1 && pass + 1 < cfg.passes && s.ls.is_some() {
