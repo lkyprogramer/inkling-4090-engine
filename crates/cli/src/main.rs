@@ -196,13 +196,13 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     // Chunk invariance: the prompt again, one token per launch (GDN recurrent path, single-query
     // indexer and reader), against the one-launch trace.
     sess.reset()?;
-    let (mut max_abs, mut agree) = (Vec::new(), 0usize);
+    let (mut max_abs, mut agree) = (Vec::new(), Vec::new());
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     for (p, &tk) in toks.iter().enumerate() {
         let l = sess.step(tk)?;
         let r = &tr.logits[p * v..(p + 1) * v];
         max_abs.push(l.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
-        agree += usize::from(argmax(&l) == argmax(r));
+        agree.push(argmax(&l) == argmax(r));
     }
     report["stepwise"] = json!({"max_abs_logit_diff": max_abs, "argmax_agree": agree});
     if generate > 0 {
