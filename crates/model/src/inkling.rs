@@ -1773,6 +1773,16 @@ fn forward(
     let (core_n, n_layer, core0, core1) = (cfg.core_end - cfg.core_start, cfg.n_layer, cfg.core_start, cfg.core_end);
     let taps = io.taps;
     let hist_rows = io.hist_rows;
+    // R17: a prompt chunk (not a verify pass) runs only the first `prefill_passes` passes.
+    let npass = match s.prefill_passes {
+        Some(k) if ntok > 1 && io.all.is_none() && io.hist.is_none() => {
+            if io.feats.is_some() {
+                return Err(bad("ASTRAL_PREFILL_PASSES: no draft features from a shallower prefill".into()));
+            }
+            k
+        }
+        _ => cfg.passes,
+    };
     let mut run = |slot: usize, ip: usize, loop_i: Option<usize>, blocks: &mut Vec<u32>, next_row: &mut usize, s: &mut Scratch, shadow: bool| -> Result<()> {
         if shadow {
             // Loop self-speculation draft (LsDiag): this coda layer leaves its conv state as found.
@@ -1827,16 +1837,6 @@ fn forward(
     // Every pass starts from the prelude output.
     s.prelude.copy_range_from_async(0, &s.cur, 0, td, ex.st)?;
     let prelude_blocks = blocks.clone();
-    // R17: a prompt chunk (not a verify pass) runs only the first `prefill_passes` passes.
-    let npass = match s.prefill_passes {
-        Some(k) if ntok > 1 && io.all.is_none() && io.hist.is_none() => {
-            if io.feats.is_some() {
-                return Err(bad("ASTRAL_PREFILL_PASSES: no draft features from a shallower prefill".into()));
-            }
-            k
-        }
-        _ => cfg.passes,
-    };
     for pass in 0..npass {
         let mut bank: Vec<u32> = Vec::new();
         if pass > 0 {
