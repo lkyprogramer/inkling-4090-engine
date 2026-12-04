@@ -376,7 +376,9 @@ fn cmd_dump_logits(path: &str, base: &str, out: &str) -> Result<bool> {
         s.reset()?;
         let toks = &tokens[c * n_ctx..(c + 1) * n_ctx];
         if prefill {
+            let tp = std::time::Instant::now();
             s.prefill(&toks[..first])?;
+            eprintln!("prefill {first} tokens in {:.3} s", tp.elapsed().as_secs_f64());
         }
         for (j, &t) in toks[..n_ctx - 1].iter().enumerate().skip(if prefill { first } else { 0 }) {
             s.step(t)?;

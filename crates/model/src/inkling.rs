@@ -472,6 +472,9 @@ struct Scratch {
     decode_mma: bool,
     /// Loop self-speculation diagnosis (`ASTRAL_LS_DIAG=1`, eager decode only): see [`LsDiag`].
     ls: Option<Box<LsDiag>>,
+    /// R17 (`ASTRAL_PREFILL_PASSES=k`, k < passes): the prompt runs k core passes; afterwards
+    /// every later pass takes pass k's K/V cache and conv state. None: all passes.
+    prefill_passes: Option<usize>,
 }
 
 /// LsDiag: the depth mix over `blocks`, final norm, LM head and softcap of one token (into
@@ -489,6 +492,13 @@ fn ls_head(ex: &Exec, w: &Weights, s: &mut Scratch, blocks: &[u32]) -> Result<()
         ex.ops.softcap(ex.st, &mut s.logits, w.output.n, cfg.softcap)?;
     }
     Ok(())
+}
+
+/// R17: `ASTRAL_PREFILL_PASSES=k` (1..=passes); None when unset or equal to the pass count.
+fn prefill_passes(c: &Config) -> Result<Option<usize>> {
+    let Ok(v) = std::env::var("ASTRAL_PREFILL_PASSES") else { return Ok(None) };
+    let k: usize = v.parse().ok().filter(|&k| k >= 1 && k <= c.passes).ok_or_else(|| bad(format!("ASTRAL_PREFILL_PASSES={v}: need 1..={}", c.passes)))?;
+    Ok((k < c.passes).then_some(k))
 }
 
 /// T58: `ASTRAL_LS_OMEGA=w1,w2,...` (LoopCD-Hidden weights of the extra exits), empty when unset.
@@ -869,6 +879,7 @@ impl Session {
             } else {
                 None
             },
+            prefill_passes: prefill_passes(c)?,
         };
         let mut me = Self {
             stream: Stream::new(ctx)?,
@@ -1152,6 +1163,28 @@ impl Session {
             }
             next = s.next.to_vec()?[0] as u32;
             done += t;
+        }
+        // R17: the passes the prompt skipped take the K/V cache and conv state of its last pass
+        // (the deepest state available, as Huginn's early exit), so decoding runs all passes.
+        if let Some(k) = self.s.prefill_passes {
+            let c = &self.w.cfg;
+            let core = c.core_end - c.core_start;
+            let slot = |p: usize, li: usize| if p == 0 { c.core_start + li } else { c.n_layer + (p - 1) * core + li };
+            for p in k..c.passes {
+                for li in 0..core {
+                    let (src, dst) = (slot(k - 1, li), slot(p, li));
+                    for bufs in [&mut self.kc, &mut self.vc] {
+                        let (a, b) = bufs.split_at_mut(dst);
+                        if a[src].len() != b[0].len() {
+                            return Err(bad(format!("prefill passes: K/V slot {src} and {dst} differ in size")));
+                        }
+                        b[0].copy_range_from_async(0, &a[src], 0, a[src].len(), &self.eager_stream)?;
+                    }
+                    let (a, b) = self.conv.split_at_mut(dst);
+                    b[0].copy_range_from_async(0, &a[src], 0, a[src].len(), &self.eager_stream)?;
+                }
+            }
+            self.eager_stream.synchronize()?;
         }
         if std::env::var_os("ASTRAL_RECAPTURE").is_some() {
             self.graph = None;
@@ -1794,7 +1827,17 @@ fn forward(
     // Every pass starts from the prelude output.
     s.prelude.copy_range_from_async(0, &s.cur, 0, td, ex.st)?;
     let prelude_blocks = blocks.clone();
-    for pass in 0..cfg.passes {
+    // R17: a prompt chunk (not a verify pass) runs only the first `prefill_passes` passes.
+    let npass = match s.prefill_passes {
+        Some(k) if ntok > 1 && io.all.is_none() && io.hist.is_none() => {
+            if io.feats.is_some() {
+                return Err(bad("ASTRAL_PREFILL_PASSES: no draft features from a shallower prefill".into()));
+            }
+            k
+        }
+        _ => cfg.passes,
+    };
+    for pass in 0..npass {
         let mut bank: Vec<u32> = Vec::new();
         if pass > 0 {
             // The previous pass's blocks after its first core block, and its output.
