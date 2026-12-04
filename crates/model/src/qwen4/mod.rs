@@ -16,6 +16,7 @@ pub mod ple_hash;
 pub mod qsa_ref;
 pub mod ref_weights;
 pub mod reference;
+pub mod session;
 pub mod weights;
 
 use astral_core::{AstralError, Result};

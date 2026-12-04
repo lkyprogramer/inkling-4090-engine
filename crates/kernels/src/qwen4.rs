@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Synthetic Minds LTD
+//! Typed launchers for `cu/qwen4.cu` (Qwen4-35B-A3B: gated residual, PLE, sigmoid-gated GDN
+//! norm, QSA indexer and sparse reader, MoE plumbing). Each checks buffer sizes and shapes
+//! before launching; device-side positions are clamped by the kernels. The CPU references are
+//! `astral_model::qwen4::{reference, gdn_ref, qsa_ref, model_ref}`.
+
+use crate::KernelRegistry;
+use astral_core::{AstralError, Result};
+use astral_gpu::{param, Dev, DevMut, Function, LaunchConfig, Stream};
+
+fn invalid(m: String) -> AstralError {
+    AstralError::Invalid(m)
+}
+
+fn need(what: &str, have: usize, want: usize) -> Result<()> {
+    if have < want {
+        return Err(invalid(format!("qwen4 {what}: buffer has {have} elements, need {want}")));
+    }
+    Ok(())
+}
+
+/// QSA head size of [`Qwen4Ops::attn_sparse`] (`Q4_HD`).
+pub const Q4_HD: u32 = 256;
+/// Kept blocks per split of the sparse reader (`SPARSE_SB`).
+pub const SPARSE_SB: u32 = 16;
+/// Largest router top-k of [`Qwen4Ops::router`].
+pub const ROUTER_MAX_K: u32 = 16;
+
+/// Gate of the GDN output norm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormGate {
+    Silu = 0,
+    Sigmoid = 1,
+}
+
+/// Splits of the sparse reader for at most `max_kept` kept blocks (plus the tail split).
+pub fn sparse_max_splits(max_kept: u32) -> u32 {
+    max_kept.div_ceil(SPARSE_SB) + 1
+}
+
+/// Floats of sparse-reader workspace.
+pub fn sparse_workspace(ntok: u32, heads: u32, max_splits: u32) -> usize {
+    ntok as usize * (heads * max_splits * (Q4_HD + 2)) as usize
+}
+
+pub struct Qwen4Ops {
+    add: Function,
+    mul_sigmoid: Function,
+    embed_streams: Function,
+    rms_groups: Function,
+    hc_mix: Function,
+    hc_inject: Function,
+    fp8_rows: Function,
+    ple_gate: Function,
+    ple_conv: Function,
+    ple_conv_state: Function,
+    gated_norm: Function,
+    idx_store: Function,
+    idx_blocks: Function,
+    idx_score: Function,
+    idx_topk: Function,
+    attn_sparse: Function,
+    attn_sparse_merge: Function,
+    router: Function,
+    rep_rows: Function,
+    swiglu: Function,
+    moe_combine: Function,
+}
+
+fn grid1(n: u64) -> u32 {
+    (n.div_ceil(256) as u32).clamp(1, 4096)
+}
+
+impl Qwen4Ops {
+    pub fn new(reg: &KernelRegistry) -> Result<Self> {
+        let f = |n: &str| reg.function("qwen4", n);
+        Ok(Self {
+            add: f("astral_q4_add")?,
+            mul_sigmoid: f("astral_q4_mul_sigmoid")?,
+            embed_streams: f("astral_q4_embed_streams")?,
+            rms_groups: f("astral_q4_rms_groups")?,
+            hc_mix: f("astral_q4_hc_mix")?,
+            hc_inject: f("astral_q4_hc_inject")?,
+            fp8_rows: f("astral_q4_fp8_rows")?,
+            ple_gate: f("astral_q4_ple_gate")?,
+            ple_conv: f("astral_q4_ple_conv")?,
+            ple_conv_state: f("astral_q4_ple_conv_state")?,
+            gated_norm: f("astral_q4_gated_norm")?,
+            idx_store: f("astral_q4_idx_store")?,
+            idx_blocks: f("astral_q4_idx_blocks")?,
+            idx_score: f("astral_q4_idx_score")?,
+            idx_topk: f("astral_q4_idx_topk")?,
+            attn_sparse: f("astral_q4_attn_sparse")?,
+            attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
+            router: f("astral_q4_router")?,
+            rep_rows: f("astral_q4_rep_rows")?,
+            swiglu: f("astral_q4_swiglu")?,
+            moe_combine: f("astral_q4_moe_combine")?,
+        })
+    }
+
+    fn go(f: &Function, s: &Stream, cfg: LaunchConfig, p: &mut [*mut std::ffi::c_void]) -> Result<()> {
+        // SAFETY: every caller builds `p` to match the kernel's C signature in qwen4.cu and checks
+        // buffer sizes first; device-side positions are clamped by the kernels.
+        unsafe { f.launch(cfg, s, p) }
+    }
+
+    fn cfg(grid: (u32, u32, u32), block: u32, smem: u32) -> LaunchConfig {
+        LaunchConfig { grid, block: (block, 1, 1), shared_mem_bytes: smem }
+    }
+
+    /// `x += y` over `n` floats.
+    pub fn add(&self, s: &Stream, x: &mut impl DevMut<f32>, y: &impl Dev<f32>, n: usize) -> Result<()> {
+        need("add x", x.dlen(), n)?;
+        need("add y", y.dlen(), n)?;
+        let (mut px, mut py, mut nn) = (x.dptr(), y.dptr(), n as u64);
+        let mut p = [param(&mut px), param(&mut py), param(&mut nn)];
+        Self::go(&self.add, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// `x *= sigmoid(g)` over `n` floats.
+    pub fn mul_sigmoid(&self, s: &Stream, x: &mut impl DevMut<f32>, g: &impl Dev<f32>, n: usize) -> Result<()> {
+        need("mul_sigmoid x", x.dlen(), n)?;
+        need("mul_sigmoid g", g.dlen(), n)?;
+        let (mut px, mut pg, mut nn) = (x.dptr(), g.dptr(), n as u64);
+        let mut p = [param(&mut px), param(&mut pg), param(&mut nn)];
+        Self::go(&self.mul_sigmoid, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// BF16 embedding rows `e` (`[t][hidden]`) repeated into `streams` streams of `x`.
+    pub fn embed_streams(&self, s: &Stream, e: &impl Dev<u16>, x: &mut impl DevMut<f32>, hidden: u32, streams: u32, ntok: u32) -> Result<()> {
+        need("embed rows", e.dlen(), (ntok * hidden) as usize)?;
+        need("embed streams", x.dlen(), (ntok * streams * hidden) as usize)?;
+        let (mut pe, mut px, mut h, mut st) = (e.dptr(), x.dptr(), hidden, streams);
+        let mut p = [param(&mut pe), param(&mut px), param(&mut h), param(&mut st)];
+        Self::go(&self.embed_streams, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+
+    /// RMSNorm of every `group` values of the first `groups * group` of each row (`x_stride`,
+    /// `y_stride` apart), scaled by `w[(column) % w.len()]` (`1 + w` already applied).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_groups(&self, s: &Stream, x: &impl Dev<f32>, x_stride: usize, w: &impl Dev<f32>, y: &mut impl DevMut<f32>, y_stride: usize, group: u32, groups: u32, eps: f32, ntok: u32) -> Result<()> {
+        let width = (group * groups) as usize;
+        if ntok == 0 || group == 0 || groups == 0 || x_stride < width || y_stride < width || w.dlen() == 0 || !width.is_multiple_of(w.dlen()) {
+            return Err(invalid(format!("qwen4 rms_groups: group {group} x {groups}, strides {x_stride}/{y_stride}, weight {}", w.dlen())));
+        }
+        let nt = ntok as usize;
+        need("rms x", x.dlen(), (nt - 1) * x_stride + width)?;
+        need("rms y", y.dlen(), (nt - 1) * y_stride + width)?;
+        let (mut px, mut xs, mut pw, mut wp, mut py, mut ys, mut g, mut e) = (x.dptr(), x_stride as u32, w.dptr(), w.dlen() as u32, y.dptr(), y_stride as u32, group, eps);
+        let mut p = [param(&mut px), param(&mut xs), param(&mut pw), param(&mut wp), param(&mut py), param(&mut ys), param(&mut g), param(&mut e)];
+        Self::go(&self.rms_groups, s, Self::cfg((groups, ntok, 1), 256, 0), &mut p)
+    }
+
+    /// Gated-residual mix: `n` normalised streams `[t][streams * hidden]`, `dz` the down / inject
+    /// GEMV (`[t][lowrank | streams]` rows `dz_stride` apart), `up` BF16 `[streams * hidden][lowrank]`.
+    /// Writes the sub-layer input `[t][hidden]` and, unless `inj` is `None` (the final mixer), the
+    /// inject scales `[t][streams]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix(
+        &self,
+        s: &Stream,
+        n: &impl Dev<f32>,
+        dz: &impl Dev<f32>,
+        dz_stride: usize,
+        up: &impl Dev<u16>,
+        lowrank: u32,
+        input: &mut impl DevMut<f32>,
+        inj: Option<&mut dyn DevMut<f32>>,
+        streams: u32,
+        hidden: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let (c, nt) = ((streams * hidden) as usize, ntok as usize);
+        let dzw = (lowrank + if inj.is_some() { streams } else { 0 }) as usize;
+        if ntok == 0 || lowrank == 0 || lowrank > 8192 || streams == 0 || streams > 32 || !hidden.is_multiple_of(8) || dz_stride < dzw {
+            return Err(invalid(format!("qwen4 hc_mix: lowrank {lowrank} streams {streams} hidden {hidden} dz_stride {dz_stride}")));
+        }
+        need("hc n", n.dlen(), nt * c)?;
+        need("hc dz", dz.dlen(), (nt - 1) * dz_stride + dzw)?;
+        need("hc up", up.dlen(), c * lowrank as usize)?;
+        need("hc input", input.dlen(), nt * hidden as usize)?;
+        let pinj = match inj {
+            Some(b) => {
+                need("hc inject", b.dlen(), nt * streams as usize)?;
+                b.dptr()
+            }
+            None => 0,
+        };
+        let (mut pn, mut pd, mut ds, mut pu, mut r, mut pi, mut pj, mut st, mut h) = (n.dptr(), dz.dptr(), dz_stride as u32, up.dptr(), lowrank, input.dptr(), pinj, streams, hidden);
+        let mut p = [param(&mut pn), param(&mut pd), param(&mut ds), param(&mut pu), param(&mut r), param(&mut pi), param(&mut pj), param(&mut st), param(&mut h)];
+        Self::go(&self.hc_mix, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p)
+    }
+
+    /// `x[t][k][i] += y[t][i] * inj[t][k]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_inject(&self, s: &Stream, x: &mut impl DevMut<f32>, y: &impl Dev<f32>, inj: &impl Dev<f32>, streams: u32, hidden: u32, ntok: u32) -> Result<()> {
+        let nt = ntok as usize;
+        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject y", y.dlen(), nt * hidden as usize)?;
+        need("inject scales", inj.dlen(), nt * streams as usize)?;
+        let (mut px, mut py, mut pj, mut st, mut h) = (x.dptr(), y.dptr(), inj.dptr(), streams, hidden);
+        let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut st), param(&mut h)];
+        Self::go(&self.hc_inject, s, Self::cfg(((streams * hidden).div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+
+    /// FP8 E4M3 bytes to f32 times `scale` (`n` values).
+    pub fn fp8_rows(&self, s: &Stream, rows: &impl Dev<u8>, out: &mut impl DevMut<f32>, scale: f32, n: usize) -> Result<()> {
+        need("fp8 rows", rows.dlen(), n)?;
+        need("fp8 out", out.dlen(), n)?;
+        let (mut pr, mut po, mut sc, mut nn) = (rows.dptr(), out.dptr(), scale, n as u64);
+        let mut p = [param(&mut pr), param(&mut po), param(&mut sc), param(&mut nn)];
+        Self::go(&self.fp8_rows, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// PLE gate per token and stream: `gated` (the PLE output before its conv term) and `line`
+    /// (the conv input), both `[t][streams * hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate(
+        &self,
+        s: &Stream,
+        key: &impl Dev<f32>,
+        x: &impl Dev<f32>,
+        value: &impl Dev<f32>,
+        nk: &impl Dev<f32>,
+        nq: &impl Dev<f32>,
+        nc: &impl Dev<f32>,
+        gated: &mut impl DevMut<f32>,
+        line: &mut impl DevMut<f32>,
+        streams: u32,
+        hidden: u32,
+        eps: f32,
+        ntok: u32,
+    ) -> Result<()> {
+        let (c, nt) = ((streams * hidden) as usize, ntok as usize);
+        for (what, len, want) in [
+            ("key", key.dlen(), nt * c),
+            ("x", x.dlen(), nt * c),
+            ("value", value.dlen(), nt * hidden as usize),
+            ("norm_key", nk.dlen(), c),
+            ("norm_query", nq.dlen(), c),
+            ("norm_conv", nc.dlen(), c),
+            ("gated", gated.dlen(), nt * c),
+            ("line", line.dlen(), nt * c),
+        ] {
+            need(&format!("ple {what}"), len, want)?;
+        }
+        let (mut pk, mut px, mut pv, mut pnk, mut pnq, mut pnc, mut pg, mut pl, mut st, mut h, mut e) =
+            (key.dptr(), x.dptr(), value.dptr(), nk.dptr(), nq.dptr(), nc.dptr(), gated.dptr(), line.dptr(), streams, hidden, eps);
+        let mut p = [param(&mut pk), param(&mut px), param(&mut pv), param(&mut pnk), param(&mut pnq), param(&mut pnc), param(&mut pg), param(&mut pl), param(&mut st), param(&mut h), param(&mut e)];
+        Self::go(&self.ple_gate, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)
+    }
+
+    /// PLE dilated conv + SiLU added to `out`, then the state update (`state`: `[hist][channels]`,
+    /// `hist = (kernel - 1) * dilation`; `w`: `[channels][kernel]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv(
+        &self,
+        s: &Stream,
+        out: &mut impl DevMut<f32>,
+        line: &impl Dev<f32>,
+        state: &mut impl DevMut<f32>,
+        w: &impl Dev<f32>,
+        channels: u32,
+        kernel: u32,
+        dilation: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let (c, nt) = (channels as usize, ntok as usize);
+        if kernel == 0 || dilation == 0 || ntok == 0 {
+            return Err(invalid(format!("qwen4 ple_conv: kernel {kernel} dilation {dilation} tokens {ntok}")));
+        }
+        let hist = (kernel - 1) * dilation;
+        need("ple conv out", out.dlen(), nt * c)?;
+        need("ple conv line", line.dlen(), nt * c)?;
+        need("ple conv state", state.dlen(), hist as usize * c)?;
+        need("ple conv weight", w.dlen(), c * kernel as usize)?;
+        let (mut po, mut pl, mut ps, mut pw, mut ch, mut k, mut d, mut hi) = (out.dptr(), line.dptr(), state.dptr(), w.dptr(), channels, kernel, dilation, hist);
+        let mut p = [param(&mut po), param(&mut pl), param(&mut ps), param(&mut pw), param(&mut ch), param(&mut k), param(&mut d), param(&mut hi)];
+        Self::go(&self.ple_conv, s, Self::cfg((channels.div_ceil(256), ntok, 1), 256, 0), &mut p)?;
+        let (mut pl, mut ps, mut ch, mut hi, mut n) = (line.dptr(), state.dptr(), channels, hist, ntok);
+        let mut p = [param(&mut pl), param(&mut ps), param(&mut ch), param(&mut hi), param(&mut n)];
+        Self::go(&self.ple_conv_state, s, Self::cfg((channels.div_ceil(256), 1, 1), 256, 0), &mut p)
+    }
+
+    /// GDN output norm: `y = rms(x_h) * w * gate(z_h)` per value head (f32 out).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm(
+        &self,
+        s: &Stream,
+        x: &impl Dev<f32>,
+        z: &impl Dev<f32>,
+        z_stride: usize,
+        w: &impl Dev<f32>,
+        y: &mut impl DevMut<f32>,
+        vh: u32,
+        dv: u32,
+        eps: f32,
+        gate: NormGate,
+        ntok: u32,
+    ) -> Result<()> {
+        let n = (ntok * vh * dv) as usize;
+        if ntok == 0 || dv == 0 || dv > 1024 || !dv.is_multiple_of(32) || z_stride < (vh * dv) as usize {
+            return Err(invalid(format!("qwen4 gated_norm: dv {dv} z_stride {z_stride}")));
+        }
+        need("gated_norm x", x.dlen(), n)?;
+        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + (vh * dv) as usize)?;
+        need("gated_norm w", w.dlen(), dv as usize)?;
+        need("gated_norm y", y.dlen(), n)?;
+        let (mut px, mut pz, mut zs, mut pw, mut py, mut v, mut d, mut e, mut kind) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), y.dptr(), vh, dv, eps, gate as u32);
+        let mut p = [param(&mut px), param(&mut pz), param(&mut zs), param(&mut pw), param(&mut py), param(&mut v), param(&mut d), param(&mut e), param(&mut kind)];
+        Self::go(&self.gated_norm, s, Self::cfg((vh, ntok, 1), dv, 0), &mut p)
+    }
+
+    /// Indexer queries (normalised, rotated at their positions) into `qi` (`[t][ih][idim]`), the
+    /// raw indexer keys into `raw` (`[capacity][idim]`), then the keys of the blocks this launch
+    /// completes into `bkeys` (`[capacity / c][idim]`). `qk` rows: `ih` query heads then the key
+    /// head, starting at column `off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_prep(
+        &self,
+        s: &Stream,
+        qk: &impl Dev<f32>,
+        row_stride: usize,
+        off: usize,
+        qn: &impl Dev<f32>,
+        kn: &impl Dev<f32>,
+        qi: &mut impl DevMut<f32>,
+        raw: &mut impl DevMut<f32>,
+        bkeys: &mut impl DevMut<f32>,
+        pos: &impl Dev<i32>,
+        ih: u32,
+        idim: u32,
+        c: u32,
+        rot: u32,
+        theta: f32,
+        eps: f32,
+        capacity: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let nt = ntok as usize;
+        let w = ((ih + 1) * idim) as usize;
+        if ntok == 0 || ih == 0 || c == 0 || idim > 256 || !idim.is_multiple_of(32) || rot > idim || !rot.is_multiple_of(2) || capacity == 0 || row_stride < off + w {
+            return Err(invalid(format!("qwen4 idx_prep: ih {ih} idim {idim} c {c} rot {rot} stride {row_stride} off {off}")));
+        }
+        need("idx qk", qk.dlen(), (nt - 1) * row_stride + off + w)?;
+        need("idx q norm", qn.dlen(), idim as usize)?;
+        need("idx k norm", kn.dlen(), idim as usize)?;
+        need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
+        need("idx raw", raw.dlen(), (capacity * idim) as usize)?;
+        need("idx block keys", bkeys.dlen(), (capacity / c * idim) as usize)?;
+        need("idx pos", pos.dlen(), 1)?;
+        let (mut pq, mut rs, mut of, mut pqn, mut pqi, mut pr, mut pp, mut h, mut d, mut ro, mut th, mut e, mut cap) =
+            (qk.dptr(), row_stride as u32, off as u32, qn.dptr(), qi.dptr(), raw.dptr(), pos.dptr(), ih, idim, rot, theta, eps, capacity);
+        let mut p = [
+            param(&mut pq),
+            param(&mut rs),
+            param(&mut of),
+            param(&mut pqn),
+            param(&mut pqi),
+            param(&mut pr),
+            param(&mut pp),
+            param(&mut h),
+            param(&mut d),
+            param(&mut ro),
+            param(&mut th),
+            param(&mut e),
+            param(&mut cap),
+        ];
+        Self::go(&self.idx_store, s, Self::cfg((ih + 1, ntok, 1), idim, 0), &mut p)?;
+        let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps);
+        let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e)];
+        Self::go(&self.idx_blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
+    }
+
+    /// Block scores (`[t][nbmax]`) and the kept blocks of every query (`kept`: `[t][k]`, ascending;
+    /// `nkept`: `[t]`). `nbmax` bounds the complete blocks of the last query (`capacity / c`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_select(
+        &self,
+        s: &Stream,
+        qi: &impl Dev<f32>,
+        bkeys: &impl Dev<f32>,
+        scores: &mut impl DevMut<f32>,
+        kept: &mut impl DevMut<i32>,
+        nkept: &mut impl DevMut<i32>,
+        pos: &impl Dev<i32>,
+        ih: u32,
+        idim: u32,
+        c: u32,
+        k: u32,
+        nbmax: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let nt = ntok as usize;
+        if ntok == 0 || nbmax == 0 || k == 0 || idim == 0 {
+            return Err(invalid(format!("qwen4 idx_select: nbmax {nbmax} k {k}")));
+        }
+        need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
+        need("idx block keys", bkeys.dlen(), (nbmax * idim) as usize)?;
+        need("idx scores", scores.dlen(), nt * nbmax as usize)?;
+        need("idx kept", kept.dlen(), nt * k as usize)?;
+        need("idx nkept", nkept.dlen(), nt)?;
+        let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax);
+        let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb)];
+        Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), ntok, 1), 256, 0), &mut p)?;
+        let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k);
+        let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk)];
+        Self::go(&self.idx_topk, s, Self::cfg((ntok, 1, 1), 1024, 0), &mut p)
+    }
+
+    /// Attention of `ntok` queries (`q`: `[t][heads][256]`, normalised and rotated) over their kept
+    /// positions in the f16 cache, into `out` (`[t][heads][256]`); `work`: [`sparse_workspace`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse(
+        &self,
+        s: &Stream,
+        q: &impl Dev<f32>,
+        kc: &impl Dev<u16>,
+        vc: &impl Dev<u16>,
+        work: &mut impl DevMut<f32>,
+        out: &mut impl DevMut<f32>,
+        kept: &impl Dev<i32>,
+        nkept: &impl Dev<i32>,
+        k: u32,
+        pos: &impl Dev<i32>,
+        heads: u32,
+        kvh: u32,
+        c: u32,
+        capacity: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let nt = ntok as usize;
+        if ntok == 0 || kvh == 0 || !heads.is_multiple_of(kvh) || c == 0 || capacity == 0 {
+            return Err(invalid(format!("qwen4 attn_sparse: heads {heads} kv {kvh} c {c}")));
+        }
+        let max_splits = sparse_max_splits(k);
+        need("sparse q", q.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse k cache", kc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
+        need("sparse v cache", vc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
+        need("sparse workspace", work.dlen(), sparse_workspace(ntok, heads, max_splits))?;
+        need("sparse out", out.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse kept", kept.dlen(), nt * k as usize)?;
+        need("sparse nkept", nkept.dlen(), nt)?;
+        let scale = 1.0 / (Q4_HD as f32).sqrt();
+        let (mut pq, mut pk, mut pv, mut pw, mut pke, mut pn, mut kk, mut pp, mut h, mut kv, mut sc, mut cc, mut cap, mut ms) =
+            (q.dptr(), kc.dptr(), vc.dptr(), work.dptr(), kept.dptr(), nkept.dptr(), k, pos.dptr(), heads, kvh, scale, c, capacity, max_splits);
+        let mut p = [
+            param(&mut pq),
+            param(&mut pk),
+            param(&mut pv),
+            param(&mut pw),
+            param(&mut pke),
+            param(&mut pn),
+            param(&mut kk),
+            param(&mut pp),
+            param(&mut h),
+            param(&mut kv),
+            param(&mut sc),
+            param(&mut cc),
+            param(&mut cap),
+            param(&mut ms),
+        ];
+        Self::go(&self.attn_sparse, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;
+        let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut ms) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, max_splits);
+        let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut ms)];
+        Self::go(&self.attn_sparse_merge, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p)
+    }
+
+    /// Softmax router top-k: `ids`, `w` (`[t][k]`) from `logits` (`[t][experts]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn router(&self, s: &Stream, logits: &impl Dev<f32>, experts: u32, k: u32, norm_topk: bool, ids: &mut impl DevMut<i32>, w: &mut impl DevMut<f32>, ntok: u32) -> Result<()> {
+        if ntok == 0 || experts == 0 || experts > 1024 || k == 0 || k > ROUTER_MAX_K || k > experts {
+            return Err(invalid(format!("qwen4 router: experts {experts} k {k}")));
+        }
+        let nt = ntok as usize;
+        need("router logits", logits.dlen(), nt * experts as usize)?;
+        need("router ids", ids.dlen(), nt * k as usize)?;
+        need("router weights", w.dlen(), nt * k as usize)?;
+        let (mut pl, mut e, mut kk, mut nm, mut pi, mut pw) = (logits.dptr(), experts, k, u32::from(norm_topk), ids.dptr(), w.dptr());
+        let mut p = [param(&mut pl), param(&mut e), param(&mut kk), param(&mut nm), param(&mut pi), param(&mut pw)];
+        Self::go(&self.router, s, Self::cfg((ntok, 1, 1), 32, 0), &mut p)
+    }
+
+    /// `xr[t * k + j] = x[t]` (rows of `dim`).
+    pub fn rep_rows(&self, s: &Stream, x: &impl Dev<f32>, xr: &mut impl DevMut<f32>, dim: u32, k: u32, ntok: u32) -> Result<()> {
+        need("rep x", x.dlen(), (ntok * dim) as usize)?;
+        need("rep out", xr.dlen(), (ntok * k * dim) as usize)?;
+        let (mut px, mut pr, mut d, mut kk) = (x.dptr(), xr.dptr(), dim, k);
+        let mut p = [param(&mut px), param(&mut pr), param(&mut d), param(&mut kk)];
+        Self::go(&self.rep_rows, s, Self::cfg((dim.div_ceil(256), ntok * k, 1), 256, 0), &mut p)
+    }
+
+    /// `out[r][i] = silu(gu[r][i]) * gu[r][n + i]` for `rows` rows `gu_stride` apart.
+    pub fn swiglu(&self, s: &Stream, gu: &impl Dev<f32>, gu_stride: usize, n: u32, out: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
+        if rows == 0 || gu_stride < 2 * n as usize {
+            return Err(invalid(format!("qwen4 swiglu: n {n} stride {gu_stride}")));
+        }
+        need("swiglu in", gu.dlen(), (rows as usize - 1) * gu_stride + 2 * n as usize)?;
+        need("swiglu out", out.dlen(), (rows * n) as usize)?;
+        let (mut pg, mut gs, mut nn, mut po) = (gu.dptr(), gu_stride as u32, n, out.dptr());
+        let mut p = [param(&mut pg), param(&mut gs), param(&mut nn), param(&mut po)];
+        Self::go(&self.swiglu, s, Self::cfg((n.div_ceil(256), rows, 1), 256, 0), &mut p)
+    }
+
+    /// `out[t] = sum_j w[t][j] y[t k + j] + sigmoid(sg[t * sg_stride]) sy[t]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine(
+        &self,
+        s: &Stream,
+        y: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        k: u32,
+        sy: &impl Dev<f32>,
+        sg: &impl Dev<f32>,
+        sg_stride: usize,
+        out: &mut impl DevMut<f32>,
+        dim: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let nt = ntok as usize;
+        if ntok == 0 || sg_stride == 0 {
+            return Err(invalid("qwen4 moe_combine: need tokens and a shared-gate stride".into()));
+        }
+        need("combine y", y.dlen(), nt * (k * dim) as usize)?;
+        need("combine w", w.dlen(), nt * k as usize)?;
+        need("combine shared", sy.dlen(), nt * dim as usize)?;
+        need("combine shared gate", sg.dlen(), (nt - 1) * sg_stride + 1)?;
+        need("combine out", out.dlen(), nt * dim as usize)?;
+        let (mut py, mut pw, mut kk, mut ps, mut pg, mut gs, mut po, mut d) = (y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32, out.dptr(), dim);
+        let mut p = [param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut po), param(&mut d)];
+        Self::go(&self.moe_combine, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+}

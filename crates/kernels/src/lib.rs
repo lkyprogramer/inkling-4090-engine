@@ -15,6 +15,7 @@ pub mod dspark;
 pub mod inkling;
 pub mod ops;
 pub mod qwen;
+pub mod qwen4;
 pub mod reference;
 
 use astral_core::{AstralError, Result};

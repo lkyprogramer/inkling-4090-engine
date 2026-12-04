@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Synthetic Minds LTD
+//
+// Qwen4-35B-A3B (`qwen4_moe` text model) operations that the Qwen3.5 kernels (qwen.cu) do not cover:
+// the four-stream gated residual (Q4-05), the PLE layer (Q4-05), the sigmoid-gated GDN norm
+// (Q4-06), the QSA indexer and the attention over its kept positions (Q4-07), and the MoE
+// router, expert plumbing and combine (Q4-08). Maths follows crates/model/src/qwen4/*_ref.rs,
+// which transcribe transformers 4906c77. Every activation is f32 and every reduction
+// accumulates in f32 (profile Q4-W4A16-REF: weights are dequantised exactly by the GEMV, the
+// activations are not rounded). Buffers are token-major ([t][...]); T tokens per launch. RMSNorm
+// weights arrive with the model's 1 + w already applied. Parameter lists are mirrored by
+// crates/kernels/src/qwen4.rs.
+
+#include <cuda_fp16.h>
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;\n griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT() do {} while (0)
+#endif
+
+typedef unsigned long long u64;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+// Sum over the block (blockDim.x a multiple of 32, at most 1024); every thread gets the total.
+__device__ float block_sum(float v) {
+    __shared__ float part[32];
+    __shared__ float total;
+    v = warp_sum(v);
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < (blockDim.x >> 5) ? part[lane] : 0.0f;
+        t = warp_sum(t);
+        if (lane == 0) total = t;
+    }
+    __syncthreads();
+    return total;
+}
+__device__ __forceinline__ float bf16f(u16 b) { return __uint_as_float((unsigned)b << 16); }
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+// E4M3FN (bias 7, 3 mantissa bits, no infinities, 0x7F / 0xFF NaN).
+__device__ __forceinline__ float e4m3fn(u8 b) {
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    float v;
+    if (e == 15u && m == 7u) v = __int_as_float(0x7fc00000);
+    else if (e == 0u) v = (float)m * 0.001953125f;   // m / 8 * 2^-6
+    else v = ldexpf(1.0f + (float)m * 0.125f, (int)e - 7);
+    return (b & 0x80u) ? -v : v;
+}
+
+// x += y over n values.
+extern "C" __global__ void astral_q4_add(float* __restrict__ x, const float* __restrict__ y, u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] += y[i];
+}
+
+// x *= sigmoid(g) over n values (the QSA output gate).
+extern "C" __global__ void astral_q4_mul_sigmoid(float* __restrict__ x, const float* __restrict__ g, u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] *= sigm(g[i]);
+}
+
+// Embedding rows (BF16, gathered on the host) repeated into every stream: x[t][s][i] = e[t][i].
+// grid = (ceil(hidden / 256), T).
+extern "C" __global__ void astral_q4_embed_streams(const u16* __restrict__ e, float* __restrict__ x, unsigned hidden, unsigned streams) { PDL_WAIT();
+    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const float v = bf16f(e[(u64)t * hidden + i]);
+    for (unsigned s = 0; s < streams; ++s) x[((u64)t * streams + s) * hidden + i] = v;
+}
+
+// RMSNorm of each group of `group` values: y[t][g group + i] = x * rsqrt(mean(x^2) + eps) * w[(g group + i) % w_period].
+// grid = (groups per row, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups(const float* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
+                                                                       unsigned w_period, float* __restrict__ y, unsigned y_stride,
+                                                                       unsigned group, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    const float* xr = x + (u64)t * x_stride + (u64)g * group;
+    float ss = 0.0f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) ss = fmaf(xr[i], xr[i], ss);
+    const float inv = rsqrtf(block_sum(ss) / (float)group + eps);
+    float* yr = y + (u64)t * y_stride + (u64)g * group;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) yr[i] = xr[i] * inv * w[((u64)g * group + i) % w_period];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gated residual (Q4-05). n: normalised streams [t][S H]; dz: [t][R (down) | S (inject)] rows
+// dz_stride apart, the GEMV of [input_mix_weight_down; block_inject_weight] with n. up: BF16
+// [S H][R]. Sub-layer input: in[t][i] = sum_k sigmoid(up[k H + i] . silu(dz[0..R] / S)) n[k][i] / S;
+// inject scales inj[t][k] = 2 sigmoid(dz[R + k] / S) (skipped when inj is null: the final mixer).
+// grid = (H / 8, T), 256 threads: warp w owns column i = 8 blockIdx.x + w, lanes split R.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
+                                                                   const u16* __restrict__ up, unsigned R, float* __restrict__ in,
+                                                                   float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
+    extern __shared__ float a[];   // [R]
+    const unsigned t = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const float* d = dz + (u64)t * dz_stride;
+    const float inv_s = 1.0f / (float)S;
+    for (unsigned r = threadIdx.x; r < R; r += blockDim.x) a[r] = silu(d[r] * inv_s);
+    if (inj && blockIdx.x == 0 && threadIdx.x < S) inj[(u64)t * S + threadIdx.x] = 2.0f * sigm(d[R + threadIdx.x] * inv_s);
+    __syncthreads();
+    const unsigned i = blockIdx.x * 8u + warp;
+    if (i >= H) return;
+    float acc = 0.0f;
+    for (unsigned k = 0; k < S; ++k) {
+        const u16* row = up + ((u64)k * H + i) * R;
+        float dot = 0.0f;
+        for (unsigned r = lane; r < R; r += 32u) dot = fmaf(bf16f(row[r]), a[r], dot);
+        dot = warp_sum(dot);
+        acc = fmaf(sigm(dot), n[((u64)t * S + k) * H + i], acc);
+    }
+    if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
+}
+
+// x[t][k][i] += y[t][i] * inj[t][k]. grid = (ceil(S H / 256), T).
+extern "C" __global__ void astral_q4_hc_inject(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
+    const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= S * H) return;
+    x[(u64)t * S * H + c] = fmaf(y[(u64)t * H + c % H], inj[(u64)t * S + c / H], x[(u64)t * S * H + c]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// PLE (Q4-05). FP8 E4M3 table rows (gathered on the host) to f32: out[i] = e4m3(rows[i]) * scale.
+extern "C" __global__ void astral_q4_fp8_rows(const u8* __restrict__ rows, float* __restrict__ out, float scale, u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) out[i] = e4m3fn(rows[i]) * scale;
+}
+
+// Per token and stream k: key = rms(key[t][k]) nk, query = rms(x[t][k]) nq, dot = key . query / sqrt(H),
+// g = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))); gated[t][k][i] = g value[t][i] (the PLE output
+// before the conv term) and line[t][k][i] = rms(gated[t][k]) nc (the conv input).
+// grid = (S, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate(const float* __restrict__ key, const float* __restrict__ x,
+                                                                     const float* __restrict__ value, const float* __restrict__ nk,
+                                                                     const float* __restrict__ nq, const float* __restrict__ nc,
+                                                                     float* __restrict__ gated, float* __restrict__ line,
+                                                                     unsigned S, unsigned H, float eps) { PDL_WAIT();
+    const unsigned k = blockIdx.x, t = blockIdx.y;
+    const u64 base = ((u64)t * S + k) * H;
+    const float* kr = key + base;
+    const float* xr = x + base;
+    const float* vr = value + (u64)t * H;
+    float sk = 0.0f, sq = 0.0f, sv = 0.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        sk = fmaf(kr[i], kr[i], sk);
+        sq = fmaf(xr[i], xr[i], sq);
+        sv = fmaf(vr[i], vr[i], sv);
+    }
+    const float ik = rsqrtf(block_sum(sk) / (float)H + eps), iq = rsqrtf(block_sum(sq) / (float)H + eps);
+    const float mv = block_sum(sv) / (float)H;
+    float dot = 0.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) dot = fmaf(kr[i] * ik * nk[(u64)k * H + i], xr[i] * iq * nq[(u64)k * H + i], dot);
+    dot = block_sum(dot) / sqrtf((float)H);
+    const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);   // torch.sign(0) = 0
+    const float g = sigm(sqrtf(fmaxf(fabsf(dot), 1e-6f)) * sign);
+    const float ig = rsqrtf(g * g * mv + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = g * vr[i];
+        gated[base + i] = v;
+        line[base + i] = v * ig * nc[(u64)k * H + i];
+    }
+}
+
+// Dilated causal depthwise conv over the conv inputs (state rows [hist][C], oldest first, then
+// line [t][C]) plus SiLU, added to out: out[t][c] += silu(sum_j w[c][j] L(t + hist - (K - 1 - j) dil)).
+// grid = (ceil(C / 256), T).
+extern "C" __global__ void astral_q4_ple_conv(float* __restrict__ out, const float* __restrict__ line, const float* __restrict__ state,
+                                              const float* __restrict__ w, unsigned C, unsigned K, unsigned dil, unsigned hist) { PDL_WAIT();
+    const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float acc = 0.0f;
+    for (unsigned j = 0; j < K; ++j) {
+        const int r = (int)(t + hist) - (int)((K - 1 - j) * dil);
+        const float v = r < (int)hist ? state[(u64)r * C + c] : line[(u64)(r - (int)hist) * C + c];
+        acc = fmaf(w[(u64)c * K + j], v, acc);
+    }
+    out[(u64)t * C + c] += silu(acc);
+}
+
+// state = the last hist rows of [state; line[0..ntok)]. One thread per channel, rows in order
+// (a row is read before it is overwritten). grid = ceil(C / 256).
+extern "C" __global__ void astral_q4_ple_conv_state(const float* __restrict__ line, float* __restrict__ state, unsigned C, unsigned hist, unsigned ntok) { PDL_WAIT();
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (unsigned r = 0; r < hist; ++r) {
+        const unsigned j = ntok + r;
+        state[(u64)r * C + c] = j < hist ? state[(u64)j * C + c] : line[(u64)(j - hist) * C + c];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GDN output norm (Q4-06): y = rms(x_h) * w * gate(z_h) per value head, gate = sigmoid (kind 1,
+// Qwen4) or silu (kind 0). x, y: [t][vh][dv]; z rows z_stride apart. grid = (vh, T), dv threads.
+extern "C" __global__ void astral_q4_gated_norm(const float* __restrict__ x, const float* __restrict__ z, unsigned z_stride,
+                                                const float* __restrict__ w, float* __restrict__ y, unsigned vh, unsigned dv,
+                                                float eps, unsigned kind) { PDL_WAIT();
+    const unsigned h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const u64 base = ((u64)t * vh + h) * dv;
+    const float v = i < dv ? x[base + i] : 0.0f;
+    const float inv = rsqrtf(block_sum(v * v) / (float)dv + eps);
+    if (i >= dv) return;
+    const float zv = z[(u64)t * z_stride + (u64)h * dv + i];
+    y[base + i] = v * inv * w[i] * (kind == 1u ? sigm(zv) : silu(zv));
+}
+
+// ---------------------------------------------------------------------------------------------
+// QSA indexer (Q4-07). rope_half: rotate-half on the first rot dims at position pos, inverse
+// frequencies as in qwen.cu (theta^(-2i/rot), f32), the half partner read from shared memory.
+__device__ __forceinline__ float rope_at(const float* xs, unsigned i, unsigned rot, unsigned pos, float theta) {
+    if (i >= rot) return xs[i];
+    const unsigned half = rot / 2u, f = i % half;
+    const float inv_freq = powf(theta, -2.0f * (float)f / (float)rot);
+    float sn, cs;
+    sincosf((float)pos * inv_freq, &sn, &cs);
+    return i < half ? xs[i] * cs - xs[i + half] * sn : xs[i] * cs + xs[i - half] * sn;
+}
+
+// Per token at position p = pos[0] + t: indexer query heads (rms * qn, rope at p) to qi
+// [t][ih][idim]; the raw indexer key (row offset off + ih idim) to raw[p][idim].
+// grid = (ih + 1, T), idim threads (128).
+extern "C" __global__ void astral_q4_idx_store(const float* __restrict__ qk, unsigned row_stride, unsigned off,
+                                               const float* __restrict__ qn, float* __restrict__ qi, float* __restrict__ raw,
+                                               const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned rot,
+                                               float theta, float eps, unsigned capacity) { PDL_WAIT();
+    __shared__ float xs[256];
+    const unsigned job = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const unsigned pos = min((unsigned)pos_p[0] + t, capacity - 1u);
+    const float x = qk[(u64)t * row_stride + off + (u64)job * idim + i];
+    if (job == ih) {
+        raw[(u64)pos * idim + i] = x;
+        return;
+    }
+    const float inv = rsqrtf(block_sum(x * x) / (float)idim + eps);
+    xs[i] = x * inv * qn[i];
+    __syncthreads();
+    qi[((u64)t * ih + job) * idim + i] = rope_at(xs, i, rot, pos, theta);
+}
+
+// Block keys of the blocks completed by this launch: block b (positions [b c, b c + c)) is
+// complete once p = b c + c - 1 has been stored. key = rope(rms(mean of the c raw keys) * kn, b c).
+// grid = (T / c + 1), idim threads; block j handles b = pos[0] / c + j.
+extern "C" __global__ void astral_q4_idx_blocks(const float* __restrict__ raw, float* __restrict__ bkeys, const float* __restrict__ kn,
+                                                const int* __restrict__ pos_p, unsigned ntok, unsigned c, unsigned idim, unsigned rot,
+                                                float theta, float eps) { PDL_WAIT();
+    __shared__ float xs[256];
+    const unsigned p0 = (unsigned)pos_p[0], i = threadIdx.x;
+    const unsigned b = p0 / c + blockIdx.x;
+    if ((u64)b * c + c > (u64)p0 + ntok) return;   // not complete yet
+    float m = 0.0f;
+    for (unsigned r = 0; r < c; ++r) m += raw[((u64)b * c + r) * idim + i];
+    m /= (float)c;
+    const float inv = rsqrtf(block_sum(m * m) / (float)idim + eps);
+    xs[i] = m * inv * kn[i];
+    __syncthreads();
+    bkeys[(u64)b * idim + i] = rope_at(xs, i, rot, b * c, theta);
+}
+
+// scores[t][b] = sum_h relu(qi[t][h] . bkeys[b]) / sqrt(idim) for the complete blocks b < (p + 1) / c.
+// grid = (ceil(nbmax / 8), T), 256 threads: one warp per block, lanes split idim (idim = 128).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                                                      float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                      unsigned ih, unsigned idim, unsigned c, unsigned nbmax) { PDL_WAIT();
+    const unsigned t = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned b = blockIdx.x * 8u + warp;
+    const unsigned nb = ((unsigned)pos_p[0] + t + 1u) / c;
+    if (b >= nb || b >= nbmax) return;
+    const float* kb = bkeys + (u64)b * idim;
+    float acc = 0.0f;
+    for (unsigned h = 0; h < ih; ++h) {
+        const float* q = qi + ((u64)t * ih + h) * idim;
+        float d = 0.0f;
+        for (unsigned j = lane; j < idim; j += 32u) d = fmaf(q[j], kb[j], d);
+        acc += fmaxf(warp_sum(d), 0.0f);
+    }
+    if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
+}
+
+// Inclusive scan of v over the block (1024 threads); also returns the block total.
+__device__ unsigned block_scan(unsigned v, unsigned* total) {
+    __shared__ unsigned ws[32];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= (unsigned)o) v += u;
+    }
+    __syncthreads();
+    if (lane == 31u) ws[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned w = lane < (blockDim.x >> 5) ? ws[lane] : 0u;
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned u = __shfl_up_sync(0xffffffffu, w, o);
+            if (lane >= (unsigned)o) w += u;
+        }
+        ws[lane] = w;
+    }
+    __syncthreads();
+    const unsigned r = v + (warp ? ws[warp - 1] : 0u);
+    *total = ws[(blockDim.x >> 5) - 1];
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ unsigned score_key(float s) {
+    const unsigned u = __float_as_uint(s);
+    return u == 0x80000000u ? 0u : u;   // scores are >= 0: their bits order like the values; -0 is 0
+}
+
+// Kept blocks of each query, ascending: all b < nb when nb <= K, else the K highest scores, the
+// lower block first among equal scores (radix select of the K-th largest key, then one ordered
+// pass). kept: [t][K], nkept[t]. grid = T, 1024 threads.
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
+                                                                      int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
+                                                                      unsigned K) { PDL_WAIT();
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sel_bin, sel_above;
+    const unsigned t = blockIdx.x, tid = threadIdx.x;
+    const unsigned nb = min(((unsigned)pos_p[0] + t + 1u) / c, nbmax);
+    const float* sc = scores + (u64)t * nbmax;
+    int* out = kept + (u64)t * K;
+    if (nb <= K) {
+        for (unsigned b = tid; b < nb; b += blockDim.x) out[b] = (int)b;
+        if (tid == 0) nkept[t] = (int)nb;
+        return;
+    }
+    unsigned prefix = 0u, mask = 0u, remaining = K;
+    for (int d = 24; d >= 0; d -= 8) {
+        for (unsigned j = tid; j < 256u; j += blockDim.x) hist[j] = 0u;
+        __syncthreads();
+        for (unsigned b = tid; b < nb; b += blockDim.x) {
+            const unsigned u = score_key(sc[b]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> d) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned above = 0u;
+            int bin = 255;
+            for (; bin > 0; --bin) {
+                if (above + hist[bin] >= remaining) break;
+                above += hist[bin];
+            }
+            sel_bin = (unsigned)bin;
+            sel_above = above;
+        }
+        __syncthreads();
+        prefix |= sel_bin << d;
+        mask |= 255u << d;
+        remaining -= sel_above;
+        __syncthreads();
+    }
+    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept.
+    unsigned eq_carry = 0u, sel_carry = 0u;
+    for (unsigned base = 0; base < nb; base += blockDim.x) {
+        const unsigned b = base + tid;
+        const unsigned u = b < nb ? score_key(sc[b]) : 0u;
+        const unsigned gt = (b < nb && u > prefix) ? 1u : 0u, eq = (b < nb && u == prefix) ? 1u : 0u;
+        unsigned eq_tot, sel_tot;
+        const unsigned eq_rank = block_scan(eq, &eq_tot) - eq + eq_carry;
+        const unsigned take = gt | (eq & (eq_rank < remaining ? 1u : 0u));
+        const unsigned at = block_scan(take, &sel_tot) - take + sel_carry;
+        if (take) out[at] = (int)b;
+        eq_carry += eq_tot;
+        sel_carry += sel_tot;
+    }
+    if (tid == 0) nkept[t] = (int)K;
+}
+
+// Attention over the kept positions (head_dim 256): the kept blocks' c positions each, then the
+// tail [nb c, p]. Splits of SPARSE_SB kept blocks (SPARSE_SB c positions); the split after the
+// last block split holds the tail. grid = (heads, max_splits, T), 4 warps, one warp per key at a
+// time (lane = 8 dims), online softmax per warp, merged per block into
+// part[t][h][split] = {m, l, acc[256]}; astral_q4_attn_sparse_merge combines the splits.
+#define Q4_HD 256
+#define SPARSE_SB 16
+__device__ __forceinline__ unsigned sparse_splits(unsigned nk, unsigned nb, unsigned c, unsigned pos) {
+    return (nk + SPARSE_SB - 1u) / SPARSE_SB + ((pos + 1u > nb * c) ? 1u : 0u);
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_attn_sparse(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                                        const __half* __restrict__ vc, float* __restrict__ part,
+                                                                        const int* __restrict__ kept, const int* __restrict__ nkept,
+                                                                        unsigned K, const int* __restrict__ pos_p, unsigned heads,
+                                                                        unsigned kvh, float scale, unsigned c, unsigned capacity,
+                                                                        unsigned max_splits) { PDL_WAIT();
+    const unsigned h = blockIdx.x, sp = blockIdx.y, z = blockIdx.z;
+    const unsigned g = h / (heads / kvh);
+    const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
+    const unsigned nb = (pos + 1u) / c, nk = (unsigned)nkept[z];
+    const unsigned bsplits = (nk + SPARSE_SB - 1u) / SPARSE_SB;
+    if (sp >= sparse_splits(nk, nb, c, pos) || sp >= max_splits) return;
+    const int* kb = kept + (u64)z * K;
+    // Slots of this split: kept blocks [sp SB, sp SB + SB) x c positions, or the tail.
+    const bool tail = sp == bsplits;
+    const unsigned nslot = tail ? pos + 1u - nb * c : min(SPARSE_SB, nk - sp * SPARSE_SB) * c;
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned width = kvh * Q4_HD;
+    const float* qh = q + ((u64)z * heads + h) * Q4_HD + lane * 8u;
+    float qv[8];
+#pragma unroll
+    for (unsigned d = 0; d < 8; ++d) qv[d] = qh[d];
+    float m = -INFINITY, l = 0.0f, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (unsigned s = warp; s < nslot; s += 4u) {
+        const unsigned j = tail ? nb * c + s : (unsigned)kb[sp * SPARSE_SB + s / c] * c + s % c;
+        const uint4 kr = *reinterpret_cast<const uint4*>(kc + (u64)j * width + (u64)g * Q4_HD + lane * 8u);
+        const uint4 vr = *reinterpret_cast<const uint4*>(vc + (u64)j * width + (u64)g * Q4_HD + lane * 8u);
+        const __half2* kh2 = reinterpret_cast<const __half2*>(&kr);
+        const __half2* vh2 = reinterpret_cast<const __half2*>(&vr);
+        float sc = 0.0f;
+#pragma unroll
+        for (unsigned d = 0; d < 4; ++d) {
+            const float2 kk = __half22float2(kh2[d]);
+            sc = fmaf(qv[2 * d], kk.x, sc);
+            sc = fmaf(qv[2 * d + 1], kk.y, sc);
+        }
+        sc = warp_sum(sc) * scale;
+        const float mx = fmaxf(m, sc);
+        const float cf = expf(m - mx), p = expf(sc - mx);
+        l = l * cf + p;
+#pragma unroll
+        for (unsigned d = 0; d < 4; ++d) {
+            const float2 vv = __half22float2(vh2[d]);
+            acc[2 * d] = fmaf(p, vv.x, acc[2 * d] * cf);
+            acc[2 * d + 1] = fmaf(p, vv.y, acc[2 * d + 1] * cf);
+        }
+        m = mx;
+    }
+    __shared__ float wm[4], wl[4], wacc[4][Q4_HD];
+    if (lane == 0) { wm[warp] = m; wl[warp] = l; }
+#pragma unroll
+    for (unsigned d = 0; d < 8; ++d) wacc[warp][lane * 8u + d] = acc[d];
+    __syncthreads();
+    const float M = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+    float* out = part + (((u64)z * heads + h) * max_splits + sp) * (Q4_HD + 2);
+    for (unsigned d = threadIdx.x; d < Q4_HD; d += blockDim.x) {
+        float a = 0.0f;
+        for (unsigned w = 0; w < 4; ++w) a = fmaf(wacc[w][d], wm[w] == -INFINITY ? 0.0f : expf(wm[w] - M), a);
+        out[2 + d] = a;
+    }
+    if (threadIdx.x == 0) {
+        float L = 0.0f;
+        for (unsigned w = 0; w < 4; ++w) L = fmaf(wl[w], wm[w] == -INFINITY ? 0.0f : expf(wm[w] - M), L);
+        out[0] = M;
+        out[1] = L;
+    }
+}
+// grid = (heads, T), 256 threads.
+extern "C" __global__ void astral_q4_attn_sparse_merge(const float* __restrict__ part, float* __restrict__ out, const int* __restrict__ nkept,
+                                                       const int* __restrict__ pos_p, unsigned c, unsigned capacity, unsigned max_splits) { PDL_WAIT();
+    const unsigned h = blockIdx.x, z = blockIdx.y, heads = gridDim.x;
+    const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
+    const unsigned n_splits = min(sparse_splits((unsigned)nkept[z], (pos + 1u) / c, c, pos), max_splits);
+    const float* p = part + ((u64)z * heads + h) * max_splits * (Q4_HD + 2);
+    float M = -INFINITY;
+    for (unsigned s = 0; s < n_splits; ++s) M = fmaxf(M, p[(u64)s * (Q4_HD + 2)]);
+    for (unsigned d = threadIdx.x; d < Q4_HD; d += blockDim.x) {
+        float L = 0.0f, acc = 0.0f;
+        for (unsigned s = 0; s < n_splits; ++s) {
+            const float* ps = p + (u64)s * (Q4_HD + 2);
+            const float f = ps[0] == -INFINITY ? 0.0f : expf(ps[0] - M);
+            L = fmaf(ps[1], f, L);
+            acc = fmaf(ps[2 + d], f, acc);
+        }
+        out[((u64)z * heads + h) * Q4_HD + d] = acc / L;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MoE (Q4-08). Router: softmax over E logits (f32), the top k (higher probability first, the
+// lower expert on ties), weights renormalised over the k when norm != 0. One warp per token,
+// E <= 1024. ids, w: [t][k].
+extern "C" __global__ void astral_q4_router(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, int* __restrict__ ids,
+                                            float* __restrict__ w) { PDL_WAIT();
+    const unsigned t = blockIdx.x, lane = threadIdx.x;
+    const float* l = logits + (u64)t * E;
+    float mx = -INFINITY;
+    for (unsigned e = lane; e < E; e += 32u) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float z = 0.0f;
+    for (unsigned e = lane; e < E; e += 32u) z += expf(l[e] - mx);
+    z = warp_sum(z);
+    unsigned taken = 0u;   // bit j: this lane's expert lane + 32 j is already picked (E <= 1024)
+    float wsum = 0.0f, wv[16];
+    int iv[16];
+    for (unsigned r = 0; r < k && r < 16u; ++r) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (unsigned e = lane, j = 0; e < E; e += 32u, ++j) {
+            if (taken & (1u << j)) continue;
+            const float v = l[e];
+            if (v > bv || (v == bv && (int)e < bi)) { bv = v; bi = (int)e; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
+        const float p = expf(bv - mx) / z;
+        wv[r] = p;
+        iv[r] = bi;
+        wsum += p;
+    }
+    if (lane == 0) {
+        for (unsigned r = 0; r < k && r < 16u; ++r) {
+            ids[(u64)t * k + r] = iv[r];
+            w[(u64)t * k + r] = norm ? wv[r] / wsum : wv[r];
+        }
+    }
+}
+
+// xr[t k + j] = x[t] (rows of dim): the expert GEMV reads one input row per (token, slot).
+// grid = (ceil(dim / 256), T k).
+extern "C" __global__ void astral_q4_rep_rows(const float* __restrict__ x, float* __restrict__ xr, unsigned dim, unsigned k) { PDL_WAIT();
+    const unsigned r = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    xr[(u64)r * dim + i] = x[(u64)(r / k) * dim + i];
+}
+
+// out[r][i] = silu(gu[r][i]) * gu[r][n + i] for rows gu_stride apart. grid = (ceil(n / 256), rows).
+extern "C" __global__ void astral_q4_swiglu(const float* __restrict__ gu, unsigned gu_stride, unsigned n, float* __restrict__ out) { PDL_WAIT();
+    const unsigned r = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* g = gu + (u64)r * gu_stride;
+    out[(u64)r * n + i] = silu(g[i]) * g[n + i];
+}
+
+// out[t][i] = sum_j w[t][j] y[t k + j][i] + sigmoid(sg[t sg_stride]) sy[t][i] (routed experts in
+// route order, then the gated shared expert). grid = (ceil(dim / 256), T).
+extern "C" __global__ void astral_q4_moe_combine(const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+                                                 const float* __restrict__ sg, unsigned sg_stride, float* __restrict__ out, unsigned dim) { PDL_WAIT();
+    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float acc = 0.0f;
+    for (unsigned j = 0; j < k; ++j) acc = fmaf(w[(u64)t * k + j], y[((u64)t * k + j) * dim + i], acc);
+    out[(u64)t * dim + i] = fmaf(sigm(sg[(u64)t * sg_stride]), sy[(u64)t * dim + i], acc);
+}

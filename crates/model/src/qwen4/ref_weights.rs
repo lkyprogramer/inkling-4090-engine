@@ -120,6 +120,8 @@ pub struct RefRun {
     pub logits: Vec<f64>,
     /// RMS of each layer's output streams, per token: `[layers][tokens]`.
     pub layer_rms: Vec<Vec<f64>>,
+    /// Each layer's output streams, `[layers][tokens * streams * hidden]`.
+    pub layer_out: Vec<Vec<f64>>,
     /// Kept positions per QSA layer (layer index, per token).
     pub kept: Vec<(usize, Vec<Vec<usize>>)>,
 }
@@ -331,7 +333,7 @@ impl Checkpoint {
         let c = d.streams * h;
         let layer_rms = outs.iter().map(|o| o.chunks(c).map(|xt| (xt.iter().map(|a| a * a).sum::<f64>() / c as f64).sqrt()).collect()).collect();
         let kept = kept.into_iter().enumerate().filter_map(|(i, k)| k.map(|k| (i, k))).collect();
-        Ok(RefRun { logits, layer_rms, kept })
+        Ok(RefRun { logits, layer_rms, layer_out: outs, kept })
     }
 }
 

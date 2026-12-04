@@ -8,6 +8,7 @@
 //!   astral gguf-info <model> [--tensors]   summarise model weights (metadata, types, layout)
 //!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
 //!   astral qwen4-ref <dir> <out> [--no-ple] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
+//!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] <ids...|@file>   Qwen4 GPU session trace (Q4-08)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
@@ -24,7 +25,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         Some("dump-logits") if args.len() >= 4 => cmd_dump_logits(&args[1], &args[2], &args[3]),
         Some("xm-score") if args.len() >= 4 => cmd_xm_score(&args[1], &args[2], &args[3]),
         Some("qwen4-ref") if args.len() >= 4 => cmd_qwen4_ref(&args[1], &args[2], &args[3..]),
+        Some("qwen4-gpu") if args.len() >= 4 => cmd_qwen4_gpu(&args[1], &args[2], &args[3..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
         Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
@@ -112,11 +114,124 @@ fn cmd_selftest() -> Result<bool> {
     Ok(all)
 }
 
+/// `qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] <ids...|@file>`: the Q4-08 GPU
+/// session (profile P0) on a Qwen4 release checkpoint. Runs the prompt in one launch with every
+/// layer's output copied out and writes `<out>.json` (as `qwen4-ref`: per position the top 10, the
+/// log-sum-exp and the next token's NLL; per layer the stream RMS; QSA kept counts; plus load and
+/// run times and device bytes), `<out>.logits.f32` and `<out>.layers.f32`. With `--teacher`, the
+/// prompt runs a second time with each layer's input replaced by the reference's
+/// (`<ref out>.layers.f32` of `qwen4-ref` on the same ids): `<out>.teacher.layers.f32` is every
+/// layer's output from the reference's input. Then the prompt runs one token per launch and
+/// `stepwise` reports each position's largest logit difference from the trace (chunk invariance).
+/// `--generate n`: then n greedy steps from the prompt.
+fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_model::qwen4::session::{Session, Weights};
+    use serde_json::json;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-gpu: {m}"));
+    let (mut capacity, mut teacher, mut generate, mut i) = (8192u32, None::<String>, 0usize, 0usize);
+    while i < args.len() && args[i].starts_with("--") {
+        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
+        match args[i].as_str() {
+            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
+            "--teacher" => teacher = Some(v.clone()),
+            "--generate" => generate = v.parse().map_err(|_| bad(format!("generate {v}")))?,
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+    let toks = read_ids(&args[i..])?;
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let t0 = std::time::Instant::now();
+    let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-gpu: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    let (load_s, weight_bytes) = (t0.elapsed().as_secs_f64(), w.bytes);
+    let tmax = toks.len().clamp(1, 128);
+    if toks.len() > tmax {
+        return Err(bad(format!("{} tokens; a trace runs at most {tmax} in one launch", toks.len())));
+    }
+    let mut sess = Session::new(&ctx, w, capacity, tmax, tmax)?;
+    let spec = sess.w.spec.clone();
+    let (v, shw) = (spec.vocab as usize, (spec.hidden * spec.hc.streams) as usize);
+    let t1 = std::time::Instant::now();
+    let tr = sess.trace(&toks, None)?;
+    let run_s = t1.elapsed().as_secs_f64();
+    let report_of = |logits: &[f32]| -> Vec<serde_json::Value> {
+        logits
+            .chunks(v)
+            .enumerate()
+            .map(|(p, l)| {
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = mx + l.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+                let mut idx: Vec<usize> = (0..v).collect();
+                idx.select_nth_unstable_by(10, |&a, &b| l[b].total_cmp(&l[a]));
+                let mut top = idx[..10].to_vec();
+                top.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let next = toks.get(p + 1).map(|&n| lse - l[n as usize] as f64);
+                json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next})
+            })
+            .collect()
+    };
+    let rms = |o: &[f32]| -> Vec<f64> { o.chunks(shw).map(|x| (x.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>() / shw as f64).sqrt()).collect() };
+    let mut report = json!({
+        "dir": dir, "tokens": toks, "capacity": capacity, "profile": "P0 Q4-W4A16-REF (f32 activations, eager)",
+        "load_seconds": load_s, "weight_bytes": weight_bytes, "trace_seconds": run_s,
+        "positions": report_of(&tr.logits), "layer_rms": tr.layer_out.iter().map(|o| rms(o)).collect::<Vec<_>>(),
+        "qsa_kept": tr.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+    });
+    let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    std::fs::write(format!("{out}.logits.f32"), f32s(&tr.logits))?;
+    std::fs::write(format!("{out}.layers.f32"), tr.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+    if let Some(tp) = teacher {
+        let b = std::fs::read(format!("{tp}.layers.f32"))?;
+        let all: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let per = toks.len() * shw;
+        if all.len() != spec.layers.len() * per {
+            return Err(bad(format!("teacher {tp}: {} values, expected {} layers x {per}", all.len(), spec.layers.len())));
+        }
+        sess.reset()?;
+        let f = |li: usize| all[(li - 1) * per..li * per].to_vec();
+        let tt = sess.trace(&toks, Some(&f))?;
+        std::fs::write(format!("{out}.teacher.layers.f32"), tt.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+        report["teacher"] = json!({"ref": tp, "positions": report_of(&tt.logits)});
+    }
+    // Chunk invariance: the prompt again, one token per launch (GDN recurrent path, single-query
+    // indexer and reader), against the one-launch trace.
+    sess.reset()?;
+    let (mut max_abs, mut agree) = (Vec::new(), 0usize);
+    let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+    for (p, &tk) in toks.iter().enumerate() {
+        let l = sess.step(tk)?;
+        let r = &tr.logits[p * v..(p + 1) * v];
+        max_abs.push(l.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
+        agree += usize::from(argmax(&l) == argmax(r));
+    }
+    report["stepwise"] = json!({"max_abs_logit_diff": max_abs, "argmax_agree": agree});
+    if generate > 0 {
+        sess.reset()?;
+        let t2 = std::time::Instant::now();
+        let mut logits = sess.prefill(&toks)?;
+        let prefill_s = t2.elapsed().as_secs_f64();
+        let (mut out_ids, t3) = (Vec::new(), std::time::Instant::now());
+        for _ in 0..generate {
+            let next = argmax(&logits) as u32;
+            out_ids.push(next);
+            if spec.eos.contains(&next) {
+                break;
+            }
+            logits = sess.step(next)?;
+        }
+        report["generate"] = json!({"ids": out_ids, "prefill_seconds": prefill_s, "decode_seconds": t3.elapsed().as_secs_f64()});
+    }
+    std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    eprintln!("qwen4-gpu: load {load_s:.0} s, trace {run_s:.2} s, {} weight MiB", weight_bytes >> 20);
+    Ok(true)
+}
+
 /// `qwen4-ref <dir> <out> [--no-ple] <ids...|@file>`: the Q4-08 CPU reference on a Qwen4 release checkpoint
 /// (f64, ModelOpt NVFP4 experts dequantised, one layer in memory at a time; minutes per token).
 /// Writes `<out>.json` (per position the top 10 logits, the log-sum-exp and the next token's NLL;
 /// per layer the RMS of the output streams; QSA kept-position counts) and `<out>.logits.f32`
-/// (`[tokens][vocab]`, little-endian). `--no-ple` drops the PLE layer (a negative control).
+/// (`[tokens][vocab]`, little-endian) and `<out>.layers.f32` (every layer's output streams,
+/// `[layers][tokens][streams * hidden]`). `--no-ple` drops the PLE layer (a negative control).
 fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
     use serde_json::json;
     let no_ple = ids.first().is_some_and(|a| a == "--no-ple");
@@ -142,6 +257,8 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     let bytes: Vec<u8> = run.logits.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.logits.f32"), bytes)?;
+    let layers: Vec<u8> = run.layer_out.iter().flatten().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+    std::fs::write(format!("{out}.layers.f32"), layers)?;
     eprintln!("qwen4-ref: {} tokens in {:.0} s", toks.len(), t0.elapsed().as_secs_f64());
     Ok(true)
 }

@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Synthetic Minds LTD
+//! Qwen4-35B-A3B on the GPU (Q4-08), numerics profile P0 / `Q4-W4A16-REF`, eager launches.
+//!
+//! Weights come from the ModelOpt NVFP4 release: the routed experts stay NVFP4 (one copy, no
+//! prefill fragment planes, `weight_scale_2` as the per-expert matrix scale; gate and up share it,
+//! checked on load), every other matrix stays BF16; the embedding table and the FP8 PLE table stay
+//! in host memory and are read by rows. Every GEMV takes f32 activations and accumulates in f32,
+//! so this session differs from the CPU reference ([`super::ref_weights`]) only by f32 rounding;
+//! faster profiles (int8 / f16 activations, tensor-core prefill, graphs) are later work with their
+//! own gates.
+//!
+//! One request at a time: [`Session::prefill`] / [`Session::step`] advance `pos`; [`Session::reset`]
+//! clears every state (GDN conv and recurrence, QSA K/V and indexer keys, PLE conv rows and token
+//! history). [`Session::trace`] runs a prompt with every layer's output copied out, optionally
+//! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
+
+use super::config::{GateKind, LayerKind, Qwen4Spec};
+use super::ple_hash::PleHash;
+use super::weights::PREFIX;
+use astral_core::{AstralError, Result};
+use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
+use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
+use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
+use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4Ops};
+use astral_kernels::KernelRegistry;
+use astral_loader::safetensors_set::SafetensorsSet;
+use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
+use std::path::Path;
+use std::sync::Arc;
+
+fn bad(m: String) -> AstralError {
+    AstralError::Invalid(format!("qwen4 session: {m}"))
+}
+
+fn to_f32(dtype: &str, b: &[u8], name: &str) -> Result<Vec<f32>> {
+    Ok(match dtype {
+        "BF16" => b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect(),
+        "F32" => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        d => return Err(bad(format!("{name}: dtype {d}, expected BF16 or F32"))),
+    })
+}
+
+struct Load<'a> {
+    set: &'a SafetensorsSet,
+    ctx: &'a Arc<Context>,
+    bytes: usize,
+}
+
+impl Load<'_> {
+    fn full(name: &str) -> String {
+        if name == "lm_head.weight" {
+            name.to_string()
+        } else {
+            format!("{PREFIX}{name}")
+        }
+    }
+
+    fn read(&self, name: &str) -> Result<(String, Vec<u64>, Vec<u8>)> {
+        let full = Self::full(name);
+        let t = self.set.tensor(&full).ok_or_else(|| bad(format!("missing tensor {full}")))?;
+        let (dtype, shape) = (t.dtype.clone(), t.shape.clone());
+        Ok((dtype, shape, self.set.read(&full, 4 << 30)?))
+    }
+
+    fn f32s(&self, name: &str) -> Result<Vec<f32>> {
+        let (dtype, _, b) = self.read(name)?;
+        to_f32(&dtype, &b, name)
+    }
+
+    /// A vector on the device; `plus_one`: an RMSNorm weight of the model's `1 + w` form.
+    fn vec(&mut self, name: &str, plus_one: bool) -> Result<DeviceBuffer<f32>> {
+        let mut v = self.f32s(name)?;
+        if plus_one {
+            v.iter_mut().for_each(|x| *x += 1.0);
+        }
+        self.bytes += v.len() * 4;
+        DeviceBuffer::from_slice(self.ctx, &v)
+    }
+
+    /// A BF16 tensor's raw values on the device.
+    fn bf16(&mut self, name: &str) -> Result<DeviceBuffer<u16>> {
+        let (dtype, _, b) = self.read(name)?;
+        if dtype != "BF16" {
+            return Err(bad(format!("{name}: dtype {dtype}, expected BF16")));
+        }
+        let v: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        self.bytes += b.len();
+        DeviceBuffer::from_slice(self.ctx, &v)
+    }
+
+    /// BF16 matrices with the same columns stacked by rows into one GEMV matrix.
+    fn mat(&mut self, names: &[String]) -> Result<GemvMatrix> {
+        let (mut raw, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+        for name in names {
+            let (dtype, shape, b) = self.read(name)?;
+            let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
+            if dtype != "BF16" || (k != 0 && k != *cols) {
+                return Err(bad(format!("{name}: {dtype} {shape:?} (expected BF16 with {k} columns)")));
+            }
+            k = *cols;
+            n += rows;
+            raw.extend_from_slice(&b);
+        }
+        let m = GemvMatrix::upload(self.ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+        self.bytes += m.bytes();
+        Ok(m)
+    }
+
+    /// The routed experts of one layer as two NVFP4 stacks: `gate_up` (`[gate inter | up inter][hidden]`
+    /// per expert) and `down` (`[hidden][inter]`), each expert's `weight_scale_2` its matrix scale.
+    fn experts(&mut self, base: &str, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
+        let planes = |l: &Self, name: &str, n: usize, k: usize| -> Result<astral_quant::Nvfp4Planes> {
+            let w = l.read(&format!("{name}.weight"))?.2;
+            let s = l.read(&format!("{name}.weight_scale"))?.2;
+            let s2 = l.read(&format!("{name}.weight_scale_2"))?.2;
+            let [a, b, c, d] = s2.as_slice() else { return Err(bad(format!("{name}.weight_scale_2: {} bytes", s2.len()))) };
+            modelopt_nvfp4_to_planes(&w, &s, f32::from_le_bytes([*a, *b, *c, *d]), n, k)
+        };
+        let (mut gq, mut ga, mut gs) = (Vec::with_capacity(experts * inter * hidden), Vec::new(), Vec::with_capacity(experts));
+        let (mut dq, mut da, mut ds) = (Vec::with_capacity(experts * inter * hidden / 2), Vec::new(), Vec::with_capacity(experts));
+        for e in 0..experts {
+            let b = format!("{base}.{e}");
+            let g = planes(self, &format!("{b}.gate_proj"), inter, hidden)?;
+            let u = planes(self, &format!("{b}.up_proj"), inter, hidden)?;
+            let gu = stack_nvfp4_rows(&[&g, &u])?;
+            gq.extend_from_slice(&gu.qs);
+            ga.extend_from_slice(&gu.aux);
+            gs.push(gu.mat_scale);
+            let d = planes(self, &format!("{b}.down_proj"), hidden, inter)?;
+            dq.extend_from_slice(&d.qs);
+            da.extend_from_slice(&d.aux);
+            ds.push(d.mat_scale);
+        }
+        let gate_up = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &gq, &ga, Some(&gs))?;
+        let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &dq, &da, Some(&ds))?;
+        self.bytes += gate_up.bytes() + down.bytes() + 8 * experts;
+        Ok((gate_up, down))
+    }
+}
+
+/// A gated residual: per-stream norm, `[down; inject]` as one GEMV, `up` for the mix kernel.
+struct Hc {
+    norm: DeviceBuffer<f32>,
+    dz: GemvMatrix,
+    up: DeviceBuffer<u16>,
+    inject: bool,
+}
+
+struct Ple {
+    key: GemvMatrix,
+    value: GemvMatrix,
+    nk: DeviceBuffer<f32>,
+    nq: DeviceBuffer<f32>,
+    nc: DeviceBuffer<f32>,
+    conv: DeviceBuffer<f32>,
+    hash: PleHash,
+    /// `…ngram_embedding` (full name); shards `{table}.shard_{i}.weight`.
+    table: String,
+    rows_per_part: usize,
+    scale: f32,
+}
+
+enum Mixer {
+    Gdn {
+        /// [in_proj_qkv; in_proj_z].
+        wqkvz: GemvMatrix,
+        /// [in_proj_a; in_proj_b].
+        wab: GemvMatrix,
+        conv: DeviceBuffer<f32>,
+        neg_a: DeviceBuffer<f32>,
+        dt_bias: DeviceBuffer<f32>,
+        norm: DeviceBuffer<f32>,
+        out: GemvMatrix,
+    },
+    Qsa {
+        /// [q_proj (query, gate per head); k_proj; v_proj; indexer.index_qk_proj].
+        wqkvi: GemvMatrix,
+        wo: GemvMatrix,
+        q_norm: DeviceBuffer<f32>,
+        k_norm: DeviceBuffer<f32>,
+        iq_norm: DeviceBuffer<f32>,
+        ik_norm: DeviceBuffer<f32>,
+    },
+}
+
+struct Moe {
+    router: GemvMatrix,
+    gate_up: GemvMatrix,
+    down: GemvMatrix,
+    /// [shared gate_proj; shared up_proj; shared_expert_gate].
+    shared_gu: GemvMatrix,
+    shared_down: GemvMatrix,
+}
+
+struct Layer {
+    ple: Option<Ple>,
+    attn_hc: Hc,
+    mixer: Mixer,
+    mlp_hc: Hc,
+    moe: Moe,
+}
+
+pub struct Weights {
+    pub spec: Qwen4Spec,
+    set: Arc<SafetensorsSet>,
+    layers: Vec<Layer>,
+    final_hc: Hc,
+    lm_head: GemvMatrix,
+    /// Device bytes of the weights.
+    pub bytes: usize,
+}
+
+impl Weights {
+    /// Loads the release checkpoint in `dir`; `progress(layer)` after each layer.
+    pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
+        let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
+        let set = Arc::new(SafetensorsSet::open(dir)?);
+        let s = spec.clone();
+        let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
+        if s.qsa.head_dim != astral_kernels::qwen4::Q4_HD || s.gdn.key_dim != 128 || s.gdn.value_dim != 128 || s.gdn.conv_kernel != 4 || s.qsa.index_kv_heads != 1 {
+            return Err(bad(format!("unsupported shapes: QSA head {} GDN {}x{} conv {} indexer kv heads {}", s.qsa.head_dim, s.gdn.key_dim, s.gdn.value_dim, s.gdn.conv_kernel, s.qsa.index_kv_heads)));
+        }
+        let mut l = Load { set: &set, ctx, bytes: 0 };
+        let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
+            let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
+            if inject {
+                dz.push(format!("{base}.block_inject_weight.weight"));
+            }
+            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: l.mat(&dz)?, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
+                return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
+            }
+            Ok(hc)
+        };
+        let mut layers = Vec::with_capacity(s.layers.len());
+        for (li, kind) in s.layers.iter().enumerate() {
+            let b = format!("layers.{li}");
+            let ple = if li as u32 == s.ple.layer {
+                let p = &s.ple;
+                let e = format!("{b}.ple.ple_embedding");
+                let i64s = |l: &Load, n: &str| -> Result<Vec<i64>> { Ok(l.read(&format!("{e}.{n}"))?.2.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect()) };
+                let hash = PleHash {
+                    ngram: p.ngram as usize,
+                    heads_per_ngram: p.heads_per_ngram as usize,
+                    eos: i64::from(*s.eos.first().ok_or_else(|| bad("no eos_token_id".into()))?),
+                    multipliers: i64s(&l, "layer_multipliers")?,
+                    head_sizes: i64s(&l, "ngram_heads_vocab_sizes")?,
+                    head_offsets: i64s(&l, "ngram_heads_offsets")?,
+                };
+                let table = format!("{PREFIX}{e}.ngram_embedding");
+                let t0 = set.tensor(&format!("{table}.shard_0.weight")).ok_or_else(|| bad(format!("no {table}.shard_0.weight")))?;
+                if t0.dtype != "F8_E4M3" || t0.shape.get(1).copied() != Some(u64::from(p.head_dim())) {
+                    return Err(bad(format!("PLE table shard 0: {} {:?}", t0.dtype, t0.shape)));
+                }
+                let rows_per_part = t0.shape[0] as usize;
+                let problems = hash.problems(u64::from(s.vocab), u64::from(p.parts) * rows_per_part as u64, p.vocab_divisible_by);
+                if !problems.is_empty() {
+                    return Err(bad(format!("PLE hash constants: {problems:?}")));
+                }
+                let scale = l.f32s(&format!("{e}.ngram_embedding.weight_scale"))?;
+                Some(Ple {
+                    key: l.mat(&[format!("{b}.ple.key_proj.weight")])?,
+                    value: l.mat(&[format!("{b}.ple.value_proj.weight")])?,
+                    nk: l.vec(&format!("{b}.ple.norm_key.weight"), true)?,
+                    nq: l.vec(&format!("{b}.ple.norm_query.weight"), true)?,
+                    nc: l.vec(&format!("{b}.ple.norm_conv.weight"), true)?,
+                    conv: l.vec(&format!("{b}.ple.conv1d.weight"), false)?,
+                    hash,
+                    table,
+                    rows_per_part,
+                    scale: *scale.first().ok_or_else(|| bad("empty PLE weight_scale".into()))?,
+                })
+            } else {
+                None
+            };
+            let mixer = match kind {
+                LayerKind::Gdn => {
+                    let a = format!("{b}.linear_attn");
+                    let a_log = l.f32s(&format!("{a}.A_log"))?;
+                    let neg_a: Vec<f32> = a_log.iter().map(|x| -x.exp()).collect();
+                    Mixer::Gdn {
+                        wqkvz: l.mat(&[format!("{a}.in_proj_qkv.weight"), format!("{a}.in_proj_z.weight")])?,
+                        wab: l.mat(&[format!("{a}.in_proj_a.weight"), format!("{a}.in_proj_b.weight")])?,
+                        conv: l.vec(&format!("{a}.conv1d.weight"), false)?,
+                        neg_a: DeviceBuffer::from_slice(ctx, &neg_a)?,
+                        dt_bias: l.vec(&format!("{a}.dt_bias"), false)?,
+                        norm: l.vec(&format!("{a}.norm.weight"), false)?,
+                        out: l.mat(&[format!("{a}.out_proj.weight")])?,
+                    }
+                }
+                LayerKind::Qsa => {
+                    let a = format!("{b}.self_attn");
+                    Mixer::Qsa {
+                        wqkvi: l.mat(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight"), format!("{a}.indexer.index_qk_proj.weight")])?,
+                        wo: l.mat(&[format!("{a}.o_proj.weight")])?,
+                        q_norm: l.vec(&format!("{a}.q_norm.weight"), true)?,
+                        k_norm: l.vec(&format!("{a}.k_norm.weight"), true)?,
+                        iq_norm: l.vec(&format!("{a}.indexer.q_layernorm.weight"), true)?,
+                        ik_norm: l.vec(&format!("{a}.indexer.k_layernorm.weight"), true)?,
+                    }
+                }
+            };
+            let m = format!("{b}.mlp");
+            let (gate_up, down) = l.experts(&format!("{m}.experts"), s.moe.experts as usize, s.moe.inter as usize, h)?;
+            let moe = Moe {
+                router: l.mat(&[format!("{m}.gate.weight")])?,
+                gate_up,
+                down,
+                shared_gu: l.mat(&[format!("{m}.shared_expert.gate_proj.weight"), format!("{m}.shared_expert.up_proj.weight"), format!("{m}.shared_expert_gate.weight")])?,
+                shared_down: l.mat(&[format!("{m}.shared_expert.down_proj.weight")])?,
+            };
+            layers.push(Layer { ple, attn_hc: hc(&mut l, &format!("{b}.attn_hyper_connection"), true)?, mixer, mlp_hc: hc(&mut l, &format!("{b}.mlp_hyper_connection"), true)?, moe });
+            progress(li);
+        }
+        let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
+        let lm_head = l.mat(&["lm_head.weight".to_string()])?;
+        let bytes = l.bytes;
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes })
+    }
+}
+
+enum MixState {
+    Gdn { conv: DeviceBuffer<f32>, ssm: DeviceBuffer<f32> },
+    Qsa { kc: DeviceBuffer<u16>, vc: DeviceBuffer<u16>, raw: DeviceBuffer<f32>, bkeys: DeviceBuffer<f32> },
+}
+
+struct LayerState {
+    mix: MixState,
+    ple_conv: Option<DeviceBuffer<f32>>,
+}
+
+/// Device scratch for up to `tmax` tokens per launch.
+struct Scratch {
+    tmax: usize,
+    lmax: usize,
+    emb: DeviceBuffer<u16>,
+    x: DeviceBuffer<f32>,
+    n: DeviceBuffer<f32>,
+    dz: DeviceBuffer<f32>,
+    inp: DeviceBuffer<f32>,
+    inj: DeviceBuffer<f32>,
+    o: DeviceBuffer<f32>,
+    qkvz: DeviceBuffer<f32>,
+    ab: DeviceBuffer<f32>,
+    qkvc: DeviceBuffer<f32>,
+    beta: DeviceBuffer<f32>,
+    g: DeviceBuffer<f32>,
+    core: DeviceBuffer<f32>,
+    gdn_scratch: DeviceBuffer<f32>,
+    gn: DeviceBuffer<f32>,
+    qkvi: DeviceBuffer<f32>,
+    q: DeviceBuffer<f32>,
+    gate: DeviceBuffer<f32>,
+    attn: DeviceBuffer<f32>,
+    qi: DeviceBuffer<f32>,
+    scores: DeviceBuffer<f32>,
+    kept: DeviceBuffer<i32>,
+    nkept: DeviceBuffer<i32>,
+    work: DeviceBuffer<f32>,
+    ple_rows: DeviceBuffer<u8>,
+    em: DeviceBuffer<f32>,
+    key: DeviceBuffer<f32>,
+    value: DeviceBuffer<f32>,
+    gated: DeviceBuffer<f32>,
+    line: DeviceBuffer<f32>,
+    rl: DeviceBuffer<f32>,
+    ids: DeviceBuffer<i32>,
+    rw: DeviceBuffer<f32>,
+    xr: DeviceBuffer<f32>,
+    gu: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+    sgu: DeviceBuffer<f32>,
+    sact: DeviceBuffer<f32>,
+    sy: DeviceBuffer<f32>,
+    zero_ids: DeviceBuffer<i32>,
+    pos: DeviceBuffer<i32>,
+    logits: DeviceBuffer<f32>,
+}
+
+struct Ops {
+    gemv: Gemv,
+    qw: QwenOps,
+    q4: Qwen4Ops,
+}
+
+/// What a [`Session::trace`] run returns.
+#[derive(Debug, Clone, Default)]
+pub struct Trace {
+    /// Logits of every position, `[tokens][vocab]`.
+    pub logits: Vec<f32>,
+    /// Each layer's output streams, `[tokens][streams * hidden]`.
+    pub layer_out: Vec<Vec<f32>>,
+    /// Kept positions per QSA layer (layer index, per token).
+    pub kept: Vec<(usize, Vec<Vec<usize>>)>,
+}
+
+pub struct Session {
+    pub w: Weights,
+    stream: Stream,
+    ops: Ops,
+    states: Vec<LayerState>,
+    ple_history: Vec<i64>,
+    s: Scratch,
+    pub capacity: u32,
+    pub pos: u32,
+}
+
+impl Session {
+    /// A session for `capacity` positions, launching up to `tmax` tokens at a time, with logits
+    /// for up to `lmax` positions per launch ([`Session::trace`] needs `lmax >= tokens`).
+    pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32, tmax: usize, lmax: usize) -> Result<Self> {
+        let s = w.spec.clone();
+        let c = s.qsa.compress;
+        if capacity == 0 || !capacity.is_multiple_of(c) || tmax == 0 || lmax == 0 || lmax > tmax {
+            return Err(bad(format!("capacity {capacity} (a multiple of {c}), tmax {tmax}, lmax {lmax}")));
+        }
+        let reg = KernelRegistry::load(ctx)?;
+        let ops = Ops { gemv: Gemv::new(&reg)?, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
+        let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
+        let sh = st * h;
+        let (vh, dv) = (s.gdn.value_heads as usize, s.gdn.value_dim as usize);
+        let qkvw = ((2 * s.gdn.key_heads + s.gdn.value_heads) * s.gdn.key_dim) as usize;
+        let q = &s.qsa;
+        let (heads, kvh, hd, ih, idim) = (q.heads as usize, q.kv_heads as usize, q.head_dim as usize, q.index_heads as usize, q.index_head_dim as usize);
+        let qrow = (2 * heads + 2 * kvh) * hd + (ih + 1) * idim;
+        let (k, ex, inter, si) = (s.moe.top_k as usize, s.moe.experts as usize, s.moe.inter as usize, s.moe.shared_inter as usize);
+        let e = s.ple.embed_dim as usize;
+        let nbmax = (capacity / c) as usize;
+        let kb = q.block_topk() as usize;
+        let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
+        let mut states = Vec::with_capacity(s.layers.len());
+        for (li, kind) in s.layers.iter().enumerate() {
+            let mix = match kind {
+                LayerKind::Gdn => MixState::Gdn { conv: z(3 * qkvw)?, ssm: z(vh * dv * dv)? },
+                LayerKind::Qsa => MixState::Qsa {
+                    kc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
+                    vc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
+                    raw: z(capacity as usize * idim)?,
+                    bkeys: z(nbmax * idim)?,
+                },
+            };
+            states.push(LayerState { mix, ple_conv: if li as u32 == s.ple.layer { Some(z(hist * sh)?) } else { None } });
+        }
+        let t = tmax;
+        let sc = Scratch {
+            tmax,
+            lmax,
+            emb: DeviceBuffer::zeroed(ctx, t * h)?,
+            x: z(t * sh)?,
+            n: z(t * sh)?,
+            dz: z(t * (r + st))?,
+            inp: z(t * h)?,
+            inj: z(t * st)?,
+            o: z(t * h)?,
+            qkvz: z(t * (qkvw + vh * dv))?,
+            ab: z(t * 2 * vh)?,
+            qkvc: z(t * qkvw)?,
+            beta: z(t * vh)?,
+            g: z(t * vh)?,
+            core: z(t * vh * dv)?,
+            gdn_scratch: z(gdn_scratch(t as u32, vh as u32))?,
+            gn: z(t * vh * dv)?,
+            qkvi: z(t * qrow)?,
+            q: z(t * heads * hd)?,
+            gate: z(t * heads * hd)?,
+            attn: z(t * heads * hd)?,
+            qi: z(t * ih * idim)?,
+            scores: z(t * nbmax)?,
+            kept: DeviceBuffer::zeroed(ctx, t * kb)?,
+            nkept: DeviceBuffer::zeroed(ctx, t)?,
+            work: z(sparse_workspace(t as u32, heads as u32, sparse_max_splits(kb as u32)))?,
+            ple_rows: DeviceBuffer::zeroed(ctx, t * e)?,
+            em: z(t * e)?,
+            key: z(t * sh)?,
+            value: z(t * h)?,
+            gated: z(t * sh)?,
+            line: z(t * sh)?,
+            rl: z(t * ex)?,
+            ids: DeviceBuffer::zeroed(ctx, t * k)?,
+            rw: z(t * k)?,
+            xr: z(t * k * h)?,
+            gu: z(t * k * 2 * inter)?,
+            act: z(t * k * inter)?,
+            y: z(t * k * h)?,
+            sgu: z(t * (2 * si + 1))?,
+            sact: z(t * si)?,
+            sy: z(t * h)?,
+            zero_ids: DeviceBuffer::zeroed(ctx, t)?,
+            pos: DeviceBuffer::zeroed(ctx, 1)?,
+            logits: z(lmax * s.vocab as usize)?,
+        };
+        let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
+        Ok(Self { w, stream: Stream::new(ctx)?, ops, states, ple_history, s: sc, capacity, pos: 0 })
+    }
+
+    /// Forget the request: zero every state, reset the PLE token history and the position.
+    pub fn reset(&mut self) -> Result<()> {
+        for st in &mut self.states {
+            match &mut st.mix {
+                MixState::Gdn { conv, ssm } => {
+                    conv.zero_async(&self.stream)?;
+                    ssm.zero_async(&self.stream)?;
+                }
+                MixState::Qsa { kc, vc, raw, bkeys } => {
+                    kc.zero_async(&self.stream)?;
+                    vc.zero_async(&self.stream)?;
+                    raw.zero_async(&self.stream)?;
+                    bkeys.zero_async(&self.stream)?;
+                }
+            }
+            if let Some(c) = &mut st.ple_conv {
+                c.zero_async(&self.stream)?;
+            }
+        }
+        self.stream.synchronize()?;
+        self.ple_history.fill(i64::from(self.w.spec.eos[0]));
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// Host-side inputs of one launch: embedding rows, PLE table rows (advancing the token history), position.
+    fn upload(&mut self, tokens: &[u32]) -> Result<()> {
+        let s = &self.w.spec;
+        let h = s.hidden as usize;
+        let emb_name = format!("{PREFIX}embed_tokens.weight");
+        let mut rows = vec![0u16; self.s.tmax * h];
+        let mut b = vec![0u8; 2 * h];
+        for (i, &t) in tokens.iter().enumerate() {
+            if t >= s.vocab {
+                return Err(bad(format!("token {t} outside the vocabulary")));
+            }
+            self.w.set.read_range(&emb_name, t as u64 * 2 * h as u64, &mut b)?;
+            for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(b.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes(*c);
+            }
+        }
+        self.s.emb.copy_from_slice(&rows)?;
+        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
+            let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
+            let ids = p.hash.ids(&mut self.ple_history, &toks);
+            let d = s.ple.head_dim() as usize;
+            let mut bytes = vec![0u8; self.s.tmax * s.ple.embed_dim as usize];
+            for (j, &r) in ids.iter().enumerate() {
+                let r = usize::try_from(r).map_err(|_| bad(format!("PLE row id {r}")))?;
+                let name = format!("{}.shard_{}.weight", p.table, r / p.rows_per_part);
+                self.w.set.read_range(&name, ((r % p.rows_per_part) * d) as u64, &mut bytes[j * d..(j + 1) * d])?;
+            }
+            self.s.ple_rows.copy_from_slice(&bytes)?;
+        }
+        self.s.pos.copy_from_slice(&[self.pos as i32])
+    }
+
+    /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
+    /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`).
+    fn launch(&mut self, tokens: &[u32], nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>) -> Result<()> {
+        let t = tokens.len();
+        if t == 0 || t > self.s.tmax || nl > t || nl > self.s.lmax || self.pos as usize + t > self.capacity as usize {
+            return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
+        }
+        self.upload(tokens)?;
+        let Session { w, stream, ops, states, s, capacity, .. } = self;
+        let sp = &w.spec;
+        let (h, stn) = (sp.hidden, sp.hc.streams);
+        let nt = t as u32;
+        let shw = (h * stn) as usize;
+        ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?;
+        for (li, (layer, state)) in w.layers.iter().zip(states.iter_mut()).enumerate() {
+            if let Some(f) = teacher
+                && li > 0
+            {
+                stream.synchronize()?;
+                let mut v = f(li);
+                if v.len() != t * shw {
+                    return Err(bad(format!("teacher input of layer {li}: {} values for {t} tokens", v.len())));
+                }
+                v.resize(s.x.len(), 0.0);
+                s.x.copy_from_slice(&v)?;
+            }
+            layer_forward(ops, stream, sp, layer, state, s, *capacity, nt)?;
+            if let Some(tr) = trace.as_deref_mut() {
+                stream.synchronize()?;
+                tr.layer_out.push(s.x.to_vec_range(0, t * shw)?);
+                if matches!(layer.mixer, Mixer::Qsa { .. }) {
+                    let kb = sp.qsa.block_topk() as usize;
+                    let (kept, nk) = (s.kept.to_vec_range(0, t * kb)?, s.nkept.to_vec_range(0, t)?);
+                    let c = sp.qsa.compress as usize;
+                    let p0 = (s.pos.to_vec()?[0]) as usize;
+                    let lists = (0..t)
+                        .map(|j| {
+                            let p = p0 + j;
+                            let nb = (p + 1) / c;
+                            let mut v: Vec<usize> = kept[j * kb..j * kb + nk[j] as usize].iter().flat_map(|&b| (b as usize * c)..(b as usize * c + c)).collect();
+                            v.extend(nb * c..=p);
+                            v
+                        })
+                        .collect();
+                    tr.kept.push((li, lists));
+                }
+            }
+        }
+        // Final mixer and the LM head for the last nl tokens.
+        let fh = &w.final_hc;
+        ops.q4.rms_groups(stream, &s.x, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+        mm(ops, stream, &fh.dz, &s.n, &mut s.dz, t, &s.zero_ids)?;
+        ops.q4.hc_mix(stream, &s.n, &s.dz, fh.dz.n as usize, &fh.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
+        let last = s.inp.view((t - nl) * h as usize, nl * h as usize)?;
+        mm(ops, stream, &w.lm_head, &last, &mut s.logits, nl, &s.zero_ids)?;
+        stream.synchronize()?;
+        self.pos += nt;
+        Ok(())
+    }
+
+    /// The prompt in launches of `tmax`; returns the logits after its last token.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(bad("empty prompt".into()));
+        }
+        for chunk in tokens.chunks(self.s.tmax) {
+            self.launch(chunk, 1, None, None)?;
+        }
+        self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+    }
+
+    /// One token; returns the logits after it.
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.launch(&[token], 1, None, None)?;
+        self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+    }
+
+    /// A whole prompt in one launch from the current position, with every position's logits and
+    /// every layer's output; `teacher(layer)` (layers >= 1) replaces that layer's input streams.
+    pub fn trace(&mut self, tokens: &[u32], teacher: Option<&dyn Fn(usize) -> Vec<f32>>) -> Result<Trace> {
+        let mut tr = Trace::default();
+        self.launch(tokens, tokens.len(), Some(&mut tr), teacher)?;
+        tr.logits = self.s.logits.to_vec_range(0, tokens.len() * self.w.spec.vocab as usize)?;
+        Ok(tr)
+    }
+}
+
+/// `y = W x` for `nt` rows (f32 activations, f32 accumulation).
+fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl astral_gpu::DevMut<f32>, nt: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
+    ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
+}
+
+/// One gated-residual step: normalise the streams, mix them into `s.inp`, run `sub` (which leaves
+/// its output in `s.o`), inject it back.
+fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
+    let (h, stn) = (sp.hidden, sp.hc.streams);
+    let shw = (h * stn) as usize;
+    ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+    mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
+    ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
+    debug_assert!(hc.inject);
+    sub(s)?;
+    ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, state: &mut LayerState, s: &mut Scratch, capacity: u32, nt: u32) -> Result<()> {
+    let (h, stn) = (sp.hidden, sp.hc.streams);
+    let (shw, t) = ((h * stn) as usize, nt as usize);
+    let eps = sp.rms_eps as f32;
+    if let (Some(p), Some(cst)) = (&l.ple, state.ple_conv.as_mut()) {
+        let e = sp.ple.embed_dim as usize;
+        ops.q4.fp8_rows(st, &s.ple_rows, &mut s.em, p.scale, t * e)?;
+        mm(ops, st, &p.key, &s.em, &mut s.key, t, &s.zero_ids)?;
+        mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
+        ops.q4.ple_gate(st, &s.key, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.gated, &mut s.line, stn, h, eps, nt)?;
+        ops.q4.ple_conv(st, &mut s.gated, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+        ops.q4.add(st, &mut s.x, &s.gated, t * shw)?;
+    }
+    hc_step(ops, st, sp, &l.attn_hc, s, nt, |s| match (&l.mixer, &mut state.mix) {
+        (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
+            let g = &sp.gdn;
+            let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };
+            let qkvw = shape.qkv_width() as usize;
+            let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
+            let row = qkvw + zw;
+            mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?;
+            mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
+            ops.qw.conv_silu(st, &s.qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
+            let (a, b) = (s.ab.view(0, s.ab.len())?, s.ab.view(vh, s.ab.len() - vh)?);
+            ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+            let z = s.qkvz.view(qkvw, s.qkvz.len() - qkvw)?;
+            let gate = match g.output_gate {
+                GateKind::Sigmoid => NormGate::Sigmoid,
+                GateKind::Silu => NormGate::Silu,
+            };
+            ops.q4.gated_norm(st, &s.core, &z, row, norm, &mut s.gn, g.value_heads, g.value_dim, eps, gate, nt)?;
+            mm(ops, st, out, &s.gn, &mut s.o, t, &s.zero_ids)
+        }
+        (Mixer::Qsa { wqkvi, wo, q_norm, k_norm, iq_norm, ik_norm }, MixState::Qsa { kc, vc, raw, bkeys }) => {
+            let q = &sp.qsa;
+            let (heads, kvh, hd) = (q.heads, q.kv_heads, q.head_dim);
+            let row = wqkvi.n as usize;
+            let off = ((2 * heads + 2 * kvh) * hd) as usize;
+            let theta = q.rope_theta as f32;
+            let kb = q.block_topk();
+            mm(ops, st, wqkvi, &s.inp, &mut s.qkvi, t, &s.zero_ids)?;
+            ops.qw.attn_prep(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?;
+            ops.q4.idx_prep(st, &s.qkvi, row, off, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
+            ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
+            ops.q4.attn_sparse(st, &s.q, &*kc, &*vc, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?;
+            ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
+            mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids)
+        }
+        _ => Err(bad("layer and state kinds differ".into())),
+    })?;
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, |s| {
+        let m = &sp.moe;
+        let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
+        let tk = t * k as usize;
+        mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
+        ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
+        ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
+        let ids = s.ids.view(0, tk)?;
+        ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+        ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+        ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+        mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+        let sgw = (2 * si + 1) as usize;
+        ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
+        mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
+        let sg = s.sgu.view(2 * si as usize, s.sgu.len() - 2 * si as usize)?;
+        ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)
+    })
+}
