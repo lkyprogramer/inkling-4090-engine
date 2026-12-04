@@ -2084,10 +2084,23 @@ __device__ __forceinline__ void attn_prefill_body(
         }
     }
     float ra[16], rb[16];
+    // QI8: the 16 relative-bias coefficients of the block's rows live in smem instead (the int8 Q K^T needs the
+    // registers); the same values, read in the same order. Each warp reads only its own 16 rows.
+    __shared__ __align__(16) float Rs[QI8 ? FA_Q * 16 : 4];
+    if constexpr (QI8) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned i = 4u * t + j;
+            Rs[(warp * 16u + g) * 16u + i] = i < n_rel ? r[((u64)la * heads + h) * n_rel + i] : 0.0f;
+            Rs[(warp * 16u + g + 8u) * 16u + i] = i < n_rel ? r[((u64)lb * heads + h) * n_rel + i] : 0.0f;
+        }
+        __syncwarp();
+    } else {
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) {
         ra[i] = i < n_rel ? r[((u64)la * heads + h) * n_rel + i] : 0.0f;
         rb[i] = i < n_rel ? r[((u64)lb * heads + h) * n_rel + i] : 0.0f;
+    }
     }
     const float ska = sink[(u64)la * heads + h], skb = sink[(u64)lb * heads + h];
     // Key range of the whole block.
@@ -2240,7 +2253,9 @@ __device__ __forceinline__ void attn_prefill_body(
                         const unsigned dlo = first > kb + FA_K - 1u ? first - (kb + FA_K - 1u) : 0u;
                         const float4* br = KV8 ? reinterpret_cast<const float4*>(rel_bias + (u64)dist * n_rel)
                                                : reinterpret_cast<const float4*>(Bs + (dist - dlo) * FA_BLD);   // K22-G
-                        const float* rr = rowb ? rb : ra;
+                        const float* rr;
+                        if constexpr (QI8) rr = Rs + (warp * 16u + g + (rowb ? 8u : 0u)) * 16u;
+                        else rr = rowb ? rb : ra;
 #pragma unroll
                         for (unsigned v = 0; v < 4; ++v) {
                             if (v * 4u < n_rel) {
