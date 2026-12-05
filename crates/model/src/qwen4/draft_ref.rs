@@ -25,7 +25,8 @@
 //!   `logit + sum_r pred[prev]_r (W h)_r succ[cand]_r`, `prev` the anchor for row 1 and the previous
 //!   pick after it; the first maximum wins.
 //!
-//! The tests check this structure on a small seeded draft; a SpecForge fixture follows with Q4-11.
+//! The tests check this structure on a small seeded draft, and the whole proposal step against
+//! SpecForge itself on a seeded two-layer draft (`testdata/draft_oracle.json`).
 
 use super::qsa_ref::rope;
 use super::reference::{matvec, silu, TableRows};
@@ -680,6 +681,116 @@ mod tests {
         assert_eq!(path.len(), s.block - 1);
         assert!(path.iter().zip(&cands).all(|(t, c)| c.iter().any(|(id, _)| id == t)));
         assert_eq!(path, d.propose(&hidden, &lm, 5));
+    }
+
+    /// Q4-11 step 1b: SpecForge `9d585d67` itself (`DFlash2DraftModel`, eager, float32) on a seeded
+    /// two-layer draft, from the lab package's `tools/q4/q4_draft_oracle.py`: random weights under the
+    /// release names, a window of 10 shorter than the first case's context, 2 convolution groups of 8
+    /// channels. This reference, built from those weights, must give SpecForge's final hidden rows
+    /// and top-k logits within float32 rounding, the same candidates and the same greedy path; every
+    /// fixture tensor is one it reads.
+    #[test]
+    fn matches_specforge_fixture() {
+        let v: Value = serde_json::from_str(include_str!("testdata/draft_oracle.json")).unwrap();
+        let (c, att) = (&v["config"], &v["config"]["attention_configs"]["swa"]);
+        let (sc, cv) = (&c["spec_config"], &c["conv_configs"]["conv"]);
+        let n = |o: &Value| o.as_u64().unwrap() as usize;
+        let s = DraftSpec {
+            hidden: n(&c["hidden_size"]),
+            layers: n(&c["num_hidden_layers"]),
+            heads: n(&att["num_attention_heads"]),
+            kv_heads: n(&att["num_key_value_heads"]),
+            head_dim: n(&att["head_dim"]),
+            inter: n(&c["mlp_configs"]["dense"]["intermediate_size"]),
+            eps: c["norm_config"]["eps"].as_f64().unwrap(),
+            rope_theta: c["rope_parameters"]["rope_theta"].as_f64().unwrap(),
+            window: n(&att["sliding_window"]),
+            block: n(&sc["block"]["block_size"]),
+            target_layer_ids: sc["target_features"]["target_layer_ids"].as_array().unwrap().iter().map(n).collect(),
+            mask_token: n(&sc["target_features"]["mask_token_id"]) as u32,
+            conv_kernel: n(&cv["kernel_size"]),
+            conv_group: n(&cv["group_size"]),
+            selector_rank: n(&sc["selector_rank"]),
+            top_k: n(&sc["selector_top_k"]),
+            vocab: n(&c["vocab_size"]),
+        };
+        // Fixture options this reference does not read must be the ones it implements.
+        assert_eq!((c["norm_config"]["weight_offset"].as_u64(), att["qk_norm_position"].as_str(), att["is_causal"].as_bool()), (Some(0), Some("before_rope"), Some(true)));
+        assert_eq!((sc["output_multiplier"].as_f64(), &sc["final_logit_softcapping"], c["target_logit_transform"]["type"].as_str()), (Some(1.0), &Value::Null, Some("none")));
+        let ws = v["weights"].as_object().unwrap();
+        let used = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let w = |name: &str, shape: &[usize]| -> Vec<f64> {
+            let t = &ws[name];
+            assert_eq!(t["shape"].as_array().unwrap().iter().map(n).collect::<Vec<_>>(), shape, "{name}");
+            used.borrow_mut().insert(name.to_string());
+            t["data"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
+        };
+        let (h, hd, k, g) = (s.hidden, s.head_dim, s.conv_kernel, s.hidden / s.conv_group);
+        let th = n(&sc["target_features"]["hidden_size"]);
+        let taps = s.target_layer_ids.len();
+        let conv = |p: &str| Conv { base: w(&format!("{p}.base_kernel"), &[2, k, h]), proj: w(&format!("{p}.kernel_projection.weight"), &[2 * k * g, h]) };
+        let layers = (0..s.layers)
+            .map(|i| {
+                let a = |nm: &str, shape: &[usize]| w(&format!("layers.{i}.{nm}"), shape);
+                DraftLayer {
+                    input_norm: a("input_layernorm.weight", &[h]),
+                    post_norm: a("post_attention_layernorm.weight", &[h]),
+                    q_proj: a("self_attn.q_proj.weight", &[s.heads * hd, h]),
+                    k_proj: a("self_attn.k_proj.weight", &[s.kv_heads * hd, h]),
+                    v_proj: a("self_attn.v_proj.weight", &[s.kv_heads * hd, h]),
+                    o_proj: a("self_attn.o_proj.weight", &[h, s.heads * hd]),
+                    q_norm: a("self_attn.q_norm.weight", &[hd]),
+                    k_norm: a("self_attn.k_norm.weight", &[hd]),
+                    gate: a("mlp.gate_proj.weight", &[s.inter, h]),
+                    up: a("mlp.up_proj.weight", &[s.inter, h]),
+                    down: a("mlp.down_proj.weight", &[h, s.inter]),
+                    attn_conv: conv(&format!("layers.{i}.attention_conv")),
+                    mlp_conv: conv(&format!("layers.{i}.mlp_conv")),
+                }
+            })
+            .collect();
+        let table = |nm: &str, width: usize| DenseTable { head_dim: width, data: w(nm, &[s.vocab, width]) };
+        let d = Draft {
+            target_hidden: th,
+            fc: w("fc.weight", &[h, taps * th]),
+            hidden_norm: w("hidden_norm.weight", &[h]),
+            norm: w("norm.weight", &[h]),
+            sel_proj: w("candidate_selector.hidden_projection.weight", &[s.selector_rank, h]),
+            pred: Box::new(table("candidate_selector.predecessor_codebook", s.selector_rank)),
+            succ: Box::new(table("candidate_selector.successor_codebook", s.selector_rank)),
+            layers,
+            spec: s.clone(),
+        };
+        let (emb, lm) = (table("embed_tokens.weight", h), table("lm_head.weight", h));
+        assert_eq!(*used.borrow(), ws.keys().cloned().collect::<std::collections::BTreeSet<_>>());
+        let fl = |x: &Value| -> Vec<f64> { x.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let cases = v["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 2);
+        for case in cases {
+            let (p, anchor) = (n(&case["p"]), n(&case["anchor"]) as u32);
+            let feats = fl(&case["feats"]);
+            assert_eq!(feats.len(), p * taps * th);
+            let mut cache = d.new_cache();
+            for f in feats.chunks(taps * th) {
+                d.push_context(&mut cache, f);
+            }
+            let hidden = d.block(&cache, &d.block_embeds(&emb.row(anchor as usize), &emb.row(s.mask_token as usize)));
+            let want = fl(&case["hidden"]);
+            assert_eq!(hidden.len(), want.len());
+            let dh = hidden.iter().zip(&want).map(|(a, b)| if a.is_finite() { (a - b).abs() / (1.0 + b.abs()) } else { f64::INFINITY }).fold(0.0, f64::max);
+            assert!(dh < 1e-4, "p {p}: hidden differs by {dh:e}");
+            let cands = d.candidates(&hidden, &lm);
+            let (ids, logits) = (case["candidates"].as_array().unwrap(), case["logits"].as_array().unwrap());
+            assert_eq!(cands.len(), ids.len());
+            for (e, cr) in cands.iter().enumerate() {
+                assert_eq!(cr.iter().map(|x| x.0 as usize).collect::<Vec<_>>(), ids[e].as_array().unwrap().iter().map(n).collect::<Vec<_>>(), "p {p} row {e}");
+                for (x, y) in cr.iter().zip(fl(&logits[e])) {
+                    assert!((x.1 - y).abs() < 1e-4 * (1.0 + y.abs()), "p {p} row {e}: logit {} vs {y}", x.1);
+                }
+            }
+            let path: Vec<usize> = case["path"].as_array().unwrap().iter().map(n).collect();
+            assert_eq!(d.propose(&hidden, &lm, anchor).iter().map(|&t| t as usize).collect::<Vec<_>>(), path, "p {p}");
+        }
     }
 
     fn release_config() -> Value {
