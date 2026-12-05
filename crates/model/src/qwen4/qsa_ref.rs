@@ -211,9 +211,11 @@ mod tests {
         v[k].as_u64().unwrap() as usize
     }
 
+    /// Largest |a - b|; infinite when either side holds a NaN or an infinity (a bare
+    /// `fold(0.0, f64::max)` skips NaN, so a NaN output would pass a `d < TOL` check).
     fn maxdiff(a: &[f64], b: &[f64]) -> f64 {
         assert_eq!(a.len(), b.len());
-        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+        a.iter().zip(b).map(|(x, y)| if x.is_finite() && y.is_finite() { (x - y).abs() } else { f64::INFINITY }).fold(0.0, f64::max)
     }
 
     fn qsa(o: &Value) -> Qsa {

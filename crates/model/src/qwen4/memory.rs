@@ -5,11 +5,18 @@
 //!
 //! Profiles (Qwen4 review, v3.0.169 §4.3):
 //! - `P0`: routed experts NVFP4 weight-only, every other trunk weight as released (BF16), the
-//!   embedding table in host memory (rows gathered per token), QSA KV BF16, GDN state F32.
+//!   embedding table in host memory (rows gathered per token), QSA K/V 2 bytes per value (f16 in
+//!   the session), indexer block keys F32 (as the session stores them), GDN state F32.
 //! - `P1`: P0 with the dense 2-D trunk matrices (GDN, QSA, HC, shared expert, PLE projections,
 //!   lm_head) in Q8_0 (34 bytes per 32 values); the router stays as released.
 //! - `P2Fp8` / `P2Nvfp4`: P1 with QSA K/V in FP8 (1 byte) or NVFP4 (E2M1 plus an E4M3 scale per 16
 //!   values) and the indexer block keys in FP8.
+//!
+//! The QSA indexer also holds, per QSA layer, a ring of raw keys for one launch plus the c - 1
+//! positions of the open block ([`indexer_ring_rows`]), and one score buffer of at most
+//! [`INDEXER_SCORE_BYTES`] shared by the layers ([`indexer_score_rows`]); before v3.0.183 the
+//! session kept the raw keys for the whole capacity and scored a whole launch at once, neither of
+//! which this plan counted.
 //!
 //! State and weights are exact byte counts. The workspace is an estimate (named as such in the
 //! output) until a GPU window measures the real peak; CUDA context and the free margin are fixed
@@ -26,6 +33,21 @@ pub const RTX4090_BYTES: u64 = 24_564 * MIB;
 pub const CONTEXT_RESERVE: u64 = 512 * MIB;
 /// Unallocated margin kept free (plan §7.6).
 pub const FREE_MARGIN: u64 = 1024 * MIB;
+/// Byte cap of the QSA indexer's score buffer (`[rows][capacity / c]` f32, shared by the layers):
+/// a launch scores its queries in groups of [`indexer_score_rows`].
+pub const INDEXER_SCORE_BYTES: u64 = 32 * MIB;
+
+/// Rows of one QSA layer's raw indexer-key ring: a launch of up to `tmax` tokens plus the `c - 1`
+/// positions of the block still open before it, at most the capacity (row = position % rows).
+pub fn indexer_ring_rows(capacity: u64, tmax: u64, c: u64) -> u64 {
+    (tmax + c - 1).min(capacity)
+}
+
+/// Queries per scoring group: as many score rows of `nbmax` f32 as fit in `cap` bytes, at least
+/// one, at most `tmax`.
+pub fn indexer_score_rows(tmax: u64, nbmax: u64, cap: u64) -> u64 {
+    (cap / (4 * nbmax.max(1))).clamp(1, tmax.max(1))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -62,7 +84,7 @@ impl Profile {
 
     fn index_key_bytes(self) -> u64 {
         match self {
-            Profile::P0 | Profile::P1 => 2,
+            Profile::P0 | Profile::P1 => 4,
             Profile::P2Fp8 | Profile::P2Nvfp4 => 1,
         }
     }
@@ -149,7 +171,6 @@ pub fn state_items(s: &Qwen4Spec, p: Profile, capacity: u64, verify_rows: u64) -
     vec![
         Item { name: "qsa_kv", bytes: (kv_vals * num).div_ceil(den), estimate: false },
         Item { name: "indexer_block_keys", bytes: n_qsa * blocks * q.index_kv_heads as u64 * q.index_head_dim as u64 * p.index_key_bytes(), estimate: false },
-        Item { name: "indexer_partial_keys", bytes: n_qsa * (q.compress as u64 - 1) * q.index_kv_heads as u64 * q.index_head_dim as u64 * 2, estimate: false },
         Item { name: "gdn_state", bytes: n_gdn * g.value_heads as u64 * g.key_dim as u64 * g.value_dim as u64 * st, estimate: false },
         Item { name: "gdn_conv_tail", bytes: n_gdn * g.conv_channels() * (g.conv_kernel as u64 - 1) * 4, estimate: false },
         Item { name: "ple_history", bytes: (s.ple.history_rows() as u64 + verify_rows) * ple_width * 4, estimate: false },
@@ -182,6 +203,12 @@ pub fn plan(s: &Qwen4Spec, c: &Catalog, p: Profile, capacity: u64, chunk: u64, v
     }
     device.push(Item { name: "router", bytes: c.bytes(Group::Router), estimate: false });
     device.extend(state_items(s, p, capacity, verify_rows));
+    let q = &s.qsa;
+    let (cmp, rows) = (q.compress as u64, capacity + verify_rows);
+    let nbmax = rows.div_ceil(cmp);
+    let key_row = q.index_kv_heads as u64 * q.index_head_dim as u64 * 4;
+    device.push(Item { name: "indexer_raw_ring", bytes: s.count(LayerKind::Qsa) as u64 * indexer_ring_rows(rows, chunk, cmp) * key_row, estimate: false });
+    device.push(Item { name: "indexer_scores", bytes: indexer_score_rows(chunk, nbmax, INDEXER_SCORE_BYTES) * nbmax * 4, estimate: false });
     device.push(Item { name: "workspace", bytes: workspace_estimate(s, chunk), estimate: true });
     let host = vec![Item { name: "ple_ngram_table", bytes: c.bytes(Group::PleTable), estimate: false }, Item { name: "embed_tokens", bytes: c.bytes(Group::Embed), estimate: false }];
     MemoryPlan { profile: p, capacity, chunk, device, host, device_bytes }
@@ -213,5 +240,18 @@ mod tests {
         // P2 with NVFP4 KV fits 200K tokens with the reserves; P0 does not.
         assert!(plan(&s, &c, Profile::P2Nvfp4, 204_800, 1024, 16, RTX4090_BYTES).fits());
         assert!(!plan(&s, &c, Profile::P0, 204_800, 1024, 16, RTX4090_BYTES).fits());
+        // Indexer (v3.0.183): raw keys in a ring of one launch plus c - 1 rows, scores in groups
+        // under the byte cap, P0 block keys f32 as stored.
+        assert_eq!(indexer_ring_rows(204_800, 1024, 4), 1027);
+        assert_eq!(indexer_ring_rows(8, 128, 4), 8);
+        assert_eq!(indexer_score_rows(1024, 51_200, INDEXER_SCORE_BYTES), 163);
+        assert_eq!(indexer_score_rows(128, 4096, INDEXER_SCORE_BYTES), 128);
+        assert_eq!(indexer_score_rows(16, 1 << 30, INDEXER_SCORE_BYTES), 1);
+        let item = |pl: &MemoryPlan, n: &str| pl.device.iter().find(|i| i.name == n).unwrap().bytes;
+        let long = plan(&s, &c, Profile::P0, 204_800, 1024, 0, RTX4090_BYTES);
+        assert_eq!(item(&long, "indexer_raw_ring"), 10 * 1027 * 128 * 4);
+        assert_eq!(item(&long, "indexer_scores"), 163 * 51_200 * 4);
+        assert!(item(&long, "indexer_scores") <= INDEXER_SCORE_BYTES);
+        assert_eq!(item(&long, "indexer_block_keys"), 250 * MIB);
     }
 }

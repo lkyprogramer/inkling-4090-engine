@@ -222,18 +222,20 @@ __device__ __forceinline__ float rope_at(const float* xs, unsigned i, unsigned r
 }
 
 // Per token at position p = pos[0] + t: indexer query heads (rms * qn, rope at p) to qi
-// [t][ih][idim]; the raw indexer key (row offset off + ih idim) to raw[p][idim].
+// [t][ih][idim]; the raw indexer key (row offset off + ih idim) to raw[p % ring][idim]. raw is a
+// ring of `ring` rows: it only has to hold the c - 1 positions of the block still open before
+// this launch and the launch's own T (ring >= T + c - 1, or ring = capacity).
 // grid = (ih + 1, T), idim threads (128).
 extern "C" __global__ void astral_q4_idx_store(const float* __restrict__ qk, unsigned row_stride, unsigned off,
                                                const float* __restrict__ qn, float* __restrict__ qi, float* __restrict__ raw,
                                                const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned rot,
-                                               float theta, float eps, unsigned capacity) { PDL_WAIT();
+                                               float theta, float eps, unsigned capacity, unsigned ring) { PDL_WAIT();
     __shared__ float xs[256];
     const unsigned job = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const unsigned pos = min((unsigned)pos_p[0] + t, capacity - 1u);
     const float x = qk[(u64)t * row_stride + off + (u64)job * idim + i];
     if (job == ih) {
-        raw[(u64)pos * idim + i] = x;
+        raw[(u64)(pos % ring) * idim + i] = x;
         return;
     }
     const float inv = rsqrtf(block_sum(x * x) / (float)idim + eps);
@@ -244,16 +246,17 @@ extern "C" __global__ void astral_q4_idx_store(const float* __restrict__ qk, uns
 
 // Block keys of the blocks completed by this launch: block b (positions [b c, b c + c)) is
 // complete once p = b c + c - 1 has been stored. key = rope(rms(mean of the c raw keys) * kn, b c).
+// The raw keys are read from the ring (row = position % ring, see astral_q4_idx_store).
 // grid = (T / c + 1), idim threads; block j handles b = pos[0] / c + j.
 extern "C" __global__ void astral_q4_idx_blocks(const float* __restrict__ raw, float* __restrict__ bkeys, const float* __restrict__ kn,
                                                 const int* __restrict__ pos_p, unsigned ntok, unsigned c, unsigned idim, unsigned rot,
-                                                float theta, float eps) { PDL_WAIT();
+                                                float theta, float eps, unsigned ring) { PDL_WAIT();
     __shared__ float xs[256];
     const unsigned p0 = (unsigned)pos_p[0], i = threadIdx.x;
     const unsigned b = p0 / c + blockIdx.x;
     if ((u64)b * c + c > (u64)p0 + ntok) return;   // not complete yet
     float m = 0.0f;
-    for (unsigned r = 0; r < c; ++r) m += raw[((u64)b * c + r) * idim + i];
+    for (unsigned r = 0; r < c; ++r) m += raw[(u64)((b * c + r) % ring) * idim + i];
     m /= (float)c;
     const float inv = rsqrtf(block_sum(m * m) / (float)idim + eps);
     xs[i] = m * inv * kn[i];
@@ -261,19 +264,22 @@ extern "C" __global__ void astral_q4_idx_blocks(const float* __restrict__ raw, f
     bkeys[(u64)b * idim + i] = rope_at(xs, i, rot, b * c, theta);
 }
 
-// scores[t][b] = sum_h relu(qi[t][h] . bkeys[b]) / sqrt(idim) for the complete blocks b < (p + 1) / c.
-// grid = (ceil(nbmax / 8), T), 256 threads: one warp per block, lanes split idim (idim = 128).
+// scores[t][b] = sum_h relu(qi[t0 + t][h] . bkeys[b]) / sqrt(idim) for the complete blocks b < (p + 1) / c
+// of query t0 + t (p = pos[0] + t0 + t): one group of queries, scores holding the group only
+// (its byte cap is the caller's; every score is computed as without groups).
+// grid = (ceil(nbmax / 8), group size), 256 threads: one warp per block, lanes split idim (idim = 128).
 extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const float* __restrict__ qi, const float* __restrict__ bkeys,
                                                                       float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                      unsigned ih, unsigned idim, unsigned c, unsigned nbmax) { PDL_WAIT();
+                                                                      unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                      unsigned t0) { PDL_WAIT();
     const unsigned t = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned b = blockIdx.x * 8u + warp;
-    const unsigned nb = ((unsigned)pos_p[0] + t + 1u) / c;
+    const unsigned nb = ((unsigned)pos_p[0] + t0 + t + 1u) / c;
     if (b >= nb || b >= nbmax) return;
     const float* kb = bkeys + (u64)b * idim;
     float acc = 0.0f;
     for (unsigned h = 0; h < ih; ++h) {
-        const float* q = qi + ((u64)t * ih + h) * idim;
+        const float* q = qi + ((u64)(t0 + t) * ih + h) * idim;
         float d = 0.0f;
         for (unsigned j = lane; j < idim; j += 32u) d = fmaf(q[j], kb[j], d);
         acc += fmaxf(warp_sum(d), 0.0f);
@@ -314,19 +320,20 @@ __device__ __forceinline__ unsigned score_key(float s) {
 
 // Kept blocks of each query, ascending: all b < nb when nb <= K, else the K highest scores, the
 // lower block first among equal scores (radix select of the K-th largest key, then one ordered
-// pass). kept: [t][K], nkept[t]. grid = T, 1024 threads.
+// pass). One group of queries t0 + t (scores: the group's rows, as astral_q4_idx_score).
+// kept: [t][K], nkept[t] over all queries. grid = group size, 1024 threads.
 extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
-                                                                      unsigned K) { PDL_WAIT();
+                                                                      unsigned K, unsigned t0) { PDL_WAIT();
     __shared__ unsigned hist[256];
     __shared__ unsigned sel_bin, sel_above;
-    const unsigned t = blockIdx.x, tid = threadIdx.x;
-    const unsigned nb = min(((unsigned)pos_p[0] + t + 1u) / c, nbmax);
+    const unsigned t = blockIdx.x, tid = threadIdx.x, tq = t0 + t;
+    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax);
     const float* sc = scores + (u64)t * nbmax;
-    int* out = kept + (u64)t * K;
+    int* out = kept + (u64)tq * K;
     if (nb <= K) {
         for (unsigned b = tid; b < nb; b += blockDim.x) out[b] = (int)b;
-        if (tid == 0) nkept[t] = (int)nb;
+        if (tid == 0) nkept[tq] = (int)nb;
         return;
     }
     unsigned prefix = 0u, mask = 0u, remaining = K;
@@ -368,7 +375,7 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk(const floa
         eq_carry += eq_tot;
         sel_carry += sel_tot;
     }
-    if (tid == 0) nkept[t] = (int)K;
+    if (tid == 0) nkept[tq] = (int)K;
 }
 
 // Attention over the kept positions (head_dim 256): the kept blocks' c positions each, then the

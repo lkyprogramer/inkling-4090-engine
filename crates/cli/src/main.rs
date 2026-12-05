@@ -114,7 +114,7 @@ fn cmd_selftest() -> Result<bool> {
     Ok(all)
 }
 
-/// `qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b] <ids...|@file>`: the Q4-08 GPU
+/// `qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b] [--score-bytes n] <ids...|@file>`: the Q4-08 GPU
 /// session (profile P0) on a Qwen4 release checkpoint. Runs the prompt in one launch with every
 /// layer's output copied out and writes `<out>.json` (as `qwen4-ref`: per position the top 10, the
 /// log-sum-exp and the next token's NLL; per layer the stream RMS; QSA kept counts; plus load and
@@ -126,18 +126,22 @@ fn cmd_selftest() -> Result<bool> {
 /// `--generate n`: then n greedy steps from the prompt. `--dump-layers a,b` (Q4-09b) replaces all of
 /// that: the prompt (any length up to the capacity) runs in launches of 128 and each listed layer's
 /// input and output streams go to `<out>.L<l>.in.f32` / `.out.f32`, a QSA layer's kept blocks per
-/// token to `<out>.L<l>.kept.u32` (count, then blocks, little-endian u32).
+/// token to `<out>.L<l>.kept.u32` (count, then blocks, little-endian u32). `--score-bytes n` caps the
+/// indexer score buffer (default `INDEXER_SCORE_BYTES`; a small cap checks that grouped scoring
+/// keeps the same blocks). Any NaN or infinity in what is written fails the run after writing.
 fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{Session, Weights};
     use serde_json::json;
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-gpu: {m}"));
     let (mut capacity, mut teacher, mut generate, mut dump, mut i) = (8192u32, None::<String>, 0usize, None::<Vec<usize>>, 0usize);
+    let mut score_bytes = astral_model::qwen4::memory::INDEXER_SCORE_BYTES;
     while i < args.len() && args[i].starts_with("--") {
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--teacher" => teacher = Some(v.clone()),
             "--generate" => generate = v.parse().map_err(|_| bad(format!("generate {v}")))?,
+            "--score-bytes" => score_bytes = v.parse().map_err(|_| bad(format!("score bytes {v}")))?,
             "--dump-layers" => dump = Some(v.split(',').map(|x| x.parse().map_err(|_| bad(format!("layer {x}")))).collect::<Result<_>>()?),
             o => return Err(bad(format!("unknown option {o}"))),
         }
@@ -151,11 +155,12 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     if let Some(layers) = dump {
         // Q4-09b: the prompt in launches of 128 from position 0, the listed layers captured.
         let cap = capacity.max(toks.len() as u32).next_multiple_of(w.spec.qsa.compress);
-        let mut sess = Session::new(&ctx, w, cap, 128, 1)?;
+        let mut sess = Session::new_with_score_cap(&ctx, w, cap, 128, 1, score_bytes)?;
         let t1 = std::time::Instant::now();
         let d = sess.dump(&toks, &layers)?;
         let run_s = t1.elapsed().as_secs_f64();
         let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let nonfinite: usize = d.iter().map(|e| e.input.iter().chain(&e.output).filter(|x| !x.is_finite()).count()).sum();
         for e in &d {
             std::fs::write(format!("{out}.L{}.in.f32", e.layer), f32s(&e.input))?;
             std::fs::write(format!("{out}.L{}.out.f32", e.layer), f32s(&e.output))?;
@@ -163,8 +168,11 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
                 std::fs::write(format!("{out}.L{}.kept.u32", e.layer), kept_u32(&e.kept))?;
             }
         }
-        let report = json!({"dir": dir, "tokens": toks.len(), "capacity": cap, "layers": layers, "load_seconds": load_s, "weight_bytes": weight_bytes, "dump_seconds": run_s});
+        let report = json!({"dir": dir, "tokens": toks.len(), "capacity": cap, "layers": layers, "load_seconds": load_s, "weight_bytes": weight_bytes, "dump_seconds": run_s, "score_bytes": score_bytes, "nonfinite": nonfinite});
         std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+        if nonfinite > 0 {
+            return Err(bad(format!("{nonfinite} non-finite values in the dumped layers")));
+        }
         eprintln!("qwen4-gpu: dumped layers {layers:?} over {} tokens in {run_s:.1} s", toks.len());
         return Ok(true);
     }
@@ -172,7 +180,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     if toks.len() > tmax {
         return Err(bad(format!("{} tokens; a trace runs at most {tmax} in one launch", toks.len())));
     }
-    let mut sess = Session::new(&ctx, w, capacity, tmax, tmax)?;
+    let mut sess = Session::new_with_score_cap(&ctx, w, capacity, tmax, tmax, score_bytes)?;
     let spec = sess.w.spec.clone();
     let (v, shw) = (spec.vocab as usize, (spec.hidden * spec.hc.streams) as usize);
     let t1 = std::time::Instant::now();
@@ -190,7 +198,8 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
                 let mut top = idx[..10].to_vec();
                 top.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
                 let next = toks.get(p + 1).map(|&n| lse - l[n as usize] as f64);
-                json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next})
+                let nonfinite = l.iter().filter(|x| !x.is_finite()).count();
+                json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next, "nonfinite": nonfinite})
             })
             .collect()
     };
@@ -202,6 +211,9 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         "qsa_kept": tr.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect::<Vec<_>>(),
     });
     let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let nf = |v: &[f32]| v.iter().filter(|x| !x.is_finite()).count();
+    // NaN / Inf gate: every array written is counted; the run fails at the end if any count is non-zero.
+    let mut nonfinite = json!({"logits": nf(&tr.logits), "layers": tr.layer_out.iter().map(|o| nf(o)).sum::<usize>()});
     std::fs::write(format!("{out}.logits.f32"), f32s(&tr.logits))?;
     std::fs::write(format!("{out}.layers.f32"), tr.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
     if let Some(tp) = teacher {
@@ -215,20 +227,29 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         let f = |li: usize| all[(li - 1) * per..li * per].to_vec();
         let tt = sess.trace(&toks, Some(&f))?;
         std::fs::write(format!("{out}.teacher.layers.f32"), tt.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+        nonfinite["teacher_logits"] = json!(nf(&tt.logits));
+        nonfinite["teacher_layers"] = json!(tt.layer_out.iter().map(|o| nf(o)).sum::<usize>());
         report["teacher"] = json!({"ref": tp, "positions": report_of(&tt.logits)});
     }
     // Chunk invariance: the prompt again, one token per launch (GDN recurrent path, single-query
-    // indexer and reader), against the one-launch trace.
+    // indexer and reader), against the one-launch trace. The step logits go to
+    // `<out>.stepwise.f32` (`[tokens][vocab]`) so the comparison can be redone from the raw values;
+    // the summary counts non-finite values per position and takes the largest difference over the
+    // finite pairs (f32::max alone would skip a NaN).
     sess.reset()?;
-    let (mut max_abs, mut agree) = (Vec::new(), Vec::new());
+    let (mut max_abs, mut agree, mut step_nf, mut steps) = (Vec::new(), Vec::new(), Vec::new(), Vec::with_capacity(tr.logits.len()));
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     for (p, &tk) in toks.iter().enumerate() {
         let l = sess.step(tk)?;
         let r = &tr.logits[p * v..(p + 1) * v];
-        max_abs.push(l.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
+        step_nf.push(nf(&l));
+        max_abs.push(l.iter().zip(r).filter(|(a, b)| a.is_finite() && b.is_finite()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max));
         agree.push(argmax(&l) == argmax(r));
+        steps.extend_from_slice(&l);
     }
-    report["stepwise"] = json!({"max_abs_logit_diff": max_abs, "argmax_agree": agree});
+    std::fs::write(format!("{out}.stepwise.f32"), f32s(&steps))?;
+    nonfinite["stepwise_logits"] = json!(step_nf.iter().sum::<usize>());
+    report["stepwise"] = json!({"max_abs_logit_diff": max_abs, "argmax_agree": agree, "nonfinite": step_nf});
     if generate > 0 {
         sess.reset()?;
         let t2 = std::time::Instant::now();
@@ -245,7 +266,12 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         }
         report["generate"] = json!({"ids": out_ids, "prefill_seconds": prefill_s, "decode_seconds": t3.elapsed().as_secs_f64()});
     }
+    let total: u64 = nonfinite.as_object().expect("object").values().filter_map(serde_json::Value::as_u64).sum();
+    report["nonfinite"] = nonfinite;
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    if total > 0 {
+        return Err(bad(format!("{total} non-finite values (counts in {out}.json)")));
+    }
     eprintln!("qwen4-gpu: load {load_s:.0} s, trace {run_s:.2} s, {} weight MiB", weight_bytes >> 20);
     Ok(true)
 }
@@ -294,6 +320,8 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
         let b = std::fs::read(&path)?;
         let mut x: Vec<f64> = b.as_chunks::<4>().0.iter().map(|c| f64::from(f32::from_le_bytes(*c))).collect();
         let kept = ck.forward_layer(li, &mut x, &toks)?;
+        // Counted after the f32 conversion; the files are still written for diagnosis, then the run fails.
+        let nonfinite = x.iter().filter(|&&v| !(v as f32).is_finite()).count();
         std::fs::write(format!("{out}.layer.f32"), x.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect::<Vec<u8>>())?;
         if let Some(k) = kept {
             let c = ck.spec.qsa.compress as usize;
@@ -309,8 +337,11 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
                 .collect();
             std::fs::write(format!("{out}.kept.u32"), kept_u32(&blocks))?;
         }
-        let report = json!({"dir": dir, "layer": li, "input": path, "tokens": toks.len(), "seconds": t0.elapsed().as_secs_f64()});
+        let report = json!({"dir": dir, "layer": li, "input": path, "tokens": toks.len(), "seconds": t0.elapsed().as_secs_f64(), "nonfinite": nonfinite});
         std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+        if nonfinite > 0 {
+            return Err(bad(format!("layer {li}: {nonfinite} non-finite output values")));
+        }
         eprintln!("qwen4-ref: layer {li} over {} tokens in {:.0} s", toks.len(), t0.elapsed().as_secs_f64());
         return Ok(true);
     }
@@ -328,12 +359,20 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
         positions.push(json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next}));
     }
     let kept: Vec<_> = run.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
-    let report = json!({"dir": dir, "no_ple": no_ple, "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": positions, "layer_rms": run.layer_rms, "qsa_kept": kept});
+    // NaN / Inf gate: counted in the f32 values written (a NaN, an infinity or an f64 beyond the f32
+    // range); the files are written for diagnosis and the run then fails.
+    let nf = |v: &[f64]| v.iter().filter(|&&x| !(x as f32).is_finite()).count();
+    let (nf_logits, nf_layers) = (nf(&run.logits), run.layer_out.iter().map(|o| nf(o)).sum::<usize>());
+    let report = json!({"dir": dir, "no_ple": no_ple, "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": positions, "layer_rms": run.layer_rms, "qsa_kept": kept,
+                        "nonfinite": {"logits": nf_logits, "layers": nf_layers}});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     let bytes: Vec<u8> = run.logits.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.logits.f32"), bytes)?;
     let layers: Vec<u8> = run.layer_out.iter().flatten().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.layers.f32"), layers)?;
+    if nf_logits + nf_layers > 0 {
+        return Err(bad(format!("{nf_logits} non-finite logits, {nf_layers} non-finite layer values")));
+    }
     eprintln!("qwen4-ref: {} tokens in {:.0} s", toks.len(), t0.elapsed().as_secs_f64());
     Ok(true)
 }

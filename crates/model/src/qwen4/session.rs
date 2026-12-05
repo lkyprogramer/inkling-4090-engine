@@ -6,7 +6,9 @@
 //! prefill fragment planes, `weight_scale_2` as the per-expert matrix scale; gate and up share it,
 //! checked on load), every other matrix stays BF16; the embedding table and the FP8 PLE table stay
 //! in host memory and are read by rows. Every GEMV takes f32 activations and accumulates in f32,
-//! and the QSA K/V cache holds f16 (the indexer's raw and block keys stay f32), so this session
+//! and the QSA K/V cache holds f16 (the indexer's raw and block keys stay f32; the raw keys live in
+//! a ring of one launch plus c - 1 rows and the block scores are computed in query groups under
+//! [`INDEXER_SCORE_BYTES`], so neither grows with capacity x launch size), so this session
 //! differs from the CPU reference ([`super::ref_weights`]) by f32 rounding and the f16 K/V;
 //! faster profiles (int8 / f16 activations, tensor-core prefill, graphs) are later work with their
 //! own gates. On sm_86 / sm_89 the GDN delta rule runs its recurrent kernel at every token count
@@ -18,6 +20,7 @@
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
+use super::memory::{indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
 use super::ple_hash::PleHash;
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
@@ -423,6 +426,12 @@ impl Session {
     /// A session for `capacity` positions, launching up to `tmax` tokens at a time, with logits
     /// for up to `lmax` positions per launch ([`Session::trace`] needs `lmax >= tokens`).
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32, tmax: usize, lmax: usize) -> Result<Self> {
+        Self::new_with_score_cap(ctx, w, capacity, tmax, lmax, INDEXER_SCORE_BYTES)
+    }
+
+    /// [`Session::new`] with the indexer score buffer capped at `score_bytes` (at least one query's
+    /// row): a smaller cap only splits the scoring into more groups, the kept blocks are the same.
+    pub fn new_with_score_cap(ctx: &Arc<Context>, w: Weights, capacity: u32, tmax: usize, lmax: usize, score_bytes: u64) -> Result<Self> {
         let s = w.spec.clone();
         let c = s.qsa.compress;
         if capacity == 0 || !capacity.is_multiple_of(c) || tmax == 0 || lmax == 0 || lmax > tmax {
@@ -441,6 +450,8 @@ impl Session {
         let (k, ex, inter, si) = (s.moe.top_k as usize, s.moe.experts as usize, s.moe.inter as usize, s.moe.shared_inter as usize);
         let e = s.ple.embed_dim as usize;
         let nbmax = (capacity / c) as usize;
+        let ring = indexer_ring_rows(u64::from(capacity), tmax as u64, u64::from(c)) as usize;
+        let score_rows = indexer_score_rows(tmax as u64, nbmax as u64, score_bytes) as usize;
         let kb = q.block_topk() as usize;
         let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
         let mut states = Vec::with_capacity(s.layers.len());
@@ -450,7 +461,7 @@ impl Session {
                 LayerKind::Qsa => MixState::Qsa {
                     kc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
                     vc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
-                    raw: z(capacity as usize * idim)?,
+                    raw: z(ring * idim)?,
                     bkeys: z(nbmax * idim)?,
                 },
             };
@@ -480,7 +491,7 @@ impl Session {
             gate: z(t * heads * hd)?,
             attn: z(t * heads * hd)?,
             qi: z(t * ih * idim)?,
-            scores: z(t * nbmax)?,
+            scores: z(score_rows * nbmax)?,
             kept: DeviceBuffer::zeroed(ctx, t * kb)?,
             nkept: DeviceBuffer::zeroed(ctx, t)?,
             work: z(sparse_workspace(t as u32, heads as u32, sparse_max_splits(kb as u32)))?,

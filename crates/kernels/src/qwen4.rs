@@ -314,9 +314,10 @@ impl Qwen4Ops {
     }
 
     /// Indexer queries (normalised, rotated at their positions) into `qi` (`[t][ih][idim]`), the
-    /// raw indexer keys into `raw` (`[capacity][idim]`), then the keys of the blocks this launch
-    /// completes into `bkeys` (`[capacity / c][idim]`). `qk` rows: `ih` query heads then the key
-    /// head, starting at column `off`.
+    /// raw indexer keys into the ring `raw` (`[ring][idim]`, `ring = raw.dlen() / idim`, row =
+    /// position % ring: at least `ntok + c - 1` rows, or the whole capacity), then the keys of the
+    /// blocks this launch completes into `bkeys` (`[capacity / c][idim]`). `qk` rows: `ih` query
+    /// heads then the key head, starting at column `off`.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_prep(
         &self,
@@ -348,11 +349,15 @@ impl Qwen4Ops {
         need("idx q norm", qn.dlen(), idim as usize)?;
         need("idx k norm", kn.dlen(), idim as usize)?;
         need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
-        need("idx raw", raw.dlen(), (capacity * idim) as usize)?;
+        let ring = (raw.dlen() / idim as usize).min(u32::MAX as usize) as u32;
+        if ring < capacity.min(ntok + c - 1) {
+            return Err(invalid(format!("qwen4 idx_prep: raw key ring of {ring} rows; a launch of {ntok} needs {} (or the capacity {capacity})", ntok + c - 1)));
+        }
         need("idx block keys", bkeys.dlen(), (capacity / c * idim) as usize)?;
         need("idx pos", pos.dlen(), 1)?;
         let (mut pq, mut rs, mut of, mut pqn, mut pqi, mut pr, mut pp, mut h, mut d, mut ro, mut th, mut e, mut cap) =
             (qk.dptr(), row_stride as u32, off as u32, qn.dptr(), qi.dptr(), raw.dptr(), pos.dptr(), ih, idim, rot, theta, eps, capacity);
+        let mut rg = ring;
         let mut p = [
             param(&mut pq),
             param(&mut rs),
@@ -367,15 +372,18 @@ impl Qwen4Ops {
             param(&mut th),
             param(&mut e),
             param(&mut cap),
+            param(&mut rg),
         ];
         Self::go(&self.idx_store, s, Self::cfg((ih + 1, ntok, 1), idim, 0), &mut p)?;
-        let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps);
-        let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e)];
+        let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e, mut rg) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps, ring);
+        let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e), param(&mut rg)];
         Self::go(&self.idx_blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
     }
 
-    /// Block scores (`[t][nbmax]`) and the kept blocks of every query (`kept`: `[t][k]`, ascending;
-    /// `nkept`: `[t]`). `nbmax` bounds the complete blocks of the last query (`capacity / c`).
+    /// Block scores and the kept blocks of every query (`kept`: `[t][k]`, ascending; `nkept`:
+    /// `[t]`). `nbmax` bounds the complete blocks of the last query (`capacity / c`). The queries are
+    /// scored in groups of `scores.dlen() / nbmax` rows, so the score buffer's size is a byte cap
+    /// independent of the launch size; each query's scores and kept blocks are the same as in one pass.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_select(
         &self,
@@ -399,15 +407,24 @@ impl Qwen4Ops {
         }
         need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
         need("idx block keys", bkeys.dlen(), (nbmax * idim) as usize)?;
-        need("idx scores", scores.dlen(), nt * nbmax as usize)?;
         need("idx kept", kept.dlen(), nt * k as usize)?;
         need("idx nkept", nkept.dlen(), nt)?;
-        let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax);
-        let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb)];
-        Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), ntok, 1), 256, 0), &mut p)?;
-        let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k);
-        let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk)];
-        Self::go(&self.idx_topk, s, Self::cfg((ntok, 1, 1), 1024, 0), &mut p)
+        let rows = (scores.dlen() / nbmax as usize).min(nt) as u32;
+        if rows == 0 {
+            return Err(invalid(format!("qwen4 idx_select: score buffer of {} values, under one row of {nbmax}", scores.dlen())));
+        }
+        let mut t0 = 0u32;
+        while t0 < ntok {
+            let g = rows.min(ntok - t0);
+            let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb, mut first) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax, t0);
+            let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
+            Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;
+            let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
+            let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];
+            Self::go(&self.idx_topk, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
+            t0 += g;
+        }
+        Ok(())
     }
 
     /// Attention of `ntok` queries (`q`: `[t][heads][256]`, normalised and rotated) over their kept
