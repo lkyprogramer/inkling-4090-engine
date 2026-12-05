@@ -16,6 +16,12 @@
 //! launch-invariant ([`Gemv::set_launch_invariant`]), so a token's arithmetic does not depend on the
 //! launch size: one-token steps and launches of any length give the same bits (Q4-10a).
 //!
+//! Execution follows an [`ExecutionPlan`] (Q4-F01): each visit runs its weight layer on the state it
+//! owns (a GDN or QSA state slot, and a PLE conv history on a PLE visit). The plan is checked
+//! ([`ExecutionPlan::check`]) before any state is allocated; the trunk plan has one visit per
+//! layer, in order, so it runs the same kernels on the same data as the layer loop it replaced.
+//! Dump and teacher indices are visit indices (the layer index for the trunk).
+//!
 //! One request at a time: [`Session::prefill`] / [`Session::step`] advance `pos`; [`Session::reset`]
 //! clears every state (GDN conv and recurrence, QSA K/V and indexer keys, PLE conv rows and token
 //! history). [`Session::trace`] runs a prompt with every layer's output copied out, optionally
@@ -23,6 +29,7 @@
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
 use super::memory::{indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
+use super::plan::ExecutionPlan;
 use super::ple_hash::PleHash;
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
@@ -332,11 +339,6 @@ enum MixState {
     Qsa { kc: DeviceBuffer<u16>, vc: DeviceBuffer<u16>, raw: DeviceBuffer<f32>, bkeys: DeviceBuffer<f32> },
 }
 
-struct LayerState {
-    mix: MixState,
-    ple_conv: Option<DeviceBuffer<f32>>,
-}
-
 /// Device scratch for up to `tmax` tokens per launch.
 struct Scratch {
     tmax: usize,
@@ -417,7 +419,12 @@ pub struct Session {
     pub w: Weights,
     stream: Stream,
     ops: Ops,
-    states: Vec<LayerState>,
+    plan: ExecutionPlan,
+    /// GDN and QSA state slots, indexed by `Visit::state_slot`.
+    gdn: Vec<MixState>,
+    qsa: Vec<MixState>,
+    /// PLE conv histories, one per PLE visit, in visit order.
+    ple_conv: Vec<DeviceBuffer<f32>>,
     ple_history: Vec<i64>,
     s: Scratch,
     pub capacity: u32,
@@ -458,19 +465,32 @@ impl Session {
         let score_rows = indexer_score_rows(tmax as u64, nbmax as u64, score_bytes) as usize;
         let kb = q.block_topk() as usize;
         let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
-        let mut states = Vec::with_capacity(s.layers.len());
-        for (li, kind) in s.layers.iter().enumerate() {
-            let mix = match kind {
-                LayerKind::Gdn => MixState::Gdn { conv: z(3 * qkvw)?, ssm: z(vh * dv * dv)? },
-                LayerKind::Qsa => MixState::Qsa {
-                    kc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
-                    vc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
-                    raw: z(ring * idim)?,
-                    bkeys: z(nbmax * idim)?,
-                },
-            };
-            states.push(LayerState { mix, ple_conv: if li as u32 == s.ple.layer { Some(z(hist * sh)?) } else { None } });
+        let plan = ExecutionPlan::trunk(&s, None).map_err(bad)?;
+        let slots = plan.check(&s).map_err(bad)?;
+        if plan.visits.iter().any(|v| v.weight_layer as usize >= w.layers.len()) {
+            return Err(bad(format!("plan visits a weight layer beyond the {} loaded", w.layers.len())));
         }
+        // Allocated in visit order (for the trunk: the order of the per-layer loop this replaced).
+        let (mut gdn, mut qsa): (Vec<Option<MixState>>, Vec<Option<MixState>>) = ((0..slots.gdn).map(|_| None).collect(), (0..slots.qsa).map(|_| None).collect());
+        let mut ple_conv = Vec::with_capacity(slots.ple);
+        for v in &plan.visits {
+            match v.kind {
+                LayerKind::Gdn => gdn[v.state_slot as usize] = Some(MixState::Gdn { conv: z(3 * qkvw)?, ssm: z(vh * dv * dv)? }),
+                LayerKind::Qsa => {
+                    qsa[v.state_slot as usize] = Some(MixState::Qsa {
+                        kc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
+                        vc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
+                        raw: z(ring * idim)?,
+                        bkeys: z(nbmax * idim)?,
+                    })
+                }
+            }
+            if v.ple_inject {
+                ple_conv.push(z(hist * sh)?);
+            }
+        }
+        // check() guarantees every slot has exactly one owner.
+        let (gdn, qsa): (Vec<MixState>, Vec<MixState>) = (gdn.into_iter().flatten().collect(), qsa.into_iter().flatten().collect());
         let t = tmax;
         let sc = Scratch {
             tmax,
@@ -520,13 +540,18 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
-        Ok(Self { w, stream: Stream::new(ctx)?, ops, states, ple_history, s: sc, capacity, pos: 0 })
+        Ok(Self { w, stream: Stream::new(ctx)?, ops, plan, gdn, qsa, ple_conv, ple_history, s: sc, capacity, pos: 0 })
+    }
+
+    /// The plan this session executes.
+    pub fn plan(&self) -> &ExecutionPlan {
+        &self.plan
     }
 
     /// Forget the request: zero every state, reset the PLE token history and the position.
     pub fn reset(&mut self) -> Result<()> {
-        for st in &mut self.states {
-            match &mut st.mix {
+        for mix in self.gdn.iter_mut().chain(self.qsa.iter_mut()) {
+            match mix {
                 MixState::Gdn { conv, ssm } => {
                     conv.zero_async(&self.stream)?;
                     ssm.zero_async(&self.stream)?;
@@ -538,9 +563,9 @@ impl Session {
                     bkeys.zero_async(&self.stream)?;
                 }
             }
-            if let Some(c) = &mut st.ple_conv {
-                c.zero_async(&self.stream)?;
-            }
+        }
+        for c in &mut self.ple_conv {
+            c.zero_async(&self.stream)?;
         }
         self.stream.synchronize()?;
         self.ple_history.fill(i64::from(self.w.spec.eos[0]));
@@ -589,13 +614,16 @@ impl Session {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
         }
         self.upload(tokens)?;
-        let Session { w, stream, ops, states, s, capacity, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
         let shw = (h * stn) as usize;
         ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?;
-        for (li, (layer, state)) in w.layers.iter().zip(states.iter_mut()).enumerate() {
+        let mut ple_slot = 0;
+        for v in &plan.visits {
+            let li = v.visit as usize;
+            let layer = &w.layers[v.weight_layer as usize];
             if let Some(f) = teacher
                 && li > 0
             {
@@ -612,19 +640,29 @@ impl Session {
                 stream.synchronize()?;
                 e.input.extend(s.x.to_vec_range(0, t * shw)?);
             }
-            layer_forward(ops, stream, sp, layer, state, s, *capacity, nt)?;
-            let qsa = matches!(layer.mixer, Mixer::Qsa { .. });
+            let mix = match v.kind {
+                LayerKind::Gdn => &mut gdn[v.state_slot as usize],
+                LayerKind::Qsa => &mut qsa[v.state_slot as usize],
+            };
+            let ple = if v.ple_inject {
+                ple_slot += 1;
+                Some(&mut ple_conv[ple_slot - 1])
+            } else {
+                None
+            };
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt)?;
+            let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
                 e.output.extend(s.x.to_vec_range(0, t * shw)?);
-                if qsa {
+                if is_qsa {
                     e.kept.extend(kept_blocks(s, sp, t)?);
                 }
             }
             if let Some(tr) = trace.as_deref_mut() {
                 stream.synchronize()?;
                 tr.layer_out.push(s.x.to_vec_range(0, t * shw)?);
-                if qsa {
+                if is_qsa {
                     let c = sp.qsa.compress as usize;
                     let p0 = (s.pos.to_vec()?[0]) as usize;
                     let lists = kept_blocks(s, sp, t)?
@@ -674,8 +712,8 @@ impl Session {
 
     /// The prompt in launches of `tmax` from the current position, capturing the listed layers (no logits).
     pub fn dump(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
-        if let Some(l) = layers.iter().find(|&&l| l >= self.w.layers.len()) {
-            return Err(bad(format!("dump: layer {l} of {}", self.w.layers.len())));
+        if let Some(l) = layers.iter().find(|&&l| l >= self.plan.visits.len()) {
+            return Err(bad(format!("dump: visit {l} of {}", self.plan.visits.len())));
         }
         let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, ..Default::default() }).collect();
         for chunk in tokens.chunks(self.s.tmax) {
@@ -755,11 +793,12 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, state: &mut LayerState, s: &mut Scratch, capacity: u32, nt: u32) -> Result<()> {
+fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, mix: &mut MixState, ple: Option<&mut DeviceBuffer<f32>>, s: &mut Scratch, capacity: u32, nt: u32) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
     let eps = sp.rms_eps as f32;
-    if let (Some(p), Some(cst)) = (&l.ple, state.ple_conv.as_mut()) {
+    if let Some(cst) = ple {
+        let p = l.ple.as_ref().ok_or_else(|| bad("a PLE visit on a layer without PLE weights".into()))?;
         let e = sp.ple.embed_dim as usize;
         ops.q4.fp8_rows(st, &s.ple_rows, &mut s.em, p.scale, t * e)?;
         mm(ops, st, &p.key, &s.em, &mut s.key, t, &s.zero_ids)?;
@@ -768,7 +807,7 @@ fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, state: &mut 
         ops.q4.ple_conv(st, &mut s.gated, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         ops.q4.add(st, &mut s.x, &s.gated, t * shw)?;
     }
-    hc_step(ops, st, sp, &l.attn_hc, s, nt, |s| match (&l.mixer, &mut state.mix) {
+    hc_step(ops, st, sp, &l.attn_hc, s, nt, |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
             let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };

@@ -210,6 +210,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let rms = |o: &[f32]| -> Vec<f64> { o.chunks(shw).map(|x| (x.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>() / shw as f64).sqrt()).collect() };
     let mut report = json!({
         "dir": dir, "tokens": toks, "capacity": capacity, "profile": "P0 Q4-W4A16-REF (f32 activations, eager)",
+        "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
         "load_seconds": load_s, "weight_bytes": weight_bytes, "trace_seconds": run_s,
         "positions": report_of(&tr.logits), "layer_rms": tr.layer_out.iter().map(|o| rms(o)).collect::<Vec<_>>(),
         "qsa_kept": tr.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect::<Vec<_>>(),

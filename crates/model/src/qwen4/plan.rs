@@ -109,6 +109,15 @@ impl Visit {
     }
 }
 
+/// The state a session allocates for a plan ([`ExecutionPlan::check`]): GDN and QSA state slots,
+/// and PLE conv histories (one per PLE visit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanSlots {
+    pub gdn: usize,
+    pub qsa: usize,
+    pub ple: usize,
+}
+
 /// One feature copy: `visit` writes columns `cols` of the per-token feature row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapWrite {
@@ -173,6 +182,45 @@ impl ExecutionPlan {
             })
             .collect();
         Ok(Self { visits, draft: draft.cloned() })
+    }
+
+    /// Checks the plan against the spec before a session runs it, and returns the state it needs:
+    /// visit ids are 0, 1, ... in order; every visit's weight layer exists and has the visit's kind;
+    /// within each kind the state slots are 0..count, each owned by exactly one visit (a looped plan
+    /// may visit a weight layer twice, but two visits never share recurrent or KV state implicitly);
+    /// PLE is injected only on the PLE weight layer.
+    pub fn check(&self, s: &Qwen4Spec) -> Result<PlanSlots, String> {
+        let mut owned: [Vec<bool>; 2] = [Vec::new(), Vec::new()];
+        let mut ple = 0;
+        for (i, v) in self.visits.iter().enumerate() {
+            if v.visit as usize != i {
+                return Err(format!("visit {i} has id {}", v.visit));
+            }
+            let kind = *s.layers.get(v.weight_layer as usize).ok_or_else(|| format!("visit {i}: weight layer {} of {}", v.weight_layer, s.layers.len()))?;
+            if kind != v.kind {
+                return Err(format!("visit {i}: kind {:?}, but weight layer {} is {kind:?}", v.kind, v.weight_layer));
+            }
+            let o = &mut owned[matches!(v.kind, LayerKind::Qsa) as usize];
+            let slot = v.state_slot as usize;
+            if o.len() <= slot {
+                o.resize(slot + 1, false);
+            }
+            if std::mem::replace(&mut o[slot], true) {
+                return Err(format!("visit {i}: {:?} state slot {slot} is already owned by another visit", v.kind));
+            }
+            if v.ple_inject {
+                if v.weight_layer != s.ple.layer {
+                    return Err(format!("visit {i}: PLE on weight layer {}, the PLE layer is {}", v.weight_layer, s.ple.layer));
+                }
+                ple += 1;
+            }
+        }
+        for (name, o) in [("GDN", &owned[0]), ("QSA", &owned[1])] {
+            if let Some(j) = o.iter().position(|&x| !x) {
+                return Err(format!("{name} state slot {j} has no visit"));
+            }
+        }
+        Ok(PlanSlots { gdn: owned[0].len(), qsa: owned[1].len(), ple })
     }
 
     /// Every feature copy in execution order, with the columns it owns in a row of
@@ -294,6 +342,35 @@ mod tests {
         assert_eq!(st.last(), Some(&Stage::Tap(Tap { slot: 0, point: TapPoint::OutputStreamMean })));
         assert_eq!(st[st.len() - 2], Stage::FfnInject);
         assert!(p.visits[20].stages().iter().all(|x| !matches!(x, Stage::Tap(_))));
+    }
+
+    /// The trunk needs 30 GDN slots, 10 QSA slots and one PLE history; shared or orphaned slots,
+    /// kind mismatches, a PLE visit elsewhere and a missing weight layer are rejected; a second visit
+    /// of a weight layer with a state slot of its own is accepted (the shape of a looped plan).
+    #[test]
+    fn check_trunk_and_rejections() {
+        let s = Qwen4Spec::from_value(&release()).unwrap();
+        let p = ExecutionPlan::trunk(&s, None).unwrap();
+        assert_eq!(p.check(&s), Ok(PlanSlots { gdn: 30, qsa: 10, ple: 1 }));
+        let bad = |f: &dyn Fn(&mut ExecutionPlan), want: &str| {
+            let mut q = p.clone();
+            f(&mut q);
+            let e = q.check(&s).unwrap_err();
+            assert!(e.contains(want), "{e}");
+        };
+        bad(&|q| q.visits[5].state_slot = q.visits[4].state_slot, "already owned");
+        bad(&|q| q.visits[3].kind = LayerKind::Gdn, "but weight layer 3");
+        bad(&|q| q.visits[2].ple_inject = true, "PLE on weight layer 2");
+        bad(&|q| q.visits[7].weight_layer = 40, "weight layer 40 of 40");
+        bad(&|q| q.visits[39].state_slot = 10, "QSA state slot 9 has no visit");
+        bad(&|q| q.visits[6].visit = 7, "visit 6 has id 7");
+        let mut q = p.clone();
+        let mut v = q.visits[15];
+        assert_eq!(v.kind, LayerKind::Qsa);
+        (v.visit, v.state_slot) = (40, 10);
+        q.visits.push(v);
+        assert_eq!(q.check(&s), Ok(PlanSlots { gdn: 30, qsa: 11, ple: 1 }));
+        assert_ne!(q.fingerprint(), p.fingerprint());
     }
 
     #[test]
