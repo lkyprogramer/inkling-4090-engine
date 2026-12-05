@@ -7,8 +7,11 @@
 //! - `P0`: routed experts NVFP4 weight-only, every other trunk weight as released (BF16), the
 //!   embedding table in host memory (rows gathered per token), QSA K/V 2 bytes per value (f16 in
 //!   the session), indexer block keys F32 (as the session stores them), GDN state F32.
-//! - `P1`: P0 with the dense 2-D trunk matrices (GDN, QSA, HC, shared expert, PLE projections,
-//!   lm_head) in Q8_0 (34 bytes per 32 values); the router stays as released.
+//! - `P1`: P0 with the dense 2-D trunk matrices (GDN, QSA, shared expert, PLE projections, lm_head)
+//!   in Q8_0 (34 bytes per 32 values). As released stay the router, the shared-expert gate, the GDN
+//!   `in_proj_a` / `in_proj_b` and every hyper-connection mixer: TandemEngine measured KL 0.0208
+//!   -> 0.0777 and half the draft acceptance with int8 HC mixers (Qwen4 review §2.5); HC in Q8_0
+//!   would save 304 MiB and is a separate variant that must pass a KL gate first.
 //! - `P2Fp8` / `P2Nvfp4`: P1 with QSA K/V in FP8 (1 byte) or NVFP4 (E2M1 plus an E4M3 scale per 16
 //!   values) and the indexer block keys in FP8.
 //!
@@ -199,7 +202,7 @@ pub fn plan(s: &Qwen4Spec, c: &Catalog, p: Profile, capacity: u64, chunk: u64, v
         estimate: c.expert_format != ExpertFormat::Nvfp4PerExpert,
     }];
     for (name, g) in [("gdn", Group::Gdn), ("qsa", Group::Qsa), ("hc", Group::Hc), ("shared_expert", Group::SharedExpert), ("ple_proj", Group::PleProj), ("lm_head", Group::LmHead)] {
-        device.push(Item { name, bytes: dense(c, g, q8), estimate: false });
+        device.push(Item { name, bytes: dense(c, g, q8 && g != Group::Hc), estimate: false });
     }
     device.push(Item { name: "router", bytes: c.bytes(Group::Router), estimate: false });
     device.extend(state_items(s, p, capacity, verify_rows));
@@ -233,9 +236,11 @@ mod tests {
         assert_eq!(gdn, 60 * MIB);
         let p0 = plan(&s, &c, Profile::P0, 8192, 1024, 0, RTX4090_BYTES);
         let p1 = plan(&s, &c, Profile::P1, 8192, 1024, 0, RTX4090_BYTES);
-        // Q8_0 of the dense matrices saves roughly 2 GiB.
+        // Q8_0 of the dense matrices saves about 1.7 GiB; HC and the GDN a / b stay BF16 (v3.0.190).
         let saved = p0.device_total() - p1.device_total();
-        assert!(saved > 1900 * MIB && saved < 2200 * MIB, "{saved}");
+        assert!(saved > 1650 * MIB && saved < 1850 * MIB, "{saved}");
+        let item = |pl: &MemoryPlan, n: &str| pl.device.iter().find(|i| i.name == n).unwrap().bytes;
+        assert_eq!(item(&p1, "hc"), c.bytes(Group::Hc));
         assert_eq!(p0.host_total(), c.bytes(Group::PleTable) + c.bytes(Group::Embed));
         // P2 with NVFP4 KV fits 200K tokens with the reserves; P0 does not.
         assert!(plan(&s, &c, Profile::P2Nvfp4, 204_800, 1024, 16, RTX4090_BYTES).fits());
@@ -247,7 +252,6 @@ mod tests {
         assert_eq!(indexer_score_rows(1024, 51_200, INDEXER_SCORE_BYTES), 163);
         assert_eq!(indexer_score_rows(128, 4096, INDEXER_SCORE_BYTES), 128);
         assert_eq!(indexer_score_rows(16, 1 << 30, INDEXER_SCORE_BYTES), 1);
-        let item = |pl: &MemoryPlan, n: &str| pl.device.iter().find(|i| i.name == n).unwrap().bytes;
         let long = plan(&s, &c, Profile::P0, 204_800, 1024, 0, RTX4090_BYTES);
         assert_eq!(item(&long, "indexer_raw_ring"), 10 * 1027 * 128 * 4);
         assert_eq!(item(&long, "indexer_scores"), 163 * 51_200 * 4);

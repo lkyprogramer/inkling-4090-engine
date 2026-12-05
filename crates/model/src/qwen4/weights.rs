@@ -71,7 +71,10 @@ pub enum PleTableFormat {
 }
 
 /// Bytes of one group, split into 2-D matrices whose input dimension is a multiple of 32 (the ones
-/// a Q8_0 profile may convert; `matrix_elems`) and everything else.
+/// a Q8_0 profile may convert; `matrix_elems`) and everything else. The GDN `in_proj_a` /
+/// `in_proj_b` matrices count as everything else: their outputs become the decay and the write
+/// strength of the recurrence, where a rounding error accumulates, and they are only 7.5 MiB
+/// (Qwen4 review §2.5: TandemEngine keeps them, the router and the shared-expert gate unquantised).
 #[derive(Debug, Clone, Default)]
 pub struct GroupBytes {
     pub bytes: u64,
@@ -251,7 +254,8 @@ pub fn build(s: &Qwen4Spec, tensors: &[TensorDesc]) -> Result<Catalog, Vec<Strin
         let e = groups.entry(g).or_default();
         e.bytes += t.bytes;
         e.tensors += 1;
-        if t.shape.len() == 2 && t.shape[1].is_multiple_of(32) && t.shape[0] >= 32 && (t.dtype == "BF16" || t.dtype == "F16" || t.dtype == "F32") {
+        let gdn_gate = t.name.ends_with(".in_proj_a.weight") || t.name.ends_with(".in_proj_b.weight");
+        if t.shape.len() == 2 && t.shape[1].is_multiple_of(32) && t.shape[0] >= 32 && (t.dtype == "BF16" || t.dtype == "F16" || t.dtype == "F32") && !gdn_gate {
             e.matrix_elems += t.shape[0] * t.shape[1];
             e.matrix_bytes += t.bytes;
         }
@@ -322,6 +326,9 @@ pub(crate) mod tests {
         // Group bytes measured from the 11 RadixArk NVFP4 shard headers (7d83fac3).
         assert_eq!(c.bytes(Group::Experts), 18_119_639_040);
         assert_eq!(c.bytes(Group::Gdn), 2_023_107_840);
+        // Q8_0-eligible GDN matrices per layer: in_proj_qkv (8192 rows), in_proj_z (4096), out_proj (4096 inputs);
+        // not in_proj_a / in_proj_b (v3.0.190).
+        assert_eq!(c.groups[&Group::Gdn].matrix_elems, 30 * (8192 + 4096 + 4096) * 2048);
         assert_eq!(c.bytes(Group::Hc), 686_047_232);
         assert_eq!(c.bytes(Group::Qsa), 571_489_280);
         assert_eq!(c.bytes(Group::SharedExpert), 251_822_080);
