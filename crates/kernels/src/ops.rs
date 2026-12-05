@@ -421,6 +421,8 @@ pub struct Gemv {
     f16acc_fp4_32: bool,
     /// Workspace for deterministic split-K in [`Gemv::launch_mma`] ([`Gemv::reserve_split_workspace`]).
     split_ws: Option<astral_gpu::DeviceBuffer<f32>>,
+    /// [`Gemv::set_launch_invariant`].
+    launch_invariant: bool,
 }
 
 /// Tokens per work item of [`Gemv::launch_mma`] (`MMA_TOK` in gemv.cu).
@@ -648,6 +650,7 @@ impl Gemv {
             // K22-N2c: =fp4h32, NVFP4 only, flushed to f32 every 32 k.
             f16acc_fp4_32: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "fp4h32"),
             split_ws: None,
+            launch_invariant: false,
         })
     }
 
@@ -1484,8 +1487,8 @@ impl Gemv {
             param(&mut psc),
             param(&mut nm),
         ];
-        // Short, wide F32 / BF16 matrices: one block per row instead of one warp.
-        let rowblock = matches!(m.ty, GemvType::F32 | GemvType::Bf16) && m.n * slots < 2048 && m.k >= 1024;
+        // Short, wide F32 / BF16 matrices: one block per row instead of one warp (not when launch-invariant).
+        let rowblock = !self.launch_invariant && matches!(m.ty, GemvType::F32 | GemvType::Bf16) && m.n * slots < 2048 && m.k >= 1024;
         let (f, cfg) = if rowblock {
             (&self.rb[m.ty.idx()], LaunchConfig { grid: (m.n, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 })
         } else {
@@ -1495,6 +1498,14 @@ impl Gemv {
         // validated at upload and x/y sizes by the callers via `check`; device ids are clamped
         // to n_mats - 1 inside the kernel.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// With `on`, F32 / BF16 matrices always take the warp-per-row kernel, so the bits of a slot's output no
+    /// longer depend on how many slots share the launch. Otherwise a short, wide matrix takes the block-per-row
+    /// kernel when `n * slots < 2048`, which sums in another order (Q4-10a: one-token launches of the Qwen4 P0
+    /// session drifted from launches of 128).
+    pub fn set_launch_invariant(&mut self, on: bool) {
+        self.launch_invariant = on;
     }
 
     /// `y[s] = W_s x_s` for every matrix `s < m.n_mats` (`x_stride = 0` shares one `x`).

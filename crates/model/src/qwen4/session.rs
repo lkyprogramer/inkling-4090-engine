@@ -12,7 +12,9 @@
 //! differs from the CPU reference ([`super::ref_weights`]) by f32 rounding and the f16 K/V;
 //! faster profiles (int8 / f16 activations, tensor-core prefill, graphs) are later work with their
 //! own gates. On sm_86 / sm_89 the GDN delta rule runs its recurrent kernel at every token count
-//! (the chunked kernels need more shared memory than one block gets there).
+//! (the chunked kernels need more shared memory than one block gets there). The GEMVs are
+//! launch-invariant ([`Gemv::set_launch_invariant`]), so a token's arithmetic does not depend on the
+//! launch size: one-token steps and launches of any length give the same bits (Q4-10a).
 //!
 //! One request at a time: [`Session::prefill`] / [`Session::step`] advance `pos`; [`Session::reset`]
 //! clears every state (GDN conv and recurrence, QSA K/V and indexer keys, PLE conv rows and token
@@ -438,7 +440,9 @@ impl Session {
             return Err(bad(format!("capacity {capacity} (a multiple of {c}), tmax {tmax}, lmax {lmax}")));
         }
         let reg = KernelRegistry::load(ctx)?;
-        let ops = Ops { gemv: Gemv::new(&reg)?, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
+        let mut gemv = Gemv::new(&reg)?;
+        gemv.set_launch_invariant(true);
+        let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
         let sh = st * h;

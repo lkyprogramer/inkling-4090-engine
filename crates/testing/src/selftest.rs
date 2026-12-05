@@ -44,6 +44,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     mxfp4_cases(ctx, &mut out)?;
     mxfp4_mma_cases(ctx, &mut out)?;
     gemv_cases(ctx, &mut out)?;
+    gemv_launch_cases(ctx, &mut out)?;
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
@@ -789,6 +790,39 @@ fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, k: usize) -
             })
             .collect(),
     }
+}
+
+/// Q4-10a: a launch-invariant [`Gemv`] gives each of 128 tokens the same output bits in one launch of 128 as in
+/// 128 launches of one, on a BF16 matrix short enough (the Qwen4 GDN a / b projection) for the block-per-row
+/// kernel at one token. The default Gemv runs the same work for the info line: its differing outputs show that
+/// the comparison can see the kernel switch.
+fn gemv_launch_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x410A);
+    let (n, k, nt) = (64usize, 2048usize, 128usize);
+    let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+    let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+    let zeros = DeviceBuffer::from_slice(ctx, &vec![0i32; nt])?;
+    let run = |invariant: bool| -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut g = Gemv::new(&reg)?;
+        g.set_launch_invariant(invariant);
+        let mut all = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+        g.launch_ids(&stream, &m, &dx, k as u32, &mut all, &zeros)?;
+        let mut one = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+        for t in 0..nt {
+            g.launch_ids(&stream, &m, &dx.view(t * k, k)?, k as u32, &mut one.view_mut(t * n, n)?, &zeros.view(0, 1)?)?;
+        }
+        stream.synchronize()?;
+        Ok((all.to_vec()?, one.to_vec()?))
+    };
+    let differ = |(a, b): &(Vec<f32>, Vec<f32>)| a.iter().zip(b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+    let (inv, def) = (run(true)?, run(false)?);
+    let nonzero = inv.0.iter().filter(|v| **v != 0.0).count();
+    let info = Some(format!("{nonzero} of {} outputs nonzero; default kernel choice: {} differ", nt * n, differ(&def)));
+    out.push(exact("astral_gemv_bf16 (launch-invariant)", format!("n{n} k{k}: {nt} tokens in one launch vs one per launch, bit for bit"), differ(&inv) == 0 && nonzero > nt * n / 2, info));
+    Ok(())
 }
 
 /// K25: the one-row NVFP4 expert kernel (decode) against the 8-row items kernel on the same
