@@ -1113,22 +1113,20 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     let mut sess = Session::new(&ctx, w, cap, tmax, block)?;
     marks.push(("session", ctx.mem_info()?));
     let load_s = t0.elapsed().as_secs_f64();
-    let v = sess.w.spec.vocab as usize;
     let fp_plain = format!("{:016x}", sess.plan().fingerprint());
     // Plain greedy decoding first, without the draft.
     let plain = if sweep.is_none() {
         let tp = Instant::now();
-        let mut l = sess.prefill(&ids)?;
+        let mut t = sess.prefill_greedy(&ids)?;
         let prefill_ms = ms(tp);
         let mut toks = Vec::with_capacity(n);
         let td = Instant::now();
         loop {
-            let t = argmax(&l);
             toks.push(t);
             if toks.len() == n {
                 break;
             }
-            l = sess.step(t)?;
+            t = sess.step_greedy(t)?;
         }
         let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1});
         sess.reset()?;
@@ -1150,7 +1148,8 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     };
     let mut report = json!({"dir": dir, "draft": draft_dir, "ids": ids, "capacity": cap, "tmax": tmax, "lmax": block, "block": block,
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s, "draft_load_seconds": draft_load_s,
-                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode())});
+                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
+                            "greedy": if sess.gpu_greedy() { "gpu" } else { "host" }});
     if mtp {
         report["mtp"] = json!({"depths": depths, "hnorms": hnorms.iter().map(|h| h.name()).collect::<Vec<_>>(), "experts": "nvfp4", "rotate": rotate, "fresh_check": checks});
     }
@@ -1211,9 +1210,8 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 sess.set_mtp_norm(hn)?;
             }
             let tp = Instant::now();
-            let l = sess.prefill(&ids)?;
+            let mut anchor = sess.prefill_greedy(&ids)?;
             let prefill_ms = ms(tp);
-            let mut anchor = argmax(&l);
             let mut toks = vec![anchor];
             let mut rounds = Vec::new();
             let mut kept = Vec::new();
@@ -1228,13 +1226,13 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 let mut step = vec![anchor];
                 step.extend_from_slice(&drafts);
                 let tv = Instant::now();
-                let rows = sess.verify(&step)?;
+                let choice = sess.verify_greedy(&step)?;
                 let verify_ms = ms(tv);
                 let mut acc = 0;
-                while acc < drafts.len() && argmax(&rows[acc * v..(acc + 1) * v]) == drafts[acc] {
+                while acc < drafts.len() && choice[acc] == drafts[acc] {
                     acc += 1;
                 }
-                let bonus = argmax(&rows[acc * v..(acc + 1) * v]);
+                let bonus = choice[acc];
                 let tc = Instant::now();
                 sess.commit(acc)?;
                 let commit_ms = ms(tc);

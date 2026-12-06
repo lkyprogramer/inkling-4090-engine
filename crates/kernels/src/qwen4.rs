@@ -71,6 +71,7 @@ pub struct Qwen4Ops {
     loop_mix: Function,
     copy_cols: Function,
     draft_attn: Function,
+    argmax_rows: Function,
 }
 
 fn grid1(n: u64) -> u32 {
@@ -107,6 +108,7 @@ impl Qwen4Ops {
             loop_mix: f("astral_q4_loop_mix")?,
             copy_cols: f("astral_q4_copy_cols")?,
             draft_attn: f("astral_q4d_attn")?,
+            argmax_rows: f("astral_q4_argmax_rows")?,
         })
     }
 
@@ -610,6 +612,19 @@ impl Qwen4Ops {
         let (mut pl, mut e, mut kk, mut nm, mut pi, mut pw) = (logits.dptr(), experts, k, u32::from(norm_topk), ids.dptr(), w.dptr());
         let mut p = [param(&mut pl), param(&mut e), param(&mut kk), param(&mut nm), param(&mut pi), param(&mut pw)];
         Self::go(&self.router, s, Self::cfg((ntok, 1, 1), 32, 0), &mut p)
+    }
+
+    /// Q4-14: `out[r]` = the greedy choice of row `r` of `rows` rows of `n` logits (`stride` apart): the first
+    /// index of the largest, as the host's `argmax` (a NaN never wins; nothing above -inf gives 0).
+    pub fn argmax_rows(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, out: &mut impl DevMut<i32>, rows: u32) -> Result<()> {
+        if rows == 0 || n == 0 || n as usize > stride || stride > u32::MAX as usize {
+            return Err(invalid(format!("qwen4 argmax_rows: {rows} rows of {n} (stride {stride})")));
+        }
+        need("argmax_rows x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
+        need("argmax_rows out", out.dlen(), rows as usize)?;
+        let (mut px, mut nn, mut st, mut po) = (x.dptr(), n, stride as u32, out.dptr());
+        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut po)];
+        Self::go(&self.argmax_rows, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
     }
 
     /// `xr[t * k + j] = x[t]` (rows of `dim`).

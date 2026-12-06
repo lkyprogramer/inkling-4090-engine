@@ -54,7 +54,53 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     sample_cases(ctx, &mut out)?;
     df2_select_cases(ctx, &mut out)?;
     dsp_commit_cases(ctx, &mut out)?;
+    q4_argmax_cases(ctx, &mut out)?;
     Ok(out)
+}
+
+/// Q4-14: `Qwen4Ops::argmax_rows` against the host's first-largest argmax: random vocabulary-sized rows, and
+/// rows (`stride` > `n`, larger padding that must be ignored) with ties, NaN, infinities, signed zeros and
+/// nothing above -inf.
+fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let host = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as i32;
+    let mut rng = Rng::new(0x414);
+    let n = 248_320usize;
+    let mut cases: Vec<(String, usize, usize, Vec<f32>)> = vec![("random 8 x 248320".into(), n, n, rng.vec_f32(8 * n, 4.0))];
+    let (m, st) = (5000usize, 5003usize);
+    let mut edge: Vec<Vec<f32>> = (0..7).map(|_| vec![-1.0f32; m]).collect();
+    for i in [17, 900, 4001] {
+        edge[0][i] = 3.0;
+    }
+    for (i, v) in [(0, f32::NAN), (10, f32::NAN), (50, 2.0), (60, f32::NAN), (70, 2.0)] {
+        edge[1][i] = v;
+    }
+    edge[2].fill(f32::NEG_INFINITY);
+    edge[3][4000] = f32::INFINITY;
+    edge[3][4500] = f32::INFINITY;
+    edge[4].fill(f32::NEG_INFINITY);
+    edge[4][3] = f32::NAN;
+    edge[5][m - 1] = 0.5;
+    edge[6][7] = -0.0;
+    edge[6][2] = 0.0;
+    let mut flat = vec![9.0f32; edge.len() * st];
+    for (r, v) in edge.iter().enumerate() {
+        flat[r * st..r * st + m].copy_from_slice(v);
+    }
+    cases.push(("edges 7 x 5000 (stride 5003)".into(), m, st, flat));
+    for (name, n, st, x) in cases {
+        let rows = x.len() / st;
+        let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let mut d = DeviceBuffer::<i32>::zeroed(ctx, rows)?;
+        q4.argmax_rows(&stream, &dx, n as u32, st, &mut d, rows as u32)?;
+        stream.synchronize()?;
+        let got = d.to_vec()?;
+        let want: Vec<i32> = (0..rows).map(|r| host(&x[r * st..r * st + n])).collect();
+        out.push(exact("q4_argmax_rows", name, got == want, Some(format!("got {got:?}, want {want:?}"))));
+    }
+    Ok(())
 }
 
 /// K22-E: `Gemv::launch_q8_mma4` (128 x 128 tile) against `Gemv::launch_mma` (mma3) bit for bit, on

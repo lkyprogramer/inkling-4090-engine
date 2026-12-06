@@ -545,6 +545,8 @@ struct Scratch {
     zero_ids: DeviceBuffer<i32>,
     pos: DeviceBuffer<i32>,
     logits: DeviceBuffer<f32>,
+    /// Q4-14: the greedy choices of the logits rows.
+    choice: DeviceBuffer<i32>,
 }
 
 struct Ops {
@@ -860,6 +862,8 @@ pub struct Session {
     commit_mode: CommitMode,
     rec: Option<Record>,
     recording: bool,
+    /// Q4-14: the `*_greedy` calls pick on the GPU (`ASTRAL_GPU_GREEDY=0`: the host picks from copied logits).
+    gpu_greedy: bool,
     /// Q4-13M: the native MTP draft.
     mtp: Option<MtpDraft>,
 }
@@ -995,6 +999,7 @@ impl Session {
             zero_ids: DeviceBuffer::zeroed(ctx, t)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             logits: z(lmax * s.vocab as usize)?,
+            choice: DeviceBuffer::zeroed(ctx, lmax)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
@@ -1002,6 +1007,11 @@ impl Session {
             None | Some("1") => CommitMode::StateOnly,
             Some("0") => CommitMode::Replay,
             Some(v) => return Err(bad(format!("ASTRAL_STATE_COMMIT={v} (0 or 1)"))),
+        };
+        let gpu_greedy = match std::env::var("ASTRAL_GPU_GREEDY").ok().as_deref() {
+            None | Some("1") => true,
+            Some("0") => false,
+            Some(v) => return Err(bad(format!("ASTRAL_GPU_GREEDY={v} (0 or 1)"))),
         };
         Ok(Self {
             w,
@@ -1030,8 +1040,14 @@ impl Session {
             commit_mode,
             rec: None,
             recording: false,
+            gpu_greedy,
             mtp: None,
         })
+    }
+
+    /// Q4-14: whether the `*_greedy` calls pick on the GPU.
+    pub fn gpu_greedy(&self) -> bool {
+        self.gpu_greedy
     }
 
     /// LQ-PW05: how [`Session::commit`] keeps a partly accepted step.
@@ -1205,6 +1221,17 @@ impl Session {
     /// one launch and returns its logits, `[tokens][vocab]`: row `i` predicts the token after
     /// `tokens[i]`, so draft `i + 1` is accepted while it equals row `i`'s choice.
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let t = self.verify_launch(tokens)?;
+        self.s.logits.to_vec_range(0, t * self.w.spec.vocab as usize)
+    }
+
+    /// Q4-14: [`Session::verify`] returning only each row's greedy choice (see [`Session::gpu_greedy`]).
+    pub fn verify_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let t = self.verify_launch(tokens)?;
+        self.greedy_rows(t)
+    }
+
+    fn verify_launch(&mut self, tokens: &[u32]) -> Result<usize> {
         self.usable()?;
         let t = tokens.len();
         if t == 0 || t > self.s.lmax {
@@ -1233,7 +1260,7 @@ impl Session {
         if let (true, Some(r)) = (state_only, self.rec.as_mut()) {
             r.rows = t;
         }
-        self.s.logits.to_vec_range(0, t * self.w.spec.vocab as usize)
+        Ok(t)
     }
 
     /// Keeps the open step's anchor and its first `accepted` drafts: restores the snapshot and replays
@@ -1570,11 +1597,15 @@ impl Session {
                 hin.copy_range_from_async(0, if i == 0 { carry } else { selfh }, 0, sh, &self.stream)?;
             }
             self.mtp_run(&[tok], self.pos - 1 + i as u32, true)?;
-            let l = self.s.logits.to_vec_range(0, v)?;
-            tok = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (j, &x)| if x > b.1 { (j, x) } else { b }).0 as u32;
-            if let Some(out) = logits.as_deref_mut() {
-                out.extend_from_slice(&l);
-            }
+            tok = match logits.as_deref_mut() {
+                // The checks keep the logits; the host picks from them.
+                Some(out) => {
+                    let l = self.s.logits.to_vec_range(0, v)?;
+                    out.extend_from_slice(&l);
+                    first_max(&l)
+                }
+                None => self.greedy_rows(1)?[0],
+            };
             drafts.push(tok);
         }
         Ok(drafts)
@@ -1866,6 +1897,36 @@ impl Session {
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
+    /// Q4-14: [`Session::prefill`] returning the greedy choice after the prompt.
+    pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
+        if tokens.is_empty() {
+            return Err(bad("empty prompt".into()));
+        }
+        for chunk in tokens.chunks(self.s.tmax) {
+            self.plain(chunk, 1, None, None, None)?;
+        }
+        Ok(self.greedy_rows(1)?[0])
+    }
+
+    /// Q4-14: [`Session::step`] returning the greedy choice after the token.
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        self.plain(&[token], 1, None, None, None)?;
+        Ok(self.greedy_rows(1)?[0])
+    }
+
+    /// The greedy choices of the last launch's first `rows` logits rows: on the GPU, only the choices copied
+    /// back; otherwise the host picks from the copied rows. Both take the first largest.
+    fn greedy_rows(&mut self, rows: usize) -> Result<Vec<u32>> {
+        let v = self.w.spec.vocab as usize;
+        if !self.gpu_greedy {
+            let l = self.s.logits.to_vec_range(0, rows * v)?;
+            return Ok(l.chunks(v).map(first_max).collect());
+        }
+        self.ops.q4.argmax_rows(&self.stream, &self.s.logits, v as u32, v, &mut self.s.choice, rows as u32)?;
+        self.stream.synchronize()?;
+        Ok(self.s.choice.to_vec_range(0, rows)?.into_iter().map(|c| c as u32).collect())
+    }
+
     /// The prompt in launches of `tmax` from the current position, capturing the listed layers (no logits).
     pub fn dump(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
         if let Some(l) = layers.iter().find(|&&l| l >= self.plan.visits.len()) {
@@ -1934,6 +1995,11 @@ fn kept_blocks(s: &Scratch, sp: &Qwen4Spec, t: usize) -> Result<Vec<Vec<u32>>> {
 }
 
 /// `y = W x` for `nt` rows (f32 activations, f32 accumulation).
+/// The first index of the largest logit (a NaN never wins; nothing above -inf gives 0), as the CLI's `argmax`.
+fn first_max(l: &[f32]) -> u32 {
+    l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32
+}
+
 fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl astral_gpu::DevMut<f32>, nt: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
     ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
 }

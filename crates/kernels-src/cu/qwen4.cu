@@ -520,6 +520,35 @@ extern "C" __global__ void astral_q4_router(const float* __restrict__ logits, un
     }
 }
 
+// Q4-14 greedy choice on the device: out[r] = the first index of the largest of row r's n logits (rows
+// stride apart), as the host's argmax (a NaN never wins; a row with nothing above -inf gives 0). One block
+// per row, blockDim.x a multiple of 32 (<= 1024): each thread keeps the first largest of its stride, then
+// (value, lower index) wins through the warps and the block.
+__device__ __forceinline__ void argmax_merge(float& bv, unsigned& bi, float ov, unsigned oi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+extern "C" __global__ void astral_q4_argmax_rows(const float* __restrict__ x, unsigned n, unsigned stride, int* __restrict__ out) { PDL_WAIT();
+    __shared__ float sv[32];
+    __shared__ unsigned si[32];
+    const float* l = x + (u64)blockIdx.x * stride;
+    float bv = -INFINITY;
+    unsigned bi = 0u;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = l[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) argmax_merge(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+    const unsigned w = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    if (lane == 0) { sv[w] = bv; si[w] = bi; }
+    __syncthreads();
+    if (w != 0) return;
+    const unsigned nw = blockDim.x >> 5;
+    bv = lane < nw ? sv[lane] : -INFINITY;
+    bi = lane < nw ? si[lane] : 0u;
+    for (int o = 16; o > 0; o >>= 1) argmax_merge(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+    if (lane == 0) out[blockIdx.x] = (int)bi;
+}
+
 // xr[t k + j] = x[t] (rows of dim): the expert GEMV reads one input row per (token, slot).
 // grid = (ceil(dim / 256), T k).
 extern "C" __global__ void astral_q4_rep_rows(const float* __restrict__ x, float* __restrict__ xr, unsigned dim, unsigned k) { PDL_WAIT();
