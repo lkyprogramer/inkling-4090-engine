@@ -45,6 +45,13 @@
 //! committed token (a plain launch, or a step's kept tokens at [`Session::commit`]) enter the draft's
 //! context; [`Session::propose`] runs the draft at the committed boundary.
 //!
+//! The native MTP draft (Q4-13M, [`Session::attach_mtp`]) works the same way: every launch keeps its final
+//! streams (before the final mixer), every committed token enters the MTP block as the pair (the trunk's streams
+//! of the position before it, its embedding), one position behind the trunk, and [`Session::propose_mtp`] runs
+//! the block from the committed boundary, the first step on the trunk's streams, each later one on the block's own
+//! output. Its K/V rows past the boundary are position-indexed like the trunk's QSA rows: the next commit rewrites
+//! them from the boundary before any of its rows reads them.
+//!
 //! LQ-R02 negative controls: [`LoopWeights::upload_with`] builds one deliberate loop defect
 //! ([`LoopFault`]) into a looped session, and [`TxnFault::SkipExtraPassRestore`] leaves the extra
 //! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
@@ -53,8 +60,10 @@ use super::config::{GateKind, LayerKind, Qwen4Spec};
 use super::draft::{GpuDraft, ProposalDetail};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
+use super::mtp_ref::HNorm;
 use super::plan::{ExecutionPlan, TapPoint, TapStyle, Visit};
 use super::ple_hash::PleHash;
+use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
@@ -89,7 +98,7 @@ struct Load<'a> {
 
 impl Load<'_> {
     fn full(name: &str) -> String {
-        if name == "lm_head.weight" {
+        if name == "lm_head.weight" || name.starts_with("mtp.") {
             name.to_string()
         } else {
             format!("{PREFIX}{name}")
@@ -176,6 +185,129 @@ impl Load<'_> {
         let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &dq, &da, Some(&ds))?;
         self.bytes += gate_up.bytes() + down.bytes() + 8 * experts;
         Ok((gate_up, down))
+    }
+}
+
+/// Q4-13M: the MTP block on the device: its layer (the BF16 experts quantised to NVFP4 on load, one factor per expert
+/// and projection), the input projections and norms (`1 + w` applied), the head mixer.
+struct MtpWeights {
+    layer: Layer,
+    fc_e: GemvMatrix,
+    fc_h: GemvMatrix,
+    enorm: DeviceBuffer<f32>,
+    hnorm: DeviceBuffer<f32>,
+    head: Hc,
+    bytes: usize,
+}
+
+impl MtpWeights {
+    fn load(l: &mut Load, s: &Qwen4Spec) -> Result<Self> {
+        let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
+        let start = l.bytes;
+        let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
+            let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
+            if inject {
+                dz.push(format!("{base}.block_inject_weight.weight"));
+            }
+            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: l.mat(&dz)?, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
+                return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
+            }
+            Ok(hc)
+        };
+        let a = "mtp.layers.0.self_attn";
+        let mixer = Mixer::Qsa {
+            wqkvi: l.mat(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight"), format!("{a}.indexer.index_qk_proj.weight")])?,
+            wo: l.mat(&[format!("{a}.o_proj.weight")])?,
+            q_norm: l.vec(&format!("{a}.q_norm.weight"), true)?,
+            k_norm: l.vec(&format!("{a}.k_norm.weight"), true)?,
+            iq_norm: l.vec(&format!("{a}.indexer.q_layernorm.weight"), true)?,
+            ik_norm: l.vec(&format!("{a}.indexer.k_layernorm.weight"), true)?,
+        };
+        let m = "mtp.layers.0.mlp";
+        let (ne, inter) = (s.moe.experts as usize, s.moe.inter as usize);
+        let quant = |name: &str, rows: usize, k: usize| -> Result<(Vec<u8>, Vec<u8>, Vec<f32>)> {
+            let (mut qs, mut aux, mut sc) = (Vec::with_capacity(ne * rows * k / 2), Vec::with_capacity(ne * rows * k / 16), Vec::with_capacity(ne));
+            for e in 0..ne {
+                let x = fused_expert_f32(l.set, name, e, rows, k)?;
+                let (w, sb, s2) = mtp_expert_nvfp4(&x, rows, k)?;
+                let p = modelopt_nvfp4_to_planes(&w, &sb, s2, rows, k)?;
+                qs.extend_from_slice(&p.qs);
+                aux.extend_from_slice(&p.aux);
+                sc.push(p.mat_scale);
+            }
+            Ok((qs, aux, sc))
+        };
+        let (gq, ga, gs) = quant(&format!("{m}.experts.gate_up_proj"), 2 * inter, h)?;
+        let (dq, da, ds) = quant(&format!("{m}.experts.down_proj"), h, inter)?;
+        let gate_up = GemvMatrix::upload(l.ctx, GemvType::Nvfp4, 2 * inter as u32, h as u32, ne as u32, &gq, &ga, Some(&gs))?;
+        let down = GemvMatrix::upload(l.ctx, GemvType::Nvfp4, h as u32, inter as u32, ne as u32, &dq, &da, Some(&ds))?;
+        l.bytes += gate_up.bytes() + down.bytes() + 8 * ne;
+        let moe = Moe {
+            router: l.mat(&[format!("{m}.gate.weight")])?,
+            gate_up,
+            down,
+            shared_gu: l.mat(&[format!("{m}.shared_expert.gate_proj.weight"), format!("{m}.shared_expert.up_proj.weight"), format!("{m}.shared_expert_gate.weight")])?,
+            shared_down: l.mat(&[format!("{m}.shared_expert.down_proj.weight")])?,
+        };
+        let layer = Layer { ple: None, attn_hc: hc(l, "mtp.layers.0.attn_hyper_connection", true)?, mixer, mlp_hc: hc(l, "mtp.layers.0.mlp_hyper_connection", true)?, moe };
+        let head = hc(l, "mtp.hyper_connection_mixer", false)?;
+        let w = MtpWeights {
+            layer,
+            fc_e: l.mat(&["mtp.fc_embedding.weight".to_string()])?,
+            fc_h: l.mat(&["mtp.fc_hidden.weight".to_string()])?,
+            enorm: l.vec("mtp.pre_fc_norm_embedding.weight", true)?,
+            hnorm: l.vec("mtp.pre_fc_norm_hidden.weight", true)?,
+            head,
+            bytes: 0,
+        };
+        if w.enorm.len() != h || w.hnorm.len() != st * h || w.fc_e.n as usize != h || w.fc_e.k as usize != h || w.fc_h.n as usize != h || w.fc_h.k as usize != h {
+            return Err(bad(format!("MTP input shapes: enorm {}, hnorm {}, fc_embedding {}x{}, fc_hidden {}x{}", w.enorm.len(), w.hnorm.len(), w.fc_e.n, w.fc_e.k, w.fc_h.n, w.fc_h.k)));
+        }
+        Ok(MtpWeights { bytes: l.bytes - start, ..w })
+    }
+}
+
+/// Q4-13M: the attached MTP draft: weights, the block's QSA state, and its buffers.
+struct MtpDraft {
+    w: MtpWeights,
+    norm: HNorm,
+    depth: usize,
+    state: MixState,
+    /// The last launch's final trunk streams, `[tmax][streams * hidden]`.
+    th: DeviceBuffer<f32>,
+    /// The block's input streams for the next MTP launch, `[tmax][streams * hidden]`.
+    hin: DeviceBuffer<f32>,
+    /// The trunk's streams of the last committed position (valid once a token was committed).
+    carry: DeviceBuffer<f32>,
+    has_carry: bool,
+    /// The block's output streams of the last row it ran (the next self-fed step's input).
+    selfh: DeviceBuffer<f32>,
+    /// `fc_embedding . enorm(e)` per row, `[tmax][hidden]`.
+    ep: DeviceBuffer<f32>,
+    /// 1.0 per row and stream (the per-stream add of `ep` through `hc_inject`), and zero ids for the
+    /// `fc_hidden` GEMV over every stream row.
+    ones: DeviceBuffer<f32>,
+    zids: DeviceBuffer<i32>,
+    /// One embedding row (single-row launches).
+    emb1: DeviceBuffer<u16>,
+}
+
+impl MtpDraft {
+    fn state_bytes(&self) -> u64 {
+        let MixState::Qsa { kc, vc, raw, bkeys } = &self.state else { return 0 };
+        [
+            kc.bytes() + vc.bytes(),
+            raw.bytes() + bkeys.bytes(),
+            self.th.bytes() + self.hin.bytes(),
+            self.carry.bytes() + self.selfh.bytes(),
+            self.ep.bytes(),
+            self.ones.bytes() + self.zids.bytes(),
+            self.emb1.bytes(),
+        ]
+        .iter()
+        .map(|&b| b as u64)
+        .sum()
     }
 }
 
@@ -727,6 +859,8 @@ pub struct Session {
     commit_mode: CommitMode,
     rec: Option<Record>,
     recording: bool,
+    /// Q4-13M: the native MTP draft.
+    mtp: Option<MtpDraft>,
 }
 
 impl Session {
@@ -895,6 +1029,7 @@ impl Session {
             commit_mode,
             rec: None,
             recording: false,
+            mtp: None,
         })
     }
 
@@ -941,6 +1076,13 @@ impl Session {
         for c in &mut self.ple_conv {
             c.zero_async(&self.stream)?;
         }
+        if let Some(MtpDraft { state: MixState::Qsa { kc, vc, raw, bkeys }, has_carry, .. }) = self.mtp.as_mut() {
+            kc.zero_async(&self.stream)?;
+            vc.zero_async(&self.stream)?;
+            raw.zero_async(&self.stream)?;
+            bkeys.zero_async(&self.stream)?;
+            *has_carry = false;
+        }
         self.stream.synchronize()?;
         self.ple_history.fill(i64::from(self.w.spec.eos[0]));
         self.pos = 0;
@@ -980,6 +1122,9 @@ impl Session {
         if self.rec.is_some() {
             planned.push(memory::Item { name: "txn_record", bytes: memory::record_bytes(sp, n, self.s.lmax as u64), estimate: false });
         }
+        if self.mtp.is_some() {
+            planned.push(memory::Item { name: "mtp_state", bytes: memory::mtp_state_bytes(sp, u64::from(self.capacity), self.s.tmax as u64), estimate: false });
+        }
         let b = |x: usize| x as u64;
         let mut got: Vec<(&'static str, u64)> = Vec::new();
         let mut add = |name: &'static str, bytes: u64| match got.iter_mut().find(|g| g.0 == name) {
@@ -1003,6 +1148,9 @@ impl Session {
         add("indexer_scores", b(self.s.scores.bytes()));
         if self.rec.is_some() {
             add("txn_record", self.record_bytes());
+        }
+        if let Some(m) = &self.mtp {
+            add("mtp_state", m.state_bytes());
         }
         if let Some(sn) = &self.snap {
             add("txn_snapshot", sn.gdn.iter().map(|(c, s)| b(c.bytes() + s.bytes())).sum::<u64>() + sn.ple_conv.iter().map(|c| b(c.bytes())).sum::<u64>());
@@ -1038,6 +1186,7 @@ impl Session {
         // The tokens are consumed: a draft that missed them would propose from a wrong context.
         self.poisoned = true;
         self.feed_draft(self.pos - tokens.len() as u32, tokens.len())?;
+        self.feed_mtp(self.pos - tokens.len() as u32, tokens)?;
         self.poisoned = false;
         Ok(())
     }
@@ -1110,6 +1259,7 @@ impl Session {
         // propose from a wrong context, so a failure here poisons the session.
         self.poisoned = true;
         self.feed_draft(c.committed_before as u32, n)?;
+        self.feed_mtp(c.committed_before as u32, &toks[..n])?;
         self.poisoned = false;
         Ok(c)
     }
@@ -1237,6 +1387,202 @@ impl Session {
         let mut b = vec![0u8; 2 * h];
         self.w.set.read_range(&format!("{PREFIX}embed_tokens.weight"), u64::from(token) * 2 * h as u64, &mut b)?;
         Ok(b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect())
+    }
+
+    /// Q4-13M: attaches the native MTP draft (on the trunk plan, without a DFlash2 draft, before the first token):
+    /// loads `mtp.*` (the routed experts quantised to NVFP4), allocates its QSA state for the session's capacity and
+    /// its buffers. `norm` picks the hidden norm, `depth` the most drafts a round may ask for (`lmax` must take
+    /// anchor + drafts). Returns the device bytes (weights, state, buffers).
+    pub fn attach_mtp(&mut self, norm: HNorm, depth: usize) -> Result<u64> {
+        if self.lw.is_some() || self.draft.is_some() || self.mtp.is_some() {
+            return Err(bad("the MTP draft needs the trunk plan, no other draft, and attaches once".into()));
+        }
+        if self.pos != 0 || self.txn.committed() != 0 {
+            return Err(bad("attach the MTP draft before the first token".into()));
+        }
+        if depth == 0 || self.s.lmax < depth + 1 {
+            return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
+        }
+        let sp = self.w.spec.clone();
+        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0 };
+        let w = MtpWeights::load(&mut l, &sp)?;
+        let q = &sp.qsa;
+        let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);
+        let (sh, t, c) = (h * st, self.s.tmax, q.compress);
+        let ring = indexer_ring_rows(u64::from(self.capacity), t as u64, u64::from(c)) as usize;
+        let nbmax = (self.capacity / c) as usize;
+        let (kvh, hd, idim) = (q.kv_heads as usize, q.head_dim as usize, q.index_head_dim as usize);
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(&self.ctx, n.max(1));
+        let state = MixState::Qsa {
+            kc: DeviceBuffer::zeroed(&self.ctx, self.capacity as usize * kvh * hd)?,
+            vc: DeviceBuffer::zeroed(&self.ctx, self.capacity as usize * kvh * hd)?,
+            raw: z(ring * idim)?,
+            bkeys: z(nbmax * idim)?,
+        };
+        let m = MtpDraft {
+            w,
+            norm,
+            depth,
+            state,
+            th: z(t * sh)?,
+            hin: z(t * sh)?,
+            carry: z(sh)?,
+            has_carry: false,
+            selfh: z(sh)?,
+            ep: z(t * h)?,
+            ones: DeviceBuffer::from_slice(&self.ctx, &vec![1.0f32; t * st])?,
+            zids: DeviceBuffer::zeroed(&self.ctx, t * st)?,
+            emb1: DeviceBuffer::zeroed(&self.ctx, h)?,
+        };
+        let bytes = m.w.bytes as u64 + m.state_bytes();
+        self.mtp = Some(m);
+        Ok(bytes)
+    }
+
+    /// Q4-13M: the attached MTP draft's (most drafts per round, hidden norm, weight bytes, state bytes).
+    pub fn mtp_info(&self) -> Option<(usize, HNorm, u64, u64)> {
+        self.mtp.as_ref().map(|m| (m.depth, m.norm, m.w.bytes as u64, m.state_bytes()))
+    }
+
+    /// Q4-13M: switches the MTP draft's hidden norm; only before the first token (after [`Session::reset`]), so that
+    /// every row of its state used the same norm.
+    pub fn set_mtp_norm(&mut self, norm: HNorm) -> Result<()> {
+        if self.pos != 0 || self.txn.committed() != 0 {
+            return Err(bad("the MTP hidden norm changes only before the first token".into()));
+        }
+        self.mtp.as_mut().ok_or_else(|| bad("no MTP draft attached".into()))?.norm = norm;
+        Ok(())
+    }
+
+    /// Q4-13M: the committed tokens `tokens` (at `pos..`, their final streams in the last launch's first rows) enter
+    /// the MTP block as (streams of the position before, embedding): the carry with `tokens[0]`, then each row with
+    /// the next token; the last row becomes the carry. The first launch of a request has no carry and drops
+    /// `tokens[0]`.
+    fn feed_mtp(&mut self, pos: u32, tokens: &[u32]) -> Result<()> {
+        let Some(m) = self.mtp.as_mut() else { return Ok(()) };
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let sh = (self.w.spec.hidden * self.w.spec.hc.streams) as usize;
+        let st = &self.stream;
+        let (rows, toks, p0) = if m.has_carry {
+            m.hin.copy_range_from_async(0, &m.carry, 0, sh, st)?;
+            m.hin.copy_range_from_async(sh, &m.th, 0, (n - 1) * sh, st)?;
+            (n, tokens, pos.checked_sub(1).ok_or_else(|| bad("MTP carry at position 0".into()))?)
+        } else if pos == 0 {
+            m.hin.copy_range_from_async(0, &m.th, 0, (n - 1) * sh, st)?;
+            (n - 1, &tokens[1..], 0)
+        } else {
+            return Err(bad(format!("MTP feed at {pos} without a carry")));
+        };
+        m.carry.copy_range_from_async(0, &m.th, (n - 1) * sh, sh, st)?;
+        m.has_carry = true;
+        if rows > 0 {
+            self.mtp_run(toks, p0, false)?;
+        }
+        Ok(())
+    }
+
+    /// Q4-13M: one MTP launch of `tokens.len()` rows at `pos..`: the input streams in `hin`'s first rows, the
+    /// tokens' embeddings. Keeps the last row's output streams in `selfh`; with `head`, the last row's draft
+    /// logits go to `s.logits` (row 0).
+    fn mtp_run(&mut self, tokens: &[u32], pos: u32, head: bool) -> Result<()> {
+        let Session { w, stream, ops, s, capacity, mtp, .. } = self;
+        let m = mtp.as_mut().ok_or_else(|| bad("no MTP draft attached".into()))?;
+        let sp = &w.spec;
+        let (h, stn) = (sp.hidden, sp.hc.streams);
+        let (hu, shw) = (h as usize, (h * stn) as usize);
+        let t = tokens.len();
+        if t == 0 || t > s.tmax || pos as usize + t > *capacity as usize {
+            return Err(bad(format!("MTP launch of {t} rows at {pos} (tmax {}, capacity {capacity})", s.tmax)));
+        }
+        let nt = t as u32;
+        let eps = sp.rms_eps as f32;
+        // Embedding rows.
+        let emb_name = format!("{PREFIX}embed_tokens.weight");
+        let mut b = vec![0u8; 2 * hu];
+        let mut rows = vec![0u16; if t == 1 { hu } else { s.tmax * hu }];
+        for (i, &tok) in tokens.iter().enumerate() {
+            if tok >= sp.vocab {
+                return Err(bad(format!("token {tok} outside the vocabulary")));
+            }
+            w.set.read_range(&emb_name, u64::from(tok) * 2 * hu as u64, &mut b)?;
+            for (d, c) in rows[i * hu..(i + 1) * hu].iter_mut().zip(b.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes(*c);
+            }
+        }
+        if t == 1 {
+            m.emb1.copy_from_slice(&rows)?;
+            ops.q4.embed_streams(stream, &m.emb1, &mut s.inp, h, 1, 1)?;
+        } else {
+            s.emb.copy_from_slice(&rows)?;
+            ops.q4.embed_streams(stream, &s.emb, &mut s.inp, h, 1, nt)?;
+        }
+        s.pos.copy_from_slice(&[pos as i32])?;
+        // e: fc_embedding . enorm(embedding), per row.
+        ops.q4.rms_groups(stream, &s.inp, hu, &m.w.enorm, &mut s.o, hu, h, 1, eps, nt)?;
+        mm(ops, stream, &m.w.fc_e, &s.o, &mut m.ep, t, &s.zero_ids)?;
+        // h: hnorm over all streams (or each), fc_hidden per stream, plus e in every stream.
+        let (group, groups) = match m.norm {
+            HNorm::Global => (h * stn, 1),
+            HNorm::PerStream => (h, stn),
+        };
+        ops.q4.rms_groups(stream, &m.hin, shw, &m.w.hnorm, &mut s.n, shw, group, groups, eps, nt)?;
+        mm(ops, stream, &m.w.fc_h, &s.n, &mut s.x, t * stn as usize, &m.zids)?;
+        ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
+        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None)?;
+        m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
+        if head {
+            let hc = &m.w.head;
+            ops.q4.rms_groups(stream, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, eps, nt)?;
+            mm(ops, stream, &hc.dz, &s.n, &mut s.dz, t, &s.zero_ids)?;
+            ops.q4.hc_mix(stream, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
+            let last = s.inp.view((t - 1) * hu, hu)?;
+            mm(ops, stream, &w.lm_head, &last, &mut s.logits, 1, &s.zero_ids)?;
+        }
+        stream.synchronize()
+    }
+
+    /// Q4-13M: the MTP draft's `depth` tokens after `anchor` (sampled from the last logits, not yet consumed) at the
+    /// committed boundary, outside any speculative step: the first step on the trunk's streams of the last committed
+    /// position, each later one on the block's own output. With `logits`, each step's draft logits are appended.
+    pub fn propose_mtp(&mut self, anchor: u32, depth: usize, mut logits: Option<&mut Vec<f32>>) -> Result<Vec<u32>> {
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("propose inside a speculative step".into()));
+        }
+        let (most, has_carry) = self.mtp.as_ref().map(|m| (m.depth, m.has_carry)).ok_or_else(|| bad("no MTP draft attached".into()))?;
+        if depth == 0 || depth > most {
+            return Err(bad(format!("MTP depth {depth}: attached for 1..={most}")));
+        }
+        if !has_carry || self.pos == 0 {
+            return Err(bad("MTP propose before the first committed token".into()));
+        }
+        let sh = (self.w.spec.hidden * self.w.spec.hc.streams) as usize;
+        let v = self.w.spec.vocab as usize;
+        let mut drafts = Vec::with_capacity(depth);
+        let mut tok = anchor;
+        for i in 0..depth {
+            {
+                let MtpDraft { hin, carry, selfh, .. } = self.mtp.as_mut().expect("checked above");
+                hin.copy_range_from_async(0, if i == 0 { carry } else { selfh }, 0, sh, &self.stream)?;
+            }
+            self.mtp_run(&[tok], self.pos - 1 + i as u32, true)?;
+            let l = self.s.logits.to_vec_range(0, v)?;
+            tok = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (j, &x)| if x > b.1 { (j, x) } else { b }).0 as u32;
+            if let Some(out) = logits.as_deref_mut() {
+                out.extend_from_slice(&l);
+            }
+            drafts.push(tok);
+        }
+        Ok(drafts)
+    }
+
+    /// Q4-13M check: the final trunk streams of the last launch's first `rows` rows (host copy).
+    pub fn mtp_trunk_rows(&self, rows: usize) -> Result<Vec<f32>> {
+        let m = self.mtp.as_ref().ok_or_else(|| bad("no MTP draft attached".into()))?;
+        m.th.to_vec_range(0, rows * (self.w.spec.hidden * self.w.spec.hc.streams) as usize)
     }
 
     /// Q4-13: the draft's `block - 1` tokens after `anchor` (sampled from the last logits, not yet
@@ -1370,7 +1716,7 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
@@ -1482,6 +1828,10 @@ impl Session {
                     tr.kept.push((li, lists));
                 }
             }
+        }
+        // Q4-13M: the final streams of every token (the MTP block's h), before the final mixer.
+        if let Some(m) = mtp.as_mut() {
+            m.th.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
         }
         // Final mixer and the LM head for the last nl tokens.
         if nl > 0 {

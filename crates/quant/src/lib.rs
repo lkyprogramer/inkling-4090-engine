@@ -948,6 +948,75 @@ pub fn stack_nvfp4_rows(parts: &[&Nvfp4Planes]) -> Result<Nvfp4Planes> {
     Ok(Nvfp4Planes { qs: parts.iter().flat_map(|p| p.qs.iter().copied()).collect(), aux: parts.iter().flat_map(|p| p.aux.iter().copied()).collect(), mat_scale: first.mat_scale })
 }
 
+/// Q4-13M: quantises an f32 matrix `[n][k]` (k % 16 == 0) the ModelOpt NVFP4 way, given the matrix factor
+/// `s2` (`weight_scale_2`; callers pass `amax / (6 * 448)` of every matrix that will share it, as gate and up
+/// do): each 16-value block's E4M3 scale is `amax_block / 6 / s2` rounded to the nearest E4M3 value (ties to the
+/// lower code; 0 for an all-zero block), and each value is the nearest E2M1 level of `x / (scale * s2)` (ties to
+/// the even code; zero is code 0). Returns `weight` (value 2i in the low nibble) and `weight_scale` in the
+/// layout [`modelopt_nvfp4_to_planes`] reads, so a quantised matrix loads exactly as a released one. Refuses
+/// non-finite values and a non-finite or non-positive `s2`.
+pub fn quantize_modelopt_nvfp4(x: &[f32], n: usize, k: usize, s2: f32) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !k.is_multiple_of(16) || x.len() != n * k {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4 quantise: {} values for [{n}][{k}]", x.len())));
+    }
+    if !(s2.is_finite() && s2 > 0.0) {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4 quantise: weight_scale_2 {s2}")));
+    }
+    if let Some(i) = x.iter().position(|v| !v.is_finite()) {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4 quantise: value {i} is {}", x[i])));
+    }
+    // Positive E4M3 codes by value (0x7f is NaN).
+    let scales: Vec<(f32, u8)> = (0u8..0x7f).map(|c| (e4m3fn_value(c), c)).collect();
+    let levels: Vec<f32> = (0u8..8).map(e2m1_value).collect();
+    let mut w = vec![0u8; n * k / 2];
+    let mut s = vec![0u8; n * k / 16];
+    for (b, blk) in x.chunks_exact(16).enumerate() {
+        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let want = amax / 6.0 / s2;
+        // Nearest E4M3 value (ties to the lower code; the positive codes are in value order); saturates at 448.
+        let i = scales.partition_point(|&(val, _)| val < want).min(scales.len() - 1);
+        let code = if i > 0 && (want - scales[i - 1].0) <= (scales[i].0 - want) { scales[i - 1].1 } else { scales[i].1 };
+        s[b] = code;
+        let d = e4m3fn_value(code) * s2;
+        for (j, &v) in blk.iter().enumerate() {
+            let q = if d > 0.0 {
+                let t = (v / d).abs();
+                let mut lv = 0usize;
+                for (i, &l) in levels.iter().enumerate().skip(1) {
+                    let (dl, db) = ((t - l).abs(), (t - levels[lv]).abs());
+                    if dl < db || (dl == db && i % 2 == 0) {
+                        lv = i;
+                    }
+                }
+                if lv != 0 && v < 0.0 {
+                    lv as u8 | 8
+                } else {
+                    lv as u8
+                }
+            } else {
+                0
+            };
+            let byte = &mut w[(b * 16 + j) / 2];
+            if j % 2 == 0 {
+                *byte |= q;
+            } else {
+                *byte |= q << 4;
+            }
+        }
+    }
+    Ok((w, s))
+}
+
+/// Q4-13M: the ModelOpt matrix factor for values whose largest magnitude is `amax`: `amax / (6 * 448)`, or 1
+/// for an all-zero matrix (its blocks then all quantise to zero).
+pub fn modelopt_nvfp4_scale2(amax: f32) -> f32 {
+    if amax > 0.0 {
+        amax / (6.0 * 448.0)
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod modelopt_tests {
     use super::*;
@@ -994,6 +1063,56 @@ mod modelopt_tests {
                 assert!(got.to_bits() == want.to_bits() || (got == 0.0 && want == 0.0), "row {r} col {c}: {got} vs {want}");
             }
         }
+    }
+
+    #[test]
+    fn modelopt_quantise_round_trips_within_half_a_step() {
+        let (n, k) = (6usize, 64usize);
+        let mut s = 11u64;
+        let mut x: Vec<f32> = (0..n * k).map(|_| ((lcg(&mut s) % 20001) as f32 - 10000.0) * 1e-5).collect();
+        x[5] = 0.0;
+        x[16..32].fill(0.0);
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let s2 = modelopt_nvfp4_scale2(amax);
+        let (w, sc) = quantize_modelopt_nvfp4(&x, n, k, s2).unwrap();
+        assert!(sc[1] == 0 && sc.iter().all(|&c| c & 0x80 == 0 && c != 0x7f));
+        // Dequantised exactly as the CPU reference does (ModelOpt definition).
+        for (i, &v) in x.iter().enumerate() {
+            let b = w[i / 2];
+            let code = if i % 2 == 0 { b & 0x0f } else { b >> 4 };
+            let d = e4m3fn_value(sc[i / 16]) * s2;
+            let got = e2m1_value(code) * d;
+            // The largest E2M1 step is 2 (between 4 and 6); within a block the scale fits amax, so the error is at most
+            // half a step of the block's grid, plus the scale's own rounding (|amax / d - 6| covers it).
+            let bmax = x[i / 16 * 16..i / 16 * 16 + 16].iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!((got - v).abs() <= d.max(bmax / 6.0) * 1.0 + 1e-12, "value {i}: {v} -> {got} (d {d})");
+            if v == 0.0 {
+                assert_eq!(code, 0, "zero {i}");
+            }
+            assert_eq!(got.signum() * v.signum() >= 0.0 || got == 0.0, true, "sign {i}");
+        }
+        // The engine's planes decode the same values.
+        let p = modelopt_nvfp4_to_planes(&w, &sc, s2, n, k).unwrap();
+        assert_eq!(p.mat_scale, s2);
+        assert!(quantize_modelopt_nvfp4(&x[..10], 1, 10, s2).is_err());
+        assert!(quantize_modelopt_nvfp4(&x, n, k, 0.0).is_err());
+        let mut bad = x.clone();
+        bad[3] = f32::NAN;
+        assert!(quantize_modelopt_nvfp4(&bad, n, k, s2).is_err());
+    }
+
+    #[test]
+    fn modelopt_quantise_hits_exact_grid_values() {
+        // A block whose values are on the grid of scale 1 (amax 6): with s2 = 1/448... use s2 so that the scale is exactly 1.
+        let x: Vec<f32> = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0, 0.0].to_vec();
+        let (w, sc) = quantize_modelopt_nvfp4(&x, 1, 16, 1.0).unwrap();
+        assert_eq!(e4m3fn_value(sc[0]), 1.0);
+        for (i, &v) in x.iter().enumerate() {
+            let code = if i % 2 == 0 { w[i / 2] & 0x0f } else { w[i / 2] >> 4 };
+            assert_eq!(e2m1_value(code), v, "value {i}");
+        }
+        assert_eq!(modelopt_nvfp4_scale2(0.0), 1.0);
+        assert_eq!(modelopt_nvfp4_scale2(2688.0), 1.0);
     }
 
     #[test]

@@ -189,6 +189,21 @@ pub fn record_bytes(s: &Qwen4Spec, n: StateCounts, rows: u64) -> u64 {
     rows * (n.gdn * (qkvz + 2 * g.value_heads as u64) + n.ple * ple_width) * 4
 }
 
+/// Q4-13M: device bytes the MTP draft holds besides its weights: its QSA state (f16 K/V for `capacity` positions,
+/// the indexer's raw-key ring and block keys) and its launch buffers (a launch's trunk streams, the assembled input
+/// rows, the carry and self-fed rows, the projected embedding rows, the ones and zero ids of the per-stream GEMV,
+/// one embedding row).
+pub fn mtp_state_bytes(s: &Qwen4Spec, capacity: u64, tmax: u64) -> u64 {
+    let q = &s.qsa;
+    let (h, st) = (s.hidden as u64, s.hc.streams as u64);
+    let sh = h * st;
+    let c = u64::from(q.compress);
+    let kv = 2 * capacity * u64::from(q.kv_heads) * u64::from(q.head_dim) * 2;
+    let idx = (indexer_ring_rows(capacity, tmax, c) + capacity / c) * u64::from(q.index_head_dim) * 4;
+    let bufs = (2 * tmax * sh + 2 * sh + tmax * h + 2 * tmax * st) * 4 + h * 2;
+    kv + idx + bufs
+}
+
 /// Bytes the speculative snapshot copies (Q4-12): every GDN state's recurrence and conv tail, every
 /// PLE conv history.
 pub fn snapshot_bytes(s: &Qwen4Spec, n: StateCounts) -> u64 {

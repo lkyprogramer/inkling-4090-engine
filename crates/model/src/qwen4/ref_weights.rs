@@ -14,6 +14,7 @@ use super::config::{LayerKind, Qwen4Spec};
 use super::gdn_ref::Gdn;
 use super::loop_ref::{Ablation, LoopRef};
 use super::model_ref::{embed_streams, final_hidden, forward_layers, Dims, ExpertSource, ExpertWeights, Layer, LayerOutputs, Mixer, ModelState, Moe};
+use super::mtp_ref::Mtp;
 use super::plan::ExecutionPlan;
 use super::ple_hash::PleHash;
 use super::qsa_ref::Qsa;
@@ -21,7 +22,7 @@ use super::reference::{GatedResidual, PleLayer, TableRows};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
 use astral_loader::safetensors_set::SafetensorsSet;
-use astral_quant::{bf16_to_f32, e2m1_value, e4m3fn_value};
+use astral_quant::{bf16_to_f32, e2m1_value, e4m3fn_value, modelopt_nvfp4_scale2, quantize_modelopt_nvfp4};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
@@ -389,6 +390,178 @@ impl Checkpoint {
         let mut st = ModelState::new(1);
         let (_, mut kept) = forward_layers(|_| self.layer(li).map(Cow::Owned), 1, d, &mut st, x, tokens)?;
         Ok(kept.pop().flatten())
+    }
+}
+
+/// Q4-13M: how the CPU reference reads the MTP block's routed experts (BF16 in the release).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpExperts {
+    /// The released BF16 values.
+    Bf16,
+    /// Quantised as the GPU session loads them ([`quantize_modelopt_nvfp4`], one factor per expert and projection,
+    /// gate and up sharing theirs), then dequantised as the release's NVFP4 experts are.
+    Nvfp4,
+}
+
+/// The MTP block's fused BF16 experts (`experts.gate_up_proj` `[experts][2 inter][hidden]`, `experts.down_proj`
+/// `[experts][hidden][inter]`), read one expert at a time and cached.
+struct FusedExperts {
+    set: Arc<SafetensorsSet>,
+    base: String,
+    inter: usize,
+    hidden: usize,
+    mode: MtpExperts,
+    cache: Mutex<HashMap<usize, Arc<ExpertWeights>>>,
+}
+
+impl std::fmt::Debug for FusedExperts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FusedExperts").field("base", &self.base).field("mode", &self.mode).finish_non_exhaustive()
+    }
+}
+
+/// Q4-13M: expert `e` of a fused BF16 tensor `name` (`[experts][rows][k]`) as f32, exactly.
+pub fn fused_expert_f32(set: &SafetensorsSet, name: &str, e: usize, rows: usize, k: usize) -> Result<Vec<f32>> {
+    let mut b = vec![0u8; rows * k * 2];
+    set.read_range(name, (e * rows * k * 2) as u64, &mut b)?;
+    Ok(b.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect())
+}
+
+/// Q4-13M: the NVFP4 form of an MTP expert matrix as the GPU loads it: its own factor from its largest magnitude.
+pub fn mtp_expert_nvfp4(x: &[f32], rows: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+    let s2 = modelopt_nvfp4_scale2(x.iter().fold(0f32, |m, v| m.max(v.abs())));
+    let (w, s) = quantize_modelopt_nvfp4(x, rows, k, s2)?;
+    Ok((w, s, s2))
+}
+
+impl ExpertSource for FusedExperts {
+    fn expert(&self, e: usize) -> Arc<ExpertWeights> {
+        if let Some(x) = self.cache.lock().unwrap().get(&e) {
+            return x.clone();
+        }
+        let (i, h) = (self.inter, self.hidden);
+        let load = || -> Result<ExpertWeights> {
+            let gu = fused_expert_f32(&self.set, &format!("{}.gate_up_proj", self.base), e, 2 * i, h)?;
+            let dn = fused_expert_f32(&self.set, &format!("{}.down_proj", self.base), e, h, i)?;
+            Ok(match self.mode {
+                MtpExperts::Bf16 => (gu.iter().map(|&v| f64::from(v)).collect(), dn.iter().map(|&v| f64::from(v)).collect()),
+                MtpExperts::Nvfp4 => {
+                    let (w, s, s2) = mtp_expert_nvfp4(&gu, 2 * i, h)?;
+                    let (w2, s3, s4) = mtp_expert_nvfp4(&dn, h, i)?;
+                    (dequant_nvfp4(&w, &s, f64::from(s2), 2 * i, h), dequant_nvfp4(&w2, &s3, f64::from(s4), h, i))
+                }
+            })
+        };
+        let x = Arc::new(load().unwrap_or_else(|err| panic!("MTP expert {e} of {}: {err}", self.base)));
+        self.cache.lock().unwrap().insert(e, x.clone());
+        x
+    }
+}
+
+impl Checkpoint {
+    /// Q4-13M: the MTP block (`mtp.*`), its experts read as `experts`.
+    pub fn mtp(&self, experts: MtpExperts) -> Result<Mtp> {
+        let s = &self.spec;
+        let (h, st) = (s.hidden as usize, s.hc.streams as usize);
+        let t = |n: &str| self.t(&format!("mtp.{n}"));
+        let hc = |base: &str, inject: bool| -> Result<GatedResidual> {
+            Ok(GatedResidual {
+                streams: st,
+                hidden: h,
+                lowrank: s.hc.lowrank as usize,
+                eps: s.rms_eps,
+                norm: t(&format!("{base}.hc_norm.weight"))?,
+                down: t(&format!("{base}.input_mix_weight_down.weight"))?,
+                up: t(&format!("{base}.input_mix_weight_up.weight"))?,
+                inject: if inject { Some(t(&format!("{base}.block_inject_weight.weight"))?) } else { None },
+            })
+        };
+        let q = &s.qsa;
+        let a = "layers.0.self_attn";
+        let mixer = Mixer::Qsa(Qsa {
+            hidden: h,
+            heads: q.heads as usize,
+            kv_heads: q.kv_heads as usize,
+            head_dim: q.head_dim as usize,
+            rotary_dim: q.rotary_dim as usize,
+            rope_theta: q.rope_theta,
+            eps: s.rms_eps,
+            index_heads: q.index_heads as usize,
+            index_dim: q.index_head_dim as usize,
+            compress: q.compress as usize,
+            budget: q.budget as usize,
+            q_proj: t(&format!("{a}.q_proj.weight"))?,
+            k_proj: t(&format!("{a}.k_proj.weight"))?,
+            v_proj: t(&format!("{a}.v_proj.weight"))?,
+            o_proj: t(&format!("{a}.o_proj.weight"))?,
+            q_norm: t(&format!("{a}.q_norm.weight"))?,
+            k_norm: t(&format!("{a}.k_norm.weight"))?,
+            index_qk: t(&format!("{a}.indexer.index_qk_proj.weight"))?,
+            index_q_norm: t(&format!("{a}.indexer.q_layernorm.weight"))?,
+            index_k_norm: t(&format!("{a}.indexer.k_layernorm.weight"))?,
+        });
+        let m = &s.moe;
+        let mlp = "layers.0.mlp";
+        let moe = Moe {
+            experts: m.experts as usize,
+            top_k: m.top_k as usize,
+            inter: m.inter as usize,
+            norm_topk_prob: m.norm_topk_prob,
+            router: t(&format!("{mlp}.gate.weight"))?,
+            weights: Arc::new(FusedExperts { set: self.set.clone(), base: format!("mtp.{mlp}.experts"), inter: m.inter as usize, hidden: h, mode: experts, cache: Mutex::new(HashMap::new()) }),
+            shared_inter: m.shared_inter as usize,
+            shared_gate_proj: t(&format!("{mlp}.shared_expert.gate_proj.weight"))?,
+            shared_up: t(&format!("{mlp}.shared_expert.up_proj.weight"))?,
+            shared_down: t(&format!("{mlp}.shared_expert.down_proj.weight"))?,
+            shared_gate: t(&format!("{mlp}.shared_expert_gate.weight"))?,
+        };
+        let layer = Layer { ple: None, attn_hc: hc("layers.0.attn_hyper_connection", true)?, mixer, mlp_hc: hc("layers.0.mlp_hyper_connection", true)?, moe };
+        Ok(Mtp {
+            dims: self.dims(),
+            eps: s.rms_eps,
+            enorm: t("pre_fc_norm_embedding.weight")?,
+            hnorm: t("pre_fc_norm_hidden.weight")?,
+            fc_e: t("fc_embedding.weight")?,
+            fc_h: t("fc_hidden.weight")?,
+            layer,
+            head: hc("hyper_connection_mixer", false)?,
+        })
+    }
+
+    /// Q4-13M: the raw embedding rows of `tokens`, `[tokens][hidden]`.
+    pub fn embed_rows(&self, tokens: &[i64]) -> Result<Vec<f64>> {
+        let s = &self.spec;
+        let (h, v) = (s.hidden as usize, s.vocab as usize);
+        let emb = format!("{PREFIX}embed_tokens.weight");
+        let mut rows = Vec::with_capacity(tokens.len() * h);
+        let mut b = vec![0u8; 2 * h];
+        for &t in tokens {
+            let t = usize::try_from(t).ok().filter(|&t| t < v).ok_or_else(|| bad(format!("token {t} outside the vocabulary")))?;
+            self.set.read_range(&emb, (t * 2 * h) as u64, &mut b)?;
+            rows.extend(widen("BF16", &b)?);
+        }
+        Ok(rows)
+    }
+
+    /// Q4-13M: `lm_head` of hidden rows `[rows][hidden]`, `[rows][vocab]`.
+    pub fn lm_head_logits(&self, hid: &[f64]) -> Result<Vec<f64>> {
+        let s = &self.spec;
+        let (h, v) = (s.hidden as usize, s.vocab as usize);
+        let t = hid.len() / h;
+        let mut logits = vec![0.0; t * v];
+        let chunk = 4096usize;
+        let mut buf = vec![0u8; chunk * 2 * h];
+        for r0 in (0..v).step_by(chunk) {
+            let nr = chunk.min(v - r0);
+            self.set.read_range("lm_head.weight", (r0 * 2 * h) as u64, &mut buf[..nr * 2 * h])?;
+            let w = widen("BF16", &buf[..nr * 2 * h])?;
+            for (ri, wr) in w.chunks(h).enumerate() {
+                for (ti, ht) in hid.chunks(h).enumerate() {
+                    logits[ti * v + r0 + ri] = wr.iter().zip(ht).map(|(a, b)| a * b).sum();
+                }
+            }
+        }
+        Ok(logits)
     }
 }
 
