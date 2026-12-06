@@ -1115,6 +1115,12 @@ impl Session {
         self.ops.gemv.shared_rows()
     }
 
+    /// Q4-14b: whether launches of more than one token group the routed experts' slots ([`Gemv::set_moe_group`];
+    /// `ASTRAL_MOE_GROUP`, default on). Only the time changes.
+    pub fn moe_group(&self) -> bool {
+        self.ops.gemv.moe_group()
+    }
+
     /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
     /// histories): the snapshot [`Session::verify`] allocates once.
     pub fn snapshot_bytes(&self) -> u64 {
@@ -2102,9 +2108,18 @@ fn layer_forward(
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         let ids = s.ids.view(0, tk)?;
-        ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+        // Q4-14b: a launch of more than one token shares each routed expert's weight loads between its slots.
+        if t > 1 {
+            ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+        } else {
+            ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+        }
         ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
-        ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+        if t > 1 {
+            ops.gemv.launch_ids_grouped(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+        } else {
+            ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+        }
         mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
         let sgw = (2 * si + 1) as usize;
         ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;

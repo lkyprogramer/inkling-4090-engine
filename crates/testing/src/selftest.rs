@@ -55,12 +55,51 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     df2_select_cases(ctx, &mut out)?;
     dsp_commit_cases(ctx, &mut out)?;
     q4_argmax_cases(ctx, &mut out)?;
+    q4_moe_group_cases(ctx, &mut out)?;
     Ok(out)
 }
 
 /// Q4-14: `Qwen4Ops::argmax_rows` against the host's first-largest argmax: random vocabulary-sized rows, and
 /// rows (`stride` > `n`, larger padding that must be ignored) with ties, NaN, infinities, signed zeros and
 /// nothing above -inf.
+fn q4_moe_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_moe_group(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x14B);
+    let mats = 16usize;
+    // Verify-like routing (8 tokens x 8 of a few experts), one expert taking 20 slots (three passes), ids out of range
+    // (clamped to the last expert, merging with its slots), the smallest launch, and 64 slots over all experts.
+    let verify: Vec<i32> = (0..64).map(|i| ((i % 8) * 2 + (i / 8) % 3) as i32 % mats as i32).collect();
+    let crowd: Vec<i32> = (0..24).map(|i| if i % 6 == 5 { 2 } else { 4 }).collect();
+    let wild = vec![15, -1, 3, 99, 15, 3, 0, i32::MAX];
+    let wide: Vec<i32> = (0..64).map(|i| ((i * 7 + 3) % mats) as i32).collect();
+    let id_sets: [(&str, Vec<i32>); 5] = [("verify", verify), ("crowd", crowd), ("clamped", wild), ("two", vec![6, 6]), ("wide", wide)];
+    for &(n, k, scaled) in &[(1024usize, 2048usize, true), (2048, 512, true), (1024, 2048, false)] {
+        let raw = random_ggml(&mut rng, GemvType::Nvfp4, mats, n, k);
+        let (qs, aux) = astral_quant::repack_nvfp4(&raw)?;
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.125 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, scaled.then_some(scales.as_slice()))?;
+        for (name, ids) in &id_sets {
+            let slots = ids.len();
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+            let dids = DeviceBuffer::from_slice(ctx, ids)?;
+            let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+            g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &dids)?;
+            g.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y1, &dids)?;
+            stream.synchronize()?;
+            let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+            let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+            let nonzero = b.iter().filter(|v| **v != 0.0).count();
+            let info = Some(format!("{nonzero} of {} outputs nonzero", b.len()));
+            let case = format!("n{n} k{k} scale {scaled} {name} ({slots} slots): vs launch_ids, bit for bit");
+            out.push(exact("astral_gemv_nvfp4_grouped", case, same && nonzero > b.len() / 2, info));
+        }
+    }
+    Ok(())
+}
+
 fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;

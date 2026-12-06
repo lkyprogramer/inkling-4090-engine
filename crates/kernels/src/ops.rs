@@ -427,6 +427,9 @@ pub struct Gemv {
     shared: [Function; 3],
     shared_rows: u32,
     shared_min_n: u32,
+    /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
+    grouped: Function,
+    moe_group: bool,
 }
 
 /// Tokens per work item of [`Gemv::launch_mma`] (`MMA_TOK` in gemv.cu).
@@ -658,6 +661,8 @@ impl Gemv {
             shared: [f("astral_gemv_bf16_x2")?, f("astral_gemv_bf16_x4")?, f("astral_gemv_bf16_x8")?],
             shared_rows: 1,
             shared_min_n: 0,
+            grouped: f("astral_gemv_nvfp4_grouped")?,
+            moe_group: true,
         })
         .and_then(|mut g| {
             // PW-04 (default off): ASTRAL_SHARED_ROWS=B or B:min_n, see Gemv::set_shared_rows.
@@ -668,6 +673,13 @@ impl Gemv {
                     (Ok(b), Ok(n)) => g.set_shared_rows(b, n)?,
                     _ => return Err(invalid(format!("ASTRAL_SHARED_ROWS={v}: want B or B:min_n"))),
                 }
+            }
+            // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
+            match std::env::var_os("ASTRAL_MOE_GROUP") {
+                None => {}
+                Some(v) if v == "1" => g.moe_group = true,
+                Some(v) if v == "0" => g.moe_group = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_MOE_GROUP={}: want 0 or 1", v.to_string_lossy()))),
             }
             Ok(g)
         })
@@ -688,6 +700,17 @@ impl Gemv {
     /// The [`Gemv::set_shared_rows`] setting, `(rows, min_n)`.
     pub fn shared_rows(&self) -> (u32, u32) {
         (self.shared_rows, self.shared_min_n)
+    }
+
+    /// Q4-14b: with `on` (the default; `ASTRAL_MOE_GROUP=0` turns it off) [`Gemv::launch_ids_grouped`] shares each
+    /// expert's weight loads between the slots that chose it. Only the time changes.
+    pub fn set_moe_group(&mut self, on: bool) {
+        self.moe_group = on;
+    }
+
+    /// The [`Gemv::set_moe_group`] setting.
+    pub fn moe_group(&self) -> bool {
+        self.moe_group
     }
 
     /// Reserves `floats` of device memory for deterministic split-K in [`Gemv::launch_mma`]. With it,
@@ -1574,6 +1597,41 @@ impl Gemv {
         let slots = ids.dlen() as u32;
         Self::check(m, x.dlen(), x_stride, y.dlen(), slots)?;
         self.raw(stream, m, x.dptr(), x_stride, y.dptr(), slots, ids.dptr())
+    }
+
+    /// Q4-14b: [`Gemv::launch_ids`] for an NVFP4 launch of 2 to 64 slots (a verify): the slots that chose the same
+    /// expert share each weight load (gemv.cu `astral_gemv_nvfp4_grouped`), and every output keeps the bits of
+    /// `launch_ids`. Other launches, or with [`Gemv::set_moe_group`] off, take `launch_ids`.
+    pub fn launch_ids_grouped(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
+        let slots = ids.dlen() as u32;
+        if !self.moe_group || m.ty != GemvType::Nvfp4 || !(2..=64).contains(&slots) {
+            return self.launch_ids(stream, m, x, x_stride, y, ids);
+        }
+        Self::check(m, x.dlen(), x_stride, y.dlen(), slots)?;
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.dptr(), y.dptr());
+        let (mut n, mut k, mut xs, mut pid, mut nm, mut sl) = (m.n, m.k, x_stride, ids.dptr(), m.n_mats, slots);
+        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut px),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut ma),
+            param(&mut xs),
+            param(&mut pid),
+            param(&mut psc),
+            param(&mut nm),
+            param(&mut sl),
+        ];
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), slots, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemv_nvfp4_grouped in gemv.cu; plane sizes were validated at upload and x / y
+        // by `check`; slots <= 64 (two ballots), and device ids are clamped to n_mats - 1 inside the kernel.
+        unsafe { self.grouped.launch(cfg, stream, &mut params) }
     }
 
     /// [`Gemv::launch_ids`] with host ids, range-checked then uploaded (tests).

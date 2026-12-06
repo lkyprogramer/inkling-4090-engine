@@ -133,6 +133,76 @@ GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
 
+// Q4-14b: astral_gemv_nvfp4 over routed slots (ids) for launches of at most 64 slots (a verify). The slots that chose
+// the same expert share each weight load: block (x, s) works only when s is the first slot of its (clamped) expert, and
+// then computes every slot of that expert, up to 4 per pass (64 registers, 4 blocks per SM), each with astral_gemv_nvfp4's arithmetic (same lane split,
+// same order, same reduction), so every output is bit for bit the ungrouped kernel's.
+extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_grouped(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ ids, const float* __restrict__ mat_scale,
+    unsigned n_mats, unsigned slots) { PDL_WAIT();
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= N) return;
+    const unsigned s = blockIdx.y, top = n_mats - 1u;
+    const unsigned e = min((unsigned)ids[s], top);
+    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
+    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
+    u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
+    if ((unsigned)(__ffsll((long long)m) - 1) != s) return;  // not the first slot of e
+    const u8* wq = qs + e * mat_qs + (u64)n * (K >> 1);
+    const u8* wd = aux + e * mat_aux + (u64)n * (K >> 4);
+    while (m) {
+        unsigned sl[4], r = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; r = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
+        }
+        float acc[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
+        for (unsigned sb = lane; sb < (K >> 4); sb += 32u) {
+            const uint2 q = __ldg(reinterpret_cast<const uint2*>(wq) + sb);
+            const float d = ue4m3_half(__ldg(wd + sb));
+            const unsigned w2[2] = {q.x, q.y};
+            float wl[8], wh[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned byte = (w2[j >> 2] >> ((j & 3) * 8)) & 0xffu;
+                wl[j] = e2m1_doubled(byte & 0xfu);   // element j
+                wh[j] = e2m1_doubled(byte >> 4);     // element j + 8
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if ((unsigned)i < r) {
+                    const float* xb = x + (u64)sl[i] * x_stride + (u64)sb * 16u;
+                    const float4 lo0 = __ldg(reinterpret_cast<const float4*>(xb));
+                    const float4 lo1 = __ldg(reinterpret_cast<const float4*>(xb) + 1);
+                    const float4 hi0 = __ldg(reinterpret_cast<const float4*>(xb) + 2);
+                    const float4 hi1 = __ldg(reinterpret_cast<const float4*>(xb) + 3);
+                    const float lo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+                    const float hi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
+                    float p = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        p = fmaf(wl[j], lo[j], p);
+                        p = fmaf(wh[j], hi[j], p);
+                    }
+                    acc[i] = fmaf(d, p, acc[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((unsigned)i < r) {
+                float a = acc[i];
+                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+                if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
+            }
+        }
+    }
+}
+
 // =============================================================================================
 // int8-activation path (decode fast path). Activations are quantised per 32 values to int8
 // with d = amax / 127 (llama.cpp's q8_1 scheme, as used by its MMVQ kernels), then Q8_0 and
