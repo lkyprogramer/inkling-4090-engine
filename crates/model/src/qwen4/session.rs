@@ -463,6 +463,8 @@ pub struct Trace {
     pub layer_out: Vec<Vec<f32>>,
     /// Kept positions per QSA layer (layer index, per token).
     pub kept: Vec<(usize, Vec<Vec<usize>>)>,
+    /// LQ-R02b: each visit's router logits, `[tokens][experts]`.
+    pub router: Vec<Vec<f32>>,
 }
 
 /// Deliberate faults for the Q4-12 negative controls: each must make the transaction test fail.
@@ -1295,6 +1297,7 @@ impl Session {
             if let Some(tr) = trace.as_deref_mut() {
                 stream.synchronize()?;
                 tr.layer_out.push(s.x.to_vec_range(0, t * shw)?);
+                tr.router.push(s.rl.to_vec_range(0, t * sp.moe.experts as usize)?);
                 if is_qsa {
                     let c = sp.qsa.compress as usize;
                     let p0 = (s.pos.to_vec()?[0]) as usize;

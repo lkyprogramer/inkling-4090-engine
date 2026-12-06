@@ -60,10 +60,31 @@ pub struct Moe {
     pub shared_gate: Vec<f64>,
 }
 
+thread_local! {
+    /// LQ-R02b: when `Some`, [`Moe::route`] appends each call's router logits (`experts` values) here, so that a
+    /// reference run can be compared expert by expert with the GPU's ([`start_route_dump`], [`take_route_dump`]).
+    static ROUTE_DUMP: std::cell::RefCell<Option<Vec<f64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// LQ-R02b: collect the router logits of every [`Moe::route`] call on this thread from now on.
+pub fn start_route_dump() {
+    ROUTE_DUMP.with(|d| *d.borrow_mut() = Some(Vec::new()));
+}
+
+/// LQ-R02b: stop collecting and return the logits in call order (empty when not collecting).
+pub fn take_route_dump() -> Vec<f64> {
+    ROUTE_DUMP.with(|d| d.borrow_mut().take().unwrap_or_default())
+}
+
 impl Moe {
     /// Experts and weights the router picks for `x`.
     pub fn route(&self, x: &[f64]) -> Vec<(usize, f64)> {
         let l = matvec(&self.router, x, self.experts);
+        ROUTE_DUMP.with(|d| {
+            if let Some(v) = d.borrow_mut().as_mut() {
+                v.extend_from_slice(&l);
+            }
+        });
         let mx = l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let e: Vec<f64> = l.iter().map(|v| (v - mx).exp()).collect();
         let z: f64 = e.iter().sum();

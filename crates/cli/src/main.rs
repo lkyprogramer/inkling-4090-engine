@@ -8,9 +8,9 @@
 //!   astral gguf-info <model> [--tensors]   summarise model weights (metadata, types, layout)
 //!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
 //!   astral qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
-//!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] <ids...|@file>   Qwen4 GPU session trace (Q4-08; LQ-R01 looped; LQ-R02 faults)
+//!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file>   Qwen4 GPU session trace (Q4-08; LQ-R01 looped; LQ-R02 faults; LQ-R02b router)
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
-//!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
+//!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
 //!   astral qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay,pass] [--loop <dir> [--passes T]] <ids...|@file>   Q4-12 device state transaction (k / j matrix, fault controls; LQ-R02 looped)
 //!   astral qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>   LQ-P00 phases for a profiler timeline
 //!   astral qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file>   Q4-13 DFlash2 greedy speculative decoding on the GPU (vs plain greedy; --sweep: proposals at every anchor)
@@ -31,7 +31,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -145,7 +145,7 @@ fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model::qwen4::se
     ))
 }
 
-/// `qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b] [--tmax n] [--score-bytes n] [--loop <dir> [--passes T] [--loop-fault f]] <ids...|@file>`: the Q4-08 GPU
+/// `qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b] [--tmax n] [--score-bytes n] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file>`: the Q4-08 GPU
 /// session (profile P0) on a Qwen4 release checkpoint. Runs the prompt in one launch with every
 /// layer's output copied out and writes `<out>.json` (as `qwen4-ref`: per position the top 10, the
 /// log-sum-exp and the next token's NLL; per layer the stream RMS; QSA kept counts; plus load and
@@ -166,6 +166,9 @@ fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model::qwen4::se
 /// (`ckpt_best.json`, `ckpt_best.safetensors`) at T passes (default its `num_passes`); layers, teacher
 /// inputs and dumps then index the plan's visits. `--loop-fault f` (LQ-R02 negative controls: rem,
 /// unfolded, norm, nomix, shared) builds that defect into the loop; the receipt's `loop` names it.
+///
+/// `--router` (LQ-R02b): also `<out>.router.f32` and, with `--teacher`, `<out>.teacher.router.f32`: every visit's
+/// router logits, `[visits][tokens][experts]`.
 fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{Session, Weights};
     use serde_json::json;
@@ -175,7 +178,12 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let mut dump_tmax = 128usize;
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let mut loop_fault = None::<(String, astral_model::qwen4::session::LoopFault)>;
+    let mut router = false;
     while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--router" {
+            (router, i) = (true, i + 1);
+            continue;
+        }
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
@@ -295,6 +303,10 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let mut nonfinite = json!({"logits": nf(&tr.logits), "layers": tr.layer_out.iter().map(|o| nf(o)).sum::<usize>()});
     std::fs::write(format!("{out}.logits.f32"), f32s(&tr.logits))?;
     std::fs::write(format!("{out}.layers.f32"), tr.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+    if router {
+        std::fs::write(format!("{out}.router.f32"), tr.router.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+        report["router"] = json!({"visits": tr.router.len(), "experts": spec.moe.experts});
+    }
     if let Some(tp) = teacher {
         let b = std::fs::read(format!("{tp}.layers.f32"))?;
         let all: Vec<f32> = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
@@ -307,6 +319,9 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         let f = |li: usize| all[(li - 1) * per..li * per].to_vec();
         let tt = sess.trace(&toks, Some(&f))?;
         std::fs::write(format!("{out}.teacher.layers.f32"), tt.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+        if router {
+            std::fs::write(format!("{out}.teacher.router.f32"), tt.router.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
+        }
         nonfinite["teacher_logits"] = json!(nf(&tt.logits));
         nonfinite["teacher_layers"] = json!(tt.layer_out.iter().map(|o| nf(o)).sum::<usize>());
         report["teacher"] = json!({"ref": tp, "positions": report_of(&tt.logits)});
@@ -609,19 +624,23 @@ fn ref_positions(logits: &[f64], v: usize, toks: &[i64]) -> Vec<serde_json::Valu
     positions
 }
 
-/// `qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat rms_match|mul_ref_rms] <ids...|@file>`:
+/// `qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat rms_match|mul_ref_rms] [--router] <ids...|@file>`:
 /// LQ-R00, the CPU reference (f64) of the looped trunk with the Looped-Qwen4 checkpoint in `<loop dir>`
 /// (`ckpt_best.json`, `ckpt_best.safetensors`). T defaults to the checkpoint's `num_passes`. Writes
 /// `<out>.logits.f32`, `<out>.layers.f32` (each visit's output streams, `[visits][tokens][streams * hidden]`)
 /// and `<out>.json` (the plan, per position the top 10 and the next token's NLL, each visit's output RMS).
+///
+/// `--router` (LQ-R02b): also `<out>.router.f64`, the router logits of every visit and token, `[visits][tokens][experts]`.
 fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::loop_ref::{Ablation, LoopRef, SHatMode};
     use serde_json::json;
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-loop-ref: {m}"));
     let (mut passes, mut ablation, mut s_hat, mut i) = (None::<u32>, Ablation::None, None::<SHatMode>, 0usize);
+    let mut router = false;
     while i < args.len() && args[i].starts_with("--") {
         match args[i].as_str() {
             "--anchor-only" => ablation = Ablation::AnchorOnly,
+            "--router" => router = true,
             o @ ("--passes" | "--s-hat") => {
                 let v = args.get(i + 1).ok_or_else(|| bad(format!("{o} needs a value")))?;
                 if o == "--passes" {
@@ -644,7 +663,12 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
     let passes = passes.unwrap_or(lr.cfg.num_passes);
     let plan = astral_model::qwen4::plan::ExecutionPlan::looped(&ck.spec, lr.cfg.core.clone(), passes).map_err(bad)?;
     let t0 = std::time::Instant::now();
-    let run = ck.forward_looped(&lr, &plan, ablation, &toks, |l| eprintln!("qwen4-loop-ref layer {l} ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    if router {
+        astral_model::qwen4::model_ref::start_route_dump();
+    }
+    let run = ck.forward_looped(&lr, &plan, ablation, &toks, |l| eprintln!("qwen4-loop-ref layer {l} ({:.0} s)", t0.elapsed().as_secs_f64()));
+    let route = astral_model::qwen4::model_ref::take_route_dump();
+    let run = run?;
     let v = ck.spec.vocab as usize;
     let kept: Vec<_> = run.kept.iter().map(|(vi, k)| json!({"visit": vi, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
     let nf = |x: &[f64]| x.iter().filter(|&&y| !(y as f32).is_finite()).count();
@@ -659,6 +683,14 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
     std::fs::write(format!("{out}.logits.f32"), bytes)?;
     let layers: Vec<u8> = run.layer_out.iter().flatten().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.layers.f32"), layers)?;
+    if router {
+        // LQ-R02b: one row of router logits per visit and token, `[visits][tokens][experts]`, in f64.
+        let want = plan.visits.len() * toks.len() * ck.spec.moe.experts as usize;
+        if route.len() != want {
+            return Err(bad(format!("router dump of {} values, expected {want}", route.len())));
+        }
+        std::fs::write(format!("{out}.router.f64"), route.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
     if nf_logits + nf_layers > 0 {
         return Err(bad(format!("{nf_logits} non-finite logits, {nf_layers} non-finite visit values")));
     }
