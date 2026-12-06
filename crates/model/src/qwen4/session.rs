@@ -39,11 +39,17 @@
 //! replay gives the bits sequential decoding gives. A launch that fails part-way poisons the
 //! session until [`Session::reset`]. [`Session::trace`] runs a prompt with every layer's output copied out, optionally
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
+//!
+//! A DFlash2 draft (Q4-13, [`Session::attach_draft`]) makes every launch copy the draft's taps (the
+//! attention inputs of the visits [`TapStyle::NextAttnInput`] names) on the stream, and every
+//! committed token (a plain launch, or a step's kept tokens at [`Session::commit`]) enter the draft's
+//! context; [`Session::propose`] runs the draft at the committed boundary.
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
+use super::draft::{GpuDraft, ProposalDetail};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
-use super::plan::ExecutionPlan;
+use super::plan::{ExecutionPlan, TapPoint, TapStyle, Visit};
 use super::ple_hash::PleHash;
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
@@ -424,6 +430,26 @@ pub struct LayerDump {
     pub kept: Vec<Vec<u32>>,
 }
 
+/// Where [`hc_step`] puts the attention input it mixes.
+enum TapDst<'a> {
+    None,
+    /// Appended to a host vector (dumps; synchronises the stream).
+    Host(&'a mut Vec<f32>),
+    /// Q4-13: copied on the stream into column `col` of each token's row (`stride` floats) of `buf`.
+    Device {
+        buf: &'a mut DeviceBuffer<f32>,
+        col: usize,
+        stride: usize,
+    },
+}
+
+/// Q4-13: the draft's taps of the last launch: row `t` of `cat` is `[slot 0 | slot 1 | ...]` of its
+/// token `t`, slot `i` written by the plan visit whose [`super::plan::Tap`] has slot `i`.
+struct Taps {
+    cat: DeviceBuffer<f32>,
+    stride: usize,
+}
+
 /// What a [`Session::trace`] run returns.
 #[derive(Debug, Clone, Default)]
 pub struct Trace {
@@ -615,6 +641,9 @@ pub struct Session {
     lw: Option<LoopWeights>,
     ls: Option<LoopScratch>,
     pass: Vec<u32>,
+    /// Q4-13: the draft's taps of the last launch, and the draft they feed.
+    taps: Option<Taps>,
+    draft: Option<GpuDraft>,
 }
 
 impl Session {
@@ -767,6 +796,8 @@ impl Session {
             lw,
             ls,
             pass,
+            taps: None,
+            draft: None,
         })
     }
 
@@ -876,6 +907,14 @@ impl Session {
             self.poisoned = true;
             return Err(txn_err(e));
         }
+        self.feed_draft(self.pos - tokens.len() as u32, tokens.len())
+    }
+
+    /// Q4-13: the draft's context takes the last launch's first `rows` tokens, committed at `pos..`.
+    fn feed_draft(&mut self, pos: u32, rows: usize) -> Result<()> {
+        if let (Some(d), Some(tp)) = (self.draft.as_mut(), self.taps.as_ref()) {
+            d.ingest(&self.ops.gemv, &self.stream, &tp.cat, rows, pos)?;
+        }
         Ok(())
     }
 
@@ -924,7 +963,78 @@ impl Session {
             self.poisoned = true;
             return Err(bad(format!("commit left position {} for boundary {}", self.pos, c.committed)));
         }
+        // The last launch (the replay, or the step itself when every draft was accepted) holds the
+        // kept tokens' taps in its first n rows.
+        self.feed_draft(c.committed_before as u32, n)?;
         Ok(c)
+    }
+
+    /// Q4-13: loads the DFlash2 draft in `dir` (on the trunk plan, before the first token). From then
+    /// on every launch copies the draft's taps and every committed token enters the draft's context.
+    /// Returns the bytes the draft holds on the device (weights, context ring and buffers, taps).
+    pub fn attach_draft(&mut self, dir: &Path) -> Result<u64> {
+        if self.lw.is_some() || self.draft.is_some() {
+            return Err(bad("a draft needs the trunk plan and attaches once".into()));
+        }
+        if self.pos != 0 || self.txn.committed() != 0 {
+            return Err(bad("attach the draft before the first token".into()));
+        }
+        let h = self.w.spec.hidden as usize;
+        let d = GpuDraft::open(&self.ctx, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
+        if self.s.lmax < d.spec.block {
+            return Err(bad(format!("lmax {} below the draft block {}", self.s.lmax, d.spec.block)));
+        }
+        // The trunk plan with the draft's taps: the same visits and state slots as the session's, only
+        // the tap annotations are new (each an attention input, one per feature slot).
+        let dt = d.spec.taps(TapStyle::NextAttnInput);
+        let plan = ExecutionPlan::trunk(&self.w.spec, Some(&dt)).map_err(bad)?;
+        let bare = |v: &Visit| Visit { tap: None, ..*v };
+        let mut slots: Vec<u32> = plan.visits.iter().filter_map(|v| v.tap).map(|t| t.slot).collect();
+        slots.sort_unstable();
+        if plan.visits.len() != self.plan.visits.len()
+            || plan.visits.iter().zip(&self.plan.visits).any(|(a, b)| bare(a) != bare(b))
+            || plan.visits.iter().filter_map(|v| v.tap).any(|t| t.point != TapPoint::AttnInput)
+            || slots != (0..dt.config_layer_ids.len() as u32).collect::<Vec<u32>>()
+        {
+            return Err(bad("the draft's plan differs from the session's beyond one attention-input tap per feature".into()));
+        }
+        let stride = slots.len() * h;
+        let cat = DeviceBuffer::zeroed(&self.ctx, self.s.tmax * stride)?;
+        let bytes = d.weight_bytes + d.state_bytes + cat.bytes() as u64;
+        self.plan = plan;
+        self.taps = Some(Taps { cat, stride });
+        self.draft = Some(d);
+        Ok(bytes)
+    }
+
+    /// The attached draft (Q4-13).
+    pub fn draft(&self) -> Option<&GpuDraft> {
+        self.draft.as_ref()
+    }
+
+    /// The target's raw embedding row of `token` (BF16, widened).
+    pub fn embed_row(&self, token: u32) -> Result<Vec<f32>> {
+        let s = &self.w.spec;
+        if token >= s.vocab {
+            return Err(bad(format!("token {token} outside the vocabulary")));
+        }
+        let h = s.hidden as usize;
+        let mut b = vec![0u8; 2 * h];
+        self.w.set.read_range(&format!("{PREFIX}embed_tokens.weight"), u64::from(token) * 2 * h as u64, &mut b)?;
+        Ok(b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect())
+    }
+
+    /// Q4-13: the draft's `block - 1` tokens after `anchor` (sampled from the last logits, not yet
+    /// consumed) at the committed boundary, outside any speculative step. With `detail`, the draft
+    /// rows' candidates and selector gates.
+    pub fn propose(&mut self, anchor: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("propose inside a speculative step".into()));
+        }
+        let row = self.embed_row(anchor)?;
+        let d = self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?;
+        d.propose(&self.ops.gemv, &self.stream, &self.w.lm_head, &row, anchor, self.pos, detail)
     }
 
     /// Drops the open step: the state returns to the snapshot, the boundary stays.
@@ -1036,7 +1146,7 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
@@ -1091,7 +1201,12 @@ impl Session {
                 None
             };
             let mut attn_in = entry.is_some().then(Vec::new);
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, attn_in.as_mut())?;
+            let tap = match (attn_in.as_mut(), v.tap.filter(|t| t.point == TapPoint::AttnInput), taps.as_mut()) {
+                (Some(a), _, _) => TapDst::Host(a),
+                (None, Some(t), Some(tp)) => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
+                _ => TapDst::None,
+            };
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap)?;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
@@ -1157,6 +1272,9 @@ impl Session {
     pub fn dump(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
         if let Some(l) = layers.iter().find(|&&l| l >= self.plan.visits.len()) {
             return Err(bad(format!("dump: visit {l} of {}", self.plan.visits.len())));
+        }
+        if self.taps.is_some() {
+            return Err(bad("dump: a draft is attached (its taps would miss the dumped visits)".into()));
         }
         let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, ..Default::default() }).collect();
         for chunk in tokens.chunks(self.s.tmax) {
@@ -1226,22 +1344,29 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
 /// given: dumps only, it synchronises the stream), run `sub` (which leaves its output in `s.o`),
 /// inject it back.
 #[allow(clippy::too_many_arguments)]
-fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: Option<&mut Vec<f32>>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
+fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: TapDst<'_>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
     ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
-    if let Some(a) = tap {
-        st.synchronize()?;
-        a.extend(s.inp.to_vec_range(0, nt as usize * h as usize)?);
+    match tap {
+        TapDst::None => {}
+        TapDst::Host(a) => {
+            st.synchronize()?;
+            a.extend(s.inp.to_vec_range(0, nt as usize * h as usize)?);
+        }
+        TapDst::Device { buf, col, stride } => {
+            let len = buf.len() - col;
+            ops.q4.copy_cols(st, &s.inp, h as usize, &mut buf.view_mut(col, len)?, stride, h, nt)?;
+        }
     }
     debug_assert!(hc.inject);
     sub(s)?;
     ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
 }
 
-/// `attn_in`: the attention input is appended to it (see [`hc_step`]).
+/// `attn_in`: where the attention input goes (see [`hc_step`]).
 #[allow(clippy::too_many_arguments)]
 fn layer_forward(
     ops: &Ops,
@@ -1253,7 +1378,7 @@ fn layer_forward(
     s: &mut Scratch,
     capacity: u32,
     nt: u32,
-    attn_in: Option<&mut Vec<f32>>,
+    attn_in: TapDst<'_>,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -1305,7 +1430,7 @@ fn layer_forward(
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
-    hc_step(ops, st, sp, &l.mlp_hc, s, nt, None, |s| {
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;

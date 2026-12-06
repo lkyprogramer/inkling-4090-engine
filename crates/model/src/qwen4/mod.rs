@@ -8,6 +8,7 @@
 //! directory without reading any weight data.
 
 pub mod config;
+pub mod draft;
 pub mod draft_ref;
 pub mod gdn_ref;
 pub mod loop_ref;

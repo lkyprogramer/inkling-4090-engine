@@ -593,3 +593,67 @@ extern "C" __global__ void astral_q4_loop_mix(float* __restrict__ x, const float
         x[i] = v + tdk[j] * v + tg[j] * d[i];
     }
 }
+
+// Q4-13: dst[t * dst_stride + c] = src[t * src_stride + c] for c < width (the draft's taps: one
+// column block of each token's row). grid = (ceil(width / 256), T).
+extern "C" __global__ void astral_q4_copy_cols(const float* __restrict__ src, unsigned src_stride, float* __restrict__ dst, unsigned dst_stride,
+                                               unsigned width) { PDL_WAIT();
+    const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    dst[(u64)t * dst_stride + c] = src[(u64)t * src_stride + c];
+}
+
+// Q4-13: block attention of the RadixArk DFlash2 draft. Block (t, h) is query row t of the draft
+// block, at position p = pos[0] + t, query head h (KV head h / (heads / kv_heads)); it reads the
+// keys at positions [max(0, p + 1 - window), p]: the context before the block and the block's rows
+// up to its own (causal inside the block), each row with its own sliding window. Key j is row
+// j % rows of kc / vc ([rows][kv_heads * 128], f32). Q4D_WARPS warps split the keys, each with an
+// online softmax, merged at the end. out is [nblk][heads * 128].
+#define Q4D_HD 128
+#define Q4D_WARPS 16
+extern "C" __global__ void __launch_bounds__(32 * Q4D_WARPS) astral_q4d_attn(const float* __restrict__ q, unsigned q_stride, const float* __restrict__ kc,
+                                                                    const float* __restrict__ vc, float* __restrict__ out, const int* __restrict__ pos_p,
+                                                                    unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) { PDL_WAIT();
+    const unsigned t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned kh = h / (heads / kv_heads), kvw = kv_heads * Q4D_HD;
+    const int hi = pos_p[0] + (int)t + 1;
+    const int lo = max(0, hi - (int)window);
+    const float4 qv = *reinterpret_cast<const float4*>(q + (u64)t * q_stride + h * Q4D_HD + lane * 4);
+    float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int key = lo + (int)warp; key < hi; key += Q4D_WARPS) {
+        const u64 off = (u64)((unsigned)key % rows) * kvw + kh * Q4D_HD + lane * 4;
+        const float4 k = *reinterpret_cast<const float4*>(kc + off);
+        const float4 v = *reinterpret_cast<const float4*>(vc + off);
+        const float s = warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w) * scale;
+        const float mn = fmaxf(m, s);
+        const float corr = expf(m - mn), p = expf(s - mn);
+        l = l * corr + p;
+        a0 = a0 * corr + p * v.x;
+        a1 = a1 * corr + p * v.y;
+        a2 = a2 * corr + p * v.z;
+        a3 = a3 * corr + p * v.w;
+        m = mn;
+    }
+    __shared__ float sm[Q4D_WARPS], sl[Q4D_WARPS], sacc[Q4D_WARPS][Q4D_HD];
+    if (lane == 0) {
+        sm[warp] = m;
+        sl[warp] = l;
+    }
+    sacc[warp][lane * 4] = a0;
+    sacc[warp][lane * 4 + 1] = a1;
+    sacc[warp][lane * 4 + 2] = a2;
+    sacc[warp][lane * 4 + 3] = a3;
+    __syncthreads();
+    const unsigned d = threadIdx.x;
+    if (d >= Q4D_HD) return;
+    float mm = -INFINITY;
+    for (int w = 0; w < Q4D_WARPS; w++) mm = fmaxf(mm, sm[w]);
+    float num = 0.0f, den = 0.0f;
+    for (int w = 0; w < Q4D_WARPS; w++) {
+        if (sm[w] == -INFINITY) continue;
+        const float c = expf(sm[w] - mm);
+        num += c * sacc[w][d];
+        den += c * sl[w];
+    }
+    out[(u64)t * heads * Q4D_HD + h * Q4D_HD + d] = den > 0.0f ? num / den : 0.0f;
+}

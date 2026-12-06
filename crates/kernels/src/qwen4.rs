@@ -69,6 +69,8 @@ pub struct Qwen4Ops {
     rms_match: Function,
     loop_entry: Function,
     loop_mix: Function,
+    copy_cols: Function,
+    draft_attn: Function,
 }
 
 fn grid1(n: u64) -> u32 {
@@ -103,6 +105,8 @@ impl Qwen4Ops {
             rms_match: f("astral_q4_rms_match")?,
             loop_entry: f("astral_q4_loop_entry")?,
             loop_mix: f("astral_q4_loop_mix")?,
+            copy_cols: f("astral_q4_copy_cols")?,
+            draft_attn: f("astral_q4d_attn")?,
         })
     }
 
@@ -643,5 +647,56 @@ impl Qwen4Ops {
         let (mut py, mut pw, mut kk, mut ps, mut pg, mut gs, mut po, mut d) = (y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32, out.dptr(), dim);
         let mut p = [param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut po), param(&mut d)];
         Self::go(&self.moe_combine, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+    /// Q4-13: copies `width` values of each of `ntok` rows, `src` rows `src_stride` apart to `dst` rows
+    /// `dst_stride` apart (a column block of a wider row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_cols(&self, s: &Stream, src: &impl Dev<f32>, src_stride: usize, dst: &mut impl DevMut<f32>, dst_stride: usize, width: u32, ntok: u32) -> Result<()> {
+        let w = width as usize;
+        if ntok == 0 || width == 0 || src_stride < w || dst_stride < w {
+            return Err(invalid(format!("qwen4 copy_cols: {ntok} rows of {width}, strides {src_stride} / {dst_stride}")));
+        }
+        let last = ntok as usize - 1;
+        need("copy_cols src", src.dlen(), last * src_stride + w)?;
+        need("copy_cols dst", dst.dlen(), last * dst_stride + w)?;
+        let (mut ps, mut ss, mut pd, mut ds, mut ww) = (src.dptr(), src_stride as u32, dst.dptr(), dst_stride as u32, width);
+        let mut p = [param(&mut ps), param(&mut ss), param(&mut pd), param(&mut ds), param(&mut ww)];
+        Self::go(&self.copy_cols, s, Self::cfg((width.div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+
+    /// Q4-13: the DFlash2 draft's block attention (`astral_q4d_attn`). Query row `t` of `nblk`
+    /// (`q_stride` apart, head `h` at `h * 128`) sits at position `p = pos[0] + t` and reads the keys
+    /// at positions `[p + 1 - window, p]` (causal inside the block, each row its own sliding window);
+    /// position `j` is row `j % rows` of `kc` / `vc` (`[rows][kv_heads * 128]`, f32), so `rows` must
+    /// hold a window and the block. `out` is `[nblk][heads * 128]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_attn(
+        &self,
+        s: &Stream,
+        q: &impl Dev<f32>,
+        q_stride: u32,
+        kc: &impl Dev<f32>,
+        vc: &impl Dev<f32>,
+        out: &mut impl DevMut<f32>,
+        pos: &impl Dev<i32>,
+        nblk: u32,
+        heads: u32,
+        kv_heads: u32,
+        window: u32,
+        rows: u32,
+    ) -> Result<()> {
+        const HD: u32 = 128;
+        if nblk == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || window == 0 || rows < window + nblk || q_stride < heads * HD || !q_stride.is_multiple_of(4) {
+            return Err(invalid(format!("qwen4 draft_attn: {nblk} rows, {heads} / {kv_heads} heads, window {window}, {rows} cache rows, q stride {q_stride}")));
+        }
+        need("draft_attn q", q.dlen(), (nblk - 1) as usize * q_stride as usize + (heads * HD) as usize)?;
+        need("draft_attn kc", kc.dlen(), (rows * kv_heads * HD) as usize)?;
+        need("draft_attn vc", vc.dlen(), (rows * kv_heads * HD) as usize)?;
+        need("draft_attn out", out.dlen(), (nblk * heads * HD) as usize)?;
+        need("draft_attn pos", pos.dlen(), 1)?;
+        let (mut pq, mut qs, mut pk, mut pv, mut po, mut pp) = (q.dptr(), q_stride, kc.dptr(), vc.dptr(), out.dptr(), pos.dptr());
+        let (mut h, mut kh, mut win, mut r, mut sc) = (heads, kv_heads, window, rows, 1.0f32 / (HD as f32).sqrt());
+        let mut p = [param(&mut pq), param(&mut qs), param(&mut pk), param(&mut pv), param(&mut po), param(&mut pp), param(&mut h), param(&mut kh), param(&mut win), param(&mut r), param(&mut sc)];
+        Self::go(&self.draft_attn, s, Self::cfg((nblk, heads, 1), 32 * 16, 0), &mut p)
     }
 }
