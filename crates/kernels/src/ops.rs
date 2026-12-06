@@ -430,6 +430,10 @@ pub struct Gemv {
     /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
     grouped: Function,
     moe_group: bool,
+    /// Q4-14c: `astral_moe_sort_slots`, `astral_gemv_nvfp4_sorted` and whether the MoE uses them ([`Gemv::set_moe_sort`]).
+    sort_slots: Function,
+    sorted: Function,
+    moe_sort: bool,
 }
 
 /// Tokens per work item of [`Gemv::launch_mma`] (`MMA_TOK` in gemv.cu).
@@ -663,6 +667,9 @@ impl Gemv {
             shared_min_n: 0,
             grouped: f("astral_gemv_nvfp4_grouped")?,
             moe_group: true,
+            sort_slots: f("astral_moe_sort_slots")?,
+            sorted: f("astral_gemv_nvfp4_sorted")?,
+            moe_sort: true,
         })
         .and_then(|mut g| {
             // PW-04 (default off): ASTRAL_SHARED_ROWS=B or B:min_n, see Gemv::set_shared_rows.
@@ -680,6 +687,13 @@ impl Gemv {
                 Some(v) if v == "1" => g.moe_group = true,
                 Some(v) if v == "0" => g.moe_group = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_MOE_GROUP={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-14c (default on): ASTRAL_MOE_SORT=0 turns off the sorted routed NVFP4 kernel for long launches.
+            match std::env::var_os("ASTRAL_MOE_SORT") {
+                None => {}
+                Some(v) if v == "1" => g.moe_sort = true,
+                Some(v) if v == "0" => g.moe_sort = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_MOE_SORT={}: want 0 or 1", v.to_string_lossy()))),
             }
             Ok(g)
         })
@@ -711,6 +725,67 @@ impl Gemv {
     /// The [`Gemv::set_moe_group`] setting.
     pub fn moe_group(&self) -> bool {
         self.moe_group
+    }
+
+    /// Q4-14c: with `on` (the default; `ASTRAL_MOE_SORT=0` turns it off) the caller routes long launches through
+    /// [`Gemv::sort_slots`] and [`Gemv::launch_sorted`]. Only the time changes.
+    pub fn set_moe_sort(&mut self, on: bool) {
+        self.moe_sort = on;
+    }
+
+    /// The [`Gemv::set_moe_sort`] setting.
+    pub fn moe_sort(&self) -> bool {
+        self.moe_sort
+    }
+
+    /// Q4-14c: the slots of `ids` sorted by (clamped) expert for [`Gemv::launch_sorted`]: `order[start[e]..start[e + 1]]`
+    /// lists the slots of expert `e` (gemv.cu `astral_moe_sort_slots`, one block).
+    pub fn sort_slots(&self, stream: &Stream, ids: &impl Dev<i32>, n_mats: u32, order: &mut impl DevMut<i32>, start: &mut impl DevMut<i32>) -> Result<()> {
+        let slots = ids.dlen();
+        if slots == 0 || n_mats == 0 || n_mats > 1024 || order.dlen() < slots || start.dlen() <= n_mats as usize {
+            return Err(invalid(format!("moe sort: {slots} slots, {n_mats} experts, order {}, start {}", order.dlen(), start.dlen())));
+        }
+        let (mut pi, mut sl, mut nm, mut po, mut ps) = (ids.dptr(), slots as u32, n_mats, order.dptr(), start.dptr());
+        let mut params = [param(&mut pi), param(&mut sl), param(&mut nm), param(&mut po), param(&mut ps)];
+        let cfg = LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_moe_sort_slots in gemv.cu; ids holds `slots` values, order `slots` and start
+        // n_mats + 1 (checked above); expert ids are clamped to n_mats - 1 inside the kernel.
+        unsafe { self.sort_slots.launch(cfg, stream, &mut params) }
+    }
+
+    /// Q4-14c: [`Gemv::launch_ids`] for an NVFP4 launch whose slots [`Gemv::sort_slots`] sorted by expert (a prefill):
+    /// block (x, e) computes every slot of expert `e` and reads each weight row once per four slots (gemv.cu
+    /// `astral_gemv_nvfp4_sorted`). Every output keeps the bits of `launch_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_sorted(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32) -> Result<()> {
+        if m.ty != GemvType::Nvfp4 || slots == 0 || order.dlen() < slots as usize || start.dlen() <= m.n_mats as usize {
+            return Err(invalid(format!("gemv sorted: {:?}, {slots} slots, order {}, start {}", m.ty, order.dlen(), start.dlen())));
+        }
+        Self::check(m, x.dlen(), x_stride, y.dlen(), slots)?;
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.dptr(), y.dptr());
+        let (mut n, mut k, mut xs, mut po, mut ps, mut sl) = (m.n, m.k, x_stride, order.dptr(), start.dptr(), slots);
+        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut px),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut ma),
+            param(&mut xs),
+            param(&mut po),
+            param(&mut ps),
+            param(&mut psc),
+            param(&mut sl),
+        ];
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), m.n_mats, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemv_nvfp4_sorted in gemv.cu; plane sizes were validated at upload and x / y by
+        // `check`; start holds n_mats + 1 entries and order `slots`, and the kernel clamps both to the launch's slots.
+        unsafe { self.sorted.launch(cfg, stream, &mut params) }
     }
 
     /// Reserves `floats` of device memory for deterministic split-K in [`Gemv::launch_mma`]. With it,

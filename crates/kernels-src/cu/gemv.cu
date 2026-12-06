@@ -133,10 +133,58 @@ GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
 
+// Q4-14b / Q4-14c: astral_gemv_nvfp4's arithmetic for r <= 4 slots (sl) of expert e that share each weight load: per
+// slot the same lane split, order and reduction, so each output is that kernel's bit for bit.
+__device__ __forceinline__ void nvfp4_slots4(const u8* __restrict__ wq, const u8* __restrict__ wd, const float* __restrict__ x,
+                                             float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, const unsigned (&sl)[4],
+                                             unsigned r, unsigned n, unsigned lane, const float* __restrict__ mat_scale, unsigned e) {
+    float acc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
+    for (unsigned sb = lane; sb < (K >> 4); sb += 32u) {
+        const uint2 q = __ldg(reinterpret_cast<const uint2*>(wq) + sb);
+        const float d = ue4m3_half(__ldg(wd + sb));
+        const unsigned w2[2] = {q.x, q.y};
+        float wl[8], wh[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned byte = (w2[j >> 2] >> ((j & 3) * 8)) & 0xffu;
+            wl[j] = e2m1_doubled(byte & 0xfu);   // element j
+            wh[j] = e2m1_doubled(byte >> 4);     // element j + 8
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((unsigned)i < r) {
+                const float* xb = x + (u64)sl[i] * x_stride + (u64)sb * 16u;
+                const float4 lo0 = __ldg(reinterpret_cast<const float4*>(xb));
+                const float4 lo1 = __ldg(reinterpret_cast<const float4*>(xb) + 1);
+                const float4 hi0 = __ldg(reinterpret_cast<const float4*>(xb) + 2);
+                const float4 hi1 = __ldg(reinterpret_cast<const float4*>(xb) + 3);
+                const float lo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+                const float hi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    p = fmaf(wl[j], lo[j], p);
+                    p = fmaf(wh[j], hi[j], p);
+                }
+                acc[i] = fmaf(d, p, acc[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if ((unsigned)i < r) {
+            float a = acc[i];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
+        }
+    }
+}
+
 // Q4-14b: astral_gemv_nvfp4 over routed slots (ids) for launches of at most 64 slots (a verify). The slots that chose
 // the same expert share each weight load: block (x, s) works only when s is the first slot of its (clamped) expert, and
-// then computes every slot of that expert, up to 4 per pass (64 registers, 4 blocks per SM), each with astral_gemv_nvfp4's arithmetic (same lane split,
-// same order, same reduction), so every output is bit for bit the ungrouped kernel's.
+// then computes every slot of that expert, up to 4 per pass (64 registers, 4 blocks per SM), with nvfp4_slots4.
 extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_grouped(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, unsigned N,
     unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ ids, const float* __restrict__ mat_scale,
@@ -158,48 +206,53 @@ extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_grouped(
         for (int i = 0; i < 4; ++i) {
             if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; r = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
         }
-        float acc[4];
+        nvfp4_slots4(wq, wd, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);
+    }
+}
+
+// Q4-14c: the routed slots of a launch sorted by (clamped) expert: order[start[e] .. start[e + 1]) lists the slots of
+// expert e, in no particular order (a slot's output does not depend on the slots it shares a pass with). One block of
+// 1024 threads, n_mats <= 1024.
+extern "C" __global__ void __launch_bounds__(1024) astral_moe_sort_slots(const int* __restrict__ ids, unsigned slots, unsigned n_mats,
+                                                                          int* __restrict__ order, int* __restrict__ start) { PDL_WAIT();
+    __shared__ unsigned cnt[1024], base[1024];
+    const unsigned top = n_mats - 1u;
+    for (unsigned e = threadIdx.x; e < n_mats; e += blockDim.x) cnt[e] = 0u;
+    __syncthreads();
+    for (unsigned s = threadIdx.x; s < slots; s += blockDim.x) atomicAdd(&cnt[min((unsigned)ids[s], top)], 1u);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned a = 0u;
+        for (unsigned e = 0; e < n_mats; ++e) { base[e] = a; start[e] = (int)a; a += cnt[e]; cnt[e] = 0u; }
+        start[n_mats] = (int)a;
+    }
+    __syncthreads();
+    for (unsigned s = threadIdx.x; s < slots; s += blockDim.x) {
+        const unsigned e = min((unsigned)ids[s], top);
+        order[base[e] + atomicAdd(&cnt[e], 1u)] = (int)s;
+    }
+}
+
+// Q4-14c: astral_gemv_nvfp4 over routed slots sorted by astral_moe_sort_slots (a prefill launch): block (x, e) computes
+// every slot of expert e, up to 4 per pass, with nvfp4_slots4. Indices are clamped to the launch's slots.
+extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_sorted(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ order, const int* __restrict__ start,
+    const float* __restrict__ mat_scale, unsigned slots) { PDL_WAIT();
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= N) return;
+    const unsigned e = blockIdx.y;
+    const unsigned end = min((unsigned)start[e + 1], slots), b = min((unsigned)start[e], end);
+    if (b == end) return;
+    const u8* wq = qs + e * mat_qs + (u64)n * (K >> 1);
+    const u8* wd = aux + e * mat_aux + (u64)n * (K >> 4);
+    for (unsigned i0 = b; i0 < end; i0 += 4u) {
+        const unsigned r = min(4u, end - i0);
+        unsigned sl[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
-        for (unsigned sb = lane; sb < (K >> 4); sb += 32u) {
-            const uint2 q = __ldg(reinterpret_cast<const uint2*>(wq) + sb);
-            const float d = ue4m3_half(__ldg(wd + sb));
-            const unsigned w2[2] = {q.x, q.y};
-            float wl[8], wh[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const unsigned byte = (w2[j >> 2] >> ((j & 3) * 8)) & 0xffu;
-                wl[j] = e2m1_doubled(byte & 0xfu);   // element j
-                wh[j] = e2m1_doubled(byte >> 4);     // element j + 8
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if ((unsigned)i < r) {
-                    const float* xb = x + (u64)sl[i] * x_stride + (u64)sb * 16u;
-                    const float4 lo0 = __ldg(reinterpret_cast<const float4*>(xb));
-                    const float4 lo1 = __ldg(reinterpret_cast<const float4*>(xb) + 1);
-                    const float4 hi0 = __ldg(reinterpret_cast<const float4*>(xb) + 2);
-                    const float4 hi1 = __ldg(reinterpret_cast<const float4*>(xb) + 3);
-                    const float lo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
-                    const float hi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
-                    float p = 0.0f;
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        p = fmaf(wl[j], lo[j], p);
-                        p = fmaf(wh[j], hi[j], p);
-                    }
-                    acc[i] = fmaf(d, p, acc[i]);
-                }
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if ((unsigned)i < r) {
-                float a = acc[i];
-                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-                if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
-            }
-        }
+        for (int i = 0; i < 4; ++i) sl[i] = min((unsigned)order[min(i0 + (unsigned)i, end - 1u)], slots - 1u);
+        nvfp4_slots4(wq, wd, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);
     }
 }
 

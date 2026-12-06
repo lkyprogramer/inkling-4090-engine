@@ -534,6 +534,9 @@ struct Scratch {
     line: DeviceBuffer<f32>,
     rl: DeviceBuffer<f32>,
     ids: DeviceBuffer<i32>,
+    /// Q4-14c: the routed slots sorted by expert (`Gemv::sort_slots`) and each expert's start, `[experts + 1]`.
+    sort_order: DeviceBuffer<i32>,
+    sort_start: DeviceBuffer<i32>,
     rw: DeviceBuffer<f32>,
     xr: DeviceBuffer<f32>,
     gu: DeviceBuffer<f32>,
@@ -988,6 +991,8 @@ impl Session {
             line: z(t * sh)?,
             rl: z(t * ex)?,
             ids: DeviceBuffer::zeroed(ctx, t * k)?,
+            sort_order: DeviceBuffer::zeroed(ctx, t * k)?,
+            sort_start: DeviceBuffer::zeroed(ctx, ex + 1)?,
             rw: z(t * k)?,
             xr: z(t * k * h)?,
             gu: z(t * k * 2 * inter)?,
@@ -1119,6 +1124,12 @@ impl Session {
     /// `ASTRAL_MOE_GROUP`, default on). Only the time changes.
     pub fn moe_group(&self) -> bool {
         self.ops.gemv.moe_group()
+    }
+
+    /// Q4-14c: whether launches of more than 8 tokens (prefill) sort the routed slots by expert ([`Gemv::set_moe_sort`];
+    /// `ASTRAL_MOE_SORT`, default on). Only the time changes.
+    pub fn moe_sort(&self) -> bool {
+        self.ops.gemv.moe_sort()
     }
 
     /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
@@ -2108,14 +2119,21 @@ fn layer_forward(
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         let ids = s.ids.view(0, tk)?;
-        // Q4-14b: a launch of more than one token shares each routed expert's weight loads between its slots.
-        if t > 1 {
+        // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
+        // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.
+        let sorted = t > 8 && ops.gemv.moe_sort();
+        if sorted {
+            ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
+            ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
+        } else if t > 1 {
             ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
         } else {
             ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
         }
         ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
-        if t > 1 {
+        if sorted {
+            ops.gemv.launch_sorted(st, &l.moe.down, &s.act, inter, &mut s.y, &s.sort_order, &s.sort_start, tk as u32)?;
+        } else if t > 1 {
             ops.gemv.launch_ids_grouped(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
         } else {
             ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;

@@ -56,12 +56,72 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     dsp_commit_cases(ctx, &mut out)?;
     q4_argmax_cases(ctx, &mut out)?;
     q4_moe_group_cases(ctx, &mut out)?;
+    q4_moe_sort_cases(ctx, &mut out)?;
     Ok(out)
 }
 
 /// Q4-14: `Qwen4Ops::argmax_rows` against the host's first-largest argmax: random vocabulary-sized rows, and
 /// rows (`stride` > `n`, larger padding that must be ignored) with ties, NaN, infinities, signed zeros and
 /// nothing above -inf.
+fn q4_moe_sort_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x14C);
+    let mats = 32usize;
+    // A prefill launch (128 tokens x 8 distinct of 32 experts), the shortest sorted launch (9 tokens), clamped ids
+    // (merging with the last expert's slots), and experts left without slots.
+    let mut pick = |t: usize, k: usize| -> Vec<i32> {
+        let mut v = Vec::with_capacity(t * k);
+        for _ in 0..t {
+            let mut row: Vec<i32> = Vec::with_capacity(k);
+            while row.len() < k {
+                let e = (rng.next_u64() % mats as u64) as i32;
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+            v.extend(row);
+        }
+        v
+    };
+    let prefill = pick(128, 8);
+    let short = pick(9, 8);
+    let mut clamped = pick(10, 8);
+    clamped[3] = -1;
+    clamped[17] = 999;
+    clamped[40] = i32::MAX;
+    let sparse: Vec<i32> = (0..96).map(|i| [1, 4, 30][i % 3]).collect();
+    let id_sets: [(&str, Vec<i32>); 4] = [("prefill", prefill), ("short", short), ("clamped", clamped), ("sparse", sparse)];
+    for &(n, k, scaled) in &[(1024usize, 2048usize, true), (2048, 512, true), (1024, 2048, false)] {
+        let raw = random_ggml(&mut rng, GemvType::Nvfp4, mats, n, k);
+        let (qs, aux) = astral_quant::repack_nvfp4(&raw)?;
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, scaled.then_some(scales.as_slice()))?;
+        for (name, ids) in &id_sets {
+            let slots = ids.len();
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+            let dids = DeviceBuffer::from_slice(ctx, ids)?;
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+            g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &dids)?;
+            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            g.launch_sorted(&stream, &m, &dx, k as u32, &mut y1, &order, &start, slots as u32)?;
+            stream.synchronize()?;
+            let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+            let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+            let mut o = order.to_vec()?;
+            o.sort_unstable();
+            let perm = o.iter().enumerate().all(|(i, &s)| s == i as i32);
+            let nonzero = b.iter().filter(|v| **v != 0.0).count();
+            let info = Some(format!("{nonzero} of {} outputs nonzero; order a permutation: {perm}", b.len()));
+            let case = format!("n{n} k{k} scale {scaled} {name} ({slots} slots): vs launch_ids, bit for bit");
+            out.push(exact("astral_gemv_nvfp4_sorted", case, same && perm && nonzero > b.len() / 2, info));
+        }
+    }
+    Ok(())
+}
+
 fn q4_moe_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut g = Gemv::new(&reg)?;
