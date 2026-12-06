@@ -2641,3 +2641,153 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w2, 2)
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w4, 4)
 
+// =============================================================================================
+// Q4-14d (P1 prefill, opt-in, ASTRAL_P1_PREFILL): routed-expert work items for launch_mma (GEMM v3, f16 activations)
+// from astral_moe_sort_slots' output. Expert e's sorted slots become items [e, start, count] of up to MMA_TOK slots in
+// expert order; the list is padded with empty items up to max_items (launch_mma's grid; empty items return at once).
+// idx receives the sorted slots, clamped to the launch, as launch_mma's xidx and yidx. One block.
+extern "C" __global__ void __launch_bounds__(1024) astral_moe_mma_items(const int* __restrict__ order, const int* __restrict__ start,
+                                                                     unsigned slots, unsigned n_mats, unsigned max_items,
+                                                                     unsigned* __restrict__ items, unsigned* __restrict__ idx) { PDL_WAIT();
+    __shared__ unsigned first[1025];
+    if (threadIdx.x == 0) {
+        unsigned a = 0u;
+        for (unsigned e = 0; e < n_mats; ++e) {
+            first[e] = a;
+            const unsigned b = min((unsigned)start[e], slots), c = max(min((unsigned)start[e + 1], slots), b);
+            a += (c - b + MMA_TOK - 1u) / MMA_TOK;
+        }
+        first[n_mats] = min(a, max_items);
+    }
+    __syncthreads();
+    for (unsigned e = threadIdx.x; e < n_mats; e += blockDim.x) {
+        const unsigned b = min((unsigned)start[e], slots), c = max(min((unsigned)start[e + 1], slots), b);
+        for (unsigned j = first[e], s = b; s < c && j < max_items; ++j, s += MMA_TOK) {
+            items[3u * j] = e;
+            items[3u * j + 1u] = s;
+            items[3u * j + 2u] = min((unsigned)MMA_TOK, c - s);
+        }
+    }
+    for (unsigned j = first[n_mats] + threadIdx.x; j < max_items; j += blockDim.x) {
+        items[3u * j] = 0u;
+        items[3u * j + 1u] = 0u;
+        items[3u * j + 2u] = 0u;
+    }
+    for (unsigned s = threadIdx.x; s < slots; s += blockDim.x) idx[s] = min((unsigned)order[s], slots - 1u);
+}
+
+// Q4-14d (P1 prefill, opt-in): a BF16 matrix times T rows of f32 activations on tensor cores, mma m16n8k8 TF32
+// accumulating in f32: y[t * N + n] = sum_k x[t * x_stride + k] W[n, k] (times mat_scale[0] when given) for t < T.
+// A BF16 weight is exact in TF32 (its bits << 16); an activation is rounded to TF32 (cvt.rna, 10-bit mantissa). Every
+// output sums K in stages of 32, each as four k8 mma steps in order, whatever T, the tile shape or the tile it falls in,
+// so a row's outputs do not depend on the launch it shares or on which entry ran; they differ from the GEMV's (P0).
+// A block is 4 warps (2 x 2) of MI m16 tiles by NJ n8 tiles each, so BM = 32 MI rows of x by BN = 16 NJ rows of W; K is
+// double-buffered with cp.async, rows past T or N zero-filled. Entries: astral_gemm_bf16_tf32 (64 x 64) and
+// astral_gemm_bf16_tf32_s (32 x 32, for launches whose 64 x 64 grid would not fill the GPU). Needs K % 32 == 0,
+// x_stride % 4 == 0 and 16-byte aligned x (Gemv::launch_tf32 checks). grid = (ceil(N / BN), ceil(T / BM)).
+#define TF_BK 32
+#define TF_XP 36   // f32 activation smem row: 32 + 4 pad (conflict-free fragment reads)
+#define TF_WP 40   // bf16 weight smem row: 32 + 8 pad
+__device__ __forceinline__ void tf_cp16(void* smem, const void* g, bool ok) {
+    const unsigned sp = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sp), "l"(g), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ unsigned tf32_rna(float v) {
+    unsigned r;
+    asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(v));
+    return r;
+}
+__device__ __forceinline__ void mma_tf32(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+template <unsigned MI, unsigned NJ>
+__device__ __forceinline__ void gemm_bf16_tf32(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                               unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) {
+    constexpr unsigned BM = 32u * MI, BN = 16u * NJ;
+    __shared__ __align__(16) float xs[2][BM][TF_XP];
+    __shared__ __align__(16) u16 ws[2][BN][TF_WP];
+    const u16* w = reinterpret_cast<const u16*>(qs);
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const unsigned wm = (warp >> 1) * 16u * MI, wn = (warp & 1u) * 8u * NJ;
+    auto stage = [&](unsigned buf, unsigned k0) {
+        for (unsigned c = tid; c < BM * 8u; c += blockDim.x) {   // BM rows x 8 chunks of 4 floats
+            const unsigned r = c >> 3, col = (c & 7u) * 4u;
+            const bool ok = m0 + r < T;
+            tf_cp16(&xs[buf][r][col], x + (u64)(ok ? m0 + r : 0u) * x_stride + k0 + col, ok);
+        }
+        for (unsigned c = tid; c < BN * 4u; c += blockDim.x) {   // BN rows x 4 chunks of 8 bf16
+            const unsigned r = c >> 2, col = (c & 3u) * 8u;
+            const bool ok = n0 + r < N;
+            tf_cp16(&ws[buf][r][col], w + (u64)(ok ? n0 + r : 0u) * K + k0 + col, ok);
+        }
+        cp_async_commit();
+    };
+    float acc[MI][NJ][4];
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    const unsigned nk = K / TF_BK;
+    stage(0u, 0u);
+    for (unsigned kt = 0; kt < nk; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < nk) {
+            stage(buf ^ 1u, (kt + 1u) * TF_BK);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned kk = 0; kk < TF_BK; kk += 8u) {
+            unsigned a[MI][4], b[NJ][2];
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i) {
+                const unsigned r = wm + i * 16u + g;
+                a[i][0] = tf32_rna(xs[buf][r][kk + t4]);
+                a[i][1] = tf32_rna(xs[buf][r + 8u][kk + t4]);
+                a[i][2] = tf32_rna(xs[buf][r][kk + t4 + 4u]);
+                a[i][3] = tf32_rna(xs[buf][r + 8u][kk + t4 + 4u]);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) {
+                const unsigned c = wn + j * 8u + g;
+                b[j][0] = (unsigned)ws[buf][c][kk + t4] << 16;
+                b[j][1] = (unsigned)ws[buf][c][kk + t4 + 4u] << 16;
+            }
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < NJ; ++j) mma_tf32(acc[i][j], a[i], b[j][0], b[j][1]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+#define GEMM_TF32_ENTRY(NAME, MI, NJ)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const float* __restrict__ x,     \
+                                                           float* __restrict__ y, unsigned N, unsigned K,              \
+                                                           unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) { \
+        PDL_WAIT();                                                                                                    \
+        gemm_bf16_tf32<MI, NJ>(qs, x, y, N, K, x_stride, T, mat_scale);                                                \
+    }
+GEMM_TF32_ENTRY(astral_gemm_bf16_tf32, 2, 4)
+GEMM_TF32_ENTRY(astral_gemm_bf16_tf32_s, 1, 2)

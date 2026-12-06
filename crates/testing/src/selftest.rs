@@ -57,12 +57,137 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_argmax_cases(ctx, &mut out)?;
     q4_moe_group_cases(ctx, &mut out)?;
     q4_moe_sort_cases(ctx, &mut out)?;
+    q4_p1_cases(ctx, &mut out)?;
     Ok(out)
 }
 
 /// Q4-14: `Qwen4Ops::argmax_rows` against the host's first-largest argmax: random vocabulary-sized rows, and
 /// rows (`stride` > `n`, larger padding that must be ignored) with ties, NaN, infinities, signed zeros and
 /// nothing above -inf.
+/// Q4-14d: the P1 prefill kernels. astral_gemm_bf16_tf32 against an f64 reference on its operands (BF16 weights,
+/// TF32-rounded activations), against the GEMV (P0) within the TF32 rounding, and a row's outputs keeping their bits in
+/// a shorter launch. The routed-expert path (Gemv::sort_slots, astral_moe_mma_items, Gemv::launch_mma with f16
+/// activations) against an f64 reference on f16-rounded activations and the per-expert scale, ids clamped as the GEMV
+/// clamps them.
+fn q4_p1_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x14D);
+    // cvt.rna.tf32.f32 on finite values: round the magnitude to 10 mantissa bits, ties away from zero.
+    let tf32 = |v: f32| f32::from_bits(v.to_bits().wrapping_add(0x1000) & 0xffff_e000) as f64;
+    // (4096, 512, 256) takes the 64 x 64 entry and its 9-row launch the 32 x 32 one; the others take 32 x 32 throughout.
+    for &(n, k, rows) in &[(1025usize, 2048usize, 130usize), (2048, 512, 9), (256, 2048, 64), (192, 4096, 70), (4096, 512, 256)] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+        let w: Vec<f32> = raw.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+        let x = rng.vec_f32(rows * k, 1.0);
+        let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let run = |r: usize| -> Result<Vec<f32>> {
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, r * n)?;
+            g.launch_tf32(&stream, &m, &dx, k as u32, &mut y, r as u32)?;
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let (full, part) = (run(rows)?, run(9)?);
+        let zid = DeviceBuffer::<i32>::zeroed(ctx, rows)?;
+        let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, rows * n)?;
+        g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &zid)?;
+        stream.synchronize()?;
+        let p0 = y0.to_vec()?;
+        let (mut want, mut l1) = (vec![0f32; rows * n], vec![0f64; rows * n]);
+        for t in 0..rows {
+            let xr: Vec<f64> = x[t * k..(t + 1) * k].iter().map(|&v| tf32(v)).collect();
+            for r in 0..n {
+                let (mut acc, mut a) = (0f64, 0f64);
+                for (wv, xv) in w[r * k..(r + 1) * k].iter().zip(&xr) {
+                    let p = f64::from(*wv) * xv;
+                    acc += p;
+                    a += p.abs();
+                }
+                want[t * n + r] = acc as f32;
+                l1[t * n + r] = a;
+            }
+        }
+        let case = |what: &str| format!("n{n} k{k} rows {rows}: {what}");
+        let nz = full.iter().filter(|v| **v != 0.0).count();
+        let error = err_vs_l1(&full, &want, &l1);
+        let info = Some(format!("{nz} of {} outputs nonzero", full.len()));
+        out.push(CaseResult { kernel: "astral_gemm_bf16_tf32", case: case("vs TF32-operand reference"), error, tolerance: 1e-5, pass: nz == full.len() && error.max_scaled <= 1e-5, info });
+        let error = err_vs_l1(&full, &p0, &l1);
+        out.push(CaseResult { kernel: "astral_gemm_bf16_tf32", case: case("vs the GEMV (P0)"), error, tolerance: 1e-3, pass: error.max_scaled <= 1e-3, info: None });
+        let same = part.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits());
+        out.push(exact("astral_gemm_bf16_tf32", case("the first 9 rows keep their bits in a 9-row launch"), same, None));
+    }
+    let mats = 32usize;
+    let mut pick = |t: usize, k: usize| -> Vec<i32> {
+        let mut v = Vec::with_capacity(t * k);
+        for _ in 0..t {
+            let mut row: Vec<i32> = Vec::with_capacity(k);
+            while row.len() < k {
+                let e = (rng.next_u64() % mats as u64) as i32;
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+            v.extend(row);
+        }
+        v
+    };
+    let prefill = pick(64, 8);
+    let short = pick(9, 8);
+    let mut clamped = pick(10, 8);
+    clamped[3] = -1;
+    clamped[17] = 999;
+    clamped[40] = i32::MAX;
+    let id_sets: [(&str, Vec<i32>); 3] = [("prefill", prefill), ("short", short), ("clamped", clamped)];
+    for &(n, k) in &[(256usize, 2048usize), (512, 512)] {
+        let raw = random_ggml(&mut rng, GemvType::Nvfp4, mats, n, k);
+        let (qs, aux) = astral_quant::repack_nvfp4(&raw)?;
+        let w = astral_quant::dequantize(astral_quant::GgmlType::Nvfp4, &raw, mats * n * k)?;
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, Some(scales.as_slice()))?;
+        for (name, ids) in &id_sets {
+            let slots = ids.len();
+            let x = rng.vec_f32(slots * k, 1.0);
+            let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, ids)?);
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let max_items = mats + slots.div_ceil(astral_kernels::ops::MMA_TOKENS);
+            let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+            let mut qa = QAct::with_f16(ctx, k as u32, slots as u32)?;
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            let ni = g.moe_mma_items(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx)?;
+            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qa)?;
+            g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+            stream.synchronize()?;
+            let got = y.to_vec()?;
+            let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
+            for (s, &id) in ids.iter().enumerate() {
+                let e = (id as u32).min(mats as u32 - 1) as usize;
+                let xr: Vec<f64> = x[s * k..(s + 1) * k].iter().map(|&v| f64::from(astral_quant::round_through_f16(v))).collect();
+                for r in 0..n {
+                    let (mut acc, mut a) = (0f64, 0f64);
+                    for (wv, xv) in w[(e * n + r) * k..(e * n + r + 1) * k].iter().zip(&xr) {
+                        let p = f64::from(*wv) * xv;
+                        acc += p;
+                        a += p.abs();
+                    }
+                    want[s * n + r] = (acc * f64::from(scales[e])) as f32;
+                    l1[s * n + r] = a * f64::from(scales[e]);
+                }
+            }
+            let nz = got.iter().filter(|v| **v != 0.0).count();
+            let error = err_vs_l1(&got, &want, &l1);
+            let case = format!("n{n} k{k} {name} ({slots} slots, {ni} items): vs f16-activation reference");
+            let info = Some(format!("{nz} of {} outputs nonzero", got.len()));
+            out.push(CaseResult { kernel: "q4 P1 routed experts (launch_mma)", case, error, tolerance: 1e-5, pass: nz == got.len() && error.max_scaled <= 1e-5, info });
+        }
+    }
+    Ok(())
+}
+
 fn q4_moe_sort_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let g = Gemv::new(&reg)?;

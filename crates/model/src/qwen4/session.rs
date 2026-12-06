@@ -68,7 +68,7 @@ use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
-use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
+use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4Ops};
 use astral_kernels::KernelRegistry;
@@ -498,6 +498,14 @@ enum MixState {
     Qsa { kc: DeviceBuffer<u16>, vc: DeviceBuffer<u16>, raw: DeviceBuffer<f32>, bkeys: DeviceBuffer<f32> },
 }
 
+/// Q4-14d: f16 copies of the routed slots' inputs (`Gemv::launch_mma`'s activations) and its work lists.
+struct P1Moe {
+    qx: QAct,
+    qa: QAct,
+    items: DeviceBuffer<u32>,
+    idx: DeviceBuffer<u32>,
+}
+
 /// Device scratch for up to `tmax` tokens per launch.
 struct Scratch {
     tmax: usize,
@@ -537,6 +545,8 @@ struct Scratch {
     /// Q4-14c: the routed slots sorted by expert (`Gemv::sort_slots`) and each expert's start, `[experts + 1]`.
     sort_order: DeviceBuffer<i32>,
     sort_start: DeviceBuffer<i32>,
+    /// Q4-14d: the P1 routed-expert buffers, only with `ASTRAL_P1_PREFILL=moe|all`.
+    p1: Option<P1Moe>,
     rw: DeviceBuffer<f32>,
     xr: DeviceBuffer<f32>,
     gu: DeviceBuffer<f32>,
@@ -993,6 +1003,15 @@ impl Session {
             ids: DeviceBuffer::zeroed(ctx, t * k)?,
             sort_order: DeviceBuffer::zeroed(ctx, t * k)?,
             sort_start: DeviceBuffer::zeroed(ctx, ex + 1)?,
+            p1: match ops.gemv.p1_prefill().1 {
+                true => Some(P1Moe {
+                    qx: QAct::with_f16(ctx, h as u32, (t * k) as u32)?,
+                    qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
+                    items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
+                    idx: DeviceBuffer::zeroed(ctx, t * k)?,
+                }),
+                false => None,
+            },
             rw: z(t * k)?,
             xr: z(t * k * h)?,
             gu: z(t * k * 2 * inter)?,
@@ -1130,6 +1149,16 @@ impl Session {
     /// `ASTRAL_MOE_SORT`, default on). Only the time changes.
     pub fn moe_sort(&self) -> bool {
         self.ops.gemv.moe_sort()
+    }
+
+    /// Q4-14d: the P1 prefill paths on (`ASTRAL_P1_PREFILL`, default "off"): "dense", "moe" or "all".
+    pub fn p1_prefill(&self) -> &'static str {
+        match self.ops.gemv.p1_prefill() {
+            (false, false) => "off",
+            (true, false) => "dense",
+            (false, true) => "moe",
+            (true, true) => "all",
+        }
     }
 
     /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
@@ -2018,6 +2047,10 @@ fn first_max(l: &[f32]) -> u32 {
 }
 
 fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl astral_gpu::DevMut<f32>, nt: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
+    // Q4-14d (P1, opt-in): a prefill launch of a BF16 matrix on tensor cores.
+    if nt > 8 && ops.gemv.p1_prefill().0 && Gemv::tf32_fits(m, m.k) {
+        return ops.gemv.launch_tf32(st, m, x, m.k, y, nt as u32);
+    }
     ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
 }
 
@@ -2115,28 +2148,42 @@ fn layer_forward(
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
-        mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
+        // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input.
+        ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         let ids = s.ids.view(0, tk)?;
         // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
         // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.
+        // Q4-14d (P1, opt-in): the sorted slots of a prefill run on tensor cores with f16 activations instead.
+        let p1 = t > 8 && ops.gemv.p1_prefill().1;
         let sorted = t > 8 && ops.gemv.moe_sort();
-        if sorted {
+        if p1 {
+            let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
             ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
-            ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
-        } else if t > 1 {
-            ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+            let ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
+            ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
+            ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
+            ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+            ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
+            ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
         } else {
-            ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
-        }
-        ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
-        if sorted {
-            ops.gemv.launch_sorted(st, &l.moe.down, &s.act, inter, &mut s.y, &s.sort_order, &s.sort_start, tk as u32)?;
-        } else if t > 1 {
-            ops.gemv.launch_ids_grouped(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
-        } else {
-            ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+            if sorted {
+                ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
+                ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
+            } else if t > 1 {
+                ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+            } else {
+                ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+            }
+            ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+            if sorted {
+                ops.gemv.launch_sorted(st, &l.moe.down, &s.act, inter, &mut s.y, &s.sort_order, &s.sort_start, tk as u32)?;
+            } else if t > 1 {
+                ops.gemv.launch_ids_grouped(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+            } else {
+                ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
+            }
         }
         mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
         let sgw = (2 * si + 1) as usize;

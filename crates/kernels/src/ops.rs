@@ -434,6 +434,12 @@ pub struct Gemv {
     sort_slots: Function,
     sorted: Function,
     moe_sort: bool,
+    /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
+    tf32: Function,
+    tf32_s: Function,
+    mma_items: Function,
+    p1_dense: bool,
+    p1_moe: bool,
 }
 
 /// Tokens per work item of [`Gemv::launch_mma`] (`MMA_TOK` in gemv.cu).
@@ -670,6 +676,11 @@ impl Gemv {
             sort_slots: f("astral_moe_sort_slots")?,
             sorted: f("astral_gemv_nvfp4_sorted")?,
             moe_sort: true,
+            tf32: f("astral_gemm_bf16_tf32")?,
+            tf32_s: f("astral_gemm_bf16_tf32_s")?,
+            mma_items: f("astral_moe_mma_items")?,
+            p1_dense: false,
+            p1_moe: false,
         })
         .and_then(|mut g| {
             // PW-04 (default off): ASTRAL_SHARED_ROWS=B or B:min_n, see Gemv::set_shared_rows.
@@ -694,6 +705,15 @@ impl Gemv {
                 Some(v) if v == "1" => g.moe_sort = true,
                 Some(v) if v == "0" => g.moe_sort = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_MOE_SORT={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-14d (default off): ASTRAL_P1_PREFILL=dense|moe|all turns on the P1 prefill paths, 0 keeps them off.
+            match std::env::var_os("ASTRAL_P1_PREFILL") {
+                None => {}
+                Some(v) if v == "0" => g.set_p1_prefill(false, false),
+                Some(v) if v == "dense" => g.set_p1_prefill(true, false),
+                Some(v) if v == "moe" => g.set_p1_prefill(false, true),
+                Some(v) if v == "all" => g.set_p1_prefill(true, true),
+                Some(v) => return Err(invalid(format!("ASTRAL_P1_PREFILL={}: want 0, dense, moe or all", v.to_string_lossy()))),
             }
             Ok(g)
         })
@@ -736,6 +756,65 @@ impl Gemv {
     /// The [`Gemv::set_moe_sort`] setting.
     pub fn moe_sort(&self) -> bool {
         self.moe_sort
+    }
+
+    /// Q4-14d (both off by default; `ASTRAL_P1_PREFILL=dense|moe|all`): callers route launches of more than 8 tokens
+    /// (prefill) of BF16 matrices through [`Gemv::launch_tf32`] (`dense`) and routed experts through
+    /// [`Gemv::launch_mma`] (`moe`). The prefill's bits change (P1); verify and decode keep P0.
+    pub fn set_p1_prefill(&mut self, dense: bool, moe: bool) {
+        (self.p1_dense, self.p1_moe) = (dense, moe);
+    }
+
+    /// The [`Gemv::set_p1_prefill`] setting, `(dense, moe)`.
+    pub fn p1_prefill(&self) -> (bool, bool) {
+        (self.p1_dense, self.p1_moe)
+    }
+
+    /// Q4-14d: whether [`Gemv::launch_tf32`] takes `m` with rows `x_stride` floats apart: one BF16 matrix,
+    /// `k % 32 == 0` and `x_stride % 4 == 0`.
+    pub fn tf32_fits(m: &GemvMatrix, x_stride: u32) -> bool {
+        m.ty == GemvType::Bf16 && m.n_mats == 1 && m.k.is_multiple_of(32) && x_stride.is_multiple_of(4)
+    }
+
+    /// Q4-14d: `y[t] = W x[t]` for `t < rows` of a BF16 matrix on tensor cores, TF32 activations and f32 sums
+    /// (gemv.cu `astral_gemm_bf16_tf32`). A row's outputs do not depend on `rows`; they differ from
+    /// [`Gemv::launch`]'s by the activations' TF32 rounding and the order of the sums.
+    pub fn launch_tf32(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
+        if !Self::tf32_fits(m, x_stride) || rows == 0 || x.dptr() % 16 != 0 {
+            return Err(invalid(format!("gemm tf32: {:?} x{} n {} k {}, x stride {x_stride}, {rows} rows", m.ty, m.n_mats, m.n, m.k)));
+        }
+        Self::check(m, x.dlen(), x_stride, y.dlen(), rows)?;
+        let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x.dptr(), y.dptr());
+        let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
+        // 64 x 64 tiles, or 32 x 32 when those would leave fewer than 256 blocks (two per SM of a 4090); both entries sum
+        // every output in the same order, so the choice does not change a bit.
+        let big = m.n.div_ceil(64) * rows.div_ceil(64) >= 256;
+        let (f, tile) = if big { (&self.tf32, 64) } else { (&self.tf32_s, 32) };
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match both GEMM_TF32_ENTRY kernels in gemv.cu; the plane was validated at upload and x / y by `check`;
+        // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
+        // rows past `rows` or n are zero-filled, not read.
+        unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// Q4-14d: [`Gemv::launch_mma`] work items for the routed slots that [`Gemv::sort_slots`] sorted: items of up to
+    /// [`MMA_TOKENS`] slots of one expert, padded with empty ones, and `idx` (the sorted slots, its `xidx` and `yidx`).
+    /// Returns the item count to launch with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mma_items(&self, stream: &Stream, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32, n_mats: u32, items: &mut DeviceBuffer<u32>, idx: &mut DeviceBuffer<u32>) -> Result<u32> {
+        let max_items = n_mats + slots.div_ceil(MMA_TOKENS as u32);
+        if slots == 0 || n_mats == 0 || n_mats > 1024 || order.dlen() < slots as usize || start.dlen() <= n_mats as usize || items.len() < 3 * max_items as usize || idx.len() < slots as usize {
+            return Err(invalid(format!("moe mma items: {slots} slots, {n_mats} experts, items {}, idx {}", items.len(), idx.len())));
+        }
+        let (mut po, mut ps, mut sl, mut nm, mut mi, mut pi, mut px) = (order.dptr(), start.dptr(), slots, n_mats, max_items, items.device_ptr(), idx.device_ptr());
+        let mut params = [param(&mut po), param(&mut ps), param(&mut sl), param(&mut nm), param(&mut mi), param(&mut pi), param(&mut px)];
+        let cfg = LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_moe_mma_items in gemv.cu; start holds n_mats + 1 entries, order and idx `slots`,
+        // items 3 * max_items words (checked above); the kernel clamps the slots and writes at most max_items items.
+        unsafe { self.mma_items.launch(cfg, stream, &mut params) }?;
+        Ok(max_items)
     }
 
     /// Q4-14c: the slots of `ids` sorted by (clamped) expert for [`Gemv::launch_sorted`]: `order[start[e]..start[e + 1]]`
