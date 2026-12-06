@@ -12,6 +12,7 @@
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
 //!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
 //!   astral qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay,pass] [--loop <dir> [--passes T]] <ids...|@file>   Q4-12 device state transaction (k / j matrix, fault controls; LQ-R02 looped)
+//!   astral qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>   LQ-P00 phases for a profiler timeline
 //!   astral qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file>   Q4-13 DFlash2 greedy speculative decoding on the GPU (vs plain greedy; --sweep: proposals at every anchor)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
@@ -29,7 +30,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         Some("qwen4-draft-ab") if args.len() >= 6 => cmd_qwen4_draft_ab(&args[1], &args[2], &args[3], &args[4], &args[5..]),
         Some("qwen4-loop-ref") if args.len() >= 5 => cmd_qwen4_loop_ref(&args[1], &args[2], &args[3], &args[4..]),
         Some("qwen4-txn") if args.len() >= 4 => cmd_qwen4_txn(&args[1], &args[2], &args[3..]),
+        Some("qwen4-prof") if args.len() >= 4 => cmd_qwen4_prof(&args[1], &args[2], &args[3..]),
         Some("qwen4-spec") if args.len() >= 5 => cmd_qwen4_spec(&args[1], &args[2], &args[3], &args[4..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
@@ -836,6 +838,144 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
     }
     eprintln!("qwen4-txn: {} rounds per arm, arms {:?} as required", rounds.len(), arms.iter().map(|a| &a.0).collect::<Vec<_>>());
+    Ok(true)
+}
+
+/// `qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
+/// LQ-P00, one session's phases laid out for a profiler's timeline (`nsys profile --trace=cuda`), P0, tmax 128:
+/// `prefill` (the prompt in launches of 128), `decode` (`--decode` greedy steps, default 32, at least 1), one
+/// `verify_k` per width k (`--reps` speculative steps of k rows at the boundary, each rolled back; default widths
+/// 1,2,4,8, 8 reps) and `commit` (`--reps` steps of the widest k, each committed at j = k / 2: restore and replay
+/// unless every row is kept). Before each phase the device stays idle for `--gap-ms` (default 300), so a timeline
+/// splits at the gaps. The drafts are the decoded tokens again: their content only steers routing, every row is
+/// computed in full. With `--draft <dir>` (trunk only) the DFlash2 draft is attached before the prompt (so every launch
+/// copies its taps and every commit feeds its context) and a `propose` phase (`--reps` proposals at the boundary) comes
+/// after `decode`. A `warm` phase (one verify of the widest k, rolled back) comes before `verify_1`: the first
+/// speculative step allocates the snapshot buffers. Writes `<out>.json`: the phases in order (name, rows per launch, launches, tokens, wall ms),
+/// the memory marks and the host's resident set (VmHWM / VmRSS).
+fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_model::qwen4::session::{LoopWeights, Session, Weights};
+    use serde_json::json;
+    use std::time::Instant;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-prof: {m}"));
+    let (mut capacity, mut decode, mut reps, mut gap_ms) = (0u32, 32usize, 8usize, 300u64);
+    let mut widths = vec![1usize, 2, 4, 8];
+    let (mut loop_dir, mut passes, mut draft_dir, mut i) = (None::<String>, None::<u32>, None::<String>, 0usize);
+    while i < args.len() && args[i].starts_with("--") {
+        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
+        match args[i].as_str() {
+            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
+            "--decode" => decode = v.parse().ok().filter(|&d| d > 0).ok_or_else(|| bad(format!("decode {v} (at least 1)")))?,
+            "--reps" => reps = v.parse().ok().filter(|&r| r > 0).ok_or_else(|| bad(format!("reps {v}")))?,
+            "--gap-ms" => gap_ms = v.parse().map_err(|_| bad(format!("gap {v}")))?,
+            "--verify" => widths = v.split(',').map(|x| x.parse().ok().filter(|k| (1..=16).contains(k)).ok_or_else(|| bad(format!("verify width {x} (1..=16)")))).collect::<Result<_>>()?,
+            "--loop" => loop_dir = Some(v.clone()),
+            "--passes" => passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?),
+            "--draft" => draft_dir = Some(v.clone()),
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+    let ids = read_ids(&args[i..])?;
+    let kmax = widths.iter().copied().max().unwrap_or(1);
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let mut marks = vec![("context", ctx.mem_info()?)];
+    let t0 = Instant::now();
+    let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-prof: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    let weight_bytes = w.bytes as u64;
+    marks.push(("weights", ctx.mem_info()?));
+    let c = w.spec.qsa.compress;
+    let need = (ids.len() + decode + reps * kmax + kmax + 2) as u32;
+    let cap = capacity.max(need).next_multiple_of(c);
+    let (mut sess, loop_info) = match &loop_dir {
+        None if passes.is_some() => return Err(bad("--passes needs --loop".into())),
+        None => (Session::new(&ctx, w, cap, 128, kmax)?, serde_json::Value::Null),
+        Some(d) => {
+            let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
+            let t = passes.unwrap_or(lr.cfg.num_passes);
+            let lw = LoopWeights::upload(&ctx, &lr, t)?;
+            let s = Session::new_looped(&ctx, w, lw, cap, 128, kmax, astral_model::qwen4::memory::INDEXER_SCORE_BYTES)?;
+            (s, json!({"dir": d, "passes": t, "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers}))
+        }
+    };
+    marks.push(("session", ctx.mem_info()?));
+    let draft_info = match &draft_dir {
+        Some(_) if loop_dir.is_some() => return Err(bad("--draft needs the trunk plan (no --loop)".into())),
+        Some(d) => {
+            let bytes = sess.attach_draft(std::path::Path::new(d))?;
+            marks.push(("draft", ctx.mem_info()?));
+            json!({"dir": d, "bytes": bytes, "block": sess.draft().map(|x| x.spec.block)})
+        }
+        None => serde_json::Value::Null,
+    };
+    let load_s = t0.elapsed().as_secs_f64();
+    let v = sess.w.spec.vocab as usize;
+    let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+    let gap = || std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let mut phases = Vec::new();
+    gap();
+    let t = Instant::now();
+    let mut l = sess.prefill(&ids)?;
+    phases.push(json!({"name": "prefill", "rows": ids.len().min(128), "launches": ids.len().div_ceil(128), "tokens": ids.len(), "wall_ms": ms(t)}));
+    let mut g = Vec::with_capacity(decode);
+    gap();
+    let t = Instant::now();
+    for _ in 0..decode {
+        let next = argmax(&l);
+        g.push(next);
+        l = sess.step(next)?;
+    }
+    phases.push(json!({"name": "decode", "rows": 1, "launches": decode, "tokens": decode, "wall_ms": ms(t)}));
+    let step_of = |a: u32, k: usize| -> Vec<u32> { std::iter::once(a).chain(g.iter().copied().cycle().take(k - 1)).collect() };
+    let anchor = argmax(&l);
+    if let Some(nd) = sess.draft().map(|d| d.spec.block - 1) {
+        gap();
+        let t = Instant::now();
+        for _ in 0..reps {
+            sess.propose(anchor, None)?;
+        }
+        phases.push(json!({"name": "propose", "rows": nd, "launches": reps, "tokens": nd * reps, "wall_ms": ms(t)}));
+    }
+    gap();
+    let t = Instant::now();
+    sess.verify(&step_of(anchor, kmax))?;
+    sess.rollback()?;
+    phases.push(json!({"name": "warm", "rows": kmax, "launches": 1, "tokens": kmax, "wall_ms": ms(t)}));
+    for &k in &widths {
+        let toks = step_of(anchor, k);
+        gap();
+        let t = Instant::now();
+        for _ in 0..reps {
+            sess.verify(&toks)?;
+            sess.rollback()?;
+        }
+        phases.push(json!({"name": format!("verify_{k}"), "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": ms(t)}));
+    }
+    let j = kmax / 2;
+    let replay = j + 1 < kmax;
+    let mut a = anchor;
+    gap();
+    let t = Instant::now();
+    for _ in 0..reps {
+        let rows = sess.verify(&step_of(a, kmax))?;
+        sess.commit(j)?;
+        a = argmax(&rows[j * v..(j + 1) * v]);
+    }
+    phases.push(json!({"name": "commit", "rows": kmax, "kept": j + 1, "launches": reps * (1 + usize::from(replay)), "tokens": reps * (kmax + if replay { j + 1 } else { 0 }), "wall_ms": ms(t)}));
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| status.lines().find(|x| x.starts_with(key)).and_then(|x| x.split_whitespace().nth(1)).and_then(|x| x.parse::<u64>().ok());
+    marks.push(("end", ctx.mem_info()?));
+    let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
+    let report = json!({"dir": dir, "prompt_tokens": ids.len(), "capacity": cap, "tmax": 128, "lmax": kmax, "gap_ms": gap_ms, "reps": reps,
+                        "loop": loop_info, "draft": draft_info, "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
+                        "snapshot_bytes": sess.snapshot_bytes(), "phases": phases, "decoded": g, "memory": mem, "load_seconds": load_s,
+                        "host_rss_kb": {"peak": kb("VmHWM:"), "now": kb("VmRSS:")}});
+    std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    if !ledger_ok {
+        return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
+    }
+    eprintln!("qwen4-prof: {} phases, decode {:.2} ms/token", phases.len(), phases[1]["wall_ms"].as_f64().unwrap_or(0.0) / decode as f64);
     Ok(true)
 }
 
