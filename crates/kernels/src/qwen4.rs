@@ -378,6 +378,19 @@ impl Qwen4Ops {
         let (mut po, mut pl, mut ps, mut pw, mut ch, mut k, mut d, mut hi) = (out.dptr(), line.dptr(), state.dptr(), w.dptr(), channels, kernel, dilation, hist);
         let mut p = [param(&mut po), param(&mut pl), param(&mut ps), param(&mut pw), param(&mut ch), param(&mut k), param(&mut d), param(&mut hi)];
         Self::go(&self.ple_conv, s, Self::cfg((channels.div_ceil(256), ntok, 1), 256, 0), &mut p)?;
+        self.ple_conv_state(s, line, state, channels, kernel, dilation, ntok)
+    }
+
+    /// The state update of [`Qwen4Ops::ple_conv`] alone (LQ-PW05's state-only commit): `state` becomes the last
+    /// `hist` rows of `[state; line[0..ntok)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_state(&self, s: &Stream, line: &impl Dev<f32>, state: &mut impl DevMut<f32>, channels: u32, kernel: u32, dilation: u32, ntok: u32) -> Result<()> {
+        if kernel == 0 || dilation == 0 || ntok == 0 {
+            return Err(invalid(format!("qwen4 ple_conv_state: kernel {kernel} dilation {dilation} tokens {ntok}")));
+        }
+        let hist = (kernel - 1) * dilation;
+        need("ple conv line", line.dlen(), ntok as usize * channels as usize)?;
+        need("ple conv state", state.dlen(), hist as usize * channels as usize)?;
         let (mut pl, mut ps, mut ch, mut hi, mut n) = (line.dptr(), state.dptr(), channels, hist, ntok);
         let mut p = [param(&mut pl), param(&mut ps), param(&mut ch), param(&mut hi), param(&mut n)];
         Self::go(&self.ple_conv_state, s, Self::cfg((channels.div_ceil(256), 1, 1), 256, 0), &mut p)

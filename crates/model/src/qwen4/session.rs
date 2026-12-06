@@ -480,6 +480,33 @@ pub enum TxnFault {
     SkipReplay,
     /// LQ-R02: restore only the GDN slots of trunk (pass 0) visits, not those of a loop's extra passes.
     SkipExtraPassRestore,
+    /// LQ-PW05 (state-only commit): redo the state updates for one row more than was kept.
+    StateOverrun,
+    /// LQ-PW05 (state-only commit): leave the PLE token history where the snapshot had it.
+    SkipPleHistory,
+}
+
+/// LQ-PW05: how [`Session::commit`] keeps a partly accepted step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitMode {
+    /// Restore the snapshot and run the kept tokens through the whole network again (Q4-12).
+    #[default]
+    Replay,
+    /// Restore the snapshot and redo only the in-place state updates of the kept tokens from the verify's recorded
+    /// inputs: each GDN visit's conv tail and recurrence, each PLE visit's conv history, the PLE token history.
+    /// Nothing else holds state past a launch: QSA keys and values beyond the boundary are masked by position and
+    /// rewritten by the next launch before any query sees them.
+    StateOnly,
+}
+
+/// LQ-PW05: the inputs of the in-place state updates of a verify's rows, recorded in [`CommitMode::StateOnly`].
+struct Record {
+    /// Per GDN visit, in plan order: the qkvz rows (`[lmax][qkv + z]`) and the a / b rows (`[lmax][2 vh]`).
+    gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    /// Per PLE visit, in plan order: the conv input rows (`[lmax][streams * hidden]`).
+    ple: Vec<DeviceBuffer<f32>>,
+    /// Rows the last verify recorded (0: none).
+    rows: usize,
 }
 
 /// Copies of the state a launch overwrites in place, taken by [`Session::verify`].
@@ -695,6 +722,11 @@ pub struct Session {
     /// Q4-13: the draft's taps of the last launch, and the draft they feed.
     taps: Option<Taps>,
     draft: Option<GpuDraft>,
+    /// LQ-PW05: how a partly accepted step is kept, the verify's record (allocated by the first verify in
+    /// state-only mode), and whether the running launch records.
+    commit_mode: CommitMode,
+    rec: Option<Record>,
+    recording: bool,
 }
 
 impl Session {
@@ -830,6 +862,12 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
+        // LQ-PW05: ASTRAL_STATE_COMMIT=1 keeps partly accepted steps without the replay (0 or unset: replay).
+        let commit_mode = match std::env::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
+            None | Some("0") => CommitMode::Replay,
+            Some("1") => CommitMode::StateOnly,
+            Some(v) => return Err(bad(format!("ASTRAL_STATE_COMMIT={v} (0 or 1)"))),
+        };
         Ok(Self {
             w,
             stream: Stream::new(ctx)?,
@@ -854,7 +892,29 @@ impl Session {
             pass,
             taps: None,
             draft: None,
+            commit_mode,
+            rec: None,
+            recording: false,
         })
+    }
+
+    /// LQ-PW05: how [`Session::commit`] keeps a partly accepted step.
+    pub fn commit_mode(&self) -> CommitMode {
+        self.commit_mode
+    }
+
+    /// LQ-PW05: sets the commit mode between steps (refused while a step is open: its record follows the mode).
+    pub fn set_commit_mode(&mut self, m: CommitMode) -> Result<()> {
+        if self.txn.open_step().is_some() {
+            return Err(bad("the commit mode changes only between steps".into()));
+        }
+        self.commit_mode = m;
+        Ok(())
+    }
+
+    /// LQ-PW05: bytes the state-only record holds (0 until a verify in that mode allocates it).
+    pub fn record_bytes(&self) -> u64 {
+        self.rec.as_ref().map_or(0, |r| r.gdn.iter().map(|(a, b)| (a.bytes() + b.bytes()) as u64).sum::<u64>() + r.ple.iter().map(|p| p.bytes() as u64).sum::<u64>())
     }
 
     /// The plan this session executes.
@@ -916,7 +976,10 @@ impl Session {
     pub fn state_ledger(&self) -> Result<Vec<(&'static str, u64, u64)>> {
         let sp = &self.w.spec;
         let n = memory::StateCounts::of_plan(sp, &self.plan).map_err(bad)?;
-        let planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some());
+        let mut planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some());
+        if self.rec.is_some() {
+            planned.push(memory::Item { name: "txn_record", bytes: memory::record_bytes(sp, n, self.s.lmax as u64), estimate: false });
+        }
         let b = |x: usize| x as u64;
         let mut got: Vec<(&'static str, u64)> = Vec::new();
         let mut add = |name: &'static str, bytes: u64| match got.iter_mut().find(|g| g.0 == name) {
@@ -938,6 +1001,9 @@ impl Session {
         }
         add("ple_history", self.ple_conv.iter().map(|c| b(c.bytes())).sum());
         add("indexer_scores", b(self.s.scores.bytes()));
+        if self.rec.is_some() {
+            add("txn_record", self.record_bytes());
+        }
         if let Some(sn) = &self.snap {
             add("txn_snapshot", sn.gdn.iter().map(|(c, s)| b(c.bytes() + s.bytes())).sum::<u64>() + sn.ple_conv.iter().map(|c| b(c.bytes())).sum::<u64>());
         }
@@ -969,7 +1035,11 @@ impl Session {
             self.poisoned = true;
             return Err(txn_err(e));
         }
-        self.feed_draft(self.pos - tokens.len() as u32, tokens.len())
+        // The tokens are consumed: a draft that missed them would propose from a wrong context.
+        self.poisoned = true;
+        self.feed_draft(self.pos - tokens.len() as u32, tokens.len())?;
+        self.poisoned = false;
+        Ok(())
     }
 
     /// Q4-13: the draft's context takes the last launch's first `rows` tokens, committed at `pos..`.
@@ -995,14 +1065,24 @@ impl Session {
             self.poisoned = true;
             return Err(bad(format!("boundary {} but position {}", step.start, self.pos)));
         }
-        if let Err(e) = self.snapshot() {
+        let state_only = self.commit_mode == CommitMode::StateOnly;
+        if let Err(e) = self.snapshot().and_then(|()| if state_only { self.record_alloc() } else { Ok(()) }) {
             // The copies only read the live state: drop the step, the session stays usable.
             let _ = self.txn.rollback();
             return Err(e);
         }
         self.pending.clear();
         self.pending.extend_from_slice(tokens);
-        self.launch(tokens, t, None, None, None)?;
+        if let Some(r) = self.rec.as_mut() {
+            r.rows = 0;
+        }
+        self.recording = state_only;
+        let run = self.launch(tokens, t, None, None, None);
+        self.recording = false;
+        run?;
+        if let (true, Some(r)) = (state_only, self.rec.as_mut()) {
+            r.rows = t;
+        }
         self.s.logits.to_vec_range(0, t * self.w.spec.vocab as usize)
     }
 
@@ -1015,20 +1095,93 @@ impl Session {
         let n = (c.committed - c.committed_before) as usize;
         if n < toks.len() {
             self.restore(c.committed_before)?;
-            if self.fault == TxnFault::SkipReplay {
-                self.pos = c.committed as u32;
-            } else {
-                self.launch(&toks[..n], 0, None, None, None)?;
+            match (self.fault, self.commit_mode) {
+                (TxnFault::SkipReplay, _) => self.pos = c.committed as u32,
+                (_, CommitMode::Replay) => self.launch(&toks[..n], 0, None, None, None)?,
+                (_, CommitMode::StateOnly) => self.recompute(&toks[..n], toks.len())?,
             }
         }
         if u64::from(self.pos) != c.committed {
             self.poisoned = true;
             return Err(bad(format!("commit left position {} for boundary {}", self.pos, c.committed)));
         }
-        // The last launch (the replay, or the step itself when every draft was accepted) holds the
-        // kept tokens' taps in its first n rows.
+        // The last launch (the replay, or the step itself when every draft was accepted or the commit
+        // is state-only) holds the kept tokens' taps in its first n rows. A draft that missed them would
+        // propose from a wrong context, so a failure here poisons the session.
+        self.poisoned = true;
         self.feed_draft(c.committed_before as u32, n)?;
+        self.poisoned = false;
         Ok(c)
+    }
+
+    /// LQ-PW05: allocates the state-only record (once): rows of up to `lmax` tokens per GDN and PLE visit.
+    fn record_alloc(&mut self) -> Result<()> {
+        if self.rec.is_some() {
+            return Ok(());
+        }
+        let (sp, rows) = (&self.w.spec, self.s.lmax);
+        let g = &sp.gdn;
+        let qkvz = ((2 * g.key_heads + g.value_heads) * g.key_dim + g.value_heads * g.value_dim) as usize;
+        let (vh, sh) = (g.value_heads as usize, (sp.hidden * sp.hc.streams) as usize);
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(&self.ctx, n);
+        let gdn = (0..self.gdn.len()).map(|_| Ok((z(rows * qkvz)?, z(rows * 2 * vh)?))).collect::<Result<Vec<_>>>()?;
+        let ple = (0..self.ple_conv.len()).map(|_| z(rows * sh)).collect::<Result<Vec<_>>>()?;
+        self.rec = Some(Record { gdn, ple, rows: 0 });
+        Ok(())
+    }
+
+    /// LQ-PW05: after a restore, the in-place state updates of the step's first `toks.len()` tokens from the
+    /// verify's record of all `step` rows, in plan order: each PLE visit's conv history, each GDN visit's conv tail
+    /// and recurrence (the same kernels on the same rows as a replay), then the PLE token history. The session is
+    /// poisoned if this fails part-way.
+    fn recompute(&mut self, toks: &[u32], step: usize) -> Result<()> {
+        let Session { w, stream, ops, plan, gdn, ple_conv, ple_history, s, rec, fault, lw, pass, pos, poisoned, .. } = self;
+        let rec = rec.as_ref().ok_or_else(|| bad("state-only commit without a record".into()))?;
+        if rec.rows != step {
+            return Err(bad(format!("state-only commit of a {step}-row step, but {} rows recorded", rec.rows)));
+        }
+        let n = if *fault == TxnFault::StateOverrun { toks.len() + 1 } else { toks.len() };
+        let sp = &w.spec;
+        let g = &sp.gdn;
+        let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };
+        let (qkvw, vh) = (shape.qkv_width() as usize, g.value_heads as usize);
+        let row = qkvw + (g.value_heads * g.value_dim) as usize;
+        let (sh, nt) = (sp.hidden * sp.hc.streams, n as u32);
+        *poisoned = true;
+        let (mut gi, mut pi) = (0usize, 0usize);
+        for (li, v) in plan.visits.iter().enumerate() {
+            let layer = &w.layers[v.weight_layer as usize];
+            if v.ple_inject {
+                ops.q4.ple_conv_state(stream, &rec.ple[pi], &mut ple_conv[pi], sh, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+                pi += 1;
+            }
+            if v.kind != LayerKind::Gdn {
+                continue;
+            }
+            // The slot the launch used (LQ-R02's `Shared` fault maps an extra pass onto its trunk visit's).
+            let slot = match lw.as_ref() {
+                Some(l) if l.fault == LoopFault::Shared && pass[li] > 0 => plan.visits.iter().find(|u| u.weight_layer == v.weight_layer).map_or(v.state_slot, |u| u.state_slot),
+                _ => v.state_slot,
+            } as usize;
+            let (Mixer::Gdn { conv, neg_a, dt_bias, .. }, MixState::Gdn { conv: cst, ssm }) = (&layer.mixer, &mut gdn[slot]) else {
+                return Err(bad(format!("visit {li}: a GDN visit without GDN weights and state")));
+            };
+            let (q, ab) = &rec.gdn[gi];
+            gi += 1;
+            ops.qw.conv_silu(stream, q, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
+            let (a, b) = (ab.view(0, ab.len())?, ab.view(vh, ab.len() - vh)?);
+            ops.qw.gdn(stream, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+        }
+        if *fault != TxnFault::SkipPleHistory
+            && let Some(p) = w.layers.iter().find_map(|l| l.ple.as_ref())
+        {
+            let t: Vec<i64> = toks.iter().map(|&x| i64::from(x)).collect();
+            p.hash.ids(ple_history, &t);
+        }
+        stream.synchronize()?;
+        *pos += toks.len() as u32;
+        *poisoned = false;
+        Ok(())
     }
 
     /// Q4-13: loads the DFlash2 draft in `dir` (on the trunk plan, before the first token). From then
@@ -1217,13 +1370,16 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
         let shw = (h * stn) as usize;
         ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?;
         let mut ple_slot = 0;
+        // LQ-PW05: the record's row widths and its next GDN visit.
+        let (qkvz_row, vh2) = (((2 * sp.gdn.key_heads + sp.gdn.value_heads) * sp.gdn.key_dim + sp.gdn.value_heads * sp.gdn.value_dim) as usize, 2 * sp.gdn.value_heads as usize);
+        let mut gdn_rec = 0usize;
         for v in &plan.visits {
             let li = v.visit as usize;
             let layer = &w.layers[v.weight_layer as usize];
@@ -1285,6 +1441,18 @@ impl Session {
                 _ => TapDst::None,
             };
             layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap)?;
+            // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates.
+            if *recording && let Some(r) = rec.as_mut() {
+                if v.ple_inject {
+                    r.ple[ple_slot - 1].copy_range_from_async(0, &s.line, 0, t * shw, stream)?;
+                }
+                if v.kind == LayerKind::Gdn {
+                    let (q, ab) = &mut r.gdn[gdn_rec];
+                    q.copy_range_from_async(0, &s.qkvz, 0, t * qkvz_row, stream)?;
+                    ab.copy_range_from_async(0, &s.ab, 0, t * vh2, stream)?;
+                    gdn_rec += 1;
+                }
+            }
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;

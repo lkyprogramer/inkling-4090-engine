@@ -180,6 +180,15 @@ impl StateCounts {
     }
 }
 
+/// LQ-PW05: bytes a session in state-only commit mode records for a verify of up to `rows` rows: per GDN state the
+/// qkvz and a / b rows, per PLE visit the conv input rows (the inputs of the in-place state updates).
+pub fn record_bytes(s: &Qwen4Spec, n: StateCounts, rows: u64) -> u64 {
+    let g = &s.gdn;
+    let qkvz = g.conv_channels() + g.value_heads as u64 * g.value_dim as u64;
+    let ple_width = s.hc.streams as u64 * s.ple.embed_dim as u64;
+    rows * (n.gdn * (qkvz + 2 * g.value_heads as u64) + n.ple * ple_width) * 4
+}
+
 /// Bytes the speculative snapshot copies (Q4-12): every GDN state's recurrence and conv tail, every
 /// PLE conv history.
 pub fn snapshot_bytes(s: &Qwen4Spec, n: StateCounts) -> u64 {

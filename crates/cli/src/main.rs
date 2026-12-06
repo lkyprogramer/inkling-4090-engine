@@ -11,7 +11,7 @@
 //!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file>   Qwen4 GPU session trace (Q4-08; LQ-R01 looped; LQ-R02 faults; LQ-R02b router)
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
 //!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
-//!   astral qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay,pass] [--loop <dir> [--passes T]] <ids...|@file>   Q4-12 device state transaction (k / j matrix, fault controls; LQ-R02 looped)
+//!   astral qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay,pass,overrun,hist] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file>   Q4-12 device state transaction (k / j matrix, fault controls; LQ-R02 looped; LQ-PW05 state-only commit)
 //!   astral qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>   LQ-P00 phases for a profiler timeline
 //!   astral qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file>   Q4-13 DFlash2 greedy speculative decoding on the GPU (vs plain greedy; --sweep: proposals at every anchor)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
@@ -31,7 +31,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir> <out> [--capacity n] [--n N] [--sweep first] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -701,7 +701,7 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
     Ok(true)
 }
 
-/// `qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay] [--loop <dir> [--passes T]] <ids...|@file>`:
+/// `qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file>`:
 /// Q4-12, the device state transaction on real weights (P0). Reference: prefill the prompt, then
 /// plain greedy steps; `<out>.ref.f32` holds the prefill logits and each step's (`[rows][vocab]`;
 /// reference token `g[i]` is row `i`'s argmax, the first maximum). Each arm (`txn`, or a
@@ -713,14 +713,21 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
 /// tokens, the greedy acceptance read from the rows, and whether each row equals its reference bit
 /// for bit. The `txn` arm must match everywhere; each fault arm must not. `--loop <dir> [--passes T]`
 /// (LQ-R02): the same on the looped trunk; the arm `pass` restores only the trunk visits' GDN slots.
+/// `--state-commit` (LQ-PW05): every arm commits state-only ([`CommitMode::StateOnly`]); two more fault arms:
+/// `overrun` (the state updates of one row more than kept) and `hist` (the PLE token history not advanced).
 fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
-    use astral_model::qwen4::session::{LoopWeights, Session, TxnFault, Weights};
+    use astral_model::qwen4::session::{CommitMode, LoopWeights, Session, TxnFault, Weights};
     use serde_json::json;
     use std::io::Write;
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-txn: {m}"));
     let (mut capacity, mut kmax, mut tail, mut arms, mut i) = (0u32, 7usize, 8usize, "txn,gdn,ple,replay".to_string(), 0usize);
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
+    let mut state_commit = false;
     while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--state-commit" {
+            (state_commit, i) = (true, i + 1);
+            continue;
+        }
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
@@ -742,7 +749,9 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
                 "ple" => TxnFault::SkipPleRestore,
                 "replay" => TxnFault::SkipReplay,
                 "pass" => TxnFault::SkipExtraPassRestore,
-                _ => return Err(bad(format!("arm {a}"))),
+                "overrun" if state_commit => TxnFault::StateOverrun,
+                "hist" if state_commit => TxnFault::SkipPleHistory,
+                _ => return Err(bad(format!("arm {a}{}", if state_commit { "" } else { " (overrun and hist need --state-commit)" }))),
             };
             Ok((a.to_string(), f))
         })
@@ -773,6 +782,9 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
             (s, json!({"dir": d, "passes": t, "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers}))
         }
     };
+    if state_commit {
+        sess.set_commit_mode(CommitMode::StateOnly)?;
+    }
     marks.push(("session", ctx.mem_info()?));
     let v = sess.w.spec.vocab as usize;
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
@@ -864,6 +876,7 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
     let report = json!({"dir": dir, "prompt": prompt, "capacity": cap, "kmax": kmax, "tail": tail, "tmax": 128, "lmax": kmax + 1, "memory": mem,
                         "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()), "snapshot_bytes": sess.snapshot_bytes(),
+                        "commit_mode": format!("{:?}", sess.commit_mode()), "record_bytes": sess.record_bytes(),
                         "loop": loop_info, "visits": sess.plan().visits.len(),
                         "reference": {"rows": refs.len(), "tokens": g, "prefill_seconds": prefill_s, "step_seconds": step_s, "nonfinite": ref_nonfinite},
                         "arms": arm_reports, "load_seconds": t1.duration_since(t0).as_secs_f64(), "ok": all_ok});
@@ -1005,7 +1018,7 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     marks.push(("end", ctx.mem_info()?));
     let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
     let report = json!({"dir": dir, "prompt_tokens": ids.len(), "capacity": cap, "tmax": 128, "lmax": kmax, "gap_ms": gap_ms, "reps": reps,
-                        "loop": loop_info, "draft": draft_info, "gemv_shared": sess.gemv_shared(), "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
+                        "loop": loop_info, "draft": draft_info, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()), "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
                         "snapshot_bytes": sess.snapshot_bytes(), "phases": phases, "decoded": g, "memory": mem, "load_seconds": load_s,
                         "host_rss_kb": {"peak": kb("VmHWM:"), "now": kb("VmRSS:")}});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
@@ -1102,7 +1115,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     };
     let mut report = json!({"dir": dir, "draft": draft_dir, "ids": ids, "capacity": cap, "tmax": tmax, "lmax": block, "block": block,
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s,
-                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared()});
+                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode())});
     if let Some(first) = sweep {
         // The draft's proposal at every anchor of a fixed stream (CPU comparison, round consistency).
         let set = SafetensorsSet::open(ddir)?;
