@@ -174,7 +174,18 @@ impl Qwen4Ops {
 
     /// LQ-R01 workspace entry: `y = a + tgs (sh - a) + tgm d` over `n` floats, the gates (`width`) repeated per row.
     #[allow(clippy::too_many_arguments)]
-    pub fn loop_entry(&self, s: &Stream, a: &impl Dev<f32>, sh: &impl Dev<f32>, d: &impl Dev<f32>, tgs: &impl Dev<f32>, tgm: &impl Dev<f32>, y: &mut impl DevMut<f32>, width: usize, n: usize) -> Result<()> {
+    pub fn loop_entry(
+        &self,
+        s: &Stream,
+        a: &impl Dev<f32>,
+        sh: &impl Dev<f32>,
+        d: &impl Dev<f32>,
+        tgs: &impl Dev<f32>,
+        tgm: &impl Dev<f32>,
+        y: &mut impl DevMut<f32>,
+        width: usize,
+        n: usize,
+    ) -> Result<()> {
         if width == 0 || !n.is_multiple_of(width) {
             return Err(invalid(format!("qwen4 loop_entry: {n} values in rows of {width}")));
         }
