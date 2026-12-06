@@ -546,3 +546,50 @@ extern "C" __global__ void astral_q4_moe_combine(const float* __restrict__ y, co
     for (unsigned j = 0; j < k; ++j) acc = fmaf(w[(u64)t * k + j], y[((u64)t * k + j) * dim + i], acc);
     out[(u64)t * dim + i] = fmaf(sigm(sg[(u64)t * sg_stride]), sy[(u64)t * dim + i], acc);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Looped trunk (LQ-R01): the workspace entry and the cross-pass mixers of loop_math.py, the maths
+// of crates/model/src/qwen4/loop_ref.rs. The gates arrive as tanh(gate) of one extra pass, folded
+// on the host; the low-rank products run on the f32 GEMV.
+
+// rms_match: each group of `group` values of u (rows u_stride apart) times sqrt(mean(r^2) + eps) /
+// sqrt(mean(u^2) + eps) over the same group of r; with by_ref_only the second root is left out
+// (s_hat_mode mul_ref_rms). y may be u. grid = (groups per row, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_match(const float* u, unsigned u_stride, const float* __restrict__ r, unsigned r_stride,
+                                                                      float* y, unsigned y_stride, unsigned group, float eps, unsigned by_ref_only) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    const float* ur = u + (u64)t * u_stride + (u64)g * group;
+    const float* rr = r + (u64)t * r_stride + (u64)g * group;
+    float su = 0.0f, sr = 0.0f;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) {
+        su = fmaf(ur[i], ur[i], su);
+        sr = fmaf(rr[i], rr[i], sr);
+    }
+    const float tu = block_sum(su);
+    const float tr = block_sum(sr);
+    const float ref = sqrtf(tr / (float)group + eps);
+    const float k = by_ref_only ? ref : ref / sqrtf(tu / (float)group + eps);
+    float* yr = y + (u64)t * y_stride + (u64)g * group;
+    for (unsigned i = threadIdx.x; i < group; i += blockDim.x) yr[i] = ur[i] * k;
+}
+
+// Workspace entry: y = a + tgs (s_hat - a) + tgm d over n = T width values, the gates [width]
+// repeated on every row.
+extern "C" __global__ void astral_q4_loop_entry(const float* __restrict__ a, const float* __restrict__ sh, const float* __restrict__ d,
+                                                const float* __restrict__ tgs, const float* __restrict__ tgm, float* __restrict__ y, unsigned width,
+                                                u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) {
+        const unsigned j = (unsigned)(i % width);
+        y[i] = a[i] + tgs[j] * (sh[i] - a[i]) + tgm[j] * d[i];
+    }
+}
+
+// Cross-pass mixer, in place: x = x + tdk x + tg d over n = T width values.
+extern "C" __global__ void astral_q4_loop_mix(float* __restrict__ x, const float* __restrict__ d, const float* __restrict__ tdk,
+                                              const float* __restrict__ tg, unsigned width, u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) {
+        const unsigned j = (unsigned)(i % width);
+        const float v = x[i];
+        x[i] = v + tdk[j] * v + tg[j] * d[i];
+    }
+}

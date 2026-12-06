@@ -41,6 +41,7 @@
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
+use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
 use super::plan::ExecutionPlan;
 use super::ple_hash::PleHash;
@@ -54,6 +55,7 @@ use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::SafetensorsSet;
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -458,6 +460,130 @@ fn txn_err(e: TxnError) -> AstralError {
     bad(format!("state transaction: {e}"))
 }
 
+/// LQ-R01: a looped trunk of fixed T on the device: the workspace entry and the cross-pass mixers of
+/// a checked [`LoopRef`] (F32 low-rank matrices on the f32 GEMV, norms in the `1 + w` form), the
+/// gates of each extra pass folded and through tanh on the host ([`LoopRef::folded_tanh`]).
+pub struct LoopWeights {
+    pub core: Range<u32>,
+    pub passes: u32,
+    s_hat: SHatMode,
+    norm_s: DeviceBuffer<f32>,
+    norm_a: DeviceBuffer<f32>,
+    entry_a: GemvMatrix,
+    entry_b: GemvMatrix,
+    /// Per extra pass (index p - 1).
+    tgs: Vec<DeviceBuffer<f32>>,
+    tgm: Vec<DeviceBuffer<f32>>,
+    mixers: Vec<LoopMixer>,
+}
+
+struct LoopMixer {
+    layer: u32,
+    norm: DeviceBuffer<f32>,
+    a: GemvMatrix,
+    b: GemvMatrix,
+    tg: Vec<DeviceBuffer<f32>>,
+    tdk: Vec<DeviceBuffer<f32>>,
+}
+
+impl LoopWeights {
+    /// The loop of `lr` at `passes` (1 ..= max_passes; 1 runs the trunk through the looped plan).
+    pub fn upload(ctx: &Arc<Context>, lr: &LoopRef, passes: u32) -> Result<Self> {
+        let c = &lr.cfg;
+        if passes == 0 || passes > c.max_passes {
+            return Err(bad(format!("loop: {passes} passes, the checkpoint allows 1..={}", c.max_passes)));
+        }
+        let f = lr.folded_tanh(passes);
+        let v = |x: &[f32]| -> Result<DeviceBuffer<f32>> {
+            let mut b = DeviceBuffer::<f32>::zeroed(ctx, x.len())?;
+            b.copy_from_slice(x)?;
+            Ok(b)
+        };
+        let norm = |w: &[f64]| v(&w.iter().map(|x| (1.0 + x) as f32).collect::<Vec<f32>>());
+        let mat = |w: &[f64], n: usize, k: usize| -> Result<GemvMatrix> {
+            if w.len() != n * k {
+                return Err(bad(format!("loop matrix of {} values, expected {n} x {k}", w.len())));
+            }
+            let raw: Vec<u8> = w.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+            GemvMatrix::upload(ctx, GemvType::F32, n as u32, k as u32, 1, &raw, &[], None)
+        };
+        let sd = c.streams * c.hidden;
+        let e = &lr.entry;
+        Ok(Self {
+            core: c.core.clone(),
+            passes,
+            s_hat: c.s_hat,
+            norm_s: norm(&e.norm_s)?,
+            norm_a: norm(&e.norm_a)?,
+            entry_a: mat(&e.a, c.entry_rank, 2 * sd)?,
+            entry_b: mat(&e.b, sd, c.entry_rank)?,
+            tgs: f.state.iter().map(|x| v(x)).collect::<Result<_>>()?,
+            tgm: f.mix.iter().map(|x| v(x)).collect::<Result<_>>()?,
+            mixers: lr
+                .mixers
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    Ok(LoopMixer {
+                        layer: m.layer,
+                        norm: norm(&m.norm)?,
+                        a: mat(&m.a, c.mixer_rank, sd)?,
+                        b: mat(&m.b, sd, c.mixer_rank)?,
+                        tg: f.gamma[i].iter().map(|x| v(x)).collect::<Result<_>>()?,
+                        tdk: f.dkappa[i].iter().map(|x| v(x)).collect::<Result<_>>()?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn rank(&self) -> usize {
+        self.mixers.iter().map(|m| m.a.n).chain([self.entry_a.n]).max().unwrap_or(0) as usize
+    }
+
+    /// The workspace entry of extra pass `p` into `s.x`, from the anchor and the previous core exit.
+    #[allow(clippy::too_many_arguments)]
+    fn entry(&self, ops: &Ops, st: &Stream, sp: &Qwen4Spec, s: &mut Scratch, ls: &mut LoopScratch, p: u32, nt: u32) -> Result<()> {
+        let (h, stn, eps) = (sp.hidden, sp.hc.streams, super::loop_ref::EPS as f32);
+        let (shw, t) = ((h * stn) as usize, nt as usize);
+        // cat = [n_s(exit) | n_a(anchor)] per token.
+        ops.q4.rms_groups(st, &ls.exit, shw, &self.norm_s, &mut ls.cat, 2 * shw, h, stn, eps, nt)?;
+        let rest = ls.cat.len() - shw;
+        ops.q4.rms_groups(st, &ls.anchor, shw, &self.norm_a, &mut ls.cat.view_mut(shw, rest)?, 2 * shw, h, stn, eps, nt)?;
+        ops.q4.rms_match(st, &ls.cat, 2 * shw, &ls.anchor, shw, &mut ls.shat, shw, h, stn, eps, self.s_hat == SHatMode::MulRefRms, nt)?;
+        mm(ops, st, &self.entry_a, &ls.cat, &mut ls.lr, t, &s.zero_ids)?;
+        mm(ops, st, &self.entry_b, &ls.lr, &mut ls.delta, t, &s.zero_ids)?;
+        ops.q4.rms_match_in_place(st, &mut ls.delta, shw, &ls.anchor, shw, h, stn, eps, nt)?;
+        let i = (p - 1) as usize;
+        ops.q4.loop_entry(st, &ls.anchor, &ls.shat, &ls.delta, &self.tgs[i], &self.tgm[i], &mut s.x, shw, t * shw)
+    }
+
+    /// Mixer `m` of extra pass `p` on `s.x`, from the previous core exit.
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, m: &LoopMixer, ops: &Ops, st: &Stream, sp: &Qwen4Spec, s: &mut Scratch, ls: &mut LoopScratch, p: u32, nt: u32) -> Result<()> {
+        let (h, stn, eps) = (sp.hidden, sp.hc.streams, super::loop_ref::EPS as f32);
+        let (shw, t) = ((h * stn) as usize, nt as usize);
+        ops.q4.rms_groups(st, &ls.exit, shw, &m.norm, &mut ls.shat, shw, h, stn, eps, nt)?;
+        mm(ops, st, &m.a, &ls.shat, &mut ls.lr, t, &s.zero_ids)?;
+        mm(ops, st, &m.b, &ls.lr, &mut ls.delta, t, &s.zero_ids)?;
+        ops.q4.rms_match_in_place(st, &mut ls.delta, shw, &s.x, shw, h, stn, eps, nt)?;
+        let i = (p - 1) as usize;
+        ops.q4.loop_mix(st, &mut s.x, &ls.delta, &m.tdk[i], &m.tg[i], shw, t * shw)
+    }
+}
+
+/// Per-launch buffers of the loop (`[tmax][...]`): the anchor (streams after the prelude), the last
+/// core exit, the entry's concatenated norms, the low-rank row, the rescaled delta and `ŝ` (also the
+/// mixers' normalised input).
+struct LoopScratch {
+    anchor: DeviceBuffer<f32>,
+    exit: DeviceBuffer<f32>,
+    cat: DeviceBuffer<f32>,
+    lr: DeviceBuffer<f32>,
+    delta: DeviceBuffer<f32>,
+    shat: DeviceBuffer<f32>,
+}
+
 pub struct Session {
     pub w: Weights,
     stream: Stream,
@@ -485,6 +611,10 @@ pub struct Session {
     pub fault: TxnFault,
     /// The indexer score cap the session was sized with (for its ledger).
     score_bytes: u64,
+    /// LQ-R01: the loop of a looped plan, its per-launch buffers, and each visit's pass.
+    lw: Option<LoopWeights>,
+    ls: Option<LoopScratch>,
+    pass: Vec<u32>,
 }
 
 impl Session {
@@ -497,6 +627,16 @@ impl Session {
     /// [`Session::new`] with the indexer score buffer capped at `score_bytes` (at least one query's
     /// row): a smaller cap only splits the scoring into more groups, the kept blocks are the same.
     pub fn new_with_score_cap(ctx: &Arc<Context>, w: Weights, capacity: u32, tmax: usize, lmax: usize, score_bytes: u64) -> Result<Self> {
+        Self::build(ctx, w, None, capacity, tmax, lmax, score_bytes)
+    }
+
+    /// LQ-R01: a session running the looped plan of `lw` (its core repeated `lw.passes` times, every
+    /// visit with state of its own); otherwise as [`Session::new_with_score_cap`].
+    pub fn new_looped(ctx: &Arc<Context>, w: Weights, lw: LoopWeights, capacity: u32, tmax: usize, lmax: usize, score_bytes: u64) -> Result<Self> {
+        Self::build(ctx, w, Some(lw), capacity, tmax, lmax, score_bytes)
+    }
+
+    fn build(ctx: &Arc<Context>, w: Weights, lw: Option<LoopWeights>, capacity: u32, tmax: usize, lmax: usize, score_bytes: u64) -> Result<Self> {
         let s = w.spec.clone();
         let c = s.qsa.compress;
         if capacity == 0 || !capacity.is_multiple_of(c) || tmax == 0 || lmax == 0 || lmax > tmax {
@@ -521,7 +661,16 @@ impl Session {
         let score_rows = indexer_score_rows(tmax as u64, nbmax as u64, score_bytes) as usize;
         let kb = q.block_topk() as usize;
         let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
-        let plan = ExecutionPlan::trunk(&s, None).map_err(bad)?;
+        let plan = match &lw {
+            None => ExecutionPlan::trunk(&s, None),
+            Some(l) => ExecutionPlan::looped(&s, l.core.clone(), l.passes),
+        }
+        .map_err(bad)?;
+        let pass: Vec<u32> = (0..plan.visits.len()).map(|i| plan.pass_of(i)).collect();
+        let ls = match &lw {
+            None => None,
+            Some(l) => Some(LoopScratch { anchor: z(tmax * sh)?, exit: z(tmax * sh)?, cat: z(tmax * 2 * sh)?, lr: z(tmax * l.rank())?, delta: z(tmax * sh)?, shat: z(tmax * sh)? }),
+        };
         let slots = plan.check(&s).map_err(bad)?;
         if plan.visits.iter().any(|v| v.weight_layer as usize >= w.layers.len()) {
             return Err(bad(format!("plan visits a weight layer beyond the {} loaded", w.layers.len())));
@@ -615,6 +764,9 @@ impl Session {
             poisoned: false,
             fault: TxnFault::None,
             score_bytes,
+            lw,
+            ls,
+            pass,
         })
     }
 
@@ -884,7 +1036,7 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
@@ -894,6 +1046,18 @@ impl Session {
         for v in &plan.visits {
             let li = v.visit as usize;
             let layer = &w.layers[v.weight_layer as usize];
+            // LQ-R01: an extra pass enters the core through the workspace entry, and a mixer runs before
+            // its layer; both read the previous pass's core exit.
+            if let (Some(lw), Some(ls)) = (lw.as_ref(), ls.as_mut())
+                && pass[li] > 0
+            {
+                if v.weight_layer == lw.core.start {
+                    lw.entry(ops, stream, sp, s, ls, pass[li], nt)?;
+                }
+                if let Some(m) = lw.mixers.iter().find(|m| m.layer == v.weight_layer) {
+                    lw.mix(m, ops, stream, sp, s, ls, pass[li], nt)?;
+                }
+            }
             if let Some(f) = teacher
                 && li > 0
             {
@@ -922,6 +1086,14 @@ impl Session {
             };
             let mut attn_in = entry.is_some().then(Vec::new);
             layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, attn_in.as_mut())?;
+            if let (Some(lw), Some(ls)) = (lw.as_ref(), ls.as_mut()) {
+                if pass[li] == 0 && v.weight_layer + 1 == lw.core.start {
+                    ls.anchor.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
+                }
+                if v.weight_layer + 1 == lw.core.end {
+                    ls.exit.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
+                }
+            }
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;

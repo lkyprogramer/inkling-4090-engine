@@ -246,6 +246,19 @@ impl CrossMixer {
     }
 }
 
+/// tanh of the gates of extra passes 1..T-1 of a fixed T, folded at their clamped (p, r) slots
+/// ([`LoopConfig::pass_indices`]) in f64 and rounded to f32 once: what the device loop (LQ-R01) adds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldedTanh {
+    pub passes: u32,
+    /// Per extra pass (index p - 1): the entry's state and mix gates.
+    pub state: Vec<Vec<f32>>,
+    pub mix: Vec<Vec<f32>>,
+    /// Per mixer, per extra pass: tanh(gamma), tanh(delta_kappa).
+    pub gamma: Vec<Vec<Vec<f32>>>,
+    pub dkappa: Vec<Vec<Vec<f32>>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoopRef {
     pub cfg: LoopConfig,
@@ -321,6 +334,20 @@ impl LoopRef {
             }
         }
         Ok(LoopRef { cfg, entry, mixers, zero_lora_b })
+    }
+
+    /// The gates of a fixed `passes` (at least 1; T = 1 has no extra pass), folded and through tanh.
+    pub fn folded_tanh(&self, passes: u32) -> FoldedTanh {
+        assert!(passes >= 1 && passes <= self.cfg.max_passes, "passes {passes}");
+        let t = |g: &Gates, slot: (usize, usize)| g.fold(slot.0, slot.1).iter().map(|v| v.tanh() as f32).collect::<Vec<f32>>();
+        let slots: Vec<(usize, usize)> = (1..passes).map(|p| self.cfg.pass_indices(p, passes)).collect();
+        FoldedTanh {
+            passes,
+            state: slots.iter().map(|&s| t(&self.entry.g_state, s)).collect(),
+            mix: slots.iter().map(|&s| t(&self.entry.g_mix, s)).collect(),
+            gamma: self.mixers.iter().map(|m| slots.iter().map(|&s| t(&m.gamma, s)).collect()).collect(),
+            dkappa: self.mixers.iter().map(|m| slots.iter().map(|&s| t(&m.dkappa, s)).collect()).collect(),
+        }
     }
 
     /// Runs `plan` over the streams `x` (`[tokens][streams * hidden]`) in place, `layer(i)` providing
@@ -468,6 +495,29 @@ mod tests {
         let mut st = ModelState::new(p.visits.len());
         let (outs, _) = lr.run(&p, |i| Ok(Cow::Borrowed(&m.layers[i])), m.dims(), &mut st, &mut x, toks, ab).unwrap();
         (x, outs)
+    }
+
+    /// The device loop's gates: T = 1 has none; T = 2 folds slot (0, 0); T = 3 folds (0, 1) for pass 1
+    /// and (1, 0) for pass 2 (the slots R00 found in the released sidecars); each value is tanh of the
+    /// f64 fold, rounded once.
+    #[test]
+    fn folded_tanh_slots() {
+        let fx = Fx::load();
+        let m = fx.model();
+        let lr = fixture_loop(&m);
+        let f1 = lr.folded_tanh(1);
+        assert!(f1.state.is_empty() && f1.gamma.iter().all(Vec::is_empty));
+        let want = |g: &Gates, p: usize, r: usize| g.fold(p, r).iter().map(|v| v.tanh() as f32).collect::<Vec<f32>>();
+        let f2 = lr.folded_tanh(2);
+        assert_eq!(f2.state, vec![want(&lr.entry.g_state, 0, 0)]);
+        let f3 = lr.folded_tanh(3);
+        assert_eq!(f3.mix, vec![want(&lr.entry.g_mix, 0, 1), want(&lr.entry.g_mix, 1, 0)]);
+        assert_eq!(f3.dkappa[1], vec![want(&lr.mixers[1].dkappa, 0, 1), want(&lr.mixers[1].dkappa, 1, 0)]);
+        assert_ne!(f3.state[0], f3.state[1]);
+        // Passes past the trained range reuse the clamped slot 1.
+        let f5 = lr.folded_tanh(5);
+        assert_eq!(f5.gamma[0][3], want(&lr.mixers[0].gamma, 1, 0));
+        assert_eq!(f5.gamma[0][1], want(&lr.mixers[0].gamma, 1, 1));
     }
 
     /// T = 1 is the trunk, bit for bit, whatever the loop weights.

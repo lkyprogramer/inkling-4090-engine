@@ -7,7 +7,7 @@
 
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
-use astral_gpu::{param, Dev, DevMut, Function, LaunchConfig, Stream};
+use astral_gpu::{param, Dev, DevMut, DevicePtr, Function, LaunchConfig, Stream};
 
 fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
@@ -66,6 +66,9 @@ pub struct Qwen4Ops {
     rep_rows: Function,
     swiglu: Function,
     moe_combine: Function,
+    rms_match: Function,
+    loop_entry: Function,
+    loop_mix: Function,
 }
 
 fn grid1(n: u64) -> u32 {
@@ -97,6 +100,9 @@ impl Qwen4Ops {
             rep_rows: f("astral_q4_rep_rows")?,
             swiglu: f("astral_q4_swiglu")?,
             moe_combine: f("astral_q4_moe_combine")?,
+            rms_match: f("astral_q4_rms_match")?,
+            loop_entry: f("astral_q4_loop_entry")?,
+            loop_mix: f("astral_q4_loop_mix")?,
         })
     }
 
@@ -117,6 +123,84 @@ impl Qwen4Ops {
         let (mut px, mut py, mut nn) = (x.dptr(), y.dptr(), n as u64);
         let mut p = [param(&mut px), param(&mut py), param(&mut nn)];
         Self::go(&self.add, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// LQ-R01 `rms_match`: each group of `group` values of `u` (rows `u_stride` apart) rescaled to the
+    /// RMS of the same group of `r` (`by_ref_only`: times the RMS of `r` alone), into `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_match(
+        &self,
+        s: &Stream,
+        u: &impl Dev<f32>,
+        u_stride: usize,
+        r: &impl Dev<f32>,
+        r_stride: usize,
+        y: &mut impl DevMut<f32>,
+        y_stride: usize,
+        group: u32,
+        groups: u32,
+        eps: f32,
+        by_ref_only: bool,
+        ntok: u32,
+    ) -> Result<()> {
+        Self::check_match(u.dlen(), u_stride, r.dlen(), r_stride, group, groups, ntok)?;
+        need("rms_match y", y.dlen(), (ntok as usize - 1) * y_stride + (group * groups) as usize)?;
+        self.rms_match_raw(s, u.dptr(), u_stride, r.dptr(), r_stride, y.dptr(), y_stride, group, groups, eps, by_ref_only, ntok)
+    }
+
+    /// [`Qwen4Ops::rms_match`] in place (`y` is `x`, same stride).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_match_in_place(&self, s: &Stream, x: &mut impl DevMut<f32>, x_stride: usize, r: &impl Dev<f32>, r_stride: usize, group: u32, groups: u32, eps: f32, ntok: u32) -> Result<()> {
+        Self::check_match(x.dlen(), x_stride, r.dlen(), r_stride, group, groups, ntok)?;
+        let p = x.dptr();
+        self.rms_match_raw(s, p, x_stride, r.dptr(), r_stride, p, x_stride, group, groups, eps, false, ntok)
+    }
+
+    fn check_match(ulen: usize, u_stride: usize, rlen: usize, r_stride: usize, group: u32, groups: u32, ntok: u32) -> Result<()> {
+        let width = (group * groups) as usize;
+        if ntok == 0 || group == 0 || groups == 0 || u_stride < width || r_stride < width {
+            return Err(invalid(format!("qwen4 rms_match: group {group} x {groups}, strides {u_stride}/{r_stride}")));
+        }
+        need("rms_match u", ulen, (ntok as usize - 1) * u_stride + width)?;
+        need("rms_match r", rlen, (ntok as usize - 1) * r_stride + width)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_match_raw(&self, s: &Stream, u: DevicePtr, us: usize, r: DevicePtr, rs: usize, y: DevicePtr, ys: usize, group: u32, groups: u32, eps: f32, by_ref_only: bool, ntok: u32) -> Result<()> {
+        let (mut pu, mut us, mut pr, mut rs, mut py, mut ys, mut g, mut e, mut b) = (u, us as u32, r, rs as u32, y, ys as u32, group, eps, u32::from(by_ref_only));
+        let mut p = [param(&mut pu), param(&mut us), param(&mut pr), param(&mut rs), param(&mut py), param(&mut ys), param(&mut g), param(&mut e), param(&mut b)];
+        Self::go(&self.rms_match, s, Self::cfg((groups, ntok, 1), 256, 0), &mut p)
+    }
+
+    /// LQ-R01 workspace entry: `y = a + tgs (sh - a) + tgm d` over `n` floats, the gates (`width`) repeated per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_entry(&self, s: &Stream, a: &impl Dev<f32>, sh: &impl Dev<f32>, d: &impl Dev<f32>, tgs: &impl Dev<f32>, tgm: &impl Dev<f32>, y: &mut impl DevMut<f32>, width: usize, n: usize) -> Result<()> {
+        if width == 0 || !n.is_multiple_of(width) {
+            return Err(invalid(format!("qwen4 loop_entry: {n} values in rows of {width}")));
+        }
+        for (what, len) in [("a", a.dlen()), ("s_hat", sh.dlen()), ("d", d.dlen()), ("y", y.dlen())] {
+            need(what, len, n)?;
+        }
+        need("tgs", tgs.dlen(), width)?;
+        need("tgm", tgm.dlen(), width)?;
+        let (mut pa, mut ps, mut pd, mut p1, mut p2, mut py, mut w, mut nn) = (a.dptr(), sh.dptr(), d.dptr(), tgs.dptr(), tgm.dptr(), y.dptr(), width as u32, n as u64);
+        let mut p = [param(&mut pa), param(&mut ps), param(&mut pd), param(&mut p1), param(&mut p2), param(&mut py), param(&mut w), param(&mut nn)];
+        Self::go(&self.loop_entry, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// LQ-R01 cross-pass mixer, in place: `x = x + tdk x + tg d` over `n` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_mix(&self, s: &Stream, x: &mut impl DevMut<f32>, d: &impl Dev<f32>, tdk: &impl Dev<f32>, tg: &impl Dev<f32>, width: usize, n: usize) -> Result<()> {
+        if width == 0 || !n.is_multiple_of(width) {
+            return Err(invalid(format!("qwen4 loop_mix: {n} values in rows of {width}")));
+        }
+        need("x", x.dlen(), n)?;
+        need("d", d.dlen(), n)?;
+        need("tdk", tdk.dlen(), width)?;
+        need("tg", tg.dlen(), width)?;
+        let (mut px, mut pd, mut p1, mut p2, mut w, mut nn) = (x.dptr(), d.dptr(), tdk.dptr(), tg.dptr(), width as u32, n as u64);
+        let mut p = [param(&mut px), param(&mut pd), param(&mut p1), param(&mut p2), param(&mut w), param(&mut nn)];
+        Self::go(&self.loop_mix, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
     }
 
     /// `x *= sigmoid(g)` over `n` floats.
