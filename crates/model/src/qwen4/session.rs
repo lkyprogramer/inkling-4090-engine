@@ -44,6 +44,10 @@
 //! attention inputs of the visits [`TapStyle::NextAttnInput`] names) on the stream, and every
 //! committed token (a plain launch, or a step's kept tokens at [`Session::commit`]) enter the draft's
 //! context; [`Session::propose`] runs the draft at the committed boundary.
+//!
+//! LQ-R02 negative controls: [`LoopWeights::upload_with`] builds one deliberate loop defect
+//! ([`LoopFault`]) into a looped session, and [`TxnFault::SkipExtraPassRestore`] leaves the extra
+//! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
 use super::draft::{GpuDraft, ProposalDetail};
@@ -472,6 +476,8 @@ pub enum TxnFault {
     SkipPleRestore,
     /// Restore, then move the boundary without replaying the accepted tokens.
     SkipReplay,
+    /// LQ-R02: restore only the GDN slots of trunk (pass 0) visits, not those of a loop's extra passes.
+    SkipExtraPassRestore,
 }
 
 /// Copies of the state a launch overwrites in place, taken by [`Session::verify`].
@@ -486,12 +492,45 @@ fn txn_err(e: TxnError) -> AstralError {
     bad(format!("state transaction: {e}"))
 }
 
+/// LQ-R02 negative controls: deliberate defects of the looped trunk, each of which the R02 gates must
+/// catch (`None` runs the loop as checked by R01, bit for bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoopFault {
+    #[default]
+    None,
+    /// The gates of each extra pass folded with the other remaining-passes row.
+    Rem,
+    /// The gates without their pass and rem rows (the unfolded base).
+    Unfolded,
+    /// The entry and mixer norms scale by `w` instead of `1 + w`.
+    Norm,
+    /// No cross-pass mixers.
+    NoMix,
+    /// An extra-pass visit runs on the state of its weight layer's trunk visit.
+    Shared,
+}
+
+impl LoopFault {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => Self::None,
+            "rem" => Self::Rem,
+            "unfolded" => Self::Unfolded,
+            "norm" => Self::Norm,
+            "nomix" => Self::NoMix,
+            "shared" => Self::Shared,
+            _ => return None,
+        })
+    }
+}
+
 /// LQ-R01: a looped trunk of fixed T on the device: the workspace entry and the cross-pass mixers of
 /// a checked [`LoopRef`] (F32 low-rank matrices on the f32 GEMV, norms in the `1 + w` form), the
 /// gates of each extra pass folded and through tanh on the host ([`LoopRef::folded_tanh`]).
 pub struct LoopWeights {
     pub core: Range<u32>,
     pub passes: u32,
+    pub fault: LoopFault,
     s_hat: SHatMode,
     norm_s: DeviceBuffer<f32>,
     norm_a: DeviceBuffer<f32>,
@@ -515,17 +554,26 @@ struct LoopMixer {
 impl LoopWeights {
     /// The loop of `lr` at `passes` (1 ..= max_passes; 1 runs the trunk through the looped plan).
     pub fn upload(ctx: &Arc<Context>, lr: &LoopRef, passes: u32) -> Result<Self> {
+        Self::upload_with(ctx, lr, passes, LoopFault::None)
+    }
+
+    /// [`Self::upload`] with an LQ-R02 negative control built in (`LoopFault::None`: the same upload).
+    pub fn upload_with(ctx: &Arc<Context>, lr: &LoopRef, passes: u32, fault: LoopFault) -> Result<Self> {
         let c = &lr.cfg;
         if passes == 0 || passes > c.max_passes {
             return Err(bad(format!("loop: {passes} passes, the checkpoint allows 1..={}", c.max_passes)));
         }
-        let f = lr.folded_tanh(passes);
+        let f = match fault {
+            LoopFault::Rem => lr.folded_tanh_wrong(passes, true),
+            LoopFault::Unfolded => lr.folded_tanh_wrong(passes, false),
+            _ => lr.folded_tanh(passes),
+        };
         let v = |x: &[f32]| -> Result<DeviceBuffer<f32>> {
             let mut b = DeviceBuffer::<f32>::zeroed(ctx, x.len())?;
             b.copy_from_slice(x)?;
             Ok(b)
         };
-        let norm = |w: &[f64]| v(&w.iter().map(|x| (1.0 + x) as f32).collect::<Vec<f32>>());
+        let norm = |w: &[f64]| v(&w.iter().map(|x| if fault == LoopFault::Norm { *x as f32 } else { (1.0 + x) as f32 }).collect::<Vec<f32>>());
         let mat = |w: &[f64], n: usize, k: usize| -> Result<GemvMatrix> {
             if w.len() != n * k {
                 return Err(bad(format!("loop matrix of {} values, expected {n} x {k}", w.len())));
@@ -538,6 +586,7 @@ impl LoopWeights {
         Ok(Self {
             core: c.core.clone(),
             passes,
+            fault,
             s_hat: c.s_hat,
             norm_s: norm(&e.norm_s)?,
             norm_a: norm(&e.norm_a)?,
@@ -1078,11 +1127,20 @@ impl Session {
 
     /// Back to the snapshot at boundary `start` (the session is poisoned if a copy fails).
     fn restore(&mut self, start: u64) -> Result<()> {
-        let Session { gdn, ple_conv, ple_history, stream, snap, fault, poisoned, pos, .. } = self;
+        let Session { gdn, ple_conv, ple_history, stream, snap, fault, poisoned, pos, plan, .. } = self;
         let snap = snap.as_ref().ok_or_else(|| bad("restore without a snapshot".into()))?;
+        // LQ-R02's fault arm: the GDN slots of extra-pass visits, left as the step wrote them.
+        let mut extra = vec![false; gdn.len()];
+        if *fault == TxnFault::SkipExtraPassRestore {
+            for (i, v) in plan.visits.iter().enumerate() {
+                if v.kind == LayerKind::Gdn && plan.pass_of(i) > 0 {
+                    extra[v.state_slot as usize] = true;
+                }
+            }
+        }
         *poisoned = true;
         if *fault != TxnFault::SkipGdnRestore {
-            for (m, (c2, s2)) in gdn.iter_mut().zip(&snap.gdn) {
+            for ((m, (c2, s2)), _) in gdn.iter_mut().zip(&snap.gdn).zip(&extra).filter(|(_, e)| !**e) {
                 let MixState::Gdn { conv, ssm } = m else {
                     return Err(bad("a QSA state among the GDN slots".into()));
                 };
@@ -1180,7 +1238,9 @@ impl Session {
                     if v.weight_layer == lw.core.start {
                         lw.entry(ops, stream, sp, s, ls, pass[li], nt)?;
                     }
-                    if let Some(m) = lw.mixers.iter().find(|m| m.layer == v.weight_layer) {
+                    if let Some(m) = lw.mixers.iter().find(|m| m.layer == v.weight_layer)
+                        && lw.fault != LoopFault::NoMix
+                    {
                         lw.mix(m, ops, stream, sp, s, ls, pass[li], nt)?;
                     }
                 }
@@ -1190,9 +1250,14 @@ impl Session {
                 stream.synchronize()?;
                 e.input.extend(s.x.to_vec_range(0, t * shw)?);
             }
+            // LQ-R02's negative control `Shared`: an extra-pass visit on its weight layer's trunk state.
+            let slot = match lw.as_ref() {
+                Some(l) if l.fault == LoopFault::Shared && pass[li] > 0 => plan.visits.iter().find(|u| u.weight_layer == v.weight_layer).map_or(v.state_slot, |u| u.state_slot),
+                _ => v.state_slot,
+            } as usize;
             let mix = match v.kind {
-                LayerKind::Gdn => &mut gdn[v.state_slot as usize],
-                LayerKind::Qsa => &mut qsa[v.state_slot as usize],
+                LayerKind::Gdn => &mut gdn[slot],
+                LayerKind::Qsa => &mut qsa[slot],
             };
             let ple = if v.ple_inject {
                 ple_slot += 1;

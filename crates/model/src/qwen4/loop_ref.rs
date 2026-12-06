@@ -350,6 +350,26 @@ impl LoopRef {
         }
     }
 
+    /// LQ-R02 negative controls, two wrong folds of [`Self::folded_tanh`]: `rem_flip` takes the other
+    /// remaining-passes row (`r ^ 1`, both trained); otherwise each gate is its `base` alone, without
+    /// the pass and rem rows.
+    pub fn folded_tanh_wrong(&self, passes: u32, rem_flip: bool) -> FoldedTanh {
+        assert!(passes >= 1 && passes <= self.cfg.max_passes, "passes {passes}");
+        assert!(self.cfg.max_passes >= 3, "a rem flip needs two rem rows");
+        let t = |g: &Gates, (p, r): (usize, usize)| {
+            let x = if rem_flip { g.fold(p, r ^ 1) } else { g.base.clone() };
+            x.iter().map(|v| v.tanh() as f32).collect::<Vec<f32>>()
+        };
+        let slots: Vec<(usize, usize)> = (1..passes).map(|p| self.cfg.pass_indices(p, passes)).collect();
+        FoldedTanh {
+            passes,
+            state: slots.iter().map(|&s| t(&self.entry.g_state, s)).collect(),
+            mix: slots.iter().map(|&s| t(&self.entry.g_mix, s)).collect(),
+            gamma: self.mixers.iter().map(|m| slots.iter().map(|&s| t(&m.gamma, s)).collect()).collect(),
+            dkappa: self.mixers.iter().map(|m| slots.iter().map(|&s| t(&m.dkappa, s)).collect()).collect(),
+        }
+    }
+
     /// Runs `plan` over the streams `x` (`[tokens][streams * hidden]`) in place, `layer(i)` providing
     /// weight layer i and `st` holding one state per visit (the visit id is the state index). `plan` must
     /// be [`ExecutionPlan::looped`] over this checkpoint's core. Returns each visit's output and QSA kept
@@ -518,6 +538,14 @@ mod tests {
         let f5 = lr.folded_tanh(5);
         assert_eq!(f5.gamma[0][3], want(&lr.mixers[0].gamma, 1, 0));
         assert_eq!(f5.gamma[0][1], want(&lr.mixers[0].gamma, 1, 1));
+        // LQ-R02's wrong folds: the flipped rem row, and the base alone.
+        let w3 = lr.folded_tanh_wrong(3, true);
+        assert_eq!(w3.mix, vec![want(&lr.entry.g_mix, 0, 0), want(&lr.entry.g_mix, 1, 1)]);
+        assert_ne!(w3.mix, f3.mix);
+        let b3 = lr.folded_tanh_wrong(3, false);
+        let base: Vec<f32> = lr.mixers[1].gamma.base.iter().map(|v| v.tanh() as f32).collect();
+        assert_eq!(b3.gamma[1], vec![base.clone(), base]);
+        assert_ne!(b3.state, f3.state);
     }
 
     /// T = 1 is the trunk, bit for bit, whatever the loop weights.
