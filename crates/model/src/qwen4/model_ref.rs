@@ -70,6 +70,12 @@ impl Moe {
         let mut idx: Vec<usize> = (0..self.experts).collect();
         idx.sort_by(|&a, &b| e[b].total_cmp(&e[a]).then(a.cmp(&b)));
         let mut top: Vec<(usize, f64)> = idx[..self.top_k].iter().map(|&i| (i, e[i] / z)).collect();
+        // Diagnostic (stderr only, off by default): the router logits at the top-k cut, one line per call,
+        // so that a near-tie between the k-th and the (k+1)-th expert can be told from a GPU defect.
+        if std::env::var_os("ASTRAL_Q4_ROUTE_LOG").is_some() && self.top_k < self.experts {
+            let (a, b) = (idx[self.top_k - 1], idx[self.top_k]);
+            eprintln!("q4 route: k-th {a} {:.9e} next {b} {:.9e} gap {:.3e}", l[a], l[b], l[a] - l[b]);
+        }
         if self.norm_topk_prob {
             let s: f64 = top.iter().map(|t| t.1).sum();
             top.iter_mut().for_each(|t| t.1 /= s);
