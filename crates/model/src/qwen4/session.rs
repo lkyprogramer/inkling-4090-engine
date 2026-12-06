@@ -883,6 +883,12 @@ impl Session {
         Ok(())
     }
 
+    /// PW-04: the GEMV's shared-matrix setting `(rows, min_n)` ([`Gemv::set_shared_rows`]; `ASTRAL_SHARED_ROWS`).
+    /// It changes only the time: every output bit is the same at any setting.
+    pub fn gemv_shared(&self) -> (u32, u32) {
+        self.ops.gemv.shared_rows()
+    }
+
     /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
     /// histories): the snapshot [`Session::verify`] allocates once.
     pub fn snapshot_bytes(&self) -> u64 {

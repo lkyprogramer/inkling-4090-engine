@@ -343,6 +343,59 @@ GEMV_RB_ENTRY(astral_gemv_f32_rowblock, 0)
 GEMV_RB_ENTRY(astral_gemv_bf16_rowblock, 1)
 
 // =============================================================================================
+// PW-04: shared-matrix BF16 GEMV, B slots per warp. When every slot reads the same matrix (n_mats == 1:
+// the LM head and the dense trunk projections), a warp reads its weight row once and keeps one
+// accumulator per slot, where the warp-per-row kernel re-reads the row for every slot. A slot's sum runs
+// in exactly the order of gemv<1> (each lane's fmaf chain over i = lane, lane + 32, ..., then the xor
+// tree), so its bits equal the one-slot kernel's for any B and any grouping of the slots: still
+// launch-invariant. The weights load with ld.global.cg (L2 only), leaving L1 to the B activation rows
+// that every warp of a block re-reads. grid = (ceil(N / 8), ceil(slots / B)); mirrored by
+// Gemv::raw_shared in crates/kernels/src/ops.rs.
+template <unsigned B>
+__device__ __forceinline__ void gemv_bf16_shared(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y,
+                                                 unsigned N, unsigned K, unsigned x_stride, unsigned slots,
+                                                 const float* __restrict__ mat_scale) {
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= N) return;
+    const unsigned s0 = blockIdx.y * B;
+    const unsigned nb = min(B, slots - s0);
+    const uint2* w = reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(qs) + (u64)n * K);
+    const float* xs = x + (u64)s0 * x_stride;
+    float acc[B];
+#pragma unroll
+    for (unsigned b = 0; b < B; ++b) acc[b] = 0.0f;
+    for (unsigned i = lane; i < (K >> 2); i += 32u) {
+        const uint2 a = __ldcg(w + i);
+        const float w0 = bf16f(a.x & 0xffffu), w1 = bf16f(a.x >> 16), w2 = bf16f(a.y & 0xffffu), w3 = bf16f(a.y >> 16);
+#pragma unroll
+        for (unsigned b = 0; b < B; ++b) {
+            if (b < nb) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(xs + (u64)b * x_stride) + i);
+                acc[b] = fmaf(w0, v.x, acc[b]); acc[b] = fmaf(w1, v.y, acc[b]);
+                acc[b] = fmaf(w2, v.z, acc[b]); acc[b] = fmaf(w3, v.w, acc[b]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned b = 0; b < B; ++b) {
+        float v = acc[b];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0 && b < nb) y[(u64)(s0 + b) * N + n] = mat_scale ? v * mat_scale[0] : v;
+    }
+}
+
+#define GEMV_SHARED_ENTRY(NAME, B)                                                                             \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
+        const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N, unsigned K,  \
+        unsigned x_stride, unsigned slots, const float* __restrict__ mat_scale) { PDL_WAIT();                  \
+        gemv_bf16_shared<B>(qs, x, y, N, K, x_stride, slots, mat_scale);                                       \
+    }
+GEMV_SHARED_ENTRY(astral_gemv_bf16_x2, 2)
+GEMV_SHARED_ENTRY(astral_gemv_bf16_x4, 4)
+GEMV_SHARED_ENTRY(astral_gemv_bf16_x8, 8)
+
+// =============================================================================================
 // Several Q8_0 GEMVs with the same K in one launch (int8 activations): an attention layer's
 // Q, gate, R, K and V projections. Each launch costs a few microseconds of ramp-up and tail;
 // one launch over ~20 MB of weights instead of five keeps the memory system busy throughout.

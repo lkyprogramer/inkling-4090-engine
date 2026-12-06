@@ -23,6 +23,7 @@
 //! `<model>` is a `.gguf` file or a safetensors checkpoint directory.
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
 //!   astral kbench nvfp4-items <n> <k> <x_rows> [iters] [rounds]   K25: decode expert GEMM, baseline vs one-row kernel
+//!   astral kbench bf16-shared [n] [k] [slots] [rows] [iters] [rounds]   PW-04: BF16 GEMV, warp-per-row vs shared-matrix (default the LM head, 8 slots)
 //!   astral version        print version and build information
 
 #![forbid(unsafe_code)]
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
         Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma" => cmd_kbench_mxfp4(&args[2..], true),
         Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma-f16" => cmd_kbench_mxfp4_f16(&args[2..]),
         Some("kbench") if args.len() >= 5 && args[1] == "nvfp4-items" => cmd_kbench_nvfp4_items(&args[2..]),
+        Some("kbench") if args.len() >= 2 && args[1] == "bf16-shared" => cmd_kbench_bf16_shared(&args[2..]),
         Some("version") | Some("--version") | Some("-V") => {
             cmd_version();
             Ok(true)
@@ -283,7 +285,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let mut report = json!({
         "dir": dir, "tokens": toks, "capacity": capacity, "profile": "P0 Q4-W4A16-REF (f32 activations, eager)",
         "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()), "loop": loop_info, "visits": sess.plan().visits.len(),
-        "load_seconds": load_s, "weight_bytes": weight_bytes, "trace_seconds": run_s,
+        "gemv_shared": sess.gemv_shared(), "load_seconds": load_s, "weight_bytes": weight_bytes, "trace_seconds": run_s,
         "positions": report_of(&tr.logits), "layer_rms": tr.layer_out.iter().map(|o| rms(o)).collect::<Vec<_>>(),
         "qsa_kept": tr.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect::<Vec<_>>(),
     });
@@ -968,7 +970,7 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     marks.push(("end", ctx.mem_info()?));
     let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
     let report = json!({"dir": dir, "prompt_tokens": ids.len(), "capacity": cap, "tmax": 128, "lmax": kmax, "gap_ms": gap_ms, "reps": reps,
-                        "loop": loop_info, "draft": draft_info, "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
+                        "loop": loop_info, "draft": draft_info, "gemv_shared": sess.gemv_shared(), "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
                         "snapshot_bytes": sess.snapshot_bytes(), "phases": phases, "decoded": g, "memory": mem, "load_seconds": load_s,
                         "host_rss_kb": {"peak": kb("VmHWM:"), "now": kb("VmRSS:")}});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
@@ -1065,7 +1067,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     };
     let mut report = json!({"dir": dir, "draft": draft_dir, "ids": ids, "capacity": cap, "tmax": tmax, "lmax": block, "block": block,
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s,
-                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring});
+                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared()});
     if let Some(first) = sweep {
         // The draft's proposal at every anchor of a fixed stream (CPU comparison, round consistency).
         let set = SafetensorsSet::open(ddir)?;
@@ -2466,6 +2468,25 @@ fn cmd_kbench_nvfp4_items(a: &[String]) -> Result<bool> {
     );
     println!("  base  {b:.2} us ({:.0} GB/s), rounds {:?}", gb(b), r.base_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
     println!("  items1 {c:.2} us ({:.0} GB/s), rounds {:?}  change {:+.1}%", gb(c), r.cand_us.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), 100.0 * (c / b - 1.0));
+    Ok(ok)
+}
+
+fn cmd_kbench_bf16_shared(a: &[String]) -> Result<bool> {
+    let p = |i: usize, d: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, k, slots, rows, iters, rounds) = (p(0, 248320), p(1, 2048), p(2, 8), p(3, 8), p(4, 20), p(5, 5));
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let r = astral_testing::kbench::bf16_shared(&ctx, n, k, slots, rows as u32, iters as u32, rounds as u32)?;
+    let med = |v: &[f64]| {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s[s.len() / 2]
+    };
+    let (b, c) = (med(&r.base_us), med(&r.cand_us));
+    let gb = |us: f64| r.weight_bytes / (us * 1e-6) / 1e9;
+    let ok = r.bitwise_equal && r.nonzero > slots * n / 2;
+    println!("bf16 shared n{n} k{k} slots{slots} B{rows}: bitwise {} | nonzero {} of {} | {}", r.bitwise_equal, r.nonzero, slots * n, if ok { "CHECKS PASS" } else { "CHECKS FAIL" });
+    println!("  base   {b:.1} us ({:.0} GB/s of weights), rounds {:?}", gb(b), r.base_us.iter().map(|v| v.round()).collect::<Vec<_>>());
+    println!("  shared {c:.1} us ({:.0} GB/s of weights), rounds {:?}  change {:+.1}%", gb(c), r.cand_us.iter().map(|v| v.round()).collect::<Vec<_>>(), 100.0 * (c / b - 1.0));
     Ok(ok)
 }
 

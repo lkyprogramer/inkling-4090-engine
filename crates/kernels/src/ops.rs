@@ -423,6 +423,10 @@ pub struct Gemv {
     split_ws: Option<astral_gpu::DeviceBuffer<f32>>,
     /// [`Gemv::set_launch_invariant`].
     launch_invariant: bool,
+    /// PW-04: the shared-matrix BF16 kernels, 2 / 4 / 8 slots per warp, and when they are used ([`Gemv::set_shared_rows`]).
+    shared: [Function; 3],
+    shared_rows: u32,
+    shared_min_n: u32,
 }
 
 /// Tokens per work item of [`Gemv::launch_mma`] (`MMA_TOK` in gemv.cu).
@@ -651,7 +655,39 @@ impl Gemv {
             f16acc_fp4_32: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "fp4h32"),
             split_ws: None,
             launch_invariant: false,
+            shared: [f("astral_gemv_bf16_x2")?, f("astral_gemv_bf16_x4")?, f("astral_gemv_bf16_x8")?],
+            shared_rows: 1,
+            shared_min_n: 0,
         })
+        .and_then(|mut g| {
+            // PW-04 (default off): ASTRAL_SHARED_ROWS=B or B:min_n, see Gemv::set_shared_rows.
+            if let Some(v) = std::env::var_os("ASTRAL_SHARED_ROWS") {
+                let v = v.to_string_lossy().into_owned();
+                let (b, n) = v.split_once(':').unwrap_or((v.as_str(), "0"));
+                match (b.parse::<u32>(), n.parse::<u32>()) {
+                    (Ok(b), Ok(n)) => g.set_shared_rows(b, n)?,
+                    _ => return Err(invalid(format!("ASTRAL_SHARED_ROWS={v}: want B or B:min_n"))),
+                }
+            }
+            Ok(g)
+        })
+    }
+
+    /// PW-04: with `rows` 2, 4 or 8, a BF16 launch whose slots all read one matrix (`n_mats == 1`, more than one
+    /// slot, `n >= min_n`, on the warp-per-row path) takes the shared-matrix kernel: each weight row is read once
+    /// for up to `rows` slots. Every slot's output bits are those of the warp-per-row kernel, so only the time
+    /// changes. 1 turns it off (the default).
+    pub fn set_shared_rows(&mut self, rows: u32, min_n: u32) -> Result<()> {
+        if ![1, 2, 4, 8].contains(&rows) {
+            return Err(invalid(format!("shared rows {rows}: want 1, 2, 4 or 8")));
+        }
+        (self.shared_rows, self.shared_min_n) = (rows, min_n);
+        Ok(())
+    }
+
+    /// The [`Gemv::set_shared_rows`] setting, `(rows, min_n)`.
+    pub fn shared_rows(&self) -> (u32, u32) {
+        (self.shared_rows, self.shared_min_n)
     }
 
     /// Reserves `floats` of device memory for deterministic split-K in [`Gemv::launch_mma`]. With it,
@@ -1489,6 +1525,9 @@ impl Gemv {
         ];
         // Short, wide F32 / BF16 matrices: one block per row instead of one warp (not when launch-invariant).
         let rowblock = !self.launch_invariant && matches!(m.ty, GemvType::F32 | GemvType::Bf16) && m.n * slots < 2048 && m.k >= 1024;
+        if !rowblock && m.ty == GemvType::Bf16 && m.n_mats == 1 && slots > 1 && self.shared_rows > 1 && m.n >= self.shared_min_n {
+            return self.raw_shared(stream, m, x, x_stride, y, slots);
+        }
         let (f, cfg) = if rowblock {
             (&self.rb[m.ty.idx()], LaunchConfig { grid: (m.n, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 })
         } else {
@@ -1497,6 +1536,21 @@ impl Gemv {
         // SAFETY: params match gemv.cu (both entry kinds share one signature); plane sizes
         // validated at upload and x/y sizes by the callers via `check`; device ids are clamped
         // to n_mats - 1 inside the kernel.
+        unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// The shared-matrix kernel (gemv.cu `astral_gemv_bf16_x{2,4,8}`): B = `shared_rows`, or the next power of two
+    /// at or above `slots` when that is smaller; the last group of slots is masked in the kernel.
+    fn raw_shared(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32) -> Result<()> {
+        let b = self.shared_rows.min(slots.next_power_of_two());
+        let f = &self.shared[b.trailing_zeros() as usize - 1];
+        let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x, y);
+        let (mut n, mut k, mut xs, mut sl) = (m.n, m.k, x_stride, slots);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), slots.div_ceil(b), 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match GEMV_SHARED_ENTRY in gemv.cu; the plane sizes were validated at upload and x / y by
+        // the callers via `check`; n_mats == 1, so every slot reads matrix 0 (as the clamped ids of `raw` would).
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 

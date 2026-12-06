@@ -45,6 +45,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     mxfp4_mma_cases(ctx, &mut out)?;
     gemv_cases(ctx, &mut out)?;
     gemv_launch_cases(ctx, &mut out)?;
+    gemv_shared_cases(ctx, &mut out)?;
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
@@ -822,6 +823,48 @@ fn gemv_launch_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let nonzero = inv.0.iter().filter(|v| **v != 0.0).count();
     let info = Some(format!("{nonzero} of {} outputs nonzero; default kernel choice: {} differ", nt * n, differ(&def)));
     out.push(exact("astral_gemv_bf16 (launch-invariant)", format!("n{n} k{k}: {nt} tokens in one launch vs one per launch, bit for bit"), differ(&inv) == 0 && nonzero > nt * n / 2, info));
+    Ok(())
+}
+
+/// PW-04: the shared-matrix BF16 kernel (2 / 4 / 8 slots per warp) against the launch-invariant warp-per-row
+/// kernel, bit for bit: row counts that are and are not multiples of 8, slot counts that leave a partial last
+/// group, with and without a matrix scale. Every case must also leave most outputs nonzero.
+fn gemv_shared_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x9404);
+    let mut base = Gemv::new(&reg)?;
+    base.set_launch_invariant(true);
+    base.set_shared_rows(1, 0)?;
+    let mut shared = Gemv::new(&reg)?;
+    shared.set_launch_invariant(true);
+    let slot_counts = [2usize, 3, 5, 7, 8, 9, 17, 128];
+    for &(n, k) in &[(1000usize, 2048usize), (4096, 1024)] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+        for scale in [None, Some(0.75f32)] {
+            let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], scale.as_ref().map(std::slice::from_ref))?;
+            let smax = *slot_counts.iter().max().unwrap_or(&1);
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(smax * k, 1.0))?;
+            let zeros = DeviceBuffer::from_slice(ctx, &vec![0i32; smax])?;
+            for rows in [2u32, 4, 8] {
+                shared.set_shared_rows(rows, 0)?;
+                let (mut differ, mut nonzero, mut total) = (0usize, 0usize, 0usize);
+                for &s in &slot_counts {
+                    let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, s * n)?;
+                    let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, s * n)?;
+                    base.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &zeros.view(0, s)?)?;
+                    shared.launch_ids(&stream, &m, &dx, k as u32, &mut y1, &zeros.view(0, s)?)?;
+                    stream.synchronize()?;
+                    let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+                    differ += a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                    nonzero += b.iter().filter(|v| **v != 0.0).count();
+                    total += s * n;
+                }
+                let case = format!("n{n} k{k} B{rows} scale {scale:?}: slots {slot_counts:?} vs warp-per-row, bit for bit");
+                out.push(exact("astral_gemv_bf16_x (shared rows)", case, differ == 0 && nonzero > total / 2, Some(format!("{differ} of {total} differ, {nonzero} nonzero"))));
+            }
+        }
+    }
     Ok(())
 }
 
