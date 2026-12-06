@@ -26,6 +26,7 @@
 //! reserves. The PLE n-gram table always lives in host memory.
 
 use super::config::{LayerKind, Qwen4Spec};
+use super::plan::ExecutionPlan;
 use super::weights::{Catalog, ExpertFormat, Group};
 use serde_json::{json, Value};
 
@@ -105,6 +106,7 @@ pub struct MemoryPlan {
     pub profile: Profile,
     pub capacity: u64,
     pub chunk: u64,
+    pub states: StateCounts,
     pub device: Vec<Item>,
     pub host: Vec<Item>,
     pub device_bytes: u64,
@@ -132,6 +134,7 @@ impl MemoryPlan {
         let items = |v: &[Item]| v.iter().map(|i| json!({"name": i.name, "bytes": i.bytes, "mib": i.bytes as f64 / MIB as f64, "estimate": i.estimate})).collect::<Vec<_>>();
         json!({
             "profile": self.profile.name(), "capacity": self.capacity, "prefill_chunk": self.chunk,
+            "state_slots": {"gdn": self.states.gdn, "qsa": self.states.qsa, "ple": self.states.ple},
             "device": items(&self.device), "host": items(&self.host),
             "context_reserve": CONTEXT_RESERVE, "free_margin": FREE_MARGIN,
             "device_total_gib": self.device_total() as f64 / (1u64 << 30) as f64,
@@ -155,15 +158,54 @@ fn dense(c: &Catalog, g: Group, q8: bool) -> u64 {
     }
 }
 
-/// State bytes of one session at `capacity` tokens. `verify_rows`: extra rows a speculative step
-/// writes before commit (0 for plain decoding).
+/// How many states a session holds: one GDN or QSA state per state slot of its execution plan, one
+/// PLE conv history per PLE visit (LQ-F03: a looped plan has more slots than the spec has layers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateCounts {
+    pub gdn: u64,
+    pub qsa: u64,
+    pub ple: u64,
+}
+
+impl StateCounts {
+    /// The trunk: one state per layer, one PLE visit.
+    pub fn trunk(s: &Qwen4Spec) -> Self {
+        Self { gdn: s.count(LayerKind::Gdn) as u64, qsa: s.count(LayerKind::Qsa) as u64, ple: 1 }
+    }
+
+    /// The states a session running `exec` allocates (checked as the session checks it).
+    pub fn of_plan(s: &Qwen4Spec, exec: &ExecutionPlan) -> Result<Self, String> {
+        let n = exec.check(s)?;
+        Ok(Self { gdn: n.gdn as u64, qsa: n.qsa as u64, ple: n.ple as u64 })
+    }
+}
+
+/// Bytes the speculative snapshot copies (Q4-12): every GDN state's recurrence and conv tail, every
+/// PLE conv history.
+pub fn snapshot_bytes(s: &Qwen4Spec, n: StateCounts) -> u64 {
+    let g = &s.gdn;
+    let st = match g.state_dtype {
+        super::config::StateDtype::F32 => 4,
+        super::config::StateDtype::Bf16 => 2,
+    };
+    let ple_width = s.hc.streams as u64 * s.ple.embed_dim as u64;
+    n.gdn * (g.value_heads as u64 * g.key_dim as u64 * g.value_dim as u64 * st + g.conv_channels() * (g.conv_kernel as u64 - 1) * 4) + n.ple * s.ple.history_rows() as u64 * ple_width * 4
+}
+
+/// State bytes of one trunk session at `capacity` tokens. `verify_rows`: extra rows a speculative
+/// step may write past the capacity (0 for plain decoding); with `verify_rows > 0` the speculative
+/// snapshot is counted too.
 pub fn state_items(s: &Qwen4Spec, p: Profile, capacity: u64, verify_rows: u64) -> Vec<Item> {
-    let n_qsa = s.count(LayerKind::Qsa) as u64;
-    let n_gdn = s.count(LayerKind::Gdn) as u64;
+    state_items_for(s, StateCounts::trunk(s), p, capacity, verify_rows)
+}
+
+/// [`state_items`] for the states of any plan ([`StateCounts::of_plan`]). The PLE conv history is
+/// a shift buffer of `history_rows` rows (a rejected step restores it from the snapshot, Q4-12).
+pub fn state_items_for(s: &Qwen4Spec, n: StateCounts, p: Profile, capacity: u64, verify_rows: u64) -> Vec<Item> {
     let q = &s.qsa;
     let rows = capacity + verify_rows;
     let (num, den) = p.kv_bytes();
-    let kv_vals = n_qsa * rows * 2 * q.kv_heads as u64 * q.head_dim as u64;
+    let kv_vals = n.qsa * rows * 2 * q.kv_heads as u64 * q.head_dim as u64;
     let blocks = rows.div_ceil(q.compress as u64);
     let g = &s.gdn;
     let st = match g.state_dtype {
@@ -171,13 +213,17 @@ pub fn state_items(s: &Qwen4Spec, p: Profile, capacity: u64, verify_rows: u64) -
         super::config::StateDtype::Bf16 => 2,
     };
     let ple_width = s.hc.streams as u64 * s.ple.embed_dim as u64;
-    vec![
+    let mut v = vec![
         Item { name: "qsa_kv", bytes: (kv_vals * num).div_ceil(den), estimate: false },
-        Item { name: "indexer_block_keys", bytes: n_qsa * blocks * q.index_kv_heads as u64 * q.index_head_dim as u64 * p.index_key_bytes(), estimate: false },
-        Item { name: "gdn_state", bytes: n_gdn * g.value_heads as u64 * g.key_dim as u64 * g.value_dim as u64 * st, estimate: false },
-        Item { name: "gdn_conv_tail", bytes: n_gdn * g.conv_channels() * (g.conv_kernel as u64 - 1) * 4, estimate: false },
-        Item { name: "ple_history", bytes: (s.ple.history_rows() as u64 + verify_rows) * ple_width * 4, estimate: false },
-    ]
+        Item { name: "indexer_block_keys", bytes: n.qsa * blocks * q.index_kv_heads as u64 * q.index_head_dim as u64 * p.index_key_bytes(), estimate: false },
+        Item { name: "gdn_state", bytes: n.gdn * g.value_heads as u64 * g.key_dim as u64 * g.value_dim as u64 * st, estimate: false },
+        Item { name: "gdn_conv_tail", bytes: n.gdn * g.conv_channels() * (g.conv_kernel as u64 - 1) * 4, estimate: false },
+        Item { name: "ple_history", bytes: n.ple * s.ple.history_rows() as u64 * ple_width * 4, estimate: false },
+    ];
+    if verify_rows > 0 {
+        v.push(Item { name: "txn_snapshot", bytes: snapshot_bytes(s, n), estimate: false });
+    }
+    v
 }
 
 /// Device workspace of a prefill chunk of `chunk` tokens (F32 activations), plus last-token logits.
@@ -195,6 +241,44 @@ pub fn workspace_estimate(s: &Qwen4Spec, chunk: u64) -> u64 {
 }
 
 pub fn plan(s: &Qwen4Spec, c: &Catalog, p: Profile, capacity: u64, chunk: u64, verify_rows: u64, device_bytes: u64) -> MemoryPlan {
+    plan_with(s, c, StateCounts::trunk(s), p, capacity, chunk, verify_rows, device_bytes)
+}
+
+/// The indexer's raw-key ring (one launch of `chunk` rows plus c - 1 per QSA state) and score
+/// buffer (capped at `score_bytes`) for `rows` positions.
+fn indexer_items(s: &Qwen4Spec, n: StateCounts, rows: u64, chunk: u64, score_bytes: u64) -> [Item; 2] {
+    let q = &s.qsa;
+    let cmp = q.compress as u64;
+    let nbmax = rows.div_ceil(cmp);
+    let key_row = q.index_kv_heads as u64 * q.index_head_dim as u64 * 4;
+    [
+        Item { name: "indexer_raw_ring", bytes: n.qsa * indexer_ring_rows(rows, chunk, cmp) * key_row, estimate: false },
+        Item { name: "indexer_scores", bytes: indexer_score_rows(chunk, nbmax, score_bytes) * nbmax * 4, estimate: false },
+    ]
+}
+
+/// What a P0 session ([`super::session::Session`]) holds outside weights and activation scratch, at
+/// `capacity` positions (a multiple of the compression) with launches of up to `tmax` tokens and
+/// the indexer scores capped at `score_bytes`: the state items, the indexer ring and scores, and
+/// the speculative snapshot once a verify has allocated it. LQ-F03: the session reports its buffers
+/// against these items byte for byte ([`super::session::Session::state_ledger`]).
+pub fn session_state(s: &Qwen4Spec, n: StateCounts, capacity: u64, tmax: u64, score_bytes: u64, snapshot: bool) -> Vec<Item> {
+    let mut v = state_items_for(s, n, Profile::P0, capacity, 0);
+    v.extend(indexer_items(s, n, capacity, tmax, score_bytes));
+    if snapshot {
+        v.push(Item { name: "txn_snapshot", bytes: snapshot_bytes(s, n), estimate: false });
+    }
+    v
+}
+
+/// [`plan`] for a session running `exec` (a looped plan holds a state per visit slot).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_for(s: &Qwen4Spec, c: &Catalog, exec: &ExecutionPlan, p: Profile, capacity: u64, chunk: u64, verify_rows: u64, device_bytes: u64) -> Result<MemoryPlan, String> {
+    Ok(plan_with(s, c, StateCounts::of_plan(s, exec)?, p, capacity, chunk, verify_rows, device_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with(s: &Qwen4Spec, c: &Catalog, n: StateCounts, p: Profile, capacity: u64, chunk: u64, verify_rows: u64, device_bytes: u64) -> MemoryPlan {
     let q8 = p.q8_dense();
     let mut device = vec![Item {
         name: "routed_experts_nvfp4",
@@ -205,16 +289,11 @@ pub fn plan(s: &Qwen4Spec, c: &Catalog, p: Profile, capacity: u64, chunk: u64, v
         device.push(Item { name, bytes: dense(c, g, q8 && g != Group::Hc), estimate: false });
     }
     device.push(Item { name: "router", bytes: c.bytes(Group::Router), estimate: false });
-    device.extend(state_items(s, p, capacity, verify_rows));
-    let q = &s.qsa;
-    let (cmp, rows) = (q.compress as u64, capacity + verify_rows);
-    let nbmax = rows.div_ceil(cmp);
-    let key_row = q.index_kv_heads as u64 * q.index_head_dim as u64 * 4;
-    device.push(Item { name: "indexer_raw_ring", bytes: s.count(LayerKind::Qsa) as u64 * indexer_ring_rows(rows, chunk, cmp) * key_row, estimate: false });
-    device.push(Item { name: "indexer_scores", bytes: indexer_score_rows(chunk, nbmax, INDEXER_SCORE_BYTES) * nbmax * 4, estimate: false });
+    device.extend(state_items_for(s, n, p, capacity, verify_rows));
+    device.extend(indexer_items(s, n, capacity + verify_rows, chunk, INDEXER_SCORE_BYTES));
     device.push(Item { name: "workspace", bytes: workspace_estimate(s, chunk), estimate: true });
     let host = vec![Item { name: "ple_ngram_table", bytes: c.bytes(Group::PleTable), estimate: false }, Item { name: "embed_tokens", bytes: c.bytes(Group::Embed), estimate: false }];
-    MemoryPlan { profile: p, capacity, chunk, device, host, device_bytes }
+    MemoryPlan { profile: p, capacity, chunk, states: n, device, host, device_bytes }
 }
 
 #[cfg(test)]
@@ -257,5 +336,53 @@ mod tests {
         assert_eq!(item(&long, "indexer_scores"), 163 * 51_200 * 4);
         assert!(item(&long, "indexer_scores") <= INDEXER_SCORE_BYTES);
         assert_eq!(item(&long, "indexer_block_keys"), 250 * MIB);
+    }
+
+    #[test]
+    fn plan_states_and_snapshot() {
+        use crate::qwen4::plan::ExecutionPlan;
+        let s = Qwen4Spec::from_value(&release()).unwrap();
+        let c = build(&s, &release_tensors(&s)).unwrap();
+        // The trunk plan holds what the spec counts say.
+        let trunk = ExecutionPlan::trunk(&s, None).unwrap();
+        assert_eq!(StateCounts::of_plan(&s, &trunk).unwrap(), StateCounts::trunk(&s));
+        assert_eq!(StateCounts::trunk(&s), StateCounts { gdn: 30, qsa: 10, ple: 1 });
+        // Q4-12 measured the session's snapshot at 66,158,592 bytes: GDN 30 x (2 MiB + 96 KiB), PLE 9 x 8192 x 4.
+        assert_eq!(snapshot_bytes(&s, StateCounts::trunk(&s)), 66_158_592);
+        let sum = |v: &[Item]| v.iter().map(|i| i.bytes).sum::<u64>();
+        let plain = state_items(&s, Profile::P0, 8192, 0);
+        let spec = state_items(&s, Profile::P0, 8192, 8);
+        assert!(plain.iter().all(|i| i.name != "txn_snapshot"));
+        assert_eq!(spec.iter().find(|i| i.name == "txn_snapshot").unwrap().bytes, 66_158_592);
+        // The PLE history no longer grows with the step (a shift buffer restored from the snapshot).
+        let ple = |v: &[Item]| v.iter().find(|i| i.name == "ple_history").unwrap().bytes;
+        assert_eq!((ple(&plain), ple(&spec)), (294_912, 294_912));
+        // A looped T3 plan over core 12..28 adds 2 x 16 visits: 24 GDN and 8 QSA states.
+        let t3 = ExecutionPlan::looped(&s, 12..28, 3).unwrap();
+        let n3 = StateCounts::of_plan(&s, &t3).unwrap();
+        assert_eq!(n3, StateCounts { gdn: 54, qsa: 18, ple: 1 });
+        for cap in [8192u64, 16_384, 32_768] {
+            let extra = sum(&state_items_for(&s, n3, Profile::P0, cap, 0)) - sum(&state_items(&s, Profile::P0, cap, 0));
+            // 8 QSA x (K/V f16 2,048 B + block keys 128 B per token) + 24 GDN x (2 MiB + 96 KiB).
+            assert_eq!(extra, 8 * cap * 2048 + 8 * cap / 4 * 128 * 4 + 24 * (2 * MIB + 98_304), "{cap}");
+        }
+        let p3 = plan_for(&s, &c, &t3, Profile::P0, 8192, 1024, 0, RTX4090_BYTES).unwrap();
+        let p1 = plan(&s, &c, Profile::P0, 8192, 1024, 0, RTX4090_BYTES);
+        let item = |pl: &MemoryPlan, n: &str| pl.device.iter().find(|i| i.name == n).unwrap().bytes;
+        assert_eq!(p3.states, n3);
+        assert!(p3.device_total() > p1.device_total());
+        // The session ledger is the plan's state and indexer items at the session's own sizes.
+        let ss = session_state(&s, n3, 8192, 1024, INDEXER_SCORE_BYTES, false);
+        for it in &ss {
+            assert_eq!(it.bytes, item(&p3, it.name), "{}", it.name);
+        }
+        assert_eq!(ss.len(), 7);
+        let snap = session_state(&s, StateCounts::trunk(&s), 8192, 128, INDEXER_SCORE_BYTES, true);
+        assert_eq!(snap.last().map(|i| (i.name, i.bytes)), Some(("txn_snapshot", 66_158_592)));
+        // A plan the session would refuse is refused here too.
+        // (visit 1 is the second GDN layer; slot 0 already belongs to visit 0)
+        let mut bad = trunk.clone();
+        bad.visits[1].state_slot = 0;
+        assert!(plan_for(&s, &c, &bad, Profile::P0, 8192, 1024, 0, RTX4090_BYTES).is_err());
     }
 }

@@ -137,6 +137,25 @@ fn cmd_selftest() -> Result<bool> {
 /// token to `<out>.L<l>.kept.u32` (count, then blocks, little-endian u32). `--score-bytes n` caps the
 /// indexer score buffer (default `INDEXER_SCORE_BYTES`; a small cap checks that grouped scoring
 /// keeps the same blocks). Any NaN or infinity in what is written fails the run after writing.
+/// LQ-F03: device memory used at each mark (`cuMemGetInfo`, device-wide; the queues check the GPU
+/// is idle first) and the session's state ledger; false when a ledger item differs from the bytes
+/// the session allocated.
+fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model::qwen4::session::Session, weight_bytes: u64, tmax: usize) -> Result<(serde_json::Value, bool)> {
+    use serde_json::json;
+    let ledger = sess.state_ledger()?;
+    let ok = ledger.iter().all(|r| r.1 == r.2);
+    let total = marks.first().map_or(0, |m| m.1 .1) as u64;
+    Ok((
+        json!({
+            "total": total, "used": marks.iter().map(|(n, (f, t))| json!({"mark": n, "used": (t - f) as u64})).collect::<Vec<_>>(),
+            "weight_bytes": weight_bytes, "workspace_estimate": astral_model::qwen4::memory::workspace_estimate(&sess.w.spec, tmax as u64),
+            "ledger": ledger.iter().map(|r| json!({"name": r.0, "planned": r.1, "allocated": r.2})).collect::<Vec<_>>(),
+            "ledger_match": ok, "state_allocated": ledger.iter().map(|r| r.2).sum::<u64>(),
+        }),
+        ok,
+    ))
+}
+
 fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{Session, Weights};
     use serde_json::json;
@@ -159,16 +178,21 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     }
     let toks = read_ids(&args[i..])?;
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let mut marks = vec![("context", ctx.mem_info()?)];
     let t0 = std::time::Instant::now();
     let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-gpu: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
     let (load_s, weight_bytes) = (t0.elapsed().as_secs_f64(), w.bytes);
+    marks.push(("weights", ctx.mem_info()?));
     if let Some(layers) = dump {
         // Q4-09b / Q4-10a: the prompt in launches of --tmax (default 128) from position 0, the listed
         // layers captured.
         let cap = capacity.max(toks.len() as u32).next_multiple_of(w.spec.qsa.compress);
         let mut sess = Session::new_with_score_cap(&ctx, w, cap, dump_tmax, 1, score_bytes)?;
+        marks.push(("session", ctx.mem_info()?));
         let t1 = std::time::Instant::now();
         let d = sess.dump(&toks, &layers)?;
+        marks.push(("end", ctx.mem_info()?));
+        let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes as u64, dump_tmax)?;
         let run_s = t1.elapsed().as_secs_f64();
         let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let nonfinite: usize = d.iter().map(|e| e.input.iter().chain(&e.output).chain(&e.attn_in).filter(|x| !x.is_finite()).count()).sum();
@@ -180,10 +204,13 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
                 std::fs::write(format!("{out}.L{}.kept.u32", e.layer), kept_u32(&e.kept))?;
             }
         }
-        let report = json!({"dir": dir, "tokens": toks.len(), "capacity": cap, "layers": layers, "load_seconds": load_s, "weight_bytes": weight_bytes, "dump_seconds": run_s, "score_bytes": score_bytes, "tmax": dump_tmax, "nonfinite": nonfinite});
+        let report = json!({"dir": dir, "tokens": toks.len(), "capacity": cap, "layers": layers, "load_seconds": load_s, "weight_bytes": weight_bytes, "dump_seconds": run_s, "score_bytes": score_bytes, "tmax": dump_tmax, "nonfinite": nonfinite, "memory": mem});
         std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
         if nonfinite > 0 {
             return Err(bad(format!("{nonfinite} non-finite values in the dumped layers")));
+        }
+        if !ledger_ok {
+            return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
         }
         eprintln!("qwen4-gpu: dumped layers {layers:?} over {} tokens in {run_s:.1} s", toks.len());
         return Ok(true);
@@ -193,6 +220,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         return Err(bad(format!("{} tokens; a trace runs at most {tmax} in one launch", toks.len())));
     }
     let mut sess = Session::new_with_score_cap(&ctx, w, capacity, tmax, tmax, score_bytes)?;
+    marks.push(("session", ctx.mem_info()?));
     let spec = sess.w.spec.clone();
     let (v, shw) = (spec.vocab as usize, (spec.hidden * spec.hc.streams) as usize);
     let t1 = std::time::Instant::now();
@@ -281,9 +309,15 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     }
     let total: u64 = nonfinite.as_object().expect("object").values().filter_map(serde_json::Value::as_u64).sum();
     report["nonfinite"] = nonfinite;
+    marks.push(("end", ctx.mem_info()?));
+    let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes as u64, tmax)?;
+    report["memory"] = mem;
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     if total > 0 {
         return Err(bad(format!("{total} non-finite values (counts in {out}.json)")));
+    }
+    if !ledger_ok {
+        return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
     }
     eprintln!("qwen4-gpu: load {load_s:.0} s, trace {run_s:.2} s, {} weight MiB", weight_bytes >> 20);
     Ok(true)
@@ -640,12 +674,16 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let consumed: usize = rounds.iter().filter(|r| !r.2).map(|r| r.1 + 1).sum();
     let nref = consumed + kmax + tail + 2;
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let mut marks = vec![("context", ctx.mem_info()?)];
     let t0 = std::time::Instant::now();
     let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-txn: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    let weight_bytes = w.bytes as u64;
+    marks.push(("weights", ctx.mem_info()?));
     let c = w.spec.qsa.compress;
     let need = (prompt.len() + nref + 1) as u32;
     let cap = capacity.max(need).next_multiple_of(c);
     let mut sess = Session::new(&ctx, w, cap, 128, kmax + 1)?;
+    marks.push(("session", ctx.mem_info()?));
     let v = sess.w.spec.vocab as usize;
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     let second = |l: &[f32]| {
@@ -732,13 +770,18 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
                          "rows_differing": mism, "nonfinite": nonfinite, "pass": pass, "end": sess.committed()});
         arm_reports.insert(name.clone(), arm);
     }
-    let report = json!({"dir": dir, "prompt": prompt, "capacity": cap, "kmax": kmax, "tail": tail, "tmax": 128, "lmax": kmax + 1,
+    marks.push(("end", ctx.mem_info()?));
+    let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
+    let report = json!({"dir": dir, "prompt": prompt, "capacity": cap, "kmax": kmax, "tail": tail, "tmax": 128, "lmax": kmax + 1, "memory": mem,
                         "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()), "snapshot_bytes": sess.snapshot_bytes(),
                         "reference": {"rows": refs.len(), "tokens": g, "prefill_seconds": prefill_s, "step_seconds": step_s, "nonfinite": ref_nonfinite},
                         "arms": arm_reports, "load_seconds": t1.duration_since(t0).as_secs_f64(), "ok": all_ok});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     if !all_ok {
         return Err(bad("an arm did not behave as required (see the json)".into()));
+    }
+    if !ledger_ok {
+        return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
     }
     eprintln!("qwen4-txn: {} rounds per arm, arms {:?} as required", rounds.len(), arms.iter().map(|a| &a.0).collect::<Vec<_>>());
     Ok(true)

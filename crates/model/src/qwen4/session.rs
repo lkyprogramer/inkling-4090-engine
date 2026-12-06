@@ -41,7 +41,7 @@
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
-use super::memory::{indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
+use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
 use super::plan::ExecutionPlan;
 use super::ple_hash::PleHash;
 use super::weights::PREFIX;
@@ -483,6 +483,8 @@ pub struct Session {
     /// Set while a launch or a restore runs; still set after one failed part-way.
     poisoned: bool,
     pub fault: TxnFault,
+    /// The indexer score cap the session was sized with (for its ledger).
+    score_bytes: u64,
 }
 
 impl Session {
@@ -612,6 +614,7 @@ impl Session {
             pending: Vec::new(),
             poisoned: false,
             fault: TxnFault::None,
+            score_bytes,
         })
     }
 
@@ -660,6 +663,42 @@ impl Session {
             })
             .sum();
         4 * (gdn + self.ple_conv.iter().map(DeviceBuffer::len).sum::<usize>()) as u64
+    }
+
+    /// LQ-F03: the ledger's items for this session ([`memory::session_state`] of its plan and sizes)
+    /// next to the bytes its buffers hold, as (name, planned, allocated); equal for every item when
+    /// the ledger describes what the session allocates.
+    pub fn state_ledger(&self) -> Result<Vec<(&'static str, u64, u64)>> {
+        let sp = &self.w.spec;
+        let n = memory::StateCounts::of_plan(sp, &self.plan).map_err(bad)?;
+        let planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some());
+        let b = |x: usize| x as u64;
+        let mut got: Vec<(&'static str, u64)> = Vec::new();
+        let mut add = |name: &'static str, bytes: u64| match got.iter_mut().find(|g| g.0 == name) {
+            Some(g) => g.1 += bytes,
+            None => got.push((name, bytes)),
+        };
+        for m in self.gdn.iter().chain(&self.qsa) {
+            match m {
+                MixState::Gdn { conv, ssm } => {
+                    add("gdn_conv_tail", b(conv.bytes()));
+                    add("gdn_state", b(ssm.bytes()));
+                }
+                MixState::Qsa { kc, vc, raw, bkeys } => {
+                    add("qsa_kv", b(kc.bytes() + vc.bytes()));
+                    add("indexer_raw_ring", b(raw.bytes()));
+                    add("indexer_block_keys", b(bkeys.bytes()));
+                }
+            }
+        }
+        add("ple_history", self.ple_conv.iter().map(|c| b(c.bytes())).sum());
+        add("indexer_scores", b(self.s.scores.bytes()));
+        if let Some(sn) = &self.snap {
+            add("txn_snapshot", sn.gdn.iter().map(|(c, s)| b(c.bytes() + s.bytes())).sum::<u64>() + sn.ple_conv.iter().map(|c| b(c.bytes())).sum::<u64>());
+        }
+        let mut rows: Vec<(&'static str, u64, u64)> = planned.iter().map(|i| (i.name, i.bytes, got.iter().find(|g| g.0 == i.name).map_or(0, |g| g.1))).collect();
+        rows.extend(got.iter().filter(|g| planned.iter().all(|i| i.name != g.0)).map(|g| (g.0, 0, g.1)));
+        Ok(rows)
     }
 
     /// The committed boundary (tokens consumed for good).
