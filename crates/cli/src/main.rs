@@ -10,6 +10,7 @@
 //!   astral qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
 //!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file>   Qwen4 GPU session trace (Q4-08)
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
+//!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
@@ -26,7 +27,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         Some("qwen4-ref") if args.len() >= 4 => cmd_qwen4_ref(&args[1], &args[2], &args[3..]),
         Some("qwen4-gpu") if args.len() >= 4 => cmd_qwen4_gpu(&args[1], &args[2], &args[3..]),
         Some("qwen4-draft-ab") if args.len() >= 6 => cmd_qwen4_draft_ab(&args[1], &args[2], &args[3], &args[4], &args[5..]),
+        Some("qwen4-loop-ref") if args.len() >= 5 => cmd_qwen4_loop_ref(&args[1], &args[2], &args[3], &args[4..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
         Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
@@ -495,17 +497,7 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
     }
     let run = ck.forward(&toks, |i| eprintln!("qwen4-ref layer {i} ({:.0} s)", t0.elapsed().as_secs_f64()))?;
     let v = ck.spec.vocab as usize;
-    let mut positions = Vec::new();
-    for (p, l) in run.logits.chunks(v).enumerate() {
-        let mx = l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let lse = mx + l.iter().map(|x| (x - mx).exp()).sum::<f64>().ln();
-        let mut idx: Vec<usize> = (0..v).collect();
-        idx.select_nth_unstable_by(10, |&a, &b| l[b].total_cmp(&l[a]));
-        let mut top = idx[..10].to_vec();
-        top.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
-        let next = toks.get(p + 1).map(|&n| lse - l[n as usize]);
-        positions.push(json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next}));
-    }
+    let positions = ref_positions(&run.logits, v, &toks);
     let kept: Vec<_> = run.kept.iter().map(|(li, k)| json!({"layer": li, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
     // NaN / Inf gate: counted in the f32 values written (a NaN, an infinity or an f64 beyond the f32
     // range); the files are written for diagnosis and the run then fails.
@@ -522,6 +514,80 @@ fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
         return Err(bad(format!("{nf_logits} non-finite logits, {nf_layers} non-finite layer values")));
     }
     eprintln!("qwen4-ref: {} tokens in {:.0} s", toks.len(), t0.elapsed().as_secs_f64());
+    Ok(true)
+}
+
+/// Per position of a reference run: the token, the 10 largest logits, the log-sum-exp and the next token's NLL.
+fn ref_positions(logits: &[f64], v: usize, toks: &[i64]) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let mut positions = Vec::new();
+    for (p, l) in logits.chunks(v).enumerate() {
+        let mx = l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lse = mx + l.iter().map(|x| (x - mx).exp()).sum::<f64>().ln();
+        let mut idx: Vec<usize> = (0..v).collect();
+        idx.select_nth_unstable_by(10, |&a, &b| l[b].total_cmp(&l[a]));
+        let mut top = idx[..10].to_vec();
+        top.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        let next = toks.get(p + 1).map(|&n| lse - l[n as usize]);
+        positions.push(json!({"token": toks[p], "top": top.iter().map(|&i| json!([i, l[i]])).collect::<Vec<_>>(), "logsumexp": lse, "next_nll": next}));
+    }
+    positions
+}
+
+/// `qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat rms_match|mul_ref_rms] <ids...|@file>`:
+/// LQ-R00, the CPU reference (f64) of the looped trunk with the Looped-Qwen4 checkpoint in `<loop dir>`
+/// (`ckpt_best.json`, `ckpt_best.safetensors`). T defaults to the checkpoint's `num_passes`. Writes
+/// `<out>.logits.f32`, `<out>.layers.f32` (each visit's output streams, `[visits][tokens][streams * hidden]`)
+/// and `<out>.json` (the plan, per position the top 10 and the next token's NLL, each visit's output RMS).
+fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_model::qwen4::loop_ref::{Ablation, LoopRef, SHatMode};
+    use serde_json::json;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-loop-ref: {m}"));
+    let (mut passes, mut ablation, mut s_hat, mut i) = (None::<u32>, Ablation::None, None::<SHatMode>, 0usize);
+    while i < args.len() && args[i].starts_with("--") {
+        match args[i].as_str() {
+            "--anchor-only" => ablation = Ablation::AnchorOnly,
+            o @ ("--passes" | "--s-hat") => {
+                let v = args.get(i + 1).ok_or_else(|| bad(format!("{o} needs a value")))?;
+                if o == "--passes" {
+                    passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?);
+                } else {
+                    s_hat = Some(SHatMode::parse(v).map_err(bad)?);
+                }
+                i += 1;
+            }
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 1;
+    }
+    let toks: Vec<i64> = read_ids(&args[i..])?.into_iter().map(i64::from).collect();
+    let ck = astral_model::qwen4::ref_weights::Checkpoint::open(dir)?;
+    let mut lr = LoopRef::open(loop_dir)?;
+    if let Some(m) = s_hat {
+        lr.cfg.s_hat = m;
+    }
+    let passes = passes.unwrap_or(lr.cfg.num_passes);
+    let plan = astral_model::qwen4::plan::ExecutionPlan::looped(&ck.spec, lr.cfg.core.clone(), passes).map_err(bad)?;
+    let t0 = std::time::Instant::now();
+    let run = ck.forward_looped(&lr, &plan, ablation, &toks, |l| eprintln!("qwen4-loop-ref layer {l} ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    let v = ck.spec.vocab as usize;
+    let kept: Vec<_> = run.kept.iter().map(|(vi, k)| json!({"visit": vi, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
+    let nf = |x: &[f64]| x.iter().filter(|&&y| !(y as f32).is_finite()).count();
+    let (nf_logits, nf_layers) = (nf(&run.logits), run.layer_out.iter().map(|o| nf(o)).sum::<usize>());
+    let report = json!({"dir": dir, "loop_dir": loop_dir, "passes": passes, "ablation": format!("{ablation:?}"), "s_hat_mode": lr.cfg.s_hat.name(),
+                        "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers, "zero_lora_b": lr.zero_lora_b,
+                        "plan_fingerprint": format!("{:016x}", plan.fingerprint()), "visit_layers": plan.visits.iter().map(|x| x.weight_layer).collect::<Vec<_>>(),
+                        "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": ref_positions(&run.logits, v, &toks), "layer_rms": run.layer_rms,
+                        "qsa_kept": kept, "nonfinite": {"logits": nf_logits, "layers": nf_layers}});
+    std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    let bytes: Vec<u8> = run.logits.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+    std::fs::write(format!("{out}.logits.f32"), bytes)?;
+    let layers: Vec<u8> = run.layer_out.iter().flatten().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+    std::fs::write(format!("{out}.layers.f32"), layers)?;
+    if nf_logits + nf_layers > 0 {
+        return Err(bad(format!("{nf_logits} non-finite logits, {nf_layers} non-finite visit values")));
+    }
+    eprintln!("qwen4-loop-ref: T = {passes}, {} visits, {} tokens in {:.0} s", plan.visits.len(), toks.len(), t0.elapsed().as_secs_f64());
     Ok(true)
 }
 

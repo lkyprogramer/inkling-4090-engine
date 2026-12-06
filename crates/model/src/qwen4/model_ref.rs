@@ -208,16 +208,38 @@ pub fn forward_layers<'a>(layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, n:
     forward_layers_with(layer, n, d, st, x, tokens, Fault::None)
 }
 
-fn forward_layers_with<'a>(mut layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, n: usize, d: Dims, st: &mut ModelState, x: &mut [f64], tokens: &[i64], fault: Fault) -> Result<LayerOutputs> {
+fn forward_layers_with<'a>(layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, n: usize, d: Dims, st: &mut ModelState, x: &mut [f64], tokens: &[i64], fault: Fault) -> Result<LayerOutputs> {
     assert!(st.ple.len() == n && st.mixers.len() == n, "state for {} layers, model has {n}", st.mixers.len());
+    let visits: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+    forward_visits_with(layer, &visits, d, st, x, tokens, fault)
+}
+
+/// Runs `visits` over the streams `x` in place, in order. A visit `(weight layer, state index)` runs
+/// that layer (`layer(i)` provides weight layer i) with the PLE and mixer state at that index of `st`,
+/// so two visits of one weight layer keep separate state. Returns each visit's output and QSA kept
+/// positions.
+pub fn forward_visits<'a>(layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>, visits: &[(usize, usize)], d: Dims, st: &mut ModelState, x: &mut [f64], tokens: &[i64]) -> Result<LayerOutputs> {
+    forward_visits_with(layer, visits, d, st, x, tokens, Fault::None)
+}
+
+fn forward_visits_with<'a>(
+    mut layer: impl FnMut(usize) -> Result<Cow<'a, Layer>>,
+    visits: &[(usize, usize)],
+    d: Dims,
+    st: &mut ModelState,
+    x: &mut [f64],
+    tokens: &[i64],
+    fault: Fault,
+) -> Result<LayerOutputs> {
     assert_eq!(x.len(), tokens.len() * d.streams * d.hidden);
-    let (mut outs, mut kepts) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for li in 0..n {
+    let (mut outs, mut kepts) = (Vec::with_capacity(visits.len()), Vec::with_capacity(visits.len()));
+    for &(li, si) in visits {
+        assert!(si < st.ple.len() && si < st.mixers.len(), "state index {si} of {}", st.mixers.len());
         let layer = layer(li)?;
         let layer: &Layer = &layer;
         let ple_add = |x: &mut [f64], st: &mut ModelState| {
             if let Some(p) = &layer.ple {
-                let add = p.forward(st.ple[li].get_or_insert_with(|| p.new_state()), x, tokens);
+                let add = p.forward(st.ple[si].get_or_insert_with(|| p.new_state()), x, tokens);
                 if fault != Fault::NoPle {
                     x.iter_mut().zip(add).for_each(|(a, b)| *a += b);
                 }
@@ -227,7 +249,7 @@ fn forward_layers_with<'a>(mut layer: impl FnMut(usize) -> Result<Cow<'a, Layer>
             ple_add(x, st);
         }
         let mut kept = None;
-        let ms = st.mixers[li].get_or_insert_with(|| match &layer.mixer {
+        let ms = st.mixers[si].get_or_insert_with(|| match &layer.mixer {
             Mixer::Gdn(g) => MixerState::Gdn(g.new_state()),
             Mixer::Qsa(_) => MixerState::Qsa(QsaState::default()),
         });
@@ -288,20 +310,20 @@ impl Model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::config::GateKind;
     use super::super::ple_hash::PleHash;
     use super::super::reference::DenseTable;
     use super::*;
     use serde_json::Value;
 
-    struct Fx {
+    pub(crate) struct Fx {
         j: Value,
         data: Vec<f64>,
     }
 
     impl Fx {
-        fn load() -> Self {
+        pub(crate) fn load() -> Self {
             let j: Value = serde_json::from_str(include_str!("testdata/model_oracle.json")).unwrap();
             let data: Vec<f64> = include_bytes!("testdata/model_oracle.bin").chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap()))).collect();
             Fx { j, data }
@@ -335,7 +357,7 @@ mod tests {
             }
         }
 
-        fn model(&self) -> Model {
+        pub(crate) fn model(&self) -> Model {
             let cfg = &self.j["config"];
             let eps = cfg["rms_norm_eps"].as_f64().unwrap();
             let (h, s) = (self.c("hidden_size"), self.c("hc_count"));
@@ -463,7 +485,7 @@ mod tests {
             }
         }
 
-        fn tokens(&self) -> Vec<i64> {
+        pub(crate) fn tokens(&self) -> Vec<i64> {
             self.j["tokens"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()
         }
     }

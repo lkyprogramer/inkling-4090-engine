@@ -12,6 +12,7 @@
 //! therefore keeps the config ids as given and records the resolved visit and stage separately.
 
 use super::config::{LayerKind, Qwen4Spec};
+use std::ops::Range;
 
 /// Which target tensor a draft feature is read from, for config layer id `k`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +183,59 @@ impl ExecutionPlan {
             })
             .collect();
         Ok(Self { visits, draft: draft.cloned() })
+    }
+
+    /// LQ-R00: the looped trunk. Layers `0..core.end` (the prelude and the first pass of the core),
+    /// the core again for each further pass, then the coda `core.end..`. The visits of the first pass
+    /// and of the coda keep their trunk state slots; every visit of a further pass gets a GDN or QSA
+    /// slot of its own after them. PLE is injected once, so the PLE layer must lie outside the core.
+    /// `passes = 1` is the trunk itself (same visits, same fingerprint). No draft taps.
+    pub fn looped(s: &Qwen4Spec, core: Range<u32>, passes: u32) -> Result<Self, String> {
+        Self::looped_kinds(&s.layers, s.ple.layer, core, passes)
+    }
+
+    pub(crate) fn looped_kinds(kinds: &[LayerKind], ple_layer: u32, core: Range<u32>, passes: u32) -> Result<Self, String> {
+        let n = kinds.len() as u32;
+        if passes == 0 {
+            return Err("a looped plan needs at least one pass".into());
+        }
+        if core.start == 0 || core.start >= core.end || core.end > n {
+            return Err(format!("core {}..{}: must be a non-empty range inside 1..{n}", core.start, core.end));
+        }
+        if core.contains(&ple_layer) {
+            return Err(format!("PLE layer {ple_layer} is inside the core {}..{}: a PLE add on every pass is not modelled", core.start, core.end));
+        }
+        let (mut g, mut q) = (0u32, 0u32);
+        let trunk_slot: Vec<u32> = kinds
+            .iter()
+            .map(|k| {
+                let c = if *k == LayerKind::Gdn { &mut g } else { &mut q };
+                *c += 1;
+                *c - 1
+            })
+            .collect();
+        let order = (0..core.end).map(|l| (l, false)).chain((1..passes).flat_map(|_| core.clone().map(|l| (l, true)))).chain((core.end..n).map(|l| (l, false)));
+        let visits = order
+            .enumerate()
+            .map(|(i, (l, extra))| {
+                let kind = kinds[l as usize];
+                let state_slot = if extra {
+                    let c = if kind == LayerKind::Gdn { &mut g } else { &mut q };
+                    *c += 1;
+                    *c - 1
+                } else {
+                    trunk_slot[l as usize]
+                };
+                Visit { visit: i as u32, weight_layer: l, kind, state_slot, ple_inject: l == ple_layer, tap: None }
+            })
+            .collect();
+        Ok(Self { visits, draft: None })
+    }
+
+    /// The pass a visit belongs to: how many earlier visits read the same weight layer.
+    pub fn pass_of(&self, visit: usize) -> u32 {
+        let l = self.visits[visit].weight_layer;
+        self.visits[..visit].iter().filter(|v| v.weight_layer == l).count() as u32
     }
 
     /// Checks the plan against the spec before a session runs it, and returns the state it needs:
@@ -371,6 +425,42 @@ mod tests {
         q.visits.push(v);
         assert_eq!(q.check(&s), Ok(PlanSlots { gdn: 30, qsa: 11, ple: 1 }));
         assert_ne!(q.fingerprint(), p.fingerprint());
+    }
+
+    /// LQ-R00: 40 + 16 (T - 1) visits in prelude / core x T / coda order; trunk visits keep their
+    /// slots, extra passes own new ones; PLE once; T = 1 is the trunk, fingerprint included; core
+    /// ranges the reference cannot run are refused.
+    #[test]
+    fn looped_visits_and_slots() {
+        let s = Qwen4Spec::from_value(&release()).unwrap();
+        let trunk = ExecutionPlan::trunk(&s, None).unwrap();
+        let t1 = ExecutionPlan::looped(&s, 12..28, 1).unwrap();
+        assert_eq!(t1.visits, trunk.visits);
+        assert_eq!(t1.fingerprint(), trunk.fingerprint());
+        for t in 2..=4u32 {
+            let p = ExecutionPlan::looped(&s, 12..28, t).unwrap();
+            let n = p.visits.len();
+            assert_eq!(n as u32, 40 + 16 * (t - 1));
+            assert_eq!(p.check(&s), Ok(PlanSlots { gdn: (30 + 12 * (t - 1)) as usize, qsa: (10 + 4 * (t - 1)) as usize, ple: 1 }));
+            let layers: Vec<u32> = p.visits.iter().map(|v| v.weight_layer).collect();
+            let want: Vec<u32> = (0..28).chain((1..t).flat_map(|_| 12..28)).chain(28..40).collect();
+            assert_eq!(layers, want);
+            assert_eq!(&p.visits[..28], &trunk.visits[..28]);
+            for (a, b) in p.visits[n - 12..].iter().zip(&trunk.visits[28..]) {
+                assert_eq!((a.weight_layer, a.kind, a.state_slot, a.ple_inject), (b.weight_layer, b.kind, b.state_slot, b.ple_inject));
+            }
+            // Visit 28 is layer 12 (GDN) of pass 1, visit 31 layer 15 (QSA): the first new slots.
+            assert_eq!((p.visits[28].weight_layer, p.visits[28].state_slot), (12, 30));
+            assert_eq!((p.visits[31].weight_layer, p.visits[31].kind, p.visits[31].state_slot), (15, LayerKind::Qsa, 10));
+            assert_eq!((p.pass_of(27), p.pass_of(28), p.pass_of(28 + 16 * (t as usize - 1) - 1), p.pass_of(n - 1)), (0, 1, t - 1, 0));
+            assert!(p.visits.iter().all(|v| v.tap.is_none()) && p.visits.iter().filter(|v| v.ple_inject).count() == 1);
+            assert_ne!(p.fingerprint(), trunk.fingerprint());
+        }
+        assert!(ExecutionPlan::looped(&s, 12..28, 0).is_err());
+        assert!(ExecutionPlan::looped(&s, 0..28, 2).is_err());
+        assert!(ExecutionPlan::looped(&s, 28..28, 2).is_err());
+        assert!(ExecutionPlan::looped(&s, 12..41, 2).is_err());
+        assert!(ExecutionPlan::looped(&s, 1..28, 2).unwrap_err().contains("PLE layer 1"));
     }
 
     #[test]

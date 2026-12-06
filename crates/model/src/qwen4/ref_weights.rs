@@ -12,7 +12,9 @@
 
 use super::config::{LayerKind, Qwen4Spec};
 use super::gdn_ref::Gdn;
-use super::model_ref::{embed_streams, final_hidden, forward_layers, Dims, ExpertSource, ExpertWeights, Layer, Mixer, ModelState, Moe};
+use super::loop_ref::{Ablation, LoopRef};
+use super::model_ref::{embed_streams, final_hidden, forward_layers, Dims, ExpertSource, ExpertWeights, Layer, LayerOutputs, Mixer, ModelState, Moe};
+use super::plan::ExecutionPlan;
 use super::ple_hash::PleHash;
 use super::qsa_ref::Qsa;
 use super::reference::{GatedResidual, PleLayer, TableRows};
@@ -118,11 +120,11 @@ impl TableRows for Fp8Table {
 pub struct RefRun {
     /// `[tokens][vocab]`.
     pub logits: Vec<f64>,
-    /// RMS of each layer's output streams, per token: `[layers][tokens]`.
+    /// RMS of each layer's (or visit's) output streams, per token: `[layers][tokens]`.
     pub layer_rms: Vec<Vec<f64>>,
     /// Each layer's output streams, `[layers][tokens * streams * hidden]`.
     pub layer_out: Vec<Vec<f64>>,
-    /// Kept positions per QSA layer (layer index, per token).
+    /// Kept positions per QSA layer (layer index, or visit index for a looped run; per token).
     pub kept: Vec<(usize, Vec<Vec<usize>>)>,
 }
 
@@ -289,11 +291,15 @@ impl Checkpoint {
         Ok(Layer { ple, attn_hc: self.hc(&format!("{b}.attn_hyper_connection"), true)?, mixer, mlp_hc: self.hc(&format!("{b}.mlp_hyper_connection"), true)?, moe })
     }
 
-    /// Logits of every position of `tokens` (one request from position 0), reporting each layer to `progress`.
-    pub fn forward(&self, tokens: &[i64], mut progress: impl FnMut(usize)) -> Result<RefRun> {
+    fn dims(&self) -> Dims {
+        Dims { streams: self.spec.hc.streams as usize, hidden: self.spec.hidden as usize }
+    }
+
+    /// Each token's embedding row repeated into every stream, `[tokens][streams * hidden]`.
+    fn input_streams(&self, tokens: &[i64]) -> Result<Vec<f64>> {
         let s = &self.spec;
-        let (h, v, n) = (s.hidden as usize, s.vocab as usize, s.layers.len());
-        let d = Dims { streams: s.hc.streams as usize, hidden: h };
+        let (h, v) = (s.hidden as usize, s.vocab as usize);
+        let d = self.dims();
         let emb = format!("{PREFIX}embed_tokens.weight");
         let mut rows = Vec::with_capacity(tokens.len() * h);
         for &t in tokens {
@@ -302,20 +308,15 @@ impl Checkpoint {
             self.set.read_range(&emb, (t * 2 * h) as u64, &mut b)?;
             rows.extend(widen("BF16", &b)?);
         }
-        let mut x = embed_streams(&rows, d);
-        let mut st = ModelState::new(n);
-        let (outs, kept) = forward_layers(
-            |i| {
-                progress(i);
-                self.layer(i).map(Cow::Owned)
-            },
-            n,
-            d,
-            &mut st,
-            &mut x,
-            tokens,
-        )?;
-        let hid = final_hidden(&self.hc("hyper_connection_mixer", false)?, &x);
+        Ok(embed_streams(&rows, d))
+    }
+
+    /// Logits from the final streams `x`, with each output's RMS per token and the kept positions.
+    fn finish(&self, x: &[f64], tokens: &[i64], (outs, kept): LayerOutputs) -> Result<RefRun> {
+        let s = &self.spec;
+        let (h, v) = (s.hidden as usize, s.vocab as usize);
+        let d = self.dims();
+        let hid = final_hidden(&self.hc("hyper_connection_mixer", false)?, x);
         let t = tokens.len();
         let mut logits = vec![0.0; t * v];
         let chunk = 4096usize;
@@ -334,6 +335,46 @@ impl Checkpoint {
         let layer_rms = outs.iter().map(|o| o.chunks(c).map(|xt| (xt.iter().map(|a| a * a).sum::<f64>() / c as f64).sqrt()).collect()).collect();
         let kept = kept.into_iter().enumerate().filter_map(|(i, k)| k.map(|k| (i, k))).collect();
         Ok(RefRun { logits, layer_rms, layer_out: outs, kept })
+    }
+
+    /// Logits of every position of `tokens` (one request from position 0), reporting each layer to `progress`.
+    pub fn forward(&self, tokens: &[i64], mut progress: impl FnMut(usize)) -> Result<RefRun> {
+        let n = self.spec.layers.len();
+        let mut x = self.input_streams(tokens)?;
+        let mut st = ModelState::new(n);
+        let r = forward_layers(
+            |i| {
+                progress(i);
+                self.layer(i).map(Cow::Owned)
+            },
+            n,
+            self.dims(),
+            &mut st,
+            &mut x,
+            tokens,
+        )?;
+        self.finish(&x, tokens, r)
+    }
+
+    /// LQ-R00: the same through the looped plan `plan` of `lr` (see [`LoopRef::run`]); `layer_out`,
+    /// `layer_rms` and `kept` are per visit. `progress` gets the weight layer of each visit.
+    pub fn forward_looped(&self, lr: &LoopRef, plan: &ExecutionPlan, ablation: Ablation, tokens: &[i64], mut progress: impl FnMut(usize)) -> Result<RefRun> {
+        plan.check(&self.spec).map_err(bad)?;
+        let mut x = self.input_streams(tokens)?;
+        let mut st = ModelState::new(plan.visits.len());
+        let r = lr.run(
+            plan,
+            |i| {
+                progress(i);
+                self.layer(i).map(Cow::Owned)
+            },
+            self.dims(),
+            &mut st,
+            &mut x,
+            tokens,
+            ablation,
+        )?;
+        self.finish(&x, tokens, r)
     }
 
     /// Layer `li` alone over the input streams `x` (`[tokens][streams * hidden]`, updated in place) from

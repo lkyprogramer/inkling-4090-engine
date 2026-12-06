@@ -10,6 +10,7 @@
 pub mod config;
 pub mod draft_ref;
 pub mod gdn_ref;
+pub mod loop_ref;
 pub mod memory;
 pub mod model_ref;
 pub mod plan;
