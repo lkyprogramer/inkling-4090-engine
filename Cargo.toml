@@ -26,6 +26,7 @@ astral-loader = { path = "crates/loader" }
 astral-model = { path = "crates/model" }
 astral-api = { path = "crates/api" }
 astral-obs = { path = "crates/obs" }
+astral-kvcache = { path = "crates/kvcache" }
 
 [profile.release]
 debug = 1

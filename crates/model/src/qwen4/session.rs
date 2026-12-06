@@ -24,7 +24,20 @@
 //!
 //! One request at a time: [`Session::prefill`] / [`Session::step`] advance `pos`; [`Session::reset`]
 //! clears every state (GDN conv and recurrence, QSA K/V and indexer keys, PLE conv rows and token
-//! history). [`Session::trace`] runs a prompt with every layer's output copied out, optionally
+//! history).
+//!
+//! Speculative steps (Q4-12) go through the session's [`StateTxn`], the single anchor / consumed
+//! boundary: [`Session::verify`] runs the anchor and its drafts in one launch after copying the state
+//! that launch overwrites in place (every GDN slot's conv tail and recurrence, every PLE conv
+//! history, the PLE token history); [`Session::commit`] keeps the anchor and the accepted drafts by
+//! restoring that copy and replaying them (nothing to do when every draft is accepted);
+//! [`Session::rollback`] restores the copy. Position-indexed state needs no copy: a QSA K/V row, a
+//! raw indexer key or a block key past the boundary is never read by a query at or before it, and
+//! the launch that later reaches those positions rewrites them before any of its queries reads
+//! them (the raw-key ring keeps a launch plus c - 1 rows, so a step's rows alias only positions at
+//! least c before its start, which no later block reads). With the launch-invariant GEMVs the
+//! replay gives the bits sequential decoding gives. A launch that fails part-way poisons the
+//! session until [`Session::reset`]. [`Session::trace`] runs a prompt with every layer's output copied out, optionally
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
 
 use super::config::{GateKind, LayerKind, Qwen4Spec};
@@ -38,6 +51,7 @@ use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4Ops};
 use astral_kernels::KernelRegistry;
+use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::SafetensorsSet;
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
 use std::path::Path;
@@ -419,6 +433,31 @@ pub struct Trace {
     pub kept: Vec<(usize, Vec<Vec<usize>>)>,
 }
 
+/// Deliberate faults for the Q4-12 negative controls: each must make the transaction test fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TxnFault {
+    #[default]
+    None,
+    /// Commit / roll back without restoring the GDN conv tails and recurrences.
+    SkipGdnRestore,
+    /// Commit / roll back without restoring the PLE conv histories.
+    SkipPleRestore,
+    /// Restore, then move the boundary without replaying the accepted tokens.
+    SkipReplay,
+}
+
+/// Copies of the state a launch overwrites in place, taken by [`Session::verify`].
+struct Snapshot {
+    /// Per GDN slot: conv tail, recurrence.
+    gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    ple_conv: Vec<DeviceBuffer<f32>>,
+    ple_history: Vec<i64>,
+}
+
+fn txn_err(e: TxnError) -> AstralError {
+    bad(format!("state transaction: {e}"))
+}
+
 pub struct Session {
     pub w: Weights,
     stream: Stream,
@@ -433,6 +472,17 @@ pub struct Session {
     s: Scratch,
     pub capacity: u32,
     pub pos: u32,
+    ctx: Arc<Context>,
+    /// The committed boundary and the open speculative step; `pos` equals its `committed` when no
+    /// step is open, and the step's end while one is.
+    txn: StateTxn,
+    /// Allocated by the first [`Session::verify`] (plain sessions do not pay for it).
+    snap: Option<Snapshot>,
+    /// The open step's tokens (anchor, drafts).
+    pending: Vec<u32>,
+    /// Set while a launch or a restore runs; still set after one failed part-way.
+    poisoned: bool,
+    pub fault: TxnFault,
 }
 
 impl Session {
@@ -544,7 +594,25 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
-        Ok(Self { w, stream: Stream::new(ctx)?, ops, plan, gdn, qsa, ple_conv, ple_history, s: sc, capacity, pos: 0 })
+        Ok(Self {
+            w,
+            stream: Stream::new(ctx)?,
+            ops,
+            plan,
+            gdn,
+            qsa,
+            ple_conv,
+            ple_history,
+            s: sc,
+            capacity,
+            pos: 0,
+            ctx: ctx.clone(),
+            txn: StateTxn::new(u64::from(capacity)),
+            snap: None,
+            pending: Vec::new(),
+            poisoned: false,
+            fault: TxnFault::None,
+        })
     }
 
     /// The plan this session executes.
@@ -574,6 +642,162 @@ impl Session {
         self.stream.synchronize()?;
         self.ple_history.fill(i64::from(self.w.spec.eos[0]));
         self.pos = 0;
+        self.txn.reset();
+        self.pending.clear();
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
+    /// histories): the snapshot [`Session::verify`] allocates once.
+    pub fn snapshot_bytes(&self) -> u64 {
+        let gdn: usize = self
+            .gdn
+            .iter()
+            .map(|m| match m {
+                MixState::Gdn { conv, ssm } => conv.len() + ssm.len(),
+                MixState::Qsa { .. } => 0,
+            })
+            .sum();
+        4 * (gdn + self.ple_conv.iter().map(DeviceBuffer::len).sum::<usize>()) as u64
+    }
+
+    /// The committed boundary (tokens consumed for good).
+    pub fn committed(&self) -> u64 {
+        self.txn.committed()
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(bad("a launch or restore failed part-way; reset() the session".into()));
+        }
+        Ok(())
+    }
+
+    /// A launch outside any speculative step: refused while one is open; the boundary moves with it.
+    fn plain(&mut self, tokens: &[u32], nl: usize, trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, dump: Option<&mut [LayerDump]>) -> Result<()> {
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("a speculative step is open: commit or roll it back first".into()));
+        }
+        self.launch(tokens, nl, trace, teacher, dump)?;
+        if let Err(e) = self.txn.advance(tokens.len() as u64) {
+            self.poisoned = true;
+            return Err(txn_err(e));
+        }
+        Ok(())
+    }
+
+    /// Q4-12: opens a speculative step at the committed boundary. `tokens` are the anchor (sampled,
+    /// not yet consumed) and its drafts, at most `lmax`. Copies the in-place state, runs the step in
+    /// one launch and returns its logits, `[tokens][vocab]`: row `i` predicts the token after
+    /// `tokens[i]`, so draft `i + 1` is accepted while it equals row `i`'s choice.
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.usable()?;
+        let t = tokens.len();
+        if t == 0 || t > self.s.lmax {
+            return Err(bad(format!("verify of {t} tokens: 1..={} (lmax)", self.s.lmax)));
+        }
+        let step = self.txn.begin(t as u64 - 1).map_err(txn_err)?;
+        if step.start != u64::from(self.pos) {
+            self.poisoned = true;
+            return Err(bad(format!("boundary {} but position {}", step.start, self.pos)));
+        }
+        if let Err(e) = self.snapshot() {
+            // The copies only read the live state: drop the step, the session stays usable.
+            let _ = self.txn.rollback();
+            return Err(e);
+        }
+        self.pending.clear();
+        self.pending.extend_from_slice(tokens);
+        self.launch(tokens, t, None, None, None)?;
+        self.s.logits.to_vec_range(0, t * self.w.spec.vocab as usize)
+    }
+
+    /// Keeps the open step's anchor and its first `accepted` drafts: restores the snapshot and replays
+    /// them unless all were accepted. The boundary moves to `start + accepted + 1`.
+    pub fn commit(&mut self, accepted: usize) -> Result<Commit> {
+        self.usable()?;
+        let c = self.txn.commit(accepted as u64).map_err(txn_err)?;
+        let toks = std::mem::take(&mut self.pending);
+        let n = (c.committed - c.committed_before) as usize;
+        if n < toks.len() {
+            self.restore(c.committed_before)?;
+            if self.fault == TxnFault::SkipReplay {
+                self.pos = c.committed as u32;
+            } else {
+                self.launch(&toks[..n], 0, None, None, None)?;
+            }
+        }
+        if u64::from(self.pos) != c.committed {
+            self.poisoned = true;
+            return Err(bad(format!("commit left position {} for boundary {}", self.pos, c.committed)));
+        }
+        Ok(c)
+    }
+
+    /// Drops the open step: the state returns to the snapshot, the boundary stays.
+    pub fn rollback(&mut self) -> Result<()> {
+        self.usable()?;
+        let s = self.txn.rollback().map_err(txn_err)?;
+        self.pending.clear();
+        self.restore(s.start)
+    }
+
+    /// Copies the in-place state into the snapshot (allocated on first use), ordered on the stream
+    /// before the step's kernels.
+    fn snapshot(&mut self) -> Result<()> {
+        if self.snap.is_none() {
+            let z = |b: &DeviceBuffer<f32>| DeviceBuffer::<f32>::zeroed(&self.ctx, b.len());
+            let mut gdn = Vec::with_capacity(self.gdn.len());
+            for m in &self.gdn {
+                let MixState::Gdn { conv, ssm } = m else {
+                    return Err(bad("a QSA state among the GDN slots".into()));
+                };
+                gdn.push((z(conv)?, z(ssm)?));
+            }
+            let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
+            self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new() });
+        }
+        let Session { gdn, ple_conv, ple_history, stream, snap, .. } = self;
+        let snap = snap.as_mut().expect("allocated above");
+        for (m, (c2, s2)) in gdn.iter().zip(&mut snap.gdn) {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            c2.copy_from_device_async(conv, stream)?;
+            s2.copy_from_device_async(ssm, stream)?;
+        }
+        for (c2, c) in snap.ple_conv.iter_mut().zip(ple_conv.iter()) {
+            c2.copy_from_device_async(c, stream)?;
+        }
+        snap.ple_history.clone_from(ple_history);
+        Ok(())
+    }
+
+    /// Back to the snapshot at boundary `start` (the session is poisoned if a copy fails).
+    fn restore(&mut self, start: u64) -> Result<()> {
+        let Session { gdn, ple_conv, ple_history, stream, snap, fault, poisoned, pos, .. } = self;
+        let snap = snap.as_ref().ok_or_else(|| bad("restore without a snapshot".into()))?;
+        *poisoned = true;
+        if *fault != TxnFault::SkipGdnRestore {
+            for (m, (c2, s2)) in gdn.iter_mut().zip(&snap.gdn) {
+                let MixState::Gdn { conv, ssm } = m else {
+                    return Err(bad("a QSA state among the GDN slots".into()));
+                };
+                conv.copy_from_device_async(c2, stream)?;
+                ssm.copy_from_device_async(s2, stream)?;
+            }
+        }
+        if *fault != TxnFault::SkipPleRestore {
+            for (c, c2) in ple_conv.iter_mut().zip(&snap.ple_conv) {
+                c.copy_from_device_async(c2, stream)?;
+            }
+        }
+        stream.synchronize()?;
+        ple_history.clone_from(&snap.ple_history);
+        *pos = u32::try_from(start).map_err(|_| bad(format!("boundary {start}")))?;
+        *poisoned = false;
         Ok(())
     }
 
@@ -617,6 +841,9 @@ impl Session {
         if t == 0 || t > self.s.tmax || nl > t || nl > self.s.lmax || self.pos as usize + t > self.capacity as usize {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
         }
+        self.usable()?;
+        // Cleared only when the launch completes: a failure past this point leaves the state undefined.
+        self.poisoned = true;
         self.upload(tokens)?;
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, .. } = self;
         let sp = &w.spec;
@@ -696,6 +923,7 @@ impl Session {
         }
         stream.synchronize()?;
         self.pos += nt;
+        self.poisoned = false;
         Ok(())
     }
 
@@ -705,14 +933,14 @@ impl Session {
             return Err(bad("empty prompt".into()));
         }
         for chunk in tokens.chunks(self.s.tmax) {
-            self.launch(chunk, 1, None, None, None)?;
+            self.plain(chunk, 1, None, None, None)?;
         }
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
     /// One token; returns the logits after it.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.launch(&[token], 1, None, None, None)?;
+        self.plain(&[token], 1, None, None, None)?;
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
@@ -723,7 +951,7 @@ impl Session {
         }
         let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, ..Default::default() }).collect();
         for chunk in tokens.chunks(self.s.tmax) {
-            self.launch(chunk, 0, None, None, Some(&mut d))?;
+            self.plain(chunk, 0, None, None, Some(&mut d))?;
         }
         Ok(d)
     }
@@ -744,7 +972,7 @@ impl Session {
             if nl > self.s.lmax {
                 return Err(bad(format!("score: {nl} scored positions in one launch, lmax {}", self.s.lmax)));
             }
-            self.launch(&body[a..b], nl, None, None, None)?;
+            self.plain(&body[a..b], nl, None, None, None)?;
             if nl > 0 {
                 let l = self.s.logits.to_vec_range(0, nl * v)?;
                 for (i, row) in l.chunks(v).enumerate() {
@@ -760,7 +988,7 @@ impl Session {
     /// every layer's output; `teacher(layer)` (layers >= 1) replaces that layer's input streams.
     pub fn trace(&mut self, tokens: &[u32], teacher: Option<&dyn Fn(usize) -> Vec<f32>>) -> Result<Trace> {
         let mut tr = Trace::default();
-        self.launch(tokens, tokens.len(), Some(&mut tr), teacher, None)?;
+        self.plain(tokens, tokens.len(), Some(&mut tr), teacher, None)?;
         tr.logits = self.s.logits.to_vec_range(0, tokens.len() * self.w.spec.vocab as usize)?;
         Ok(tr)
     }

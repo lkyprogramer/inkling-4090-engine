@@ -11,6 +11,7 @@
 //!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file>   Qwen4 GPU session trace (Q4-08)
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
 //!   astral qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file>   LQ-R00 looped-trunk CPU reference (f64, slow)
+//!   astral qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay] <ids...|@file>   Q4-12 device state transaction (k / j matrix, fault controls)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
@@ -27,7 +28,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         Some("qwen4-gpu") if args.len() >= 4 => cmd_qwen4_gpu(&args[1], &args[2], &args[3..]),
         Some("qwen4-draft-ab") if args.len() >= 6 => cmd_qwen4_draft_ab(&args[1], &args[2], &args[3], &args[4], &args[5..]),
         Some("qwen4-loop-ref") if args.len() >= 5 => cmd_qwen4_loop_ref(&args[1], &args[2], &args[3], &args[4..]),
+        Some("qwen4-txn") if args.len() >= 4 => cmd_qwen4_txn(&args[1], &args[2], &args[3..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
         Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
@@ -588,6 +590,157 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
         return Err(bad(format!("{nf_logits} non-finite logits, {nf_layers} non-finite visit values")));
     }
     eprintln!("qwen4-loop-ref: T = {passes}, {} visits, {} tokens in {:.0} s", plan.visits.len(), toks.len(), t0.elapsed().as_secs_f64());
+    Ok(true)
+}
+
+/// `qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms txn,gdn,ple,replay] <ids...|@file>`:
+/// Q4-12, the device state transaction on real weights (P0). Reference: prefill the prompt, then
+/// plain greedy steps; `<out>.ref.f32` holds the prefill logits and each step's (`[rows][vocab]`;
+/// reference token `g[i]` is row `i`'s argmax, the first maximum). Each arm (`txn`, or a
+/// [`TxnFault`]: `gdn`, `ple`, `replay`) resets, prefills, then for each k in 1..=K runs one round
+/// it rolls back (j = k / 2) and rounds j = 0..=k it commits: verify the anchor `g[q]` and k drafts
+/// (`g[q + i]`, except draft j + 1: row `q + j + 1`'s second choice, the largest logit at another
+/// index), commit j. Rows 0..=j of every verify (the ones with a reference row) and then `--tail`
+/// plain steps go to `<out>.<arm>.rows.f32`. `<out>.json` lists per round the boundary, k, j, the
+/// tokens, the greedy acceptance read from the rows, and whether each row equals its reference bit
+/// for bit. The `txn` arm must match everywhere; each fault arm must not.
+fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_model::qwen4::session::{Session, TxnFault, Weights};
+    use serde_json::json;
+    use std::io::Write;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-txn: {m}"));
+    let (mut capacity, mut kmax, mut tail, mut arms, mut i) = (0u32, 7usize, 8usize, "txn,gdn,ple,replay".to_string(), 0usize);
+    while i < args.len() && args[i].starts_with("--") {
+        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
+        match args[i].as_str() {
+            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
+            "--kmax" => kmax = v.parse().ok().filter(|k| (1..=15).contains(k)).ok_or_else(|| bad(format!("kmax {v} (1..=15)")))?,
+            "--tail" => tail = v.parse().map_err(|_| bad(format!("tail {v}")))?,
+            "--arms" => arms = v.clone(),
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+    let arms: Vec<(String, TxnFault)> = arms
+        .split(',')
+        .map(|a| {
+            let f = match a {
+                "txn" => TxnFault::None,
+                "gdn" => TxnFault::SkipGdnRestore,
+                "ple" => TxnFault::SkipPleRestore,
+                "replay" => TxnFault::SkipReplay,
+                _ => return Err(bad(format!("arm {a}"))),
+            };
+            Ok((a.to_string(), f))
+        })
+        .collect::<Result<_>>()?;
+    let prompt = read_ids(&args[i..])?;
+    // The rounds: (k, j, rolled back), and the reference tokens they consume.
+    let rounds: Vec<(usize, usize, bool)> = (1..=kmax).flat_map(|k| std::iter::once((k, k / 2, true)).chain((0..=k).map(move |j| (k, j, false)))).collect();
+    let consumed: usize = rounds.iter().filter(|r| !r.2).map(|r| r.1 + 1).sum();
+    let nref = consumed + kmax + tail + 2;
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let t0 = std::time::Instant::now();
+    let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-txn: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
+    let c = w.spec.qsa.compress;
+    let need = (prompt.len() + nref + 1) as u32;
+    let cap = capacity.max(need).next_multiple_of(c);
+    let mut sess = Session::new(&ctx, w, cap, 128, kmax + 1)?;
+    let v = sess.w.spec.vocab as usize;
+    let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+    let second = |l: &[f32]| {
+        let a = argmax(l);
+        l.iter().enumerate().filter(|&(i, _)| i != a).fold((usize::MAX, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 || b.0 == usize::MAX { (i, x) } else { b }).0
+    };
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let bytes = |l: &[f32]| -> Vec<u8> { l.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let nf = |l: &[f32]| l.iter().filter(|x| !x.is_finite()).count();
+    // Reference: plain greedy decoding.
+    let t1 = std::time::Instant::now();
+    let mut refs: Vec<Vec<f32>> = vec![sess.prefill(&prompt)?];
+    let prefill_s = t1.elapsed().as_secs_f64();
+    let mut g: Vec<u32> = Vec::with_capacity(nref);
+    let t2 = std::time::Instant::now();
+    while refs.len() < nref {
+        let next = argmax(refs.last().expect("prefill row")) as u32;
+        g.push(next);
+        refs.push(sess.step(next)?);
+    }
+    g.push(argmax(refs.last().expect("rows")) as u32);
+    let step_s = t2.elapsed().as_secs_f64() / (nref - 1) as f64;
+    let mut f = std::fs::File::create(format!("{out}.ref.f32"))?;
+    for r in &refs {
+        f.write_all(&bytes(r))?;
+    }
+    drop(f);
+    let ref_nonfinite: usize = refs.iter().map(|r| nf(r)).sum();
+    let mut arm_reports = serde_json::Map::new();
+    let mut all_ok = ref_nonfinite == 0;
+    for (name, fault) in &arms {
+        sess.reset()?;
+        sess.fault = *fault;
+        let l0 = sess.prefill(&prompt)?;
+        let mut f = std::fs::File::create(format!("{out}.{name}.rows.f32"))?;
+        let (mut q, mut reps, mut mism, mut nonfinite) = (0usize, Vec::new(), 0usize, nf(&l0));
+        for &(k, j, rb) in &rounds {
+            let start = sess.committed();
+            let mut toks = vec![g[q]];
+            for i in 1..=k {
+                toks.push(if i == j + 1 { second(&refs[q + i]) as u32 } else { g[q + i] });
+            }
+            let tv = std::time::Instant::now();
+            let rows = sess.verify(&toks)?;
+            let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
+            let eq: Vec<bool> = (0..=j).map(|i| same(&rows[i * v..(i + 1) * v], &refs[q + 1 + i])).collect();
+            for i in 0..=j {
+                let r = &rows[i * v..(i + 1) * v];
+                nonfinite += nf(r);
+                f.write_all(&bytes(r))?;
+            }
+            let mut acc = 0;
+            while acc < k && argmax(&rows[acc * v..(acc + 1) * v]) as u32 == toks[acc + 1] {
+                acc += 1;
+            }
+            let bonus = argmax(&rows[acc * v..(acc + 1) * v]) as u32;
+            let tc = std::time::Instant::now();
+            if rb {
+                sess.rollback()?;
+            } else {
+                sess.commit(j)?;
+                q += j + 1;
+            }
+            let commit_ms = tc.elapsed().as_secs_f64() * 1e3;
+            mism += eq.iter().filter(|&&e| !e).count();
+            reps.push(json!({"start": start, "k": k, "j": j, "rollback": rb, "tokens": toks, "accepted": acc, "bonus": bonus,
+                             "rows_equal": eq, "committed": sess.committed(), "verify_ms": verify_ms, "commit_ms": commit_ms}));
+        }
+        let mut tail_eq = Vec::with_capacity(tail);
+        for _ in 0..tail {
+            let l = sess.step(g[q])?;
+            nonfinite += nf(&l);
+            f.write_all(&bytes(&l))?;
+            tail_eq.push(same(&l, &refs[q + 1]));
+            q += 1;
+        }
+        drop(f);
+        mism += tail_eq.iter().filter(|&&e| !e).count();
+        let prefill_equal = same(&l0, &refs[0]);
+        let pass = prefill_equal && mism == 0 && nonfinite == 0;
+        all_ok &= if *fault == TxnFault::None { pass } else { nonfinite == 0 && mism > 0 };
+        eprintln!("qwen4-txn: arm {name}: {mism} rows differ from the reference");
+        let arm = json!({"fault": format!("{fault:?}"), "prefill_equal": prefill_equal, "rounds": reps, "tail_equal": tail_eq,
+                         "rows_differing": mism, "nonfinite": nonfinite, "pass": pass, "end": sess.committed()});
+        arm_reports.insert(name.clone(), arm);
+    }
+    let report = json!({"dir": dir, "prompt": prompt, "capacity": cap, "kmax": kmax, "tail": tail, "tmax": 128, "lmax": kmax + 1,
+                        "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()), "snapshot_bytes": sess.snapshot_bytes(),
+                        "reference": {"rows": refs.len(), "tokens": g, "prefill_seconds": prefill_s, "step_seconds": step_s, "nonfinite": ref_nonfinite},
+                        "arms": arm_reports, "load_seconds": t1.duration_since(t0).as_secs_f64(), "ok": all_ok});
+    std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    if !all_ok {
+        return Err(bad("an arm did not behave as required (see the json)".into()));
+    }
+    eprintln!("qwen4-txn: {} rounds per arm, arms {:?} as required", rounds.len(), arms.iter().map(|a| &a.0).collect::<Vec<_>>());
     Ok(true)
 }
 

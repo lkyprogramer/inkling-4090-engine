@@ -151,11 +151,9 @@ impl StateTxn {
         if self.open.is_some() {
             return Err(TxnError::AlreadyOpen);
         }
-        let end = self.committed + drafts + 1;
-        if end > self.capacity {
-            return Err(TxnError::Capacity { need: end, capacity: self.capacity });
-        }
-        let s = Step { start: self.committed, rows: drafts + 1 };
+        let end = self.committed.checked_add(drafts).and_then(|e| e.checked_add(1));
+        let end = end.filter(|&e| e <= self.capacity).ok_or(TxnError::Capacity { need: self.committed.saturating_add(drafts).saturating_add(1), capacity: self.capacity })?;
+        let s = Step { start: self.committed, rows: end - self.committed };
         self.open = Some(s);
         Ok(s)
     }
@@ -168,13 +166,24 @@ impl StateTxn {
     /// Accepts `accepted` of the step's drafts: the anchor and those drafts are consumed.
     pub fn commit(&mut self, accepted: u64) -> Result<Commit, TxnError> {
         let s = self.open.ok_or(TxnError::NotOpen)?;
-        if accepted + 1 > s.rows {
+        if accepted >= s.rows {
             return Err(TxnError::AcceptTooMany { accepted, drafts: s.rows - 1 });
         }
         self.open = None;
         let before = self.committed;
         self.committed = s.start + accepted + 1;
         Ok(Commit { committed_before: before, committed: self.committed, discard_end: s.start + s.rows })
+    }
+
+    /// Consumes `n` tokens outside any step (a prompt, a plain decode step): the boundary moves to
+    /// `committed + n`. Refused while a step is open.
+    pub fn advance(&mut self, n: u64) -> Result<u64, TxnError> {
+        if self.open.is_some() {
+            return Err(TxnError::AlreadyOpen);
+        }
+        let end = self.committed.checked_add(n).filter(|&e| e <= self.capacity);
+        self.committed = end.ok_or(TxnError::Capacity { need: self.committed.saturating_add(n), capacity: self.capacity })?;
+        Ok(self.committed)
     }
 
     /// Drops every provisional row; the boundary is unchanged.
@@ -276,6 +285,24 @@ mod tests {
         assert_eq!(t.begin(7), Err(TxnError::Capacity { need: 11, capacity: 10 }));
         t.reset();
         assert_eq!(t.committed(), 0);
+    }
+
+    #[test]
+    fn plain_advance_and_checked_arithmetic() {
+        let mut t = StateTxn::new(10);
+        assert_eq!(t.advance(6), Ok(6));
+        assert_eq!(t.advance(5), Err(TxnError::Capacity { need: 11, capacity: 10 }));
+        assert_eq!(t.committed(), 6);
+        t.begin(1).unwrap();
+        assert_eq!(t.advance(1), Err(TxnError::AlreadyOpen));
+        assert_eq!(t.commit(u64::MAX), Err(TxnError::AcceptTooMany { accepted: u64::MAX, drafts: 1 }));
+        assert_eq!(t.commit(1).unwrap().committed, 8);
+        // Sums that would wrap are refused, not wrapped.
+        assert_eq!(t.begin(u64::MAX), Err(TxnError::Capacity { need: u64::MAX, capacity: 10 }));
+        assert_eq!(t.advance(u64::MAX), Err(TxnError::Capacity { need: u64::MAX, capacity: 10 }));
+        assert_eq!(t.open_step(), None);
+        assert_eq!(t.advance(2), Ok(10));
+        assert_eq!(t.begin(0), Err(TxnError::Capacity { need: 11, capacity: 10 }));
     }
 
     #[test]

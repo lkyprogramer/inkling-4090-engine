@@ -13,4 +13,5 @@ astral-gpu.workspace = true
 astral-kernels.workspace = true
 astral-loader.workspace = true
 astral-quant.workspace = true
+astral-kvcache.workspace = true
 serde_json.workspace = true
