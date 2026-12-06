@@ -717,7 +717,8 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
 /// tokens, the greedy acceptance read from the rows, and whether each row equals its reference bit
 /// for bit. The `txn` arm must match everywhere; each fault arm must not. `--loop <dir> [--passes T]`
 /// (LQ-R02): the same on the looped trunk; the arm `pass` restores only the trunk visits' GDN slots.
-/// `--state-commit` (LQ-PW05): every arm commits state-only ([`CommitMode::StateOnly`]); two more fault arms:
+/// `--state-commit` (LQ-PW05): every arm commits state-only ([`CommitMode::StateOnly`]; without it every arm replays,
+/// whatever the session default); two more fault arms:
 /// `overrun` (the state updates of one row more than kept) and `hist` (the PLE token history not advanced).
 fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{CommitMode, LoopWeights, Session, TxnFault, Weights};
@@ -786,9 +787,8 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
             (s, json!({"dir": d, "passes": t, "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers}))
         }
     };
-    if state_commit {
-        sess.set_commit_mode(CommitMode::StateOnly)?;
-    }
+    // Explicit either way, so that the arms do not depend on ASTRAL_STATE_COMMIT or the session default.
+    sess.set_commit_mode(if state_commit { CommitMode::StateOnly } else { CommitMode::Replay })?;
     marks.push(("session", ctx.mem_info()?));
     let v = sess.w.spec.vocab as usize;
     let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;

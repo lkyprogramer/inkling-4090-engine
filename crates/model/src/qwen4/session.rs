@@ -30,7 +30,8 @@
 //! boundary: [`Session::verify`] runs the anchor and its drafts in one launch after copying the state
 //! that launch overwrites in place (every GDN slot's conv tail and recurrence, every PLE conv
 //! history, the PLE token history); [`Session::commit`] keeps the anchor and the accepted drafts by
-//! restoring that copy and replaying them (nothing to do when every draft is accepted);
+//! restoring that copy and redoing the kept tokens' state updates from the verify's record (LQ-PW05, the default;
+//! [`CommitMode::Replay`] replays them through the whole network) — nothing to do when every draft is accepted;
 //! [`Session::rollback`] restores the copy. Position-indexed state needs no copy: a QSA K/V row, a
 //! raw indexer key or a block key past the boundary is never read by a query at or before it, and
 //! the launch that later reaches those positions rewrites them before any of its queries reads
@@ -621,13 +622,13 @@ pub enum TxnFault {
 /// LQ-PW05: how [`Session::commit`] keeps a partly accepted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommitMode {
-    /// Restore the snapshot and run the kept tokens through the whole network again (Q4-12).
-    #[default]
+    /// Restore the snapshot and run the kept tokens through the whole network again (Q4-12; `ASTRAL_STATE_COMMIT=0`).
     Replay,
     /// Restore the snapshot and redo only the in-place state updates of the kept tokens from the verify's recorded
     /// inputs: each GDN visit's conv tail and recurrence, each PLE visit's conv history, the PLE token history.
     /// Nothing else holds state past a launch: QSA keys and values beyond the boundary are masked by position and
-    /// rewritten by the next launch before any query sees them.
+    /// rewritten by the next launch before any query sees them. The default (LQ-PW05).
+    #[default]
     StateOnly,
 }
 
@@ -996,10 +997,10 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
-        // LQ-PW05: ASTRAL_STATE_COMMIT=1 keeps partly accepted steps without the replay (0 or unset: replay).
+        // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
         let commit_mode = match std::env::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
-            None | Some("0") => CommitMode::Replay,
-            Some("1") => CommitMode::StateOnly,
+            None | Some("1") => CommitMode::StateOnly,
+            Some("0") => CommitMode::Replay,
             Some(v) => return Err(bad(format!("ASTRAL_STATE_COMMIT={v} (0 or 1)"))),
         };
         Ok(Self {
