@@ -305,7 +305,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     std::fs::write(format!("{out}.layers.f32"), tr.layer_out.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
     if router {
         std::fs::write(format!("{out}.router.f32"), tr.router.iter().flat_map(|o| f32s(o)).collect::<Vec<u8>>())?;
-        report["router"] = json!({"visits": tr.router.len(), "experts": spec.moe.experts});
+        report["router"] = json!({"visits": tr.router.len(), "experts": spec.moe.experts, "top_k": spec.moe.top_k});
     }
     if let Some(tp) = teacher {
         let b = std::fs::read(format!("{tp}.layers.f32"))?;
@@ -673,11 +673,14 @@ fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> 
     let kept: Vec<_> = run.kept.iter().map(|(vi, k)| json!({"visit": vi, "kept": k.iter().map(Vec::len).collect::<Vec<_>>()})).collect();
     let nf = |x: &[f64]| x.iter().filter(|&&y| !(y as f32).is_finite()).count();
     let (nf_logits, nf_layers) = (nf(&run.logits), run.layer_out.iter().map(|o| nf(o)).sum::<usize>());
-    let report = json!({"dir": dir, "loop_dir": loop_dir, "passes": passes, "ablation": format!("{ablation:?}"), "s_hat_mode": lr.cfg.s_hat.name(),
+    let mut report = json!({"dir": dir, "loop_dir": loop_dir, "passes": passes, "ablation": format!("{ablation:?}"), "s_hat_mode": lr.cfg.s_hat.name(),
                         "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers, "zero_lora_b": lr.zero_lora_b,
                         "plan_fingerprint": format!("{:016x}", plan.fingerprint()), "visit_layers": plan.visits.iter().map(|x| x.weight_layer).collect::<Vec<_>>(),
                         "tokens": toks, "seconds": t0.elapsed().as_secs_f64(), "positions": ref_positions(&run.logits, v, &toks), "layer_rms": run.layer_rms,
                         "qsa_kept": kept, "nonfinite": {"logits": nf_logits, "layers": nf_layers}});
+    if router {
+        report["router"] = json!({"visits": plan.visits.len(), "experts": ck.spec.moe.experts, "top_k": ck.spec.moe.top_k});
+    }
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
     let bytes: Vec<u8> = run.logits.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
     std::fs::write(format!("{out}.logits.f32"), bytes)?;
