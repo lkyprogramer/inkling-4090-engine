@@ -572,8 +572,8 @@ impl LoopWeights {
     }
 }
 
-/// Per-launch buffers of the loop (`[tmax][...]`): the anchor (streams after the prelude), the last
-/// core exit, the entry's concatenated norms, the low-rank row, the rescaled delta and `ŝ` (also the
+/// Per-launch buffers of the loop (`[tmax][...]`): the anchor (streams after the prelude), the
+/// previous pass's core exit (both copied at a core-start visit's input), the entry's concatenated norms, the low-rank row, the rescaled delta and `ŝ` (also the
 /// mixers' normalised input).
 struct LoopScratch {
     anchor: DeviceBuffer<f32>,
@@ -1046,18 +1046,6 @@ impl Session {
         for v in &plan.visits {
             let li = v.visit as usize;
             let layer = &w.layers[v.weight_layer as usize];
-            // LQ-R01: an extra pass enters the core through the workspace entry, and a mixer runs before
-            // its layer; both read the previous pass's core exit.
-            if let (Some(lw), Some(ls)) = (lw.as_ref(), ls.as_mut())
-                && pass[li] > 0
-            {
-                if v.weight_layer == lw.core.start {
-                    lw.entry(ops, stream, sp, s, ls, pass[li], nt)?;
-                }
-                if let Some(m) = lw.mixers.iter().find(|m| m.layer == v.weight_layer) {
-                    lw.mix(m, ops, stream, sp, s, ls, pass[li], nt)?;
-                }
-            }
             if let Some(f) = teacher
                 && li > 0
             {
@@ -1068,6 +1056,24 @@ impl Session {
                 }
                 v.resize(s.x.len(), 0.0);
                 s.x.copy_from_slice(&v)?;
+            }
+            // LQ-R01: the input of a core-start visit is the anchor (pass 0) or the previous pass's core
+            // exit (later passes), copied here, after a teacher input, so that a teacher-forced visit reads
+            // the reference's. An extra pass then enters the core through the workspace entry, and a mixer
+            // runs before its layer; both read that exit.
+            if let (Some(lw), Some(ls)) = (lw.as_ref(), ls.as_mut()) {
+                if v.weight_layer == lw.core.start {
+                    let keep = if pass[li] == 0 { &mut ls.anchor } else { &mut ls.exit };
+                    keep.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
+                }
+                if pass[li] > 0 {
+                    if v.weight_layer == lw.core.start {
+                        lw.entry(ops, stream, sp, s, ls, pass[li], nt)?;
+                    }
+                    if let Some(m) = lw.mixers.iter().find(|m| m.layer == v.weight_layer) {
+                        lw.mix(m, ops, stream, sp, s, ls, pass[li], nt)?;
+                    }
+                }
             }
             let mut entry = dump.as_deref_mut().and_then(|d| d.iter_mut().find(|e| e.layer == li));
             if let Some(e) = entry.as_deref_mut() {
@@ -1086,14 +1092,6 @@ impl Session {
             };
             let mut attn_in = entry.is_some().then(Vec::new);
             layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, attn_in.as_mut())?;
-            if let (Some(lw), Some(ls)) = (lw.as_ref(), ls.as_mut()) {
-                if pass[li] == 0 && v.weight_layer + 1 == lw.core.start {
-                    ls.anchor.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
-                }
-                if v.weight_layer + 1 == lw.core.end {
-                    ls.exit.copy_range_from_async(0, &s.x, 0, t * shw, stream)?;
-                }
-            }
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
