@@ -28,6 +28,7 @@
 //! The tests check this structure on a small seeded draft, and the whole proposal step against
 //! SpecForge itself on a seeded two-layer draft (`testdata/draft_oracle.json`).
 
+use super::plan::{DraftTaps, TapStyle};
 use super::qsa_ref::rope;
 use super::reference::{matvec, silu, TableRows};
 use astral_core::{AstralError, Result};
@@ -65,6 +66,13 @@ pub struct DraftSpec {
 }
 
 impl DraftSpec {
+    /// The plan's view of this draft's taps: the config ids exactly as the checkpoint gives them
+    /// (never pre-shifted) and the style that resolves them. The one place a style shifts an id is
+    /// [`DraftTaps::tap_layer_ids`].
+    pub fn taps(&self, style: TapStyle) -> DraftTaps {
+        DraftTaps { config_layer_ids: self.target_layer_ids.iter().map(|&k| k as u32).collect(), style }
+    }
+
     pub fn from_value(v: &Value) -> Result<Self> {
         let u = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| bad(format!("{k} missing or not an unsigned integer")));
         let is = |o: &Value, k: &str, want: Value| -> Result<()> {
@@ -246,6 +254,12 @@ pub fn conv(c: &Conv, s: &DraftSpec, x: &[f64], coef: &[f64], side: usize) -> Ve
     y
 }
 
+/// How many leading draft tokens a greedy verify accepts: the length of the common prefix of `path`
+/// and the target's own tokens after the anchor.
+pub fn accepted(path: &[u32], target: &[u32]) -> usize {
+    path.iter().zip(target).take_while(|(a, b)| a == b).count()
+}
+
 /// The `k` largest values as `(index, value)`, largest first; equal values: lower index first.
 pub fn top_k(v: &[f64], k: usize) -> Vec<(u32, f64)> {
     let mut i: Vec<usize> = (0..v.len()).collect();
@@ -377,11 +391,18 @@ impl Draft {
         (k, matvec(&l.v_proj, x, s.kv_heads * s.head_dim))
     }
 
+    /// Every layer's K and V for context position `pos` from its target features (what
+    /// [`Draft::push_context`] appends; independent across positions, so a long context can be
+    /// filled in parallel).
+    pub fn context_kv(&self, feats: &[f64], pos: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let ctx = self.context(feats);
+        self.layers.iter().map(|l| self.kv(l, &ctx, pos)).unzip()
+    }
+
     /// Appends the next context position (`cache.len()`) from its target features.
     pub fn push_context(&self, cache: &mut DraftCache, feats: &[f64]) {
-        let (pos, ctx) = (cache.len(), self.context(feats));
-        for (li, l) in self.layers.iter().enumerate() {
-            let (k, v) = self.kv(l, &ctx, pos);
+        let (k, v) = self.context_kv(feats, cache.len());
+        for (li, (k, v)) in k.into_iter().zip(v).enumerate() {
             cache.k[li].push(k);
             cache.v[li].push(v);
         }
@@ -431,8 +452,15 @@ impl Draft {
     /// The block's final hidden rows (`[block][hidden]`, after `norm`) at positions `p..p + block`,
     /// `p = cache.len()`; `embeds` from [`Draft::block_embeds`].
     pub fn block(&self, cache: &DraftCache, embeds: &[f64]) -> Vec<f64> {
+        self.block_at(cache, cache.len(), embeds)
+    }
+
+    /// [`Draft::block`] at committed length `p`: only context positions `..p` of `cache` are read,
+    /// so one cache filled to the end of a token stream serves every `p`.
+    pub fn block_at(&self, cache: &DraftCache, p: usize, embeds: &[f64]) -> Vec<f64> {
         let s = &self.spec;
-        let (h, p) = (s.hidden, cache.len());
+        assert!(p <= cache.len(), "committed length {p} beyond the {} cached positions", cache.len());
+        let h = s.hidden;
         assert_eq!(embeds.len(), s.block * h);
         let cw = 2 * s.conv_kernel * (h / s.conv_group);
         let norm = |x: &[f64], w: &[f64]| -> Vec<f64> { x.chunks(h).flat_map(|r| rms(r, w, s.eps)).collect() };
@@ -793,6 +821,35 @@ mod tests {
         }
     }
 
+    /// A cache filled past `p` gives the same block rows at `p` as a cache holding exactly `p`
+    /// positions (later positions are never read), and the parallel-friendly `context_kv` is what
+    /// `push_context` appends.
+    #[test]
+    fn block_at_reads_only_the_committed_prefix() {
+        let s = DraftSpec { window: 10, ..spec(2) };
+        let d = draft(s.clone(), 8, false);
+        let mut r = Rng(11);
+        let ctx: Vec<Vec<f64>> = (0..15).map(|_| r.vec(16, 1.0)).collect();
+        let e = r.vec(s.block * s.hidden, 1.0);
+        let mut full = d.new_cache();
+        for f in &ctx {
+            d.push_context(&mut full, f);
+        }
+        for p in [0, 1, 6, 12, 15] {
+            assert_eq!(d.block_at(&full, p, &e), run(&d, &ctx[..p], &e), "p {p}");
+        }
+        let (k, v) = d.context_kv(&ctx[7], 7);
+        assert!((0..s.layers).all(|l| full.k[l][7] == k[l] && full.v[l][7] == v[l]));
+    }
+
+    #[test]
+    fn accepted_is_the_common_prefix() {
+        assert_eq!(accepted(&[1, 2, 3], &[1, 2, 4]), 2);
+        assert_eq!(accepted(&[5, 2], &[1, 2]), 0);
+        assert_eq!(accepted(&[1, 2, 3], &[1, 2]), 2);
+        assert_eq!(accepted(&[7; 7], &[7; 9]), 7);
+    }
+
     fn release_config() -> Value {
         json!({
             "architectures": ["DFlash2DraftModel"], "hidden_size": 2048, "num_hidden_layers": 5, "num_attention_heads": 16,
@@ -809,6 +866,23 @@ mod tests {
                 "attention_value_scale": null
             }
         })
+    }
+
+    /// The release config's ids reach the plan unshifted and are shifted once, by the style: the
+    /// next-attention-input style reads visits `k + 1` (not `k`, not `k + 2`), the stream-mean
+    /// style visits `k`; resolving leaves the parsed config ids as they were.
+    #[test]
+    fn release_taps_are_shifted_once() {
+        let s = DraftSpec::from_value(&release_config()).unwrap();
+        let raw = [19, 23, 27, 31, 35];
+        let next = s.taps(TapStyle::NextAttnInput);
+        assert_eq!(next.config_layer_ids, raw);
+        assert_eq!(next.tap_layer_ids(), [20, 24, 28, 32, 36]);
+        assert_eq!(s.taps(TapStyle::OutputStreamMean).tap_layer_ids(), raw);
+        assert_eq!(s.target_layer_ids, [19, 23, 27, 31, 35]);
+        // Feeding resolved ids back in as config ids is the doubled shift this guards against.
+        let twice = DraftTaps { config_layer_ids: next.tap_layer_ids(), style: TapStyle::NextAttnInput };
+        assert_eq!(twice.tap_layer_ids(), [21, 25, 29, 33, 37]);
     }
 
     #[test]

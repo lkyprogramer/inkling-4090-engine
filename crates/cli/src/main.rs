@@ -9,6 +9,7 @@
 //!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
 //!   astral qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
 //!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file>   Qwen4 GPU session trace (Q4-08)
+//!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
 //!   astral verify-embd <file> <eval_callback.log>   match token_embd rows against a llama.cpp dump
 //!   astral verify-model <file> <eval_callback.log>   run the prompt tokens and compare every layer slot
 //!   astral generate <model> <n> <token ids...>   greedy decode n tokens, report tok/s
@@ -25,7 +26,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n]] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
         Some("xm-score") if args.len() >= 4 => cmd_xm_score(&args[1], &args[2], &args[3]),
         Some("qwen4-ref") if args.len() >= 4 => cmd_qwen4_ref(&args[1], &args[2], &args[3..]),
         Some("qwen4-gpu") if args.len() >= 4 => cmd_qwen4_gpu(&args[1], &args[2], &args[3..]),
+        Some("qwen4-draft-ab") if args.len() >= 6 => cmd_qwen4_draft_ab(&args[1], &args[2], &args[3], &args[4], &args[5..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
         Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
         Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
@@ -126,7 +128,8 @@ fn cmd_selftest() -> Result<bool> {
 /// `--generate n`: then n greedy steps from the prompt. `--dump-layers a,b` (Q4-09b) replaces all of
 /// that: the prompt (any length up to the capacity) runs in launches of `--tmax` (default 128;
 /// Q4-10a compares launch sizes) and each listed layer's
-/// input and output streams go to `<out>.L<l>.in.f32` / `.out.f32`, a QSA layer's kept blocks per
+/// input and output streams go to `<out>.L<l>.in.f32` / `.out.f32`, its attention input (`[tokens][hidden]`,
+/// the Q4-11 `NextAttnInput` tensor) to `.attn_in.f32`, a QSA layer's kept blocks per
 /// token to `<out>.L<l>.kept.u32` (count, then blocks, little-endian u32). `--score-bytes n` caps the
 /// indexer score buffer (default `INDEXER_SCORE_BYTES`; a small cap checks that grouped scoring
 /// keeps the same blocks). Any NaN or infinity in what is written fails the run after writing.
@@ -164,10 +167,11 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         let d = sess.dump(&toks, &layers)?;
         let run_s = t1.elapsed().as_secs_f64();
         let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        let nonfinite: usize = d.iter().map(|e| e.input.iter().chain(&e.output).filter(|x| !x.is_finite()).count()).sum();
+        let nonfinite: usize = d.iter().map(|e| e.input.iter().chain(&e.output).chain(&e.attn_in).filter(|x| !x.is_finite()).count()).sum();
         for e in &d {
             std::fs::write(format!("{out}.L{}.in.f32", e.layer), f32s(&e.input))?;
             std::fs::write(format!("{out}.L{}.out.f32", e.layer), f32s(&e.output))?;
+            std::fs::write(format!("{out}.L{}.attn_in.f32", e.layer), f32s(&e.attn_in))?;
             if !e.kept.is_empty() {
                 std::fs::write(format!("{out}.L{}.kept.u32", e.layer), kept_u32(&e.kept))?;
             }
@@ -278,6 +282,145 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         return Err(bad(format!("{total} non-finite values (counts in {out}.json)")));
     }
     eprintln!("qwen4-gpu: load {load_s:.0} s, trace {run_s:.2} s, {} weight MiB", weight_bytes >> 20);
+    Ok(true)
+}
+
+/// `qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>`:
+/// Q4-11 step 2, which target tensor the DFlash2 draft reads, on real weights. `<dump prefix>` is a
+/// `qwen4-gpu --dump-layers` run over exactly these ids (a prompt, then from position `p` on the
+/// target's own greedy tokens) that captured the layers the arms read. For every `s`-th anchor
+/// position `a` in `p..=n - block`, each arm fills the draft context from its features at
+/// positions `..a`, proposes a block from the anchor `ids[a]` (CPU reference, f64) and counts the
+/// leading proposed tokens equal to `ids[a + 1..]`: what a greedy verify accepts. Arms: the plan's
+/// two styles, resolved through `DraftSpec::taps` (the engine's only shift), and attention-input
+/// controls at `k` and `k + 2` (a missing and a doubled `+1`). `<out.json>` holds per arm the
+/// config ids and the visits read (separately), the mean and histogram of accepted tokens, and
+/// every anchor's count and path.
+fn cmd_qwen4_draft_ab(target: &str, draft_dir: &str, prefix: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_loader::safetensors_set::SafetensorsSet;
+    use astral_model::qwen4::draft_ref::{accepted, Bf16Rows, Draft};
+    use astral_model::qwen4::plan::TapStyle;
+    use astral_model::qwen4::reference::TableRows;
+    use astral_model::qwen4::weights::PREFIX;
+    use serde_json::json;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-draft-ab: {m}"));
+    let (mut first, mut step, mut i) = (None::<usize>, 1usize, 0usize);
+    while i < args.len() && args[i].starts_with("--") {
+        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
+        match args[i].as_str() {
+            "--first" => first = Some(v.parse().map_err(|_| bad(format!("first {v}")))?),
+            "--step" => step = v.parse().ok().filter(|&s: &usize| s > 0).ok_or_else(|| bad(format!("step {v}")))?,
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+    let first = first.ok_or_else(|| bad("--first (the first generated position) is required".into()))?;
+    let toks = read_ids(&args[i..])?;
+    let t0 = std::time::Instant::now();
+    let d = Draft::open(draft_dir)?;
+    let s = &d.spec;
+    let (h, n, blk) = (s.hidden, toks.len(), s.block);
+    if d.target_hidden != h {
+        return Err(bad(format!("target feature width {} differs from the draft width {h}", d.target_hidden)));
+    }
+    if first == 0 || first + blk > n {
+        return Err(bad(format!("first {first}: needs 1 <= first and first + {blk} <= {n} tokens")));
+    }
+    // The target's BF16 embedding rows (anchors, mask) and lm_head.
+    let set = SafetensorsSet::open(target)?;
+    let emb = format!("{PREFIX}embed_tokens.weight");
+    for name in [emb.as_str(), "lm_head.weight"] {
+        let t = set.tensor(name).ok_or_else(|| bad(format!("no tensor {name}")))?;
+        if t.dtype != "BF16" || t.shape.iter().map(|&x| x as usize).ne([s.vocab, h]) {
+            return Err(bad(format!("{name}: {} {:?}, expected BF16 [{}, {h}]", t.dtype, t.shape, s.vocab)));
+        }
+    }
+    let lm_head = Bf16Rows { width: h, data: set.read("lm_head.weight", (s.vocab * h * 2) as u64)? };
+    let row = |tok: u32| -> Result<Vec<f64>> {
+        let mut b = vec![0u8; 2 * h];
+        set.read_range(&emb, (tok as usize * 2 * h) as u64, &mut b)?;
+        Ok(Bf16Rows { width: h, data: b }.row(0))
+    };
+    let mask = row(s.mask_token)?;
+    let anchors: Vec<usize> = (first..=n - blk).step_by(step).collect();
+    let embeds: Vec<Vec<f64>> = anchors.iter().map(|&a| Ok(d.block_embeds(&row(toks[a])?, &mask))).collect::<Result<_>>()?;
+    // One feature column `[n][h]`: a visit's attention input, or the mean of its output streams.
+    let load = |kind: &str, visit: u32| -> Result<Vec<f64>> {
+        let file = match kind {
+            "attn_in" => format!("{prefix}.L{visit}.attn_in.f32"),
+            _ => format!("{prefix}.L{visit}.out.f32"),
+        };
+        let b = std::fs::read(&file).map_err(|e| bad(format!("{file}: {e}")))?;
+        let v: Vec<f64> = b.as_chunks::<4>().0.iter().map(|c| f64::from(f32::from_le_bytes(*c))).collect();
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(bad(format!("{file}: non-finite values")));
+        }
+        let st = v.len() / (n * h);
+        if st == 0 || v.len() != st * n * h || (kind == "attn_in" && st != 1) {
+            return Err(bad(format!("{file}: {} values for {n} tokens of width {h}", v.len())));
+        }
+        Ok(v.chunks(st * h).flat_map(|r| (0..h).map(move |c| (0..st).map(|k| r[k * h + c]).sum::<f64>() / st as f64)).collect())
+    };
+    let raw = s.taps(TapStyle::NextAttnInput).config_layer_ids;
+    let (next, mean) = (s.taps(TapStyle::NextAttnInput).tap_layer_ids(), s.taps(TapStyle::OutputStreamMean).tap_layer_ids());
+    if next.iter().zip(&raw).any(|(a, k)| *a != k + 1) || mean != raw {
+        return Err(bad(format!("tap styles must shift the config ids {raw:?} by exactly 1 and 0: {next:?}, {mean:?}")));
+    }
+    let arms = [
+        ("next_attn_input", "attn_in", next),
+        ("output_stream_mean", "out_mean", mean),
+        ("attn_input_at_k", "attn_in", raw.clone()),
+        ("attn_input_at_k_plus_2", "attn_in", raw.iter().map(|k| k + 2).collect::<Vec<u32>>()),
+    ];
+    let threads = std::thread::available_parallelism().map_or(8, |v| v.get()).min(32);
+    let par = |items: &[usize], f: &(dyn Fn(usize) -> Vec<u32> + Sync)| -> Vec<Vec<u32>> {
+        let chunk = items.len().div_ceil(threads).max(1);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = items.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(|&x| f(x)).collect::<Vec<_>>())).collect();
+            hs.into_iter().flat_map(|h| h.join().expect("draft worker panicked")).collect()
+        })
+    };
+    let mut report = Vec::new();
+    for (name, kind, visits) in &arms {
+        let t1 = std::time::Instant::now();
+        let cols: Vec<Vec<f64>> = visits.iter().map(|&l| load(kind, l)).collect::<Result<_>>()?;
+        let last = *anchors.last().expect("at least one anchor");
+        // Context K/V of positions ..last, independent per position.
+        let mut cache = d.new_cache();
+        let positions: Vec<usize> = (0..last).collect();
+        let kv: Vec<_> = std::thread::scope(|sc| {
+            let chunk = positions.len().div_ceil(threads).max(1);
+            let hs: Vec<_> = positions
+                .chunks(chunk)
+                .map(|c| {
+                    let (d, cols) = (&d, &cols);
+                    sc.spawn(move || c.iter().map(|&j| d.context_kv(&cols.iter().flat_map(|col| col[j * h..(j + 1) * h].iter().copied()).collect::<Vec<f64>>(), j)).collect::<Vec<_>>())
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("context worker panicked")).collect()
+        });
+        for (k, v) in kv {
+            for (li, (k, v)) in k.into_iter().zip(v).enumerate() {
+                cache.k[li].push(k);
+                cache.v[li].push(v);
+            }
+        }
+        let idx: Vec<usize> = (0..anchors.len()).collect();
+        let paths = par(&idx, &|q| {
+            let a = anchors[q];
+            d.propose(&d.block_at(&cache, a, &embeds[q]), &lm_head, toks[a])
+        });
+        let acc: Vec<usize> = anchors.iter().zip(&paths).map(|(&a, p)| accepted(p, &toks[a + 1..a + blk])).collect();
+        let mut hist = vec![0usize; blk];
+        acc.iter().for_each(|&x| hist[x] += 1);
+        let m = acc.iter().sum::<usize>() as f64 / acc.len() as f64;
+        eprintln!("qwen4-draft-ab: {name} visits {visits:?}: mean accepted {m:.3} over {} anchors ({:.0} s)", acc.len(), t1.elapsed().as_secs_f64());
+        report.push(
+            json!({"arm": name, "tensor": kind, "config_layer_ids": raw, "visits": visits, "mean_accepted": m, "hist": hist, "accepted": acc, "paths": paths, "seconds": t1.elapsed().as_secs_f64()}),
+        );
+    }
+    let r = json!({"target": target, "draft": draft_dir, "dump": prefix, "tokens": toks, "first": first, "step": step, "block": blk, "anchors": anchors, "arms": report, "seconds": t0.elapsed().as_secs_f64()});
+    std::fs::write(out, serde_json::to_string(&r).expect("report serialises"))?;
     Ok(true)
 }
 

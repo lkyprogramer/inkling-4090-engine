@@ -394,13 +394,17 @@ struct Ops {
     q4: Qwen4Ops,
 }
 
-/// One layer's input and output streams over a whole prompt (`[tokens][streams * hidden]`) and,
-/// for a QSA layer, every token's kept blocks (ascending): what [`Session::dump`] returns.
+/// One layer's input and output streams over a whole prompt (`[tokens][streams * hidden]`), its
+/// attention input (`[tokens][hidden]`) and, for a QSA layer, every token's kept blocks
+/// (ascending): what [`Session::dump`] returns.
 #[derive(Debug, Clone, Default)]
 pub struct LayerDump {
     pub layer: usize,
     pub input: Vec<f32>,
     pub output: Vec<f32>,
+    /// The tensor the visit's attention consumes: the gated mix of the normalised streams, after the
+    /// PLE add (`TapStyle::NextAttnInput` reads it at visit `k + 1` for config id `k`).
+    pub attn_in: Vec<f32>,
     pub kept: Vec<Vec<u32>>,
 }
 
@@ -650,11 +654,13 @@ impl Session {
             } else {
                 None
             };
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt)?;
+            let mut attn_in = entry.is_some().then(Vec::new);
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, attn_in.as_mut())?;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
                 e.output.extend(s.x.to_vec_range(0, t * shw)?);
+                e.attn_in.extend(attn_in.unwrap_or_default());
                 if is_qsa {
                     e.kept.extend(kept_blocks(s, sp, t)?);
                 }
@@ -779,21 +785,39 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
     ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
 }
 
-/// One gated-residual step: normalise the streams, mix them into `s.inp`, run `sub` (which leaves
-/// its output in `s.o`), inject it back.
-fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
+/// One gated-residual step: normalise the streams, mix them into `s.inp` (appended to `tap` when
+/// given: dumps only, it synchronises the stream), run `sub` (which leaves its output in `s.o`),
+/// inject it back.
+#[allow(clippy::too_many_arguments)]
+fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: Option<&mut Vec<f32>>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
     ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
+    if let Some(a) = tap {
+        st.synchronize()?;
+        a.extend(s.inp.to_vec_range(0, nt as usize * h as usize)?);
+    }
     debug_assert!(hc.inject);
     sub(s)?;
     ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
 }
 
+/// `attn_in`: the attention input is appended to it (see [`hc_step`]).
 #[allow(clippy::too_many_arguments)]
-fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, mix: &mut MixState, ple: Option<&mut DeviceBuffer<f32>>, s: &mut Scratch, capacity: u32, nt: u32) -> Result<()> {
+fn layer_forward(
+    ops: &Ops,
+    st: &Stream,
+    sp: &Qwen4Spec,
+    l: &Layer,
+    mix: &mut MixState,
+    ple: Option<&mut DeviceBuffer<f32>>,
+    s: &mut Scratch,
+    capacity: u32,
+    nt: u32,
+    attn_in: Option<&mut Vec<f32>>,
+) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
     let eps = sp.rms_eps as f32;
@@ -807,7 +831,7 @@ fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, mix: &mut Mi
         ops.q4.ple_conv(st, &mut s.gated, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         ops.q4.add(st, &mut s.x, &s.gated, t * shw)?;
     }
-    hc_step(ops, st, sp, &l.attn_hc, s, nt, |s| match (&l.mixer, mix) {
+    hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
             let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };
@@ -844,7 +868,7 @@ fn layer_forward(ops: &Ops, st: &Stream, sp: &Qwen4Spec, l: &Layer, mix: &mut Mi
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
-    hc_step(ops, st, sp, &l.mlp_hc, s, nt, |s| {
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, None, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
