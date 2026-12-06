@@ -723,6 +723,11 @@ impl Session {
         let reg = KernelRegistry::load(ctx)?;
         let mut gemv = Gemv::new(&reg)?;
         gemv.set_launch_invariant(true);
+        // LQ-PW04 (PASS, v3.0.215): BF16 launches that share one matrix from n = 2048 up read each weight row once for up to
+        // 8 slots; every output bit is the warp-per-row kernel's. ASTRAL_SHARED_ROWS overrides it (1 turns it off).
+        if std::env::var_os("ASTRAL_SHARED_ROWS").is_none() {
+            gemv.set_shared_rows(8, 2048)?;
+        }
         let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
@@ -883,8 +888,8 @@ impl Session {
         Ok(())
     }
 
-    /// PW-04: the GEMV's shared-matrix setting `(rows, min_n)` ([`Gemv::set_shared_rows`]; `ASTRAL_SHARED_ROWS`).
-    /// It changes only the time: every output bit is the same at any setting.
+    /// PW-04: the GEMV's shared-matrix setting `(rows, min_n)` ([`Gemv::set_shared_rows`]; `ASTRAL_SHARED_ROWS`,
+    /// default `(8, 2048)`). It changes only the time: every output bit is the same at any setting.
     pub fn gemv_shared(&self) -> (u32, u32) {
         self.ops.gemv.shared_rows()
     }
