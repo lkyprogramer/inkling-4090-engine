@@ -2398,7 +2398,7 @@ mod tests {
         assert_eq!(got.len(), 5 + 3 * 2 * 34);
         assert_eq!(&got[..5], &[9u8; 5]);
         for (r, row) in rows.iter().enumerate() {
-            let exact: Vec<f32> = bf16(row).chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect();
+            let exact: Vec<f32> = bf16(row).as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect();
             let mut want = vec![0u8; 2 * 34];
             astral_quant::quantize_q8_0_into(&exact, &mut want).unwrap();
             assert_eq!(&got[5 + r * 68..5 + (r + 1) * 68], &want[..], "row {r}");
