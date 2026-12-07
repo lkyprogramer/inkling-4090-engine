@@ -1172,16 +1172,16 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     let draft_load_s = tl.elapsed().as_secs_f64();
     marks.push(("draft", ctx.mem_info()?));
     let fp_draft = format!("{:016x}", sess.plan().fingerprint());
-    let (ring, dw, ds) = if mtp {
+    let (ring, dw, ds, ddense) = if mtp {
         let (_, _, w, s) = sess.mtp_info().ok_or_else(|| bad("MTP draft not attached".into()))?;
-        (0, w, s)
+        (0, w, s, "bf16")
     } else {
         let d = sess.draft().ok_or_else(|| bad("draft not attached".into()))?;
-        (d.ring, d.weight_bytes, d.state_bytes)
+        (d.ring, d.weight_bytes, d.state_bytes, d.dense)
     };
     let mut report = json!({"dir": dir, "draft": draft_dir, "ids": ids, "capacity": cap, "tmax": tmax, "lmax": block, "block": block,
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s, "draft_load_seconds": draft_load_s,
-                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
+                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "draft_dense": ddense, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
                             "greedy": if sess.gpu_greedy() { "gpu" } else { "host" }, "moe_group": sess.moe_group(), "moe_sort": sess.moe_sort(), "p1_prefill": sess.p1_prefill(), "hc_tile": sess.hc_tile()});
     if mtp {
         report["mtp"] = json!({"depths": depths, "hnorms": hnorms.iter().map(|h| h.name()).collect::<Vec<_>>(), "experts": "nvfp4", "rotate": rotate, "fresh_check": checks});

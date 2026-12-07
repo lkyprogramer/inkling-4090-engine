@@ -100,6 +100,26 @@ struct Load<'a> {
     dense_keep: Vec<String>,
 }
 
+/// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
+/// quantised from its exact BF16 values in blocks of 32 as ggml's `quantize_row_q8_0_ref`
+/// (`astral_quant::quantize_q8_0_into`: `d = amax / 127`, round to nearest, `d` stored as f16).
+pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result<()> {
+    if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) {
+        return Err(bad(format!("Q8_0 rows: {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
+    }
+    let per_row = k / 32 * 34;
+    let start = blocks.len();
+    blocks.resize(start + b.len() / (2 * k) * per_row, 0u8);
+    let mut row = Vec::with_capacity(k);
+    for (r, src) in b.chunks_exact(2 * k).enumerate() {
+        row.clear();
+        row.extend(src.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)));
+        let o = start + r * per_row;
+        astral_quant::quantize_q8_0_into(&row, &mut blocks[o..o + per_row])?;
+    }
+    Ok(())
+}
+
 impl Load<'_> {
     fn full(name: &str) -> String {
         if name == "lm_head.weight" || name.starts_with("mtp.") {
@@ -168,7 +188,7 @@ impl Load<'_> {
         if !self.dense_q8 || self.dense_keep.iter().any(|g| g == group) {
             return self.mat(names);
         }
-        let (mut blocks, mut row, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
+        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
         for name in names {
             let (dtype, shape, b) = self.read(name)?;
             let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
@@ -177,15 +197,7 @@ impl Load<'_> {
             }
             k = *cols;
             n += rows;
-            let (kk, per_row) = (k as usize, k as usize / 32 * 34);
-            let start = blocks.len();
-            blocks.resize(start + *rows as usize * per_row, 0u8);
-            for (r, src) in b.chunks_exact(2 * kk).enumerate() {
-                row.clear();
-                row.extend(src.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)));
-                let o = start + r * per_row;
-                astral_quant::quantize_q8_0_into(&row, &mut blocks[o..o + per_row])?;
-            }
+            bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
         }
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
         let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
@@ -2353,4 +2365,38 @@ fn layer_forward(
         let sg = s.sgu.view(2 * si as usize, s.sgu.len() - 2 * si as usize)?;
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bf16_rows_q8_0;
+
+    fn bf16(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn bf16_rows_q8_0_quantises_each_row_and_appends() {
+        let rows: Vec<Vec<f32>> = (0..3).map(|r| (0..64).map(|i| ((i * 7 + r * 13) % 29) as f32 * 0.25 - 3.0).collect()).collect();
+        let raw: Vec<u8> = rows.iter().flat_map(|r| bf16(r)).collect();
+        let mut got = vec![9u8; 5];
+        bf16_rows_q8_0(&raw, 64, &mut got).unwrap();
+        assert_eq!(got.len(), 5 + 3 * 2 * 34);
+        assert_eq!(&got[..5], &[9u8; 5]);
+        for (r, row) in rows.iter().enumerate() {
+            let exact: Vec<f32> = bf16(row).chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect();
+            let mut want = vec![0u8; 2 * 34];
+            astral_quant::quantize_q8_0_into(&exact, &mut want).unwrap();
+            assert_eq!(&got[5 + r * 68..5 + (r + 1) * 68], &want[..], "row {r}");
+        }
+    }
+
+    #[test]
+    fn bf16_rows_q8_0_rejects_bad_widths() {
+        let mut out = Vec::new();
+        assert!(bf16_rows_q8_0(&[0u8; 96], 48, &mut out).is_err());
+        assert!(bf16_rows_q8_0(&[0u8; 130], 64, &mut out).is_err());
+        assert!(bf16_rows_q8_0(&[], 0, &mut out).is_err());
+        assert!(out.is_empty());
+    }
 }

@@ -69,6 +69,8 @@ pub struct GpuDraft {
     pub target_hidden: usize,
     /// Device bytes of the weights.
     pub weight_bytes: u64,
+    /// Q4-17d: the matrices' format, "bf16" (as released) or "q8" (`ASTRAL_Q4_DRAFT=q8`).
+    pub dense: &'static str,
     /// Device bytes of the ring and the buffers.
     pub state_bytes: u64,
     /// Rows of the context ring.
@@ -137,6 +139,14 @@ impl GpuDraft {
         if s.vocab as u64 > u64::from(lm_rows) || s.vocab.div_ceil(DF2_PARTS as usize) > 4096 {
             return Err(bad(format!("vocabulary {} for a LM head of {lm_rows} rows", s.vocab)));
         }
+        // Q4-17d (default bf16): ASTRAL_Q4_DRAFT=q8 loads the draft's matrices in Q8_0, each row quantised from its
+        // BF16 values as the trunk's dense Q8_0 (super::session::bf16_rows_q8_0). Norms, convolution bases and the
+        // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
+        let q8 = match std::env::var("ASTRAL_Q4_DRAFT").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
+            Ok("q8") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16 or q8"))),
+        };
         let set = SafetensorsSet::open(dir)?;
         let taps = s.target_layer_ids.len();
         let expected = 15 * s.layers + 6;
@@ -158,7 +168,14 @@ impl GpuDraft {
                 b.extend(raw(name, &[*rows, k])?);
                 n += rows;
             }
-            let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?;
+            let m = if q8 {
+                let mut blocks = Vec::new();
+                super::session::bf16_rows_q8_0(&b, k, &mut blocks)?;
+                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+                GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
+            } else {
+                GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?
+            };
             weight_bytes += m.bytes() as u64;
             Ok(m)
         };
@@ -242,6 +259,7 @@ impl GpuDraft {
             state_bytes: 0,
             target_hidden,
             weight_bytes,
+            dense: if q8 { "q8" } else { "bf16" },
             layers,
             fc,
             hidden_norm,
