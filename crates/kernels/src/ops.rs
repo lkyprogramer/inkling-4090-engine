@@ -425,6 +425,8 @@ pub struct Gemv {
     launch_invariant: bool,
     /// PW-04: the shared-matrix BF16 kernels, 2 / 4 / 8 slots per warp, and when they are used ([`Gemv::set_shared_rows`]).
     shared: [Function; 3],
+    /// Q4-17a2: the same for Q8_0 with f32 activations (`astral_gemv_q8_0_x{2,4,8}`).
+    shared_q8: [Function; 3],
     shared_rows: u32,
     shared_min_n: u32,
     /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
@@ -672,6 +674,7 @@ impl Gemv {
             split_ws: None,
             launch_invariant: false,
             shared: [f("astral_gemv_bf16_x2")?, f("astral_gemv_bf16_x4")?, f("astral_gemv_bf16_x8")?],
+            shared_q8: [f("astral_gemv_q8_0_x2")?, f("astral_gemv_q8_0_x4")?, f("astral_gemv_q8_0_x8")?],
             shared_rows: 1,
             shared_min_n: 0,
             grouped: f("astral_gemv_nvfp4_grouped")?,
@@ -1718,7 +1721,7 @@ impl Gemv {
         ];
         // Short, wide F32 / BF16 matrices: one block per row instead of one warp (not when launch-invariant).
         let rowblock = !self.launch_invariant && matches!(m.ty, GemvType::F32 | GemvType::Bf16) && m.n * slots < 2048 && m.k >= 1024;
-        if !rowblock && m.ty == GemvType::Bf16 && m.n_mats == 1 && slots > 1 && self.shared_rows > 1 && m.n >= self.shared_min_n {
+        if !rowblock && matches!(m.ty, GemvType::Bf16 | GemvType::Q8_0) && m.n_mats == 1 && slots > 1 && self.shared_rows > 1 && m.n >= self.shared_min_n {
             return self.raw_shared(stream, m, x, x_stride, y, slots);
         }
         let (f, cfg) = if rowblock {
@@ -1732,19 +1735,26 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
-    /// The shared-matrix kernel (gemv.cu `astral_gemv_bf16_x{2,4,8}`): B = `shared_rows`, or the next power of two
-    /// at or above `slots` when that is smaller; the last group of slots is masked in the kernel.
+    /// The shared-matrix kernel (gemv.cu `astral_gemv_bf16_x{2,4,8}`, Q4-17a2 `astral_gemv_q8_0_x{2,4,8}`): B =
+    /// `shared_rows`, or the next power of two at or above `slots` when that is smaller; the last group of slots is
+    /// masked in the kernel.
     fn raw_shared(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32) -> Result<()> {
         let b = self.shared_rows.min(slots.next_power_of_two());
-        let f = &self.shared[b.trailing_zeros() as usize - 1];
-        let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x, y);
+        let i = b.trailing_zeros() as usize - 1;
+        let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x, y);
         let (mut n, mut k, mut xs, mut sl) = (m.n, m.k, x_stride, slots);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), slots.div_ceil(b), 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        if m.ty == GemvType::Q8_0 {
+            let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
+            // SAFETY: params match GEMV_Q8_SHARED_ENTRY in gemv.cu; plane sizes validated at upload, x / y by the
+            // callers via `check`; n_mats == 1, so every slot reads matrix 0 (as the clamped ids of `raw` would).
+            return unsafe { self.shared_q8[i].launch(cfg, stream, &mut params) };
+        }
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
         // SAFETY: params match GEMV_SHARED_ENTRY in gemv.cu; the plane sizes were validated at upload and x / y by
         // the callers via `check`; n_mats == 1, so every slot reads matrix 0 (as the clamped ids of `raw` would).
-        unsafe { f.launch(cfg, stream, &mut params) }
+        unsafe { self.shared[i].launch(cfg, stream, &mut params) }
     }
 
     /// With `on`, F32 / BF16 matrices always take the warp-per-row kernel, so the bits of a slot's output no

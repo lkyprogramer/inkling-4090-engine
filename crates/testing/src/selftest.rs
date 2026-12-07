@@ -1367,6 +1367,34 @@ fn gemv_shared_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
             }
         }
     }
+    // Q4-17a2: the Q8_0 shared-matrix kernels against the Q8_0 warp-per-row GEMV, same slot counts.
+    for &(n, k) in &[(1000usize, 2048usize), (4096, 1024)] {
+        let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        for scale in [None, Some(0.75f32)] {
+            let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, scale.as_ref().map(std::slice::from_ref))?;
+            let smax = *slot_counts.iter().max().unwrap_or(&1);
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(smax * k, 1.0))?;
+            let zeros = DeviceBuffer::from_slice(ctx, &vec![0i32; smax])?;
+            for rows in [2u32, 4, 8] {
+                shared.set_shared_rows(rows, 0)?;
+                let (mut differ, mut nonzero, mut total) = (0usize, 0usize, 0usize);
+                for &s in &slot_counts {
+                    let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, s * n)?;
+                    let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, s * n)?;
+                    base.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &zeros.view(0, s)?)?;
+                    shared.launch_ids(&stream, &m, &dx, k as u32, &mut y1, &zeros.view(0, s)?)?;
+                    stream.synchronize()?;
+                    let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+                    differ += a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                    nonzero += b.iter().filter(|v| **v != 0.0).count();
+                    total += s * n;
+                }
+                let case = format!("n{n} k{k} B{rows} scale {scale:?}: slots {slot_counts:?} vs warp-per-row, bit for bit");
+                out.push(exact("astral_gemv_q8_0_x (shared rows)", case, differ == 0 && nonzero > total / 2, Some(format!("{differ} of {total} differ, {nonzero} nonzero"))));
+            }
+        }
+    }
     Ok(())
 }
 
