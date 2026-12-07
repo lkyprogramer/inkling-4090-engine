@@ -32,6 +32,11 @@ pub const HC_TILE_MAX_R: u32 = 256;
 pub const HC_TILE_MIN_T: u32 = 8;
 /// Largest router top-k of [`Qwen4Ops::router`].
 pub const ROUTER_MAX_K: u32 = 16;
+/// M4-D: the most heads per KV head `astral_q4_attn_sparse8_g` takes (`SPARSE_HG`).
+pub const SPARSE_HG: u32 = 8;
+/// M4-D: launches of more tokens than this (prefill) take `astral_q4_attn_sparse8_g`; verify and decode keep
+/// `astral_q4_attn_sparse8`.
+pub const SPARSE_G_MIN_T: u32 = 8;
 /// M4-B: query rows per block of `astral_q4_idx_score_rt` (64 block keys each), and the most shared memory their
 /// queries may take.
 pub const IDX_RT: u32 = 16;
@@ -81,6 +86,9 @@ pub struct Qwen4Ops {
     /// Q4-17b: FP8 QSA K / V (`astral_q4_attn_prep8`, `astral_q4_attn_sparse8`).
     attn_prep8: Function,
     attn_sparse8: Function,
+    /// M4-D: `astral_q4_attn_sparse8_g` and whether `attn_sparse8` uses it ([`Qwen4Ops::set_sparse_group`]).
+    attn_sparse8_g: Function,
+    sparse_group: bool,
     router: Function,
     rep_rows: Function,
     swiglu: Function,
@@ -124,6 +132,8 @@ impl Qwen4Ops {
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
             attn_prep8: f("astral_q4_attn_prep8")?,
             attn_sparse8: f("astral_q4_attn_sparse8")?,
+            attn_sparse8_g: f("astral_q4_attn_sparse8_g")?,
+            sparse_group: true,
             router: f("astral_q4_router")?,
             rep_rows: f("astral_q4_rep_rows")?,
             swiglu: f("astral_q4_swiglu")?,
@@ -149,7 +159,21 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.idx_rows = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_ROWS={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // M4-D (default on): ASTRAL_Q4_SPARSE_G=0 keeps astral_q4_attn_sparse8 for every launch.
+        match std::env::var_os("ASTRAL_Q4_SPARSE_G") {
+            None => {}
+            Some(v) if v == "1" => q.sparse_group = true,
+            Some(v) if v == "0" => q.sparse_group = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_SPARSE_G={}: want 0 or 1", v.to_string_lossy()))),
+        }
         Ok(q)
+    }
+
+    /// M4-D: with `on` (the default; `ASTRAL_Q4_SPARSE_G=0` turns it off) [`Qwen4Ops::attn_sparse8`] runs launches of
+    /// more than [`SPARSE_G_MIN_T`] tokens with at most [`SPARSE_HG`] heads per KV head and c at most 4 through
+    /// `astral_q4_attn_sparse8_g` (the same bits).
+    pub fn set_sparse_group(&mut self, on: bool) {
+        self.sparse_group = on;
     }
 
     /// M4-B: with `on` (the default; `ASTRAL_Q4_IDX_ROWS=0` turns it off) [`Qwen4Ops::idx_select`] scores through
@@ -800,7 +824,12 @@ impl Qwen4Ops {
             param(&mut cap),
             param(&mut ms),
         ];
-        Self::go(&self.attn_sparse8, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;
+        let hg = heads / kvh;
+        if self.sparse_group && ntok > SPARSE_G_MIN_T && hg <= SPARSE_HG && c <= 4 {
+            Self::go(&self.attn_sparse8_g, s, Self::cfg((kvh, max_splits, ntok), 128 * hg, 0), &mut p)?;
+        } else {
+            Self::go(&self.attn_sparse8, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;
+        }
         let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut ms) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, max_splits);
         let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut ms)];
         Self::go(&self.attn_sparse_merge, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p)

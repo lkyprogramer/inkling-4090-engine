@@ -62,6 +62,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_p1_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
+    q4_sparse_group_cases(ctx, &mut out)?;
     q4_kv8_cases(ctx, &mut out)?;
     Ok(out)
 }
@@ -81,6 +82,68 @@ fn e4m3(b: u8) -> f32 {
     } else {
         v
     }
+}
+
+/// M4-D: `Qwen4Ops::attn_sparse8` through `astral_q4_attn_sparse8_g` against `astral_q4_attn_sparse8`, bit for bit (the
+/// outputs and the split workspace): random e4m3 bytes (no NaN) and scales, every query's kept blocks as `idx_select`
+/// leaves them (all blocks while they number at most K, else K distinct ones), c 4. Qwen4's 16 heads on 2 KV heads at
+/// 9 and 70 queries (block splits, tails, queries that keep fewer than K), 8 heads on 2 KV heads, and 8 queries (not
+/// taken: both runs use astral_q4_attn_sparse8).
+fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, Qwen4Ops, Q4_HD};
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4D);
+    let hd = Q4_HD as usize;
+    // (heads, kv heads, K, queries, first position)
+    let cases: [(u32, u32, u32, u32, i32); 5] = [(16, 2, 64, 9, 3001), (16, 2, 512, 70, 2030), (16, 2, 32, 70, 60), (8, 2, 48, 33, 900), (16, 2, 64, 8, 3001)];
+    for (heads, kvh, k, nt, pos0) in cases {
+        let (c, cap) = (4u32, 4096u32);
+        let rows = (cap * kvh) as usize;
+        let (mut kb, mut vb) = (vec![0u8; rows * hd], vec![0u8; rows * hd]);
+        for b in kb.iter_mut().chain(vb.iter_mut()) {
+            let x = rng.next_u64() as u8;
+            *b = if x & 0x7f == 0x7f { x ^ 1 } else { x };
+        }
+        let ks: Vec<f32> = (0..rows).map(|_| 0.001 + rng.unit_f32().abs() * 0.01).collect();
+        let vs: Vec<f32> = (0..rows).map(|_| 0.001 + rng.unit_f32().abs() * 0.01).collect();
+        let (mut kept, mut nkept) = (Vec::with_capacity((nt * k) as usize), Vec::with_capacity(nt as usize));
+        for t in 0..nt {
+            let nb = (pos0 as u32 + t + 1) / c;
+            let mut row: Vec<i32> = if nb <= k { (0..nb as i32).collect() } else { Vec::with_capacity(k as usize) };
+            while row.len() < k.min(nb) as usize {
+                let b = (rng.next_u64() % u64::from(nb)) as i32;
+                if !row.contains(&b) {
+                    row.push(b);
+                }
+            }
+            row.sort_unstable();
+            nkept.push(row.len() as i32);
+            row.resize(k as usize, -1);
+            kept.extend(row);
+        }
+        let qlen = (nt * heads) as usize * hd;
+        let dq = DeviceBuffer::from_slice(ctx, &rng.vec_f32(qlen, 1.0))?;
+        let (dk8, dv8) = (DeviceBuffer::from_slice(ctx, &kb)?, DeviceBuffer::from_slice(ctx, &vb)?);
+        let (dks, dvs) = (DeviceBuffer::from_slice(ctx, &ks)?, DeviceBuffer::from_slice(ctx, &vs)?);
+        let (dkept, dn, dpos) = (DeviceBuffer::from_slice(ctx, &kept)?, DeviceBuffer::from_slice(ctx, &nkept)?, DeviceBuffer::from_slice(ctx, &[pos0])?);
+        let mut run = |group: bool| -> Result<(Vec<f32>, Vec<f32>)> {
+            q4.set_sparse_group(group);
+            let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(nt, heads, sparse_max_splits(k)))?;
+            let mut o = DeviceBuffer::<f32>::zeroed(ctx, qlen)?;
+            q4.attn_sparse8(&stream, &dq, &dk8, &dv8, &dks, &dvs, &mut work, &mut o, &dkept, &dn, k, &dpos, heads, kvh, c, cap, nt)?;
+            stream.synchronize()?;
+            Ok((o.to_vec()?, work.to_vec()?))
+        };
+        let (a, b) = (run(false)?, run(true)?);
+        let same = a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits()) && a.1.iter().zip(&b.1).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nz = b.0.iter().filter(|v| **v != 0.0).count();
+        let case = format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}: vs astral_q4_attn_sparse8, bit for bit");
+        out.push(exact("astral_q4_attn_sparse8_g", case, same && nz > b.0.len() / 2, Some(format!("{nz} of {} outputs nonzero", b.0.len()))));
+    }
+    q4.set_sparse_group(true);
+    Ok(())
 }
 
 /// Q4-17b: FP8 QSA K / V at Qwen4's shape (16 heads, 2 kv heads, 256 dims, blocks of 4).
