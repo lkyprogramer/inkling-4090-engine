@@ -2967,3 +2967,139 @@ __device__ __forceinline__ void gemm_q8_tf32(const u8* __restrict__ qs, const u8
     }
 GEMM_Q8_TF32_ENTRY(astral_gemm_q8_0_tf32, 2, 4)
 GEMM_Q8_TF32_ENTRY(astral_gemm_q8_0_tf32_s, 1, 2)
+
+// M4-C (opt-in ASTRAL_Q4_DENSE_MMA=f16): gemm_q8_tf32 on mma m16n8k16 with F16 operands and f32 sums. A Q8_0 value is
+// exact in f16; an activation is rounded to f16 (cvt.rn: the 10-bit mantissa of TF32, but a 5-bit exponent, so |x|
+// above 65,504 overflows and |x| below 2^-14 loses bits). A stage of 32 k (one Q8_0 block) is two k16 mma steps into a
+// zeroed partial, then one fmaf by the row's block scale per output, in k order, so a row's outputs do not depend on T,
+// the tile or the entry; they differ from gemm_q8_tf32's by the activations' rounding and the mma's internal sums. On
+// SM89 the f16 mma with f32 sums has twice the TF32 rate. Grid, staging and limits as gemm_q8_tf32.
+#define TF_XP16 40   // f32 activation smem row of the f16 entries: 32 + 8 pad (conflict-free 8-byte fragment reads)
+__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// Two f32 to f16 (round to nearest even), lo in the low half.
+__device__ __forceinline__ unsigned f16x2_rn(float2 v) {
+    const __half2 h = __floats2half2_rn(v.x, v.y);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+// The two int8 in bytes 0 and 1 of v to f16, exactly: 0x64XX with XX = b ^ 0x80 is 1024 + (b + 128) in f16; minus 1152.
+__device__ __forceinline__ unsigned i8x2_f16x2(unsigned v) {
+    const unsigned x = __byte_perm(v ^ 0x8080u, 0x6464u, 0x5140u);
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&x), __float2half2_rn(1152.0f));
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+template <unsigned MI, unsigned NJ>
+__device__ __forceinline__ void gemm_q8_f16(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
+                                            float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned T,
+                                            const float* __restrict__ mat_scale) {
+    constexpr unsigned BM = 32u * MI, BN = 16u * NJ;
+    __shared__ __align__(16) float xs[2][BM][TF_XP16];
+    __shared__ __align__(16) signed char wq[2][BN][TF_QP];
+    __shared__ float wd[2][BN];
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K / TF_BK;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const unsigned wm = (warp >> 1) * 16u * MI, wn = (warp & 1u) * 8u * NJ;
+    auto stage = [&](unsigned buf, unsigned k0) {
+        for (unsigned c = tid; c < BM * 8u; c += blockDim.x) {   // BM rows x 8 chunks of 4 floats
+            const unsigned r = c >> 3, col = (c & 7u) * 4u;
+            const bool ok = m0 + r < T;
+            tf_cp16(&xs[buf][r][col], x + (u64)(ok ? m0 + r : 0u) * x_stride + k0 + col, ok);
+        }
+        for (unsigned c = tid; c < BN * 2u; c += blockDim.x) {   // BN rows x 2 chunks of 16 int8
+            const unsigned r = c >> 1, col = (c & 1u) * 16u;
+            const bool ok = n0 + r < N;
+            tf_cp16(&wq[buf][r][col], qs + (u64)(ok ? n0 + r : 0u) * K + k0 + col, ok);
+        }
+        // The previous reader of wd[buf] finished before the loop's trailing __syncthreads.
+        for (unsigned r = tid; r < BN; r += blockDim.x)
+            wd[buf][r] = n0 + r < N ? __half2float(__ushort_as_half(__ldg(sc + (u64)(n0 + r) * kb + k0 / TF_BK))) : 0.0f;
+        cp_async_commit();
+    };
+    float acc[MI][NJ][4];
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    stage(0u, 0u);
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) {
+            stage(buf ^ 1u, (kt + 1u) * TF_BK);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        float part[MI][NJ][4];
+#pragma unroll
+        for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) part[i][j][0] = part[i][j][1] = part[i][j][2] = part[i][j][3] = 0.0f;
+#pragma unroll
+        for (unsigned kk = 0; kk < TF_BK; kk += 16u) {
+            unsigned a[MI][4], b[NJ][2];
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i) {
+                const unsigned r = wm + i * 16u + g, c = kk + 2u * t4;
+                a[i][0] = f16x2_rn(*reinterpret_cast<const float2*>(&xs[buf][r][c]));
+                a[i][1] = f16x2_rn(*reinterpret_cast<const float2*>(&xs[buf][r + 8u][c]));
+                a[i][2] = f16x2_rn(*reinterpret_cast<const float2*>(&xs[buf][r][c + 8u]));
+                a[i][3] = f16x2_rn(*reinterpret_cast<const float2*>(&xs[buf][r + 8u][c + 8u]));
+            }
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) {
+                const unsigned c = wn + j * 8u + g, k = kk + 2u * t4;
+                b[j][0] = i8x2_f16x2(*reinterpret_cast<const unsigned short*>(&wq[buf][c][k]));
+                b[j][1] = i8x2_f16x2(*reinterpret_cast<const unsigned short*>(&wq[buf][c][k + 8u]));
+            }
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < NJ; ++j) mma_f16(part[i][j], a[i], b[j][0], b[j][1]);
+        }
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+            const float d0 = wd[buf][c], d1 = wd[buf][c + 1u];
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i) {
+                acc[i][j][0] = __fmaf_rn(part[i][j][0], d0, acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn(part[i][j][1], d1, acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn(part[i][j][2], d0, acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn(part[i][j][3], d1, acc[i][j][3]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+#define GEMM_Q8_F16_ENTRY(NAME, MI, NJ)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,      \
+                                                           const float* __restrict__ x, float* __restrict__ y,         \
+                                                           unsigned N, unsigned K, unsigned x_stride, unsigned T,      \
+                                                           const float* __restrict__ mat_scale) {                      \
+        PDL_WAIT();                                                                                                    \
+        gemm_q8_f16<MI, NJ>(qs, aux, x, y, N, K, x_stride, T, mat_scale);                                              \
+    }
+GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16, 2, 4)
+GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16_s, 1, 2)

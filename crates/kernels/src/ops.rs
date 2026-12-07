@@ -442,6 +442,11 @@ pub struct Gemv {
     /// Q4-17a: `astral_gemm_q8_0_tf32` (and `_s`), [`Gemv::launch_tf32`] for a Q8_0 matrix.
     tf32q: Function,
     tf32q_s: Function,
+    /// M4-C: `astral_gemm_q8_0_f16` (and `_s`), and whether [`Gemv::launch_tf32`] takes them for a Q8_0 matrix
+    /// ([`Gemv::set_q8_f16`]).
+    f16q: Function,
+    f16q_s: Function,
+    q8_f16: bool,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -686,6 +691,9 @@ impl Gemv {
             tf32_s: f("astral_gemm_bf16_tf32_s")?,
             tf32q: f("astral_gemm_q8_0_tf32")?,
             tf32q_s: f("astral_gemm_q8_0_tf32_s")?,
+            f16q: f("astral_gemm_q8_0_f16")?,
+            f16q_s: f("astral_gemm_q8_0_f16_s")?,
+            q8_f16: false,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -699,6 +707,13 @@ impl Gemv {
                     (Ok(b), Ok(n)) => g.set_shared_rows(b, n)?,
                     _ => return Err(invalid(format!("ASTRAL_SHARED_ROWS={v}: want B or B:min_n"))),
                 }
+            }
+            // M4-C (default tf32; f16 is lossy): ASTRAL_Q4_DENSE_MMA=f16 runs the Q8_0 matrices of launch_tf32 on f16 mma.
+            match std::env::var_os("ASTRAL_Q4_DENSE_MMA") {
+                None => {}
+                Some(v) if v == "tf32" => g.q8_f16 = false,
+                Some(v) if v == "f16" => g.q8_f16 = true,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_MMA={}: want tf32 or f16", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -802,9 +817,14 @@ impl Gemv {
         let tile = if big { 64 } else { 32 };
         let cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
         if m.ty == GemvType::Q8_0 {
-            let f = if big { &self.tf32q } else { &self.tf32q_s };
+            let f = match (self.q8_f16, big) {
+                (false, true) => &self.tf32q,
+                (false, false) => &self.tf32q_s,
+                (true, true) => &self.f16q,
+                (true, false) => &self.f16q_s,
+            };
             let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-            // SAFETY: params match both GEMM_Q8_TF32_ENTRY kernels in gemv.cu; the value plane (k bytes per row) and the
+            // SAFETY: params match the GEMM_Q8_TF32_ENTRY and GEMM_Q8_F16_ENTRY kernels in gemv.cu (the same signature); the value plane (k bytes per row) and the
             // scale plane (k / 32 f16 per row) were validated at upload and x / y by `check`; k % 32 == 0 (each 16-byte
             // cp.async stays inside a row's block), x_stride % 4 == 0 and x 16-byte aligned; rows past `rows` or n are
             // zero-filled, not read.
@@ -1142,6 +1162,12 @@ impl Gemv {
     /// K22-N2c: switches the NVFP4 forms that flush every 32 k (the model turns them on by default).
     pub fn set_f16acc_fp4_32(&mut self, on: bool) {
         self.f16acc_fp4_32 = on;
+    }
+
+    /// M4-C: whether [`Gemv::launch_tf32`] runs a Q8_0 matrix on f16 mma (`astral_gemm_q8_0_f16`; activations rounded to
+    /// f16 instead of TF32, f32 sums) instead of TF32 mma. Off by default; `ASTRAL_Q4_DENSE_MMA=f16` turns it on.
+    pub fn set_q8_f16(&mut self, on: bool) {
+        self.q8_f16 = on;
     }
 
     /// K22-E: whether [`Gemv::launch_q8_mma4`] gives exactly what [`Gemv::launch_mma`] gives for `m`
