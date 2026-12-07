@@ -71,6 +71,9 @@ pub struct Qwen4Ops {
     idx_topk: Function,
     attn_sparse: Function,
     attn_sparse_merge: Function,
+    /// Q4-17b: FP8 QSA K / V (`astral_q4_attn_prep8`, `astral_q4_attn_sparse8`).
+    attn_prep8: Function,
+    attn_sparse8: Function,
     router: Function,
     rep_rows: Function,
     swiglu: Function,
@@ -110,6 +113,8 @@ impl Qwen4Ops {
             idx_topk: f("astral_q4_idx_topk")?,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
+            attn_prep8: f("astral_q4_attn_prep8")?,
+            attn_sparse8: f("astral_q4_attn_sparse8")?,
             router: f("astral_q4_router")?,
             rep_rows: f("astral_q4_rep_rows")?,
             swiglu: f("astral_q4_swiglu")?,
@@ -629,6 +634,142 @@ impl Qwen4Ops {
             param(&mut ms),
         ];
         Self::go(&self.attn_sparse, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;
+        let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut ms) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, max_splits);
+        let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut ms)];
+        Self::go(&self.attn_sparse_merge, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p)
+    }
+
+    /// Q4-17b: `QwenOps::attn_prep` with the K and V rows stored in FP8 E4M3 (qwen4.cu `astral_q4_attn_prep8`): `kc`,
+    /// `vc` hold `[capacity][kvh][256]` bytes and `ks`, `vs` `[capacity][kvh]` scales (amax / 448 of the row's head);
+    /// `q_out` and `gate_out` as there, bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_prep8(
+        &self,
+        s: &Stream,
+        qkv: &impl Dev<f32>,
+        row_stride: usize,
+        qn: &impl Dev<f32>,
+        kn: &impl Dev<f32>,
+        q_out: &mut impl DevMut<f32>,
+        gate_out: &mut impl DevMut<f32>,
+        kc: &mut impl DevMut<u8>,
+        vc: &mut impl DevMut<u8>,
+        ks: &mut impl DevMut<f32>,
+        vs: &mut impl DevMut<f32>,
+        pos: &impl Dev<i32>,
+        heads: u32,
+        kvh: u32,
+        rot: u32,
+        theta: f32,
+        eps: f32,
+        capacity: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let hd = Q4_HD;
+        let width = ((2 * heads + 2 * kvh) * hd) as usize;
+        if kvh == 0 || !heads.is_multiple_of(kvh) || rot > hd || !rot.is_multiple_of(2) || capacity == 0 || ntok == 0 || row_stride < width {
+            return Err(invalid(format!("qwen4 attn_prep8: heads {heads} kv {kvh} rot {rot} stride {row_stride}")));
+        }
+        let nt = ntok as usize;
+        need("attn8 qkv", qkv.dlen(), (nt - 1) * row_stride + width)?;
+        need("attn8 q norm", qn.dlen(), hd as usize)?;
+        need("attn8 k norm", kn.dlen(), hd as usize)?;
+        need("attn8 q out", q_out.dlen(), nt * (heads * hd) as usize)?;
+        need("attn8 gate out", gate_out.dlen(), nt * (heads * hd) as usize)?;
+        need("attn8 k cache", kc.dlen(), (capacity * kvh * hd) as usize)?;
+        need("attn8 v cache", vc.dlen(), (capacity * kvh * hd) as usize)?;
+        need("attn8 k scales", ks.dlen(), (capacity * kvh) as usize)?;
+        need("attn8 v scales", vs.dlen(), (capacity * kvh) as usize)?;
+        need("attn8 pos", pos.dlen(), 1)?;
+        let kp = qkv.dptr() + (2 * heads * hd) as u64 * 4;
+        let vp = kp + (kvh * hd) as u64 * 4;
+        let (mut a, mut b, mut c, mut rs, mut d, mut e, mut f, mut g) = (qkv.dptr(), kp, vp, row_stride as u32, qn.dptr(), kn.dptr(), q_out.dptr(), gate_out.dptr());
+        let (mut pk, mut pv, mut pks, mut pvs, mut pp) = (kc.dptr(), vc.dptr(), ks.dptr(), vs.dptr(), pos.dptr());
+        let (mut hh, mut kk, mut dd, mut rr, mut th, mut ep, mut cap) = (heads, kvh, hd, rot, theta, eps, capacity);
+        let mut p = [
+            param(&mut a),
+            param(&mut b),
+            param(&mut c),
+            param(&mut rs),
+            param(&mut d),
+            param(&mut e),
+            param(&mut f),
+            param(&mut g),
+            param(&mut pk),
+            param(&mut pv),
+            param(&mut pks),
+            param(&mut pvs),
+            param(&mut pp),
+            param(&mut hh),
+            param(&mut kk),
+            param(&mut dd),
+            param(&mut rr),
+            param(&mut th),
+            param(&mut ep),
+            param(&mut cap),
+        ];
+        Self::go(&self.attn_prep8, s, Self::cfg((heads + 2 * kvh, ntok, 1), hd, 0), &mut p)
+    }
+
+    /// Q4-17b: [`Self::attn_sparse`] on FP8 K / V (`astral_q4_attn_sparse8`, then the same merge): `kc`, `vc` bytes and
+    /// `ks`, `vs` scales as [`Self::attn_prep8`] writes them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse8(
+        &self,
+        s: &Stream,
+        q: &impl Dev<f32>,
+        kc: &impl Dev<u8>,
+        vc: &impl Dev<u8>,
+        ks: &impl Dev<f32>,
+        vs: &impl Dev<f32>,
+        work: &mut impl DevMut<f32>,
+        out: &mut impl DevMut<f32>,
+        kept: &impl Dev<i32>,
+        nkept: &impl Dev<i32>,
+        k: u32,
+        pos: &impl Dev<i32>,
+        heads: u32,
+        kvh: u32,
+        c: u32,
+        capacity: u32,
+        ntok: u32,
+    ) -> Result<()> {
+        let nt = ntok as usize;
+        if ntok == 0 || kvh == 0 || !heads.is_multiple_of(kvh) || c == 0 || capacity == 0 {
+            return Err(invalid(format!("qwen4 attn_sparse8: heads {heads} kv {kvh} c {c}")));
+        }
+        let max_splits = sparse_max_splits(k);
+        need("sparse8 q", q.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse8 k cache", kc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
+        need("sparse8 v cache", vc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
+        need("sparse8 k scales", ks.dlen(), (capacity * kvh) as usize)?;
+        need("sparse8 v scales", vs.dlen(), (capacity * kvh) as usize)?;
+        need("sparse8 workspace", work.dlen(), sparse_workspace(ntok, heads, max_splits))?;
+        need("sparse8 out", out.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse8 kept", kept.dlen(), nt * k as usize)?;
+        need("sparse8 nkept", nkept.dlen(), nt)?;
+        let scale = 1.0 / (Q4_HD as f32).sqrt();
+        let (mut pq, mut pk, mut pv, mut pks, mut pvs, mut pw, mut pke, mut pn) = (q.dptr(), kc.dptr(), vc.dptr(), ks.dptr(), vs.dptr(), work.dptr(), kept.dptr(), nkept.dptr());
+        let (mut kk, mut pp, mut h, mut kv, mut sc, mut cc, mut cap, mut ms) = (k, pos.dptr(), heads, kvh, scale, c, capacity, max_splits);
+        let mut p = [
+            param(&mut pq),
+            param(&mut pk),
+            param(&mut pv),
+            param(&mut pks),
+            param(&mut pvs),
+            param(&mut pw),
+            param(&mut pke),
+            param(&mut pn),
+            param(&mut kk),
+            param(&mut pp),
+            param(&mut h),
+            param(&mut kv),
+            param(&mut sc),
+            param(&mut cc),
+            param(&mut cap),
+            param(&mut ms),
+        ];
+        Self::go(&self.attn_sparse8, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;
         let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut ms) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, max_splits);
         let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut ms)];
         Self::go(&self.attn_sparse_merge, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p)

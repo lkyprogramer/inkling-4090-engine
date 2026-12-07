@@ -59,7 +59,141 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_moe_sort_cases(ctx, &mut out)?;
     q4_p1_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
+    q4_kv8_cases(ctx, &mut out)?;
     Ok(out)
+}
+
+/// FP8 E4M3 (bias 7, no infinities, S.1111.111 is NaN) to f32.
+fn e4m3(b: u8) -> f32 {
+    let (e, m) = (i32::from((b >> 3) & 15), f32::from(b & 7));
+    let v = if e == 0 {
+        m * 2f32.powi(-9)
+    } else if e == 15 && b & 7 == 7 {
+        f32::NAN
+    } else {
+        (8.0 + m) * 2f32.powi(e - 10)
+    };
+    if b & 0x80 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Q4-17b: FP8 QSA K / V at Qwen4's shape (16 heads, 2 kv heads, 256 dims, blocks of 4).
+/// - `astral_q4_attn_sparse8` against `astral_q4_attn_sparse` bit for bit: random e4m3 bytes (no NaN) with power-of-two
+///   scales, so the f16 cache holds exactly the same values; 3 queries, one with fewer kept blocks than K.
+/// - `astral_q4_attn_prep8` against `astral_qw_attn_prep`: q and gate bit for bit; every K / V row within e4m3 rounding
+///   of the f16 row (half an e4m3 step: 1/16 relative, scale / 1024 absolute), its scale amax / 448, a zero row stored
+///   as zero bytes with scale 0, and a row far above 448 kept unsaturated.
+fn q4_kv8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, Qwen4Ops, Q4_HD};
+    let reg = KernelRegistry::load(ctx)?;
+    let q4 = Qwen4Ops::new(&reg)?;
+    let qw = astral_kernels::qwen::QwenOps::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x17B);
+    let hd = Q4_HD as usize;
+    let (heads, kvh) = (16u32, 2u32);
+    {
+        let (c, cap, k, nt, pos0) = (4u32, 1024u32, 32u32, 3u32, 700i32);
+        let rows = (cap * kvh) as usize;
+        let (mut kb, mut vb) = (vec![0u8; rows * hd], vec![0u8; rows * hd]);
+        for b in kb.iter_mut().chain(vb.iter_mut()) {
+            let x = rng.next_u64() as u8;
+            *b = if x & 0x7f == 0x7f { x ^ 1 } else { x };
+        }
+        let mut pow2 = || -> Vec<f32> { (0..rows).map(|_| 2f32.powi((rng.next_u64() % 8) as i32 - 6)).collect() };
+        let (ks, vs) = (pow2(), pow2());
+        let f16 = |b: &[u8], s: &[f32]| -> Vec<u16> { b.iter().enumerate().map(|(i, &x)| astral_quant::f32_to_f16(e4m3(x) * s[i / hd])).collect() };
+        let (kh, vh) = (f16(&kb, &ks), f16(&vb, &vs));
+        let nb = (pos0 as u32 + 1) / c;
+        let mut kept: Vec<i32> = Vec::with_capacity((nt * k) as usize);
+        for _ in 0..nt {
+            let mut row: Vec<i32> = Vec::with_capacity(k as usize);
+            while row.len() < k as usize {
+                let b = (rng.next_u64() % u64::from(nb)) as i32;
+                if !row.contains(&b) {
+                    row.push(b);
+                }
+            }
+            kept.extend(row);
+        }
+        let nkept = [k as i32, 20, k as i32];
+        let qlen = (nt * heads) as usize * hd;
+        let dq = DeviceBuffer::from_slice(ctx, &rng.vec_f32(qlen, 1.0))?;
+        let (dk, dv) = (DeviceBuffer::from_slice(ctx, &kh)?, DeviceBuffer::from_slice(ctx, &vh)?);
+        let (dk8, dv8) = (DeviceBuffer::from_slice(ctx, &kb)?, DeviceBuffer::from_slice(ctx, &vb)?);
+        let (dks, dvs) = (DeviceBuffer::from_slice(ctx, &ks)?, DeviceBuffer::from_slice(ctx, &vs)?);
+        let (dkept, dn, dpos) = (DeviceBuffer::from_slice(ctx, &kept)?, DeviceBuffer::from_slice(ctx, &nkept)?, DeviceBuffer::from_slice(ctx, &[pos0])?);
+        let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(nt, heads, sparse_max_splits(k)))?;
+        let (mut o16, mut o8) = (DeviceBuffer::<f32>::zeroed(ctx, qlen)?, DeviceBuffer::<f32>::zeroed(ctx, qlen)?);
+        q4.attn_sparse(&stream, &dq, &dk, &dv, &mut work, &mut o16, &dkept, &dn, k, &dpos, heads, kvh, c, cap, nt)?;
+        q4.attn_sparse8(&stream, &dq, &dk8, &dv8, &dks, &dvs, &mut work, &mut o8, &dkept, &dn, k, &dpos, heads, kvh, c, cap, nt)?;
+        stream.synchronize()?;
+        let (a, b) = (o16.to_vec()?, o8.to_vec()?);
+        let same = a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nz = b.iter().filter(|v| **v != 0.0).count();
+        let case = format!("pos {pos0}.. x {nt}, K {k} (one query keeps 20): equals astral_q4_attn_sparse with power-of-two scales");
+        out.push(exact("astral_q4_attn_sparse8", case, same && nz > b.len() / 2, Some(format!("{nz} of {} outputs nonzero", b.len()))));
+    }
+    {
+        let (cap, nt, pos0, rot) = (64u32, 3u32, 5i32, 64u32);
+        let width = (2 * heads + 2 * kvh) as usize * hd;
+        let stride = width + 320;
+        let mut x = rng.vec_f32(nt as usize * stride, 1.0);
+        let vofs = (2 * heads + kvh) as usize * hd;
+        x[stride + vofs..stride + vofs + hd].fill(0.0);
+        for v in &mut x[2 * stride + vofs + hd..2 * stride + vofs + 2 * hd] {
+            *v *= 1000.0;
+        }
+        let qn: Vec<f32> = rng.vec_f32(hd, 0.1).iter().map(|v| 1.0 + v).collect();
+        let kn: Vec<f32> = rng.vec_f32(hd, 0.1).iter().map(|v| 1.0 + v).collect();
+        let (dx, dqn, dkn) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &qn)?, DeviceBuffer::from_slice(ctx, &kn)?);
+        let dpos = DeviceBuffer::from_slice(ctx, &[pos0])?;
+        let qlen = (nt * heads) as usize * hd;
+        let z = || DeviceBuffer::<f32>::zeroed(ctx, qlen);
+        let (mut q1, mut g1, mut q2, mut g2) = (z()?, z()?, z()?, z()?);
+        let n = (cap * kvh) as usize * hd;
+        let (mut kc, mut vc) = (DeviceBuffer::<u16>::zeroed(ctx, n)?, DeviceBuffer::<u16>::zeroed(ctx, n)?);
+        let (mut kc8, mut vc8) = (DeviceBuffer::<u8>::zeroed(ctx, n)?, DeviceBuffer::<u8>::zeroed(ctx, n)?);
+        let (mut ks, mut vs) = (DeviceBuffer::<f32>::zeroed(ctx, (cap * kvh) as usize)?, DeviceBuffer::<f32>::zeroed(ctx, (cap * kvh) as usize)?);
+        qw.attn_prep(&stream, &dx, stride, &dqn, &dkn, &mut q1, &mut g1, &mut kc, &mut vc, &dpos, heads, kvh, rot, 1e7, 1e-6, cap, nt)?;
+        q4.attn_prep8(&stream, &dx, stride, &dqn, &dkn, &mut q2, &mut g2, &mut kc8, &mut vc8, &mut ks, &mut vs, &dpos, heads, kvh, rot, 1e7, 1e-6, cap, nt)?;
+        stream.synchronize()?;
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let qg = bits(&q1.to_vec()?, &q2.to_vec()?) && bits(&g1.to_vec()?, &g2.to_vec()?);
+        out.push(exact("astral_q4_attn_prep8", "q and gate equal astral_qw_attn_prep's".into(), qg, None));
+        let (kh, vh, k8, v8, ksv, vsv) = (kc.to_vec()?, vc.to_vec()?, kc8.to_vec()?, vc8.to_vec()?, ks.to_vec()?, vs.to_vec()?);
+        let (mut worst, mut ok, mut zeros, mut big) = (0f64, true, 0usize, 0f32);
+        for (h16, b8, s) in [(&kh, &k8, &ksv), (&vh, &v8, &vsv)] {
+            for t in 0..nt as usize {
+                for h in 0..kvh as usize {
+                    let row = (pos0 as usize + t) * kvh as usize + h;
+                    let a: Vec<f32> = h16[row * hd..(row + 1) * hd].iter().map(|&u| astral_quant::f16_to_f32(u)).collect();
+                    let bytes = &b8[row * hd..(row + 1) * hd];
+                    let amax = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let sc = s[row];
+                    if amax == 0.0 {
+                        zeros += 1;
+                        ok &= sc == 0.0 && bytes.iter().all(|&b| b == 0);
+                        continue;
+                    }
+                    big = big.max(amax);
+                    ok &= (f64::from(sc) * 448.0 - f64::from(amax)).abs() <= f64::from(amax) * 1e-3;
+                    for (&av, &bv) in a.iter().zip(bytes) {
+                        let d = f64::from(e4m3(bv) * sc);
+                        let tol = f64::from(av.abs()) * (1.0 / 16.0 + 1.0 / 1024.0) + f64::from(sc) / 1024.0;
+                        worst = worst.max((d - f64::from(av)).abs() / tol);
+                    }
+                }
+            }
+        }
+        let pass = ok && zeros == 1 && big > 448.0 && worst <= 1.0;
+        let case = "K / V rows within e4m3 rounding of the f16 rows, scale amax / 448, a zero row, a row above 448".to_string();
+        out.push(exact("astral_q4_attn_prep8", case, pass, Some(format!("worst error / tolerance {worst:.3}; zero rows {zeros}; largest amax {big:.1}"))));
+    }
+    Ok(())
 }
 
 /// Q4-14e: `astral_q4_hc_mix_tiled` against `astral_q4_hc_mix` bit for bit (the sub-layer input and the inject scales):

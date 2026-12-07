@@ -143,7 +143,7 @@ fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model::qwen4::se
     Ok((
         json!({
             "total": total, "used": marks.iter().map(|(n, (f, t))| json!({"mark": n, "used": (t - f) as u64})).collect::<Vec<_>>(),
-            "weight_bytes": weight_bytes, "dense": sess.w.dense, "workspace_estimate": astral_model::qwen4::memory::workspace_estimate(&sess.w.spec, tmax as u64),
+            "weight_bytes": weight_bytes, "dense": sess.w.dense, "kv": sess.kv_mode(), "workspace_estimate": astral_model::qwen4::memory::workspace_estimate(&sess.w.spec, tmax as u64),
             "ledger": ledger.iter().map(|r| json!({"name": r.0, "planned": r.1, "allocated": r.2})).collect::<Vec<_>>(),
             "ledger_match": ok, "state_allocated": ledger.iter().map(|r| r.2).sum::<u64>(),
         }),

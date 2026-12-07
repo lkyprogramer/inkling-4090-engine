@@ -330,9 +330,9 @@ struct MtpDraft {
 
 impl MtpDraft {
     fn state_bytes(&self) -> u64 {
-        let MixState::Qsa { kc, vc, raw, bkeys } = &self.state else { return 0 };
+        let MixState::Qsa { kv, raw, bkeys } = &self.state else { return 0 };
         [
-            kc.bytes() + vc.bytes(),
+            kv.bytes(),
             raw.bytes() + bkeys.bytes(),
             self.th.bytes() + self.hin.bytes(),
             self.carry.bytes() + self.selfh.bytes(),
@@ -540,7 +540,47 @@ impl Weights {
 
 enum MixState {
     Gdn { conv: DeviceBuffer<f32>, ssm: DeviceBuffer<f32> },
-    Qsa { kc: DeviceBuffer<u16>, vc: DeviceBuffer<u16>, raw: DeviceBuffer<f32>, bkeys: DeviceBuffer<f32> },
+    Qsa { kv: QsaKv, raw: DeviceBuffer<f32>, bkeys: DeviceBuffer<f32> },
+}
+
+/// One QSA layer's K / V rows (`[capacity][kv heads][256]`): f16, or Q4-17b's FP8 E4M3 with one f32 scale per
+/// (position, kv head) of K and of V (`ASTRAL_Q4_KV=fp8`; `Qwen4Ops::attn_prep8` / `attn_sparse8`).
+enum QsaKv {
+    F16 { kc: DeviceBuffer<u16>, vc: DeviceBuffer<u16> },
+    Fp8 { kc: DeviceBuffer<u8>, vc: DeviceBuffer<u8>, ks: DeviceBuffer<f32>, vs: DeviceBuffer<f32> },
+}
+
+impl QsaKv {
+    fn new(ctx: &Arc<Context>, rows: usize, kvh: usize, hd: usize, fp8: bool) -> Result<Self> {
+        let n = rows * kvh * hd;
+        Ok(if fp8 {
+            Self::Fp8 { kc: DeviceBuffer::zeroed(ctx, n)?, vc: DeviceBuffer::zeroed(ctx, n)?, ks: DeviceBuffer::zeroed(ctx, rows * kvh)?, vs: DeviceBuffer::zeroed(ctx, rows * kvh)? }
+        } else {
+            Self::F16 { kc: DeviceBuffer::zeroed(ctx, n)?, vc: DeviceBuffer::zeroed(ctx, n)? }
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::F16 { kc, vc } => kc.bytes() + vc.bytes(),
+            Self::Fp8 { kc, vc, ks, vs } => kc.bytes() + vc.bytes() + ks.bytes() + vs.bytes(),
+        }
+    }
+
+    fn zero_async(&mut self, st: &Stream) -> Result<()> {
+        match self {
+            Self::F16 { kc, vc } => {
+                kc.zero_async(st)?;
+                vc.zero_async(st)
+            }
+            Self::Fp8 { kc, vc, ks, vs } => {
+                kc.zero_async(st)?;
+                vc.zero_async(st)?;
+                ks.zero_async(st)?;
+                vs.zero_async(st)
+            }
+        }
+    }
 }
 
 /// Q4-14d: f16 copies of the routed slots' inputs (`Gemv::launch_mma`'s activations) and its work lists.
@@ -924,6 +964,8 @@ pub struct Session {
     gpu_greedy: bool,
     /// Q4-13M: the native MTP draft.
     mtp: Option<MtpDraft>,
+    /// Q4-17b: the trunk's QSA K / V are FP8 (`ASTRAL_Q4_KV=fp8`); the MTP draft's stay f16.
+    kv8: bool,
 }
 
 impl Session {
@@ -975,6 +1017,12 @@ impl Session {
         let score_rows = indexer_score_rows(tmax as u64, nbmax as u64, score_bytes) as usize;
         let kb = q.block_topk() as usize;
         let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
+        // Q4-17b (default f16): ASTRAL_Q4_KV=fp8 keeps the trunk's QSA K / V in FP8 E4M3 (see QsaKv).
+        let kv8 = match std::env::var("ASTRAL_Q4_KV").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("f16") => false,
+            Ok("fp8") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_KV={v:?}: want f16 or fp8"))),
+        };
         let plan = match &lw {
             None => ExecutionPlan::trunk(&s, None),
             Some(l) => ExecutionPlan::looped(&s, l.core.clone(), l.passes),
@@ -995,14 +1043,7 @@ impl Session {
         for v in &plan.visits {
             match v.kind {
                 LayerKind::Gdn => gdn[v.state_slot as usize] = Some(MixState::Gdn { conv: z(3 * qkvw)?, ssm: z(vh * dv * dv)? }),
-                LayerKind::Qsa => {
-                    qsa[v.state_slot as usize] = Some(MixState::Qsa {
-                        kc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
-                        vc: DeviceBuffer::zeroed(ctx, capacity as usize * kvh * hd)?,
-                        raw: z(ring * idim)?,
-                        bkeys: z(nbmax * idim)?,
-                    })
-                }
+                LayerKind::Qsa => qsa[v.state_slot as usize] = Some(MixState::Qsa { kv: QsaKv::new(ctx, capacity as usize, kvh, hd, kv8)?, raw: z(ring * idim)?, bkeys: z(nbmax * idim)? }),
             }
             if v.ple_inject {
                 ple_conv.push(z(hist * sh)?);
@@ -1101,6 +1142,7 @@ impl Session {
             poisoned: false,
             fault: TxnFault::None,
             score_bytes,
+            kv8,
             lw,
             ls,
             pass,
@@ -1151,9 +1193,8 @@ impl Session {
                     conv.zero_async(&self.stream)?;
                     ssm.zero_async(&self.stream)?;
                 }
-                MixState::Qsa { kc, vc, raw, bkeys } => {
-                    kc.zero_async(&self.stream)?;
-                    vc.zero_async(&self.stream)?;
+                MixState::Qsa { kv, raw, bkeys } => {
+                    kv.zero_async(&self.stream)?;
                     raw.zero_async(&self.stream)?;
                     bkeys.zero_async(&self.stream)?;
                 }
@@ -1162,9 +1203,8 @@ impl Session {
         for c in &mut self.ple_conv {
             c.zero_async(&self.stream)?;
         }
-        if let Some(MtpDraft { state: MixState::Qsa { kc, vc, raw, bkeys }, has_carry, .. }) = self.mtp.as_mut() {
-            kc.zero_async(&self.stream)?;
-            vc.zero_async(&self.stream)?;
+        if let Some(MtpDraft { state: MixState::Qsa { kv, raw, bkeys }, has_carry, .. }) = self.mtp.as_mut() {
+            kv.zero_async(&self.stream)?;
             raw.zero_async(&self.stream)?;
             bkeys.zero_async(&self.stream)?;
             *has_carry = false;
@@ -1212,6 +1252,15 @@ impl Session {
         }
     }
 
+    /// Q4-17b: how the trunk keeps its QSA K / V ("f16" or "fp8").
+    pub fn kv_mode(&self) -> &'static str {
+        if self.kv8 {
+            "fp8"
+        } else {
+            "f16"
+        }
+    }
+
     /// Bytes of device state a speculative step copies (GDN conv tails and recurrences, PLE conv
     /// histories): the snapshot [`Session::verify`] allocates once.
     pub fn snapshot_bytes(&self) -> u64 {
@@ -1232,7 +1281,7 @@ impl Session {
     pub fn state_ledger(&self) -> Result<Vec<(&'static str, u64, u64)>> {
         let sp = &self.w.spec;
         let n = memory::StateCounts::of_plan(sp, &self.plan).map_err(bad)?;
-        let mut planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some());
+        let mut planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some(), self.kv8);
         if self.rec.is_some() {
             planned.push(memory::Item { name: "txn_record", bytes: memory::record_bytes(sp, n, self.s.lmax as u64), estimate: false });
         }
@@ -1251,8 +1300,8 @@ impl Session {
                     add("gdn_conv_tail", b(conv.bytes()));
                     add("gdn_state", b(ssm.bytes()));
                 }
-                MixState::Qsa { kc, vc, raw, bkeys } => {
-                    add("qsa_kv", b(kc.bytes() + vc.bytes()));
+                MixState::Qsa { kv, raw, bkeys } => {
+                    add("qsa_kv", b(kv.bytes()));
                     add("indexer_raw_ring", b(raw.bytes()));
                     add("indexer_block_keys", b(bkeys.bytes()));
                 }
@@ -1538,12 +1587,7 @@ impl Session {
         let nbmax = (self.capacity / c) as usize;
         let (kvh, hd, idim) = (q.kv_heads as usize, q.head_dim as usize, q.index_head_dim as usize);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(&self.ctx, n.max(1));
-        let state = MixState::Qsa {
-            kc: DeviceBuffer::zeroed(&self.ctx, self.capacity as usize * kvh * hd)?,
-            vc: DeviceBuffer::zeroed(&self.ctx, self.capacity as usize * kvh * hd)?,
-            raw: z(ring * idim)?,
-            bkeys: z(nbmax * idim)?,
-        };
+        let state = MixState::Qsa { kv: QsaKv::new(&self.ctx, self.capacity as usize, kvh, hd, false)?, raw: z(ring * idim)?, bkeys: z(nbmax * idim)? };
         let m = MtpDraft {
             w,
             norm,
@@ -2199,7 +2243,7 @@ fn layer_forward(
             ops.q4.gated_norm(st, &s.core, &z, row, norm, &mut s.gn, g.value_heads, g.value_dim, eps, gate, nt)?;
             mm(ops, st, out, &s.gn, &mut s.o, t, &s.zero_ids)
         }
-        (Mixer::Qsa { wqkvi, wo, q_norm, k_norm, iq_norm, ik_norm }, MixState::Qsa { kc, vc, raw, bkeys }) => {
+        (Mixer::Qsa { wqkvi, wo, q_norm, k_norm, iq_norm, ik_norm }, MixState::Qsa { kv, raw, bkeys }) => {
             let q = &sp.qsa;
             let (heads, kvh, hd) = (q.heads, q.kv_heads, q.head_dim);
             let row = wqkvi.n as usize;
@@ -2207,10 +2251,20 @@ fn layer_forward(
             let theta = q.rope_theta as f32;
             let kb = q.block_topk();
             mm(ops, st, wqkvi, &s.inp, &mut s.qkvi, t, &s.zero_ids)?;
-            ops.qw.attn_prep(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?;
+            match kv {
+                QsaKv::F16 { kc, vc } => ops.qw.attn_prep(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?,
+                QsaKv::Fp8 { kc, vc, ks, vs } => {
+                    ops.q4.attn_prep8(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, ks, vs, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?
+                }
+            }
             ops.q4.idx_prep(st, &s.qkvi, row, off, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
             ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
-            ops.q4.attn_sparse(st, &s.q, &*kc, &*vc, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?;
+            match kv {
+                QsaKv::F16 { kc, vc } => ops.q4.attn_sparse(st, &s.q, &*kc, &*vc, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?,
+                QsaKv::Fp8 { kc, vc, ks, vs } => {
+                    ops.q4.attn_sparse8(st, &s.q, &*kc, &*vc, &*ks, &*vs, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?
+                }
+            }
             ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
             mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids)
         }

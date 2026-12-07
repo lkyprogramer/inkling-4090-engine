@@ -286,8 +286,19 @@ fn indexer_items(s: &Qwen4Spec, n: StateCounts, rows: u64, chunk: u64, score_byt
 /// the indexer scores capped at `score_bytes`: the state items, the indexer ring and scores, and
 /// the speculative snapshot once a verify has allocated it. LQ-F03: the session reports its buffers
 /// against these items byte for byte ([`super::session::Session::state_ledger`]).
-pub fn session_state(s: &Qwen4Spec, n: StateCounts, capacity: u64, tmax: u64, score_bytes: u64, snapshot: bool) -> Vec<Item> {
+/// Q4-17b: QSA K / V bytes for `rows` positions in FP8 E4M3, with one f32 scale per (position, kv head) of K and of V.
+pub fn qsa_kv8_bytes(s: &Qwen4Spec, n: StateCounts, rows: u64) -> u64 {
+    let q = &s.qsa;
+    n.qsa * rows * 2 * q.kv_heads as u64 * (q.head_dim as u64 + 4)
+}
+
+pub fn session_state(s: &Qwen4Spec, n: StateCounts, capacity: u64, tmax: u64, score_bytes: u64, snapshot: bool, kv8: bool) -> Vec<Item> {
     let mut v = state_items_for(s, n, Profile::P0, capacity, 0);
+    if kv8 {
+        for it in v.iter_mut().filter(|i| i.name == "qsa_kv") {
+            it.bytes = qsa_kv8_bytes(s, n, capacity);
+        }
+    }
     v.extend(indexer_items(s, n, capacity, tmax, score_bytes));
     if snapshot {
         v.push(Item { name: "txn_snapshot", bytes: snapshot_bytes(s, n), estimate: false });
@@ -396,13 +407,25 @@ mod tests {
         assert_eq!(p3.states, n3);
         assert!(p3.device_total() > p1.device_total());
         // The session ledger is the plan's state and indexer items at the session's own sizes.
-        let ss = session_state(&s, n3, 8192, 1024, INDEXER_SCORE_BYTES, false);
+        let ss = session_state(&s, n3, 8192, 1024, INDEXER_SCORE_BYTES, false, false);
         for it in &ss {
             assert_eq!(it.bytes, item(&p3, it.name), "{}", it.name);
         }
         assert_eq!(ss.len(), 7);
-        let snap = session_state(&s, StateCounts::trunk(&s), 8192, 128, INDEXER_SCORE_BYTES, true);
+        let snap = session_state(&s, StateCounts::trunk(&s), 8192, 128, INDEXER_SCORE_BYTES, true, false);
         assert_eq!(snap.last().map(|i| (i.name, i.bytes)), Some(("txn_snapshot", 66_158_592)));
+        // Q4-17b: FP8 K / V are one byte per value plus a K and a V scale per (position, kv head); only qsa_kv changes.
+        let kv8 = session_state(&s, StateCounts::trunk(&s), 8192, 128, INDEXER_SCORE_BYTES, true, true);
+        let f16 = &snap;
+        let qkv = |v: &[Item]| v.iter().find(|i| i.name == "qsa_kv").unwrap().bytes;
+        let q = &s.qsa;
+        let n = StateCounts::trunk(&s);
+        assert_eq!(qkv(f16), n.qsa * 8192 * 2 * q.kv_heads as u64 * q.head_dim as u64 * 2);
+        assert_eq!(qkv(&kv8), n.qsa * 8192 * 2 * q.kv_heads as u64 * (q.head_dim as u64 + 4));
+        assert_eq!(kv8.len(), f16.len());
+        for (a, b) in kv8.iter().zip(f16.iter()).filter(|(a, _)| a.name != "qsa_kv") {
+            assert_eq!((a.name, a.bytes), (b.name, b.bytes));
+        }
         // A plan the session would refuse is refused here too.
         // (visit 1 is the second GDN layer; slot 0 already belongs to visit 0)
         let mut bad = trunk.clone();
