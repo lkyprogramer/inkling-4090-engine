@@ -437,6 +437,9 @@ pub struct Gemv {
     /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
     tf32: Function,
     tf32_s: Function,
+    /// Q4-17a: `astral_gemm_q8_0_tf32` (and `_s`), [`Gemv::launch_tf32`] for a Q8_0 matrix.
+    tf32q: Function,
+    tf32q_s: Function,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -678,6 +681,8 @@ impl Gemv {
             moe_sort: true,
             tf32: f("astral_gemm_bf16_tf32")?,
             tf32_s: f("astral_gemm_bf16_tf32_s")?,
+            tf32q: f("astral_gemm_q8_0_tf32")?,
+            tf32q_s: f("astral_gemm_q8_0_tf32_s")?,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -770,29 +775,40 @@ impl Gemv {
         (self.p1_dense, self.p1_moe)
     }
 
-    /// Q4-14d: whether [`Gemv::launch_tf32`] takes `m` with rows `x_stride` floats apart: one BF16 matrix,
-    /// `k % 32 == 0` and `x_stride % 4 == 0`.
+    /// Q4-14d: whether [`Gemv::launch_tf32`] takes `m` with rows `x_stride` floats apart: one BF16 or (Q4-17a) Q8_0
+    /// matrix, `k % 32 == 0` and `x_stride % 4 == 0`.
     pub fn tf32_fits(m: &GemvMatrix, x_stride: u32) -> bool {
-        m.ty == GemvType::Bf16 && m.n_mats == 1 && m.k.is_multiple_of(32) && x_stride.is_multiple_of(4)
+        matches!(m.ty, GemvType::Bf16 | GemvType::Q8_0) && m.n_mats == 1 && m.k.is_multiple_of(32) && x_stride.is_multiple_of(4)
     }
 
     /// Q4-14d: `y[t] = W x[t]` for `t < rows` of a BF16 matrix on tensor cores, TF32 activations and f32 sums
-    /// (gemv.cu `astral_gemm_bf16_tf32`). A row's outputs do not depend on `rows`; they differ from
-    /// [`Gemv::launch`]'s by the activations' TF32 rounding and the order of the sums.
+    /// (gemv.cu `astral_gemm_bf16_tf32`); Q4-17a: of a Q8_0 matrix (`astral_gemm_q8_0_tf32`, each block's partial sum
+    /// times its scale). A row's outputs do not depend on `rows`; they differ from [`Gemv::launch`]'s by the
+    /// activations' TF32 rounding and the order of the sums.
     pub fn launch_tf32(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
         if !Self::tf32_fits(m, x_stride) || rows == 0 || x.dptr() % 16 != 0 {
             return Err(invalid(format!("gemm tf32: {:?} x{} n {} k {}, x stride {x_stride}, {rows} rows", m.ty, m.n_mats, m.n, m.k)));
         }
         Self::check(m, x.dlen(), x_stride, y.dlen(), rows)?;
-        let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x.dptr(), y.dptr());
+        let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.dptr(), y.dptr());
         let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
         // 64 x 64 tiles, or 32 x 32 when those would leave fewer than 256 blocks (two per SM of a 4090); both entries sum
         // every output in the same order, so the choice does not change a bit.
         let big = m.n.div_ceil(64) * rows.div_ceil(64) >= 256;
-        let (f, tile) = if big { (&self.tf32, 64) } else { (&self.tf32_s, 32) };
+        let tile = if big { 64 } else { 32 };
         let cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
+        if m.ty == GemvType::Q8_0 {
+            let f = if big { &self.tf32q } else { &self.tf32q_s };
+            let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
+            // SAFETY: params match both GEMM_Q8_TF32_ENTRY kernels in gemv.cu; the value plane (k bytes per row) and the
+            // scale plane (k / 32 f16 per row) were validated at upload and x / y by `check`; k % 32 == 0 (each 16-byte
+            // cp.async stays inside a row's block), x_stride % 4 == 0 and x 16-byte aligned; rows past `rows` or n are
+            // zero-filled, not read.
+            return unsafe { f.launch(cfg, stream, &mut params) };
+        }
+        let f = if big { &self.tf32 } else { &self.tf32_s };
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
         // SAFETY: params match both GEMM_TF32_ENTRY kernels in gemv.cu; the plane was validated at upload and x / y by `check`;
         // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
         // rows past `rows` or n are zero-filled, not read.

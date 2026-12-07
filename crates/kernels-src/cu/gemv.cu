@@ -2791,3 +2791,123 @@ __device__ __forceinline__ void gemm_bf16_tf32(const u8* __restrict__ qs, const 
     }
 GEMM_TF32_ENTRY(astral_gemm_bf16_tf32, 2, 4)
 GEMM_TF32_ENTRY(astral_gemm_bf16_tf32_s, 1, 2)
+
+// Q4-17a (dense Q8_0, opt-in ASTRAL_Q4_DENSE=q8): gemm_bf16_tf32 for a Q8_0 matrix (value plane: K int8 per row; scale
+// plane: K / 32 f16 per row, astral_quant::repack_q8_0). TF_BK is the Q8_0 block, so a stage of 32 k is one block per
+// weight row: its four k8 mma steps run on the int8 values (exact in TF32) into a zeroed partial, which is then
+// multiplied by the row's block scale and added to the f32 sum (one fmaf per output and block, in k order). Activations
+// are rounded to TF32 as in gemm_bf16_tf32, so a row's outputs do not depend on T, the tile or the entry; they differ
+// from the Q8_0 GEMV's (P0) by the activations' TF32 rounding and the order of the sums. Grid and limits as there.
+#define TF_QP 48   // int8 weight smem row: 32 + 16 pad (16-byte aligned rows; a quad's bytes share one word)
+template <unsigned MI, unsigned NJ>
+__device__ __forceinline__ void gemm_q8_tf32(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
+                                             float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned T,
+                                             const float* __restrict__ mat_scale) {
+    constexpr unsigned BM = 32u * MI, BN = 16u * NJ;
+    __shared__ __align__(16) float xs[2][BM][TF_XP];
+    __shared__ __align__(16) signed char wq[2][BN][TF_QP];
+    __shared__ float wd[2][BN];
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K / TF_BK;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const unsigned wm = (warp >> 1) * 16u * MI, wn = (warp & 1u) * 8u * NJ;
+    auto stage = [&](unsigned buf, unsigned k0) {
+        for (unsigned c = tid; c < BM * 8u; c += blockDim.x) {   // BM rows x 8 chunks of 4 floats
+            const unsigned r = c >> 3, col = (c & 7u) * 4u;
+            const bool ok = m0 + r < T;
+            tf_cp16(&xs[buf][r][col], x + (u64)(ok ? m0 + r : 0u) * x_stride + k0 + col, ok);
+        }
+        for (unsigned c = tid; c < BN * 2u; c += blockDim.x) {   // BN rows x 2 chunks of 16 int8
+            const unsigned r = c >> 1, col = (c & 1u) * 16u;
+            const bool ok = n0 + r < N;
+            tf_cp16(&wq[buf][r][col], qs + (u64)(ok ? n0 + r : 0u) * K + k0 + col, ok);
+        }
+        // The previous reader of wd[buf] finished before the loop's trailing __syncthreads.
+        for (unsigned r = tid; r < BN; r += blockDim.x)
+            wd[buf][r] = n0 + r < N ? __half2float(__ushort_as_half(__ldg(sc + (u64)(n0 + r) * kb + k0 / TF_BK))) : 0.0f;
+        cp_async_commit();
+    };
+    float acc[MI][NJ][4];
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    stage(0u, 0u);
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) {
+            stage(buf ^ 1u, (kt + 1u) * TF_BK);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        float part[MI][NJ][4];
+#pragma unroll
+        for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) part[i][j][0] = part[i][j][1] = part[i][j][2] = part[i][j][3] = 0.0f;
+#pragma unroll
+        for (unsigned kk = 0; kk < TF_BK; kk += 8u) {
+            unsigned a[MI][4], b[NJ][2];
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i) {
+                const unsigned r = wm + i * 16u + g;
+                a[i][0] = tf32_rna(xs[buf][r][kk + t4]);
+                a[i][1] = tf32_rna(xs[buf][r + 8u][kk + t4]);
+                a[i][2] = tf32_rna(xs[buf][r][kk + t4 + 4u]);
+                a[i][3] = tf32_rna(xs[buf][r + 8u][kk + t4 + 4u]);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) {
+                const unsigned c = wn + j * 8u + g;
+                b[j][0] = __float_as_uint((float)wq[buf][c][kk + t4]);
+                b[j][1] = __float_as_uint((float)wq[buf][c][kk + t4 + 4u]);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < NJ; ++j) mma_tf32(part[i][j], a[i], b[j][0], b[j][1]);
+        }
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+            const float d0 = wd[buf][c], d1 = wd[buf][c + 1u];
+#pragma unroll
+            for (unsigned i = 0; i < MI; ++i) {
+                acc[i][j][0] = __fmaf_rn(part[i][j][0], d0, acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn(part[i][j][1], d1, acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn(part[i][j][2], d0, acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn(part[i][j][3], d1, acc[i][j][3]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+#define GEMM_Q8_TF32_ENTRY(NAME, MI, NJ)                                                                               \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,      \
+                                                           const float* __restrict__ x, float* __restrict__ y,         \
+                                                           unsigned N, unsigned K, unsigned x_stride, unsigned T,      \
+                                                           const float* __restrict__ mat_scale) {                      \
+        PDL_WAIT();                                                                                                    \
+        gemm_q8_tf32<MI, NJ>(qs, aux, x, y, N, K, x_stride, T, mat_scale);                                             \
+    }
+GEMM_Q8_TF32_ENTRY(astral_gemm_q8_0_tf32, 2, 4)
+GEMM_Q8_TF32_ENTRY(astral_gemm_q8_0_tf32_s, 1, 2)

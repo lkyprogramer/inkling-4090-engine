@@ -167,6 +167,57 @@ fn q4_p1_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let same = part.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits());
         out.push(exact("astral_gemm_bf16_tf32", case("the first 9 rows keep their bits in a 9-row launch"), same, None));
     }
+    // Q4-17a: astral_gemm_q8_0_tf32 on random Q8_0 blocks, the same three checks against the dequantised weights
+    // (q * f16 d, exact in f64) and the Q8_0 GEMV.
+    for &(n, k, rows) in &[(1025usize, 2048usize, 130usize), (2048, 512, 9), (256, 2048, 64), (192, 4096, 70), (4096, 512, 256)] {
+        let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        let mut w = vec![0f64; n * k];
+        for (b, blk) in raw.as_chunks::<34>().0.iter().enumerate() {
+            let d = f64::from(astral_quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+            for j in 0..32 {
+                w[b * 32 + j] = d * f64::from(blk[2 + j] as i8);
+            }
+        }
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
+        let x = rng.vec_f32(rows * k, 1.0);
+        let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let run = |r: usize| -> Result<Vec<f32>> {
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, r * n)?;
+            g.launch_tf32(&stream, &m, &dx, k as u32, &mut y, r as u32)?;
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let (full, part) = (run(rows)?, run(9)?);
+        let zid = DeviceBuffer::<i32>::zeroed(ctx, rows)?;
+        let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, rows * n)?;
+        g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &zid)?;
+        stream.synchronize()?;
+        let p0 = y0.to_vec()?;
+        let (mut want, mut l1) = (vec![0f32; rows * n], vec![0f64; rows * n]);
+        for t in 0..rows {
+            let xr: Vec<f64> = x[t * k..(t + 1) * k].iter().map(|&v| tf32(v)).collect();
+            for r in 0..n {
+                let (mut acc, mut a) = (0f64, 0f64);
+                for (wv, xv) in w[r * k..(r + 1) * k].iter().zip(&xr) {
+                    let p = wv * xv;
+                    acc += p;
+                    a += p.abs();
+                }
+                want[t * n + r] = acc as f32;
+                l1[t * n + r] = a;
+            }
+        }
+        let case = |what: &str| format!("n{n} k{k} rows {rows}: {what}");
+        let nz = full.iter().filter(|v| **v != 0.0).count();
+        let error = err_vs_l1(&full, &want, &l1);
+        let info = Some(format!("{nz} of {} outputs nonzero", full.len()));
+        out.push(CaseResult { kernel: "astral_gemm_q8_0_tf32", case: case("vs TF32-operand reference"), error, tolerance: 1e-5, pass: nz == full.len() && error.max_scaled <= 1e-5, info });
+        let error = err_vs_l1(&full, &p0, &l1);
+        out.push(CaseResult { kernel: "astral_gemm_q8_0_tf32", case: case("vs the Q8_0 GEMV (P0)"), error, tolerance: 1e-3, pass: error.max_scaled <= 1e-3, info: None });
+        let same = part.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits());
+        out.push(exact("astral_gemm_q8_0_tf32", case("the first 9 rows keep their bits in a 9-row launch"), same, None));
+    }
     let mats = 32usize;
     let mut pick = |t: usize, k: usize| -> Vec<i32> {
         let mut v = Vec::with_capacity(t * k);
