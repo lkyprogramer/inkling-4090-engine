@@ -32,7 +32,8 @@ pub const HC_TILE_MAX_R: u32 = 256;
 pub const HC_TILE_MIN_T: u32 = 8;
 /// Largest router top-k of [`Qwen4Ops::router`].
 pub const ROUTER_MAX_K: u32 = 16;
-/// M4-B: query rows per block of `astral_q4_idx_score_rt`, and the most shared memory their queries may take.
+/// M4-B: query rows per block of `astral_q4_idx_score_rt` (64 block keys each), and the most shared memory their
+/// queries may take.
 pub const IDX_RT: u32 = 16;
 pub const IDX_RT_SMEM: u32 = 48 << 10;
 
@@ -152,7 +153,7 @@ impl Qwen4Ops {
     }
 
     /// M4-B: with `on` (the default; `ASTRAL_Q4_IDX_ROWS=0` turns it off) [`Qwen4Ops::idx_select`] scores through
-    /// `astral_q4_idx_score_rt` (the same bits) where one row of queries fits [`IDX_RT_SMEM`].
+    /// `astral_q4_idx_score_rt` (the same bits) for index keys of 128 and 1, 2 or 4 index heads.
     pub fn set_idx_rows(&mut self, on: bool) {
         self.idx_rows = on;
     }
@@ -590,7 +591,7 @@ impl Qwen4Ops {
         }
         // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
         let row_bytes = 4 * ih * idim;
-        let rt = if self.idx_rows && idim <= 256 && idim.is_multiple_of(32) && row_bytes <= IDX_RT_SMEM { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
+        let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
@@ -598,7 +599,7 @@ impl Qwen4Ops {
             if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
-                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(8), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
+                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
             } else {
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
                 Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;

@@ -406,12 +406,29 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const floa
     if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
 }
 
-// M4-B: astral_q4_idx_score over a tile of rt query rows per block. The tile's queries are staged in shared memory and
-// each warp keeps its block key in registers across the rows (astral_q4_idx_score reads the key once per row and
-// query). Every score is the same operations in the same order as there (the lane's fmaf chain over j = lane + 32 i,
-// warp_sum, the heads in order, the division), so the scores are bit for bit astral_q4_idx_score's.
-// grid = (ceil(nbmax / 8), ceil(rows / rt)), 256 threads, dynamic shared memory rt x ih x idim floats; idim <= 256, a
-// multiple of 32.
+// M4-B: reduce-scatter of 32 per-lane sums over the warp. Each level is a level of warp_sum's xor butterfly (offsets
+// 16, 8, 4, 2, 1, the lane's own value first) but sends only the half of the sums the lane does not keep, so 31
+// shuffles finish 32 sums (warp_sum: 5 per sum). Every sum is added in warp_sum's tree, so it has warp_sum's bits;
+// lane l ends with sum l in v[0].
+template <int O>
+__device__ __forceinline__ void rs_level(float (&v)[32], unsigned lane) {
+    const bool hi = (lane & (unsigned)O) != 0u;
+#pragma unroll
+    for (int j = 0; j < O; ++j) {
+        const float send = hi ? v[j] : v[j + O];
+        const float keep = hi ? v[j + O] : v[j];
+        v[j] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+    }
+}
+
+// M4-B: astral_q4_idx_score over a tile of rt query rows (queries in shared memory) and 8 block keys per warp (in
+// registers; 64 per block). A pass of a warp makes 32 dot products (4 / ih rows x ih heads x 8 keys), each the lane's
+// fmaf chain of astral_q4_idx_score (j = lane + 32 i, i ascending), finishes them with one reduce-scatter (rs_level),
+// then adds the heads in order as there and divides by sqrt(idim): every score is bit for bit astral_q4_idx_score's.
+// idim 128 (IDX_NJ x 32), ih 1, 2 or 4. grid = (ceil(nbmax / 64), ceil(rows / rt)), 256 threads, dynamic shared memory
+// rt x ih x 128 floats.
+#define IDX_NJ 4
+#define IDX_KW 8
 extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt(const float* __restrict__ qi, const float* __restrict__ bkeys,
                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
@@ -419,30 +436,49 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt(const f
     extern __shared__ float qs[];
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned r0 = blockIdx.y * rt, rn = min(rt, rows - r0);
-    const unsigned b = blockIdx.x * 8u + warp;
     const unsigned p0 = (unsigned)pos_p[0] + t0;
     // The tile's last row sees the most blocks: a block of warps past all of them has nothing to score.
-    if (blockIdx.x * 8u >= min((p0 + r0 + rn) / c, nbmax)) return;
-    const unsigned w = ih * idim, nj = idim >> 5;
+    if (blockIdx.x * 8u * IDX_KW >= min((p0 + r0 + rn) / c, nbmax)) return;
+    const unsigned w = ih * idim;
     for (unsigned i = threadIdx.x; i < rn * w; i += blockDim.x) qs[i] = qi[(u64)(t0 + r0) * w + i];
     __syncthreads();
-    if (b >= nbmax) return;
-    float k[8];
+    const unsigned b0 = (blockIdx.x * 8u + warp) * IDX_KW;
+    float k[IDX_KW][IDX_NJ];
 #pragma unroll
-    for (unsigned i = 0; i < 8u; ++i) k[i] = i < nj ? bkeys[(u64)b * idim + lane + 32u * i] : 0.0f;
-    for (unsigned r = 0; r < rn; ++r) {
-        const unsigned t = r0 + r;
-        if (b >= (p0 + t + 1u) / c) continue;
-        float acc = 0.0f;
-        for (unsigned h = 0; h < ih; ++h) {
-            const float* q = qs + (r * ih + h) * idim + lane;
-            float d = 0.0f;
+    for (unsigned kk = 0; kk < IDX_KW; ++kk)
 #pragma unroll
-            for (unsigned i = 0; i < 8u; ++i)
-                if (i < nj) d = fmaf(q[32u * i], k[i], d);
-            acc += fmaxf(warp_sum(d), 0.0f);
+        for (unsigned i = 0; i < IDX_NJ; ++i) k[kk][i] = b0 + kk < nbmax ? bkeys[(u64)(b0 + kk) * idim + lane + 32u * i] : 0.0f;
+    // After the reduce-scatter lane l holds dot product a = l / 8 (row a / ih of the pass, head a % ih), key b0 + l % 8.
+    const unsigned rg = 4u / ih, la = lane / IDX_KW, kk = lane % IDX_KW, rr = la / ih, h = la - rr * ih, src = rr * ih * IDX_KW + kk;
+    const float scale = sqrtf((float)idim);
+    for (unsigned g0 = 0; g0 < rn; g0 += rg) {
+        // The pass's last row sees the most blocks.
+        if (b0 >= min((p0 + r0 + min(g0 + rg, rn)) / c, nbmax)) continue;
+        float v[32];
+#pragma unroll
+        for (unsigned a = 0; a < 4u; ++a) {   // a = row of the pass x ih + head: query row g0 x ih + a of the tile
+            const bool live = g0 * ih + a < rn * ih;
+            float q[IDX_NJ];
+#pragma unroll
+            for (unsigned i = 0; i < IDX_NJ; ++i) q[i] = live ? qs[(g0 * ih + a) * idim + lane + 32u * i] : 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < IDX_KW; ++j) {
+                float d = 0.0f;
+#pragma unroll
+                for (unsigned i = 0; i < IDX_NJ; ++i) d = fmaf(q[i], k[j][i], d);
+                v[a * IDX_KW + j] = d;
+            }
         }
-        if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
+        rs_level<16>(v, lane);
+        rs_level<8>(v, lane);
+        rs_level<4>(v, lane);
+        rs_level<2>(v, lane);
+        rs_level<1>(v, lane);
+        const float m = fmaxf(v[0], 0.0f);
+        float acc = 0.0f;
+        for (unsigned hh = 0; hh < ih; ++hh) acc += __shfl_sync(0xffffffffu, m, src + hh * IDX_KW);
+        const unsigned t = r0 + g0 + rr, b = b0 + kk;
+        if (h == 0u && g0 + rr < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = acc / scale;
     }
 }
 

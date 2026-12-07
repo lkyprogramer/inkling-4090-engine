@@ -249,20 +249,24 @@ fn q4_hc_tile_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
 /// buffer after the last group, every query's kept blocks and count): Qwen4's indexer shape (4 heads of 128, c 4) at a
 /// launch of one partial row tile, several tiles with a partial one, a score buffer of fewer rows than the launch
 /// (several groups, t0 > 0), queries that see more blocks than K, all of them under K, more blocks than nbmax (the
-/// clamp), a block count that is not a multiple of 8, and a small shape (2 heads of 64).
+/// clamp), block counts that are not multiples of 64 or 8, one query (decode), 2 and 1 index heads (2 and 4 rows per
+/// pass, a partial pass), and 2 heads of 64 (not taken: both runs use astral_q4_idx_score).
 fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x4B);
     // (heads, dim, c, K, nbmax, tokens, position, score rows)
-    let cases: [(u32, u32, u32, u32, u32, u32, i32, u32); 7] = [
+    let cases: [(u32, u32, u32, u32, u32, u32, i32, u32); 10] = [
         (4, 128, 4, 16, 300, 9, 1100, 9),
         (4, 128, 4, 16, 300, 70, 1000, 70),
         (4, 128, 4, 16, 300, 70, 1000, 24),
         (4, 128, 4, 64, 517, 200, 1500, 200),
         (4, 128, 4, 512, 300, 37, 40, 37),
         (4, 128, 4, 16, 200, 40, 1000, 40),
+        (4, 128, 4, 512, 600, 1, 2390, 1),
+        (2, 128, 4, 8, 133, 50, 300, 17),
+        (1, 128, 4, 16, 140, 50, 700, 50),
         (2, 64, 4, 8, 133, 50, 300, 17),
     ];
     for (ih, d, c, k, nbmax, t, pos, srows) in cases {
