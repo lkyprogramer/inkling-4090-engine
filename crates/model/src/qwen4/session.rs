@@ -686,6 +686,8 @@ pub struct LayerDump {
     /// PLE add (`TapStyle::NextAttnInput` reads it at visit `k + 1` for config id `k`).
     pub attn_in: Vec<f32>,
     pub kept: Vec<Vec<u32>>,
+    /// Q4-17 (QSA block recall at long contexts): only `kept` is collected ([`Session::dump_kept`]).
+    pub kept_only: bool,
 }
 
 /// Where [`hc_step`] puts the attention input it mixes.
@@ -1955,7 +1957,7 @@ impl Session {
                 }
             }
             let mut entry = dump.as_deref_mut().and_then(|d| d.iter_mut().find(|e| e.layer == li));
-            if let Some(e) = entry.as_deref_mut() {
+            if let Some(e) = entry.as_deref_mut().filter(|e| !e.kept_only) {
                 stream.synchronize()?;
                 e.input.extend(s.x.to_vec_range(0, t * shw)?);
             }
@@ -1974,7 +1976,7 @@ impl Session {
             } else {
                 None
             };
-            let mut attn_in = entry.is_some().then(Vec::new);
+            let mut attn_in = entry.as_deref().is_some_and(|e| !e.kept_only).then(Vec::new);
             let tap = match (attn_in.as_mut(), v.tap.filter(|t| t.point == TapPoint::AttnInput), taps.as_mut()) {
                 (Some(a), _, _) => TapDst::Host(a),
                 (None, Some(t), Some(tp)) => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
@@ -1996,8 +1998,10 @@ impl Session {
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
-                e.output.extend(s.x.to_vec_range(0, t * shw)?);
-                e.attn_in.extend(attn_in.unwrap_or_default());
+                if !e.kept_only {
+                    e.output.extend(s.x.to_vec_range(0, t * shw)?);
+                    e.attn_in.extend(attn_in.unwrap_or_default());
+                }
                 if is_qsa {
                     e.kept.extend(kept_blocks(s, sp, t)?);
                 }
@@ -2112,13 +2116,23 @@ impl Session {
 
     /// The prompt in launches of `tmax` from the current position, capturing the listed layers (no logits).
     pub fn dump(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
+        self.dump_with(tokens, layers, false)
+    }
+
+    /// Q4-17: [`Self::dump`] keeping only the QSA layers' kept blocks (no streams: a 128K prompt's
+    /// streams would not fit in host memory).
+    pub fn dump_kept(&mut self, tokens: &[u32], layers: &[usize]) -> Result<Vec<LayerDump>> {
+        self.dump_with(tokens, layers, true)
+    }
+
+    fn dump_with(&mut self, tokens: &[u32], layers: &[usize], kept_only: bool) -> Result<Vec<LayerDump>> {
         if let Some(l) = layers.iter().find(|&&l| l >= self.plan.visits.len()) {
             return Err(bad(format!("dump: visit {l} of {}", self.plan.visits.len())));
         }
         if self.taps.is_some() {
             return Err(bad("dump: a draft is attached (its taps would miss the dumped visits)".into()));
         }
-        let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, ..Default::default() }).collect();
+        let mut d: Vec<LayerDump> = layers.iter().map(|&layer| LayerDump { layer, kept_only, ..Default::default() }).collect();
         for chunk in tokens.chunks(self.s.tmax) {
             self.plain(chunk, 0, None, None, Some(&mut d))?;
         }
