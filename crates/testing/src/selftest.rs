@@ -320,7 +320,8 @@ fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x4B);
     // (heads, dim, c, K, nbmax, tokens, position, score rows)
-    let cases: [(u32, u32, u32, u32, u32, u32, i32, u32); 10] = [
+    type IdxCase = (u32, u32, u32, u32, u32, u32, i32, u32);
+    let cases: [IdxCase; 10] = [
         (4, 128, 4, 16, 300, 9, 1100, 9),
         (4, 128, 4, 16, 300, 70, 1000, 70),
         (4, 128, 4, 16, 300, 70, 1000, 24),

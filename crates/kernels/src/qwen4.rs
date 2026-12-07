@@ -622,7 +622,8 @@ impl Qwen4Ops {
             let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb, mut first) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax, t0);
             if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);
-                let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
+                let mut p =
+                    [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
                 Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
             } else {
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
