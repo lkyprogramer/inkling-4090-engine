@@ -638,6 +638,15 @@ struct P1Moe {
     idx: DeviceBuffer<u32>,
 }
 
+/// M4-A2: rows per launch of the sparse attention reader. Its split workspace (heads x splits x 258 floats per row,
+/// about 545 KB at Qwen4's shape) is sized for this many rows instead of `tmax`.
+const SPARSE_ROWS: usize = 128;
+
+/// M4-A2: the launch's first position and those of its later `SPARSE_ROWS` blocks, `pos + j SPARSE_ROWS`.
+fn row_positions(pos: u32, t: usize) -> Vec<i32> {
+    (0..t.div_ceil(SPARSE_ROWS)).map(|j| (pos as usize + j * SPARSE_ROWS) as i32).collect()
+}
+
 /// Device scratch for up to `tmax` tokens per launch.
 struct Scratch {
     tmax: usize,
@@ -1119,7 +1128,8 @@ impl Session {
             beta: z(t * vh)?,
             g: z(t * vh)?,
             core: z(t * vh * dv)?,
-            gdn_scratch: z(gdn_scratch(t as u32, vh as u32))?,
+            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
+            gdn_scratch: z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
             gn: z(t * vh * dv)?,
             qkvi: z(t * qrow)?,
             q: z(t * heads * hd)?,
@@ -1129,7 +1139,7 @@ impl Session {
             scores: z(score_rows * nbmax)?,
             kept: DeviceBuffer::zeroed(ctx, t * kb)?,
             nkept: DeviceBuffer::zeroed(ctx, t)?,
-            work: z(sparse_workspace(t as u32, heads as u32, sparse_max_splits(kb as u32)))?,
+            work: z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
             ple_rows: DeviceBuffer::zeroed(ctx, t * e)?,
             em: z(t * e)?,
             key: z(t * sh)?,
@@ -1158,7 +1168,7 @@ impl Session {
             sact: z(t * si)?,
             sy: z(t * h)?,
             zero_ids: DeviceBuffer::zeroed(ctx, t)?,
-            pos: DeviceBuffer::zeroed(ctx, 1)?,
+            pos: DeviceBuffer::zeroed(ctx, t.div_ceil(SPARSE_ROWS))?,
             logits: z(lmax * s.vocab as usize)?,
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
         };
@@ -1744,7 +1754,7 @@ impl Session {
             s.emb.copy_prefix_from_slice(&rows)?;
             ops.q4.embed_streams(stream, &s.emb, &mut s.inp, h, 1, nt)?;
         }
-        s.pos.copy_from_slice(&[pos as i32])?;
+        s.pos.copy_prefix_from_slice(&row_positions(pos, t))?;
         // e: fc_embedding . enorm(embedding), per row.
         ops.q4.rms_groups(stream, &s.inp, hu, &m.w.enorm, &mut s.o, hu, h, 1, eps, nt)?;
         mm(ops, stream, &m.w.fc_e, &s.o, &mut m.ep, t, &s.zero_ids)?;
@@ -1935,7 +1945,7 @@ impl Session {
             }
             self.s.ple_rows.copy_prefix_from_slice(&bytes)?;
         }
-        self.s.pos.copy_from_slice(&[self.pos as i32])
+        self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
     }
 
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
@@ -2332,10 +2342,19 @@ fn layer_forward(
             }
             ops.q4.idx_prep(st, &s.qkvi, row, off, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
             ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
-            match kv {
-                QsaKv::F16 { kc, vc } => ops.q4.attn_sparse(st, &s.q, &*kc, &*vc, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?,
-                QsaKv::Fp8 { kc, vc, ks, vs } => {
-                    ops.q4.attn_sparse8(st, &s.q, &*kc, &*vc, &*ks, &*vs, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, &s.pos, heads, kvh, q.compress, capacity, nt)?
+            // M4-A2: the reader in launches of at most SPARSE_ROWS rows, so its split workspace is sized for SPARSE_ROWS
+            // rows. A row's work reads only its own query, kept blocks, count and position (pos + row), so the outputs
+            // are bit for bit those of one launch over all rows.
+            let (hq, kbu) = ((heads * hd) as usize, kb as usize);
+            for (j, r0) in (0..t).step_by(SPARSE_ROWS).enumerate() {
+                let n = (t - r0).min(SPARSE_ROWS);
+                let (qv, kept, nkept, pos) = (s.q.view(r0 * hq, n * hq)?, s.kept.view(r0 * kbu, n * kbu)?, s.nkept.view(r0, n)?, s.pos.view(j, 1)?);
+                let mut out = s.attn.view_mut(r0 * hq, n * hq)?;
+                match kv {
+                    QsaKv::F16 { kc, vc } => ops.q4.attn_sparse(st, &qv, &*kc, &*vc, &mut s.work, &mut out, &kept, &nkept, kb, &pos, heads, kvh, q.compress, capacity, n as u32)?,
+                    QsaKv::Fp8 { kc, vc, ks, vs } => {
+                        ops.q4.attn_sparse8(st, &qv, &*kc, &*vc, &*ks, &*vs, &mut s.work, &mut out, &kept, &nkept, kb, &pos, heads, kvh, q.compress, capacity, n as u32)?
+                    }
                 }
             }
             ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
@@ -2395,7 +2414,7 @@ fn layer_forward(
 
 #[cfg(test)]
 mod tests {
-    use super::bf16_rows_q8_0;
+    use super::{bf16_rows_q8_0, row_positions, SPARSE_ROWS};
 
     fn bf16(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
@@ -2415,6 +2434,16 @@ mod tests {
             astral_quant::quantize_q8_0_into(&exact, &mut want).unwrap();
             assert_eq!(&got[5 + r * 68..5 + (r + 1) * 68], &want[..], "row {r}");
         }
+    }
+
+    #[test]
+    fn row_positions_start_each_sparse_block() {
+        assert_eq!(row_positions(5, 1), vec![5]);
+        assert_eq!(row_positions(5, 128), vec![5]);
+        assert_eq!(row_positions(5, 129), vec![5, 133]);
+        let p = row_positions(1000, 1024);
+        assert_eq!(p.len(), 8);
+        assert_eq!(p[7], 1000 + 7 * SPARSE_ROWS as i32);
     }
 
     #[test]
