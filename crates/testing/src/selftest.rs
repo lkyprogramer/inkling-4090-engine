@@ -41,6 +41,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     backend_cases(ctx, &mut out)?;
     arena_cases(ctx, &mut out)?;
     bump_cases(ctx, &mut out)?;
+    prefix_copy_cases(ctx, &mut out)?;
     graph_cases(ctx, &mut out)?;
     mxfp4_cases(ctx, &mut out)?;
     mxfp4_mma_cases(ctx, &mut out)?;
@@ -1081,6 +1082,24 @@ fn bump_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     ok &= ctx.bump_scope(1 << 20).and_then(|s| s.finish()).is_ok_and(|u| u == (0, 0));
     let info = format!("carved {carved} B, mapped {} KiB, granule {} KiB", mapped >> 10, g >> 10);
     out.push(exact("gpu: bump scope (Q4-17e weight arena)", "align/order/bytes/granules/scope".into(), ok, Some(info)));
+    Ok(())
+}
+
+/// M4-A1: `copy_prefix_from_slice` writes only the first `data.len()` elements and leaves the rest; an empty prefix
+/// changes nothing; a prefix longer than the buffer is refused and changes nothing.
+fn prefix_copy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let base: Vec<u32> = (0..4099).collect();
+    let mut b = DeviceBuffer::from_slice(ctx, &base)?;
+    let head: Vec<u32> = (0..1000).map(|i| 1_000_000 + i).collect();
+    b.copy_prefix_from_slice(&head)?;
+    let mut want = base.clone();
+    want[..head.len()].copy_from_slice(&head);
+    let mut ok = b.to_vec()? == want;
+    b.copy_prefix_from_slice(&[])?;
+    ok &= b.to_vec()? == want;
+    ok &= b.copy_prefix_from_slice(&vec![7u32; base.len() + 1]).is_err();
+    ok &= b.to_vec()? == want;
+    out.push(exact("gpu: host-to-device prefix copy (M4-A1)", "prefix/rest/empty/oversize".into(), ok, None));
     Ok(())
 }
 

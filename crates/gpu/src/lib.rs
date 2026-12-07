@@ -405,6 +405,22 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         sync_legacy_stream(d)
     }
 
+    /// M4-A1: synchronous host-to-device copy of `data` into the buffer's first `data.len()` elements; the rest is
+    /// left as it is.
+    pub fn copy_prefix_from_slice(&mut self, data: &[T]) -> Result<()> {
+        let dst = self.range(0, data.len())?;
+        let bytes = data.len() * size_of::<T>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the range was bounds-checked; the host slice is valid for `bytes` reads.
+        check("cuMemcpyHtoD_v2", unsafe { (d.fns.cuMemcpyHtoD_v2)(dst, data.as_ptr() as *const c_void, bytes) })?;
+        // As in `copy_from_slice`: a copy from pageable memory must land before non-blocking streams run.
+        sync_legacy_stream(d)
+    }
+
     /// Synchronous device-to-host copy of the whole buffer.
     pub fn to_vec(&self) -> Result<Vec<T>> {
         let mut v: Vec<T> = Vec::with_capacity(self.len);

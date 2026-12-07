@@ -1727,7 +1727,7 @@ impl Session {
         // Embedding rows.
         let emb_name = format!("{PREFIX}embed_tokens.weight");
         let mut b = vec![0u8; 2 * hu];
-        let mut rows = vec![0u16; if t == 1 { hu } else { s.tmax * hu }];
+        let mut rows = vec![0u16; t * hu];
         for (i, &tok) in tokens.iter().enumerate() {
             if tok >= sp.vocab {
                 return Err(bad(format!("token {tok} outside the vocabulary")));
@@ -1741,7 +1741,7 @@ impl Session {
             m.emb1.copy_from_slice(&rows)?;
             ops.q4.embed_streams(stream, &m.emb1, &mut s.inp, h, 1, 1)?;
         } else {
-            s.emb.copy_from_slice(&rows)?;
+            s.emb.copy_prefix_from_slice(&rows)?;
             ops.q4.embed_streams(stream, &s.emb, &mut s.inp, h, 1, nt)?;
         }
         s.pos.copy_from_slice(&[pos as i32])?;
@@ -1902,11 +1902,13 @@ impl Session {
     }
 
     /// Host-side inputs of one launch: embedding rows, PLE table rows (advancing the token history), position.
+    /// M4-A1: only the launch's rows are built and copied (the kernels read `tokens.len()` rows), so a decode step
+    /// no longer moves `tmax` rows.
     fn upload(&mut self, tokens: &[u32]) -> Result<()> {
         let s = &self.w.spec;
         let h = s.hidden as usize;
         let emb_name = format!("{PREFIX}embed_tokens.weight");
-        let mut rows = vec![0u16; self.s.tmax * h];
+        let mut rows = vec![0u16; tokens.len() * h];
         let mut b = vec![0u8; 2 * h];
         for (i, &t) in tokens.iter().enumerate() {
             if t >= s.vocab {
@@ -1917,18 +1919,21 @@ impl Session {
                 *d = u16::from_le_bytes(*c);
             }
         }
-        self.s.emb.copy_from_slice(&rows)?;
+        self.s.emb.copy_prefix_from_slice(&rows)?;
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
             let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
             let ids = p.hash.ids(&mut self.ple_history, &toks);
             let d = s.ple.head_dim() as usize;
-            let mut bytes = vec![0u8; self.s.tmax * s.ple.embed_dim as usize];
+            let mut bytes = vec![0u8; tokens.len() * s.ple.embed_dim as usize];
+            if ids.len() * d != bytes.len() {
+                return Err(bad(format!("PLE: {} row ids of {d} bytes for {} tokens of {}", ids.len(), tokens.len(), s.ple.embed_dim)));
+            }
             for (j, &r) in ids.iter().enumerate() {
                 let r = usize::try_from(r).map_err(|_| bad(format!("PLE row id {r}")))?;
                 let name = format!("{}.shard_{}.weight", p.table, r / p.rows_per_part);
                 self.w.set.read_range(&name, ((r % p.rows_per_part) * d) as u64, &mut bytes[j * d..(j + 1) * d])?;
             }
-            self.s.ple_rows.copy_from_slice(&bytes)?;
+            self.s.ple_rows.copy_prefix_from_slice(&bytes)?;
         }
         self.s.pos.copy_from_slice(&[self.pos as i32])
     }
