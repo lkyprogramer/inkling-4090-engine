@@ -198,8 +198,7 @@ impl Qwen4Chat {
         Self::enc(&self.data, out, text)
     }
 
-    /// The prompt of a chat request with the generation prompt (`<|im_start|>assistant
-<think>`, and
+    /// The prompt of a chat request with the generation prompt (`<|im_start|>assistant\n<think>`, and
     /// `</think>` when the effort is off).
     pub fn render(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<Vec<u32>, String> {
         let msgs = normalize_messages(messages, opt.preserve_thinking)?;
@@ -569,17 +568,12 @@ impl Qwen4Parser {
     }
 }
 
-/// Strips one leading line break (`
-` or `
-`).
+/// Strips one leading line break (`\r\n` or `\n`).
 fn eat_newline(s: &str) -> Option<&str> {
     s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
 }
 
-/// `
-<function=NAME>
-BODY</function>
-` (the text between the control tokens) to the name and the arguments.
+/// `\n<function=NAME>\nBODY</function>\n` (the text between the control tokens) to the name and the arguments.
 pub fn parse_call(raw: &str, tools: &Value) -> Option<(String, Map<String, Value>)> {
     let rest = eat_newline(raw)?.strip_prefix("<function=")?;
     let gt = rest.find('>')?;
@@ -683,7 +677,11 @@ fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
         Some("null") => v.is_null(),
         Some(_) => true,
     };
-    if ok { v } else { json!(raw) }
+    if ok {
+        v
+    } else {
+        json!(raw)
+    }
 }
 
 #[cfg(test)]
@@ -777,7 +775,7 @@ mod tests {
         assert!(t.contains("[<think>][</think>]c1"), "{t}");
         assert!(t.find("tool\nB").unwrap() < t.find("tool\nX").unwrap());
         assert!(q.render(&json!([{"role": "user", "content": [{"type": "image_url"}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
-        assert!(q.render(&json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
+        assert!(q.render(&json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
     }
 
     #[test]
