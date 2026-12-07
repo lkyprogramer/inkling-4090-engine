@@ -5,7 +5,7 @@
 
 use crate::{compare, ErrorStats, Rng};
 use astral_core::Result;
-use astral_gpu::{Context, DevMut, DeviceBuffer, Event, Stream};
+use astral_gpu::{Context, DevMut, DeviceBuffer, Event, Stream, VirtualRange};
 use astral_kernels::backend::{rmsnorm_chain, CpuBackend, CudaBackend};
 use astral_kernels::ops::{GemmMxfp4MmaF32, Gemv, GemvMatrix, GemvMxfp4F32, GemvType, RmsNormF32};
 use astral_kernels::{reference, KernelRegistry};
@@ -40,6 +40,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     rmsnorm_cases(ctx, &mut out)?;
     backend_cases(ctx, &mut out)?;
     arena_cases(ctx, &mut out)?;
+    bump_cases(ctx, &mut out)?;
     graph_cases(ctx, &mut out)?;
     mxfp4_cases(ctx, &mut out)?;
     mxfp4_mma_cases(ctx, &mut out)?;
@@ -1049,6 +1050,37 @@ fn arena_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     ok &= freed_offsets == again && arena.arbiter.high_water() == hw;
     let info = format!("granule {} KiB, mapped {} MiB, kv {} blocks/chunk, state {} B chunk", g >> 10, arena.mapped_bytes() >> 20, kv.blocks_per_chunk(), st.chunk_bytes());
     out.push(exact("mem: VMM arena + slab pools", "write/read/reuse".into(), ok, Some(info)));
+    Ok(())
+}
+
+/// Q4-17e: the weight arena (`Context::bump_scope`). Carved buffers are 256-byte aligned, in order and disjoint, keep
+/// their bytes, and share granules (mapped = carved rounded up to one granule); one scope at a time; after the scope
+/// allocations are ordinary again and a new scope can open.
+fn bump_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let lens = [1000usize, 3, 300_000, 17, 65_536];
+    let scope = ctx.bump_scope(64 << 20)?;
+    let mut bufs: Vec<DeviceBuffer<u8>> = lens.iter().map(|&n| DeviceBuffer::zeroed(ctx, n)).collect::<Result<_>>()?;
+    let nested_refused = ctx.bump_scope(1 << 20).is_err();
+    let (carved, mapped) = scope.finish()?;
+    let g = VirtualRange::granularity(ctx)?;
+    let pattern = |i: usize, n: usize| -> Vec<u8> { (0..n).map(|j| ((i * 131 + j * 7) % 251) as u8).collect() };
+    for (i, b) in bufs.iter_mut().enumerate() {
+        b.copy_from_slice(&pattern(i, b.len()))?;
+    }
+    let mut ok = nested_refused;
+    let (first, mut end) = (bufs[0].device_ptr(), 0u64);
+    for (i, b) in bufs.iter().enumerate() {
+        let p = b.device_ptr();
+        ok &= p.is_multiple_of(256) && p >= end && b.to_vec()? == pattern(i, b.len());
+        end = p + b.len() as u64;
+    }
+    let want = lens.iter().fold(0usize, |o, &n| o.div_ceil(256) * 256 + n);
+    ok &= carved == want && mapped == want.div_ceil(g) * g;
+    let plain = DeviceBuffer::<u8>::zeroed(ctx, 4096)?;
+    ok &= !(first..end).contains(&plain.device_ptr());
+    ok &= ctx.bump_scope(1 << 20).and_then(|s| s.finish()).is_ok_and(|u| u == (0, 0));
+    let info = format!("carved {carved} B, mapped {} KiB, granule {} KiB", mapped >> 10, g >> 10);
+    out.push(exact("gpu: bump scope (Q4-17e weight arena)", "align/order/bytes/granules/scope".into(), ok, Some(info)));
     Ok(())
 }
 

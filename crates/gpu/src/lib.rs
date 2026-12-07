@@ -194,6 +194,59 @@ pub struct Context {
     /// is fixed; `pdl` can be switched off per phase (e.g. prefill).
     pdl_supported: bool,
     pdl: std::sync::atomic::AtomicBool,
+    /// Q4-17e: the open [`BumpScope`]'s range, if any; [`DeviceBuffer::zeroed`] carves from it.
+    bump: std::sync::Mutex<Option<Arc<Bump>>>,
+}
+
+/// Q4-17e: a bump allocator over one reserved VMM range ([`VirtualRange`]). Allocations are carved at 256-byte
+/// aligned offsets and the range is backed by physical memory in granules (2 MiB) as it grows, so many allocations
+/// share their granules instead of each `cuMemAlloc` being rounded up on its own. Nothing is freed one by one: the
+/// range and its memory go when the last buffer carved from it drops.
+pub struct Bump {
+    inner: std::sync::Mutex<(VirtualRange, usize)>,
+}
+
+impl Bump {
+    /// Alignment of every carved allocation (what `cuMemAlloc` guarantees).
+    pub const ALIGN: usize = 256;
+
+    fn carve(&self, bytes: usize) -> Result<DevicePtr> {
+        let mut g = self.inner.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?;
+        let (range, used) = &mut *g;
+        let off = used.div_ceil(Self::ALIGN) * Self::ALIGN;
+        let end = off.checked_add(bytes).filter(|&e| e <= range.reserved()).ok_or_else(|| AstralError::Invalid(format!("bump: {bytes} bytes at {off} exceed the reservation {}", range.reserved())))?;
+        range.map_up_to(end)?;
+        *used = end;
+        Ok(range.base() + off as u64)
+    }
+
+    /// (bytes carved, bytes of physical memory mapped).
+    pub fn usage(&self) -> Result<(usize, usize)> {
+        let g = self.inner.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?;
+        Ok((g.1, g.0.mapped()))
+    }
+}
+
+/// Q4-17e: while it lives, every [`DeviceBuffer::zeroed`] in its context (so every upload) comes from one
+/// [`Bump`] range; dropping it (or [`BumpScope::finish`]) ends the scope. The buffers keep the range alive.
+pub struct BumpScope {
+    ctx: Arc<Context>,
+    bump: Arc<Bump>,
+}
+
+impl BumpScope {
+    /// Ends the scope; returns (bytes carved, bytes mapped).
+    pub fn finish(self) -> Result<(usize, usize)> {
+        self.bump.usage()
+    }
+}
+
+impl Drop for BumpScope {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.ctx.bump.lock() {
+            *g = None;
+        }
+    }
 }
 
 // SAFETY: a primary-context handle may be made current and used from any thread.
@@ -208,13 +261,25 @@ impl Context {
         // SAFETY: out-pointer to a local; released in Drop.
         check("cuDevicePrimaryCtxRetain", unsafe { (d.fns.cuDevicePrimaryCtxRetain)(&mut raw, device.raw) })?;
         let pdl = device.compute_capability().map(|(m, _)| m >= 9).unwrap_or(false) && std::env::var("ASTRAL_PDL").map_or(true, |v| v != "0");
-        let ctx = Arc::new(Self { device, raw, pdl_supported: pdl, pdl: std::sync::atomic::AtomicBool::new(pdl) });
+        let ctx = Arc::new(Self { device, raw, pdl_supported: pdl, pdl: std::sync::atomic::AtomicBool::new(pdl), bump: std::sync::Mutex::new(None) });
         ctx.bind()?;
         Ok(ctx)
     }
 
     pub fn device(&self) -> Device {
         self.device
+    }
+
+    /// Q4-17e: opens a [`BumpScope`] over a fresh reservation of `reserve` bytes of address space (physical memory
+    /// is mapped only as allocations need it). One scope at a time per context.
+    pub fn bump_scope(self: &Arc<Self>, reserve: usize) -> Result<BumpScope> {
+        let mut g = self.bump.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?;
+        if g.is_some() {
+            return Err(AstralError::Invalid("a bump scope is already open".into()));
+        }
+        let bump = Arc::new(Bump { inner: std::sync::Mutex::new((VirtualRange::reserve(self, reserve)?, 0)) });
+        *g = Some(bump.clone());
+        Ok(BumpScope { ctx: self.clone(), bump })
     }
 
     /// Whether kernels are launched with programmatic dependent launch.
@@ -286,6 +351,8 @@ pub struct DeviceBuffer<T: DeviceCopy> {
     ptr: sys::CUdeviceptr,
     len: usize,
     ctx: Arc<Context>,
+    /// Q4-17e: the range the buffer was carved from (not freed on its own), or none (its own `cuMemAlloc`).
+    backing: Option<Arc<Bump>>,
     _t: PhantomData<T>,
 }
 
@@ -296,11 +363,14 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         ctx.bind()?;
         let d = drv()?;
         let mut ptr = 0;
-        if bytes > 0 {
+        let backing = if bytes > 0 { ctx.bump.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?.clone() } else { None };
+        if let Some(b) = &backing {
+            ptr = b.carve(bytes)?;
+        } else if bytes > 0 {
             // SAFETY: out-pointer to a local; freed in Drop.
             check("cuMemAlloc_v2", unsafe { (d.fns.cuMemAlloc_v2)(&mut ptr, bytes) })?;
         }
-        let buf = Self { ptr, len, ctx: ctx.clone(), _t: PhantomData };
+        let buf = Self { ptr, len, ctx: ctx.clone(), backing, _t: PhantomData };
         if bytes > 0 {
             // SAFETY: `ptr` is a live allocation of `bytes` bytes.
             check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(buf.ptr, 0, bytes) })?;
@@ -417,10 +487,11 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
 impl<T: DeviceCopy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         if self.ptr != 0
+            && self.backing.is_none()
             && let Ok(d) = sys::driver()
         {
             let _ = self.ctx.bind();
-            // SAFETY: `ptr` came from cuMemAlloc and is freed exactly once.
+            // SAFETY: `ptr` came from cuMemAlloc (not a bump range) and is freed exactly once.
             unsafe {
                 (d.fns.cuMemFree_v2)(self.ptr);
             }

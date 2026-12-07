@@ -435,6 +435,9 @@ pub struct Weights {
     /// the PLE key / value projections and lm_head. HC mixers, the router, GDN `in_proj_a` / `in_proj_b` and the MTP
     /// block stay BF16. With `ASTRAL_Q4_DENSE_KEEP` (ablations) "q8 keep <groups>": those groups stay BF16.
     pub dense: String,
+    /// Q4-17e: with `ASTRAL_Q4_ARENA=1` the weights were carved from one VMM range (`Context::bump_scope`):
+    /// (bytes carved, bytes of physical memory mapped); none with one `cuMemAlloc` per tensor plane (the default).
+    pub arena: Option<(usize, usize)>,
 }
 
 impl Weights {
@@ -472,6 +475,16 @@ impl Weights {
         } else {
             format!("q8 keep {}", dense_keep.join(","))
         };
+        // Q4-17e (default 0): ASTRAL_Q4_ARENA=1 carves every weight allocation from one reserved VMM range instead of
+        // one cuMemAlloc per tensor plane, so planes share their 2 MiB granules. The values are the same bits; only
+        // the addresses (256-byte aligned, as cuMemAlloc) and the rounding change. Nothing else is allocated while
+        // the scope is open: every buffer made here is a weight kept for the session.
+        let arena = match std::env::var("ASTRAL_Q4_ARENA").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_ARENA={v:?}: want 0 or 1"))),
+        };
+        let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
         let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep };
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -567,7 +580,8 @@ impl Weights {
         let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
         let lm_head = l.dense("lm_head", &["lm_head.weight".to_string()])?;
         let bytes = l.bytes;
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense })
+        let arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena })
     }
 }
 
