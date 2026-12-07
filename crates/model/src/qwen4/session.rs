@@ -95,8 +95,9 @@ struct Load<'a> {
     set: &'a SafetensorsSet,
     ctx: &'a Arc<Context>,
     bytes: usize,
-    /// Q4-17a: [`Load::dense`] converts to Q8_0 (`ASTRAL_Q4_DENSE=q8`).
+    /// Q4-17a: [`Load::dense`] converts to Q8_0 (`ASTRAL_Q4_DENSE=q8`), except the groups in `dense_keep`.
     dense_q8: bool,
+    dense_keep: Vec<String>,
 }
 
 impl Load<'_> {
@@ -162,8 +163,9 @@ impl Load<'_> {
     /// Q4-17a: [`Self::mat`] for a dense trunk matrix; with `ASTRAL_Q4_DENSE=q8` the same stack in Q8_0, each row
     /// quantised from its exact BF16 values in blocks of 32 as ggml's `quantize_row_q8_0_ref`
     /// (`astral_quant::quantize_q8_0_into`: `d = amax / 127`, round to nearest, `d` stored as f16).
-    fn dense(&mut self, names: &[String]) -> Result<GemvMatrix> {
-        if !self.dense_q8 {
+    /// `group` (`lm_head`, `gdn`, `qsa`, `shared`, `ple`) stays BF16 when `ASTRAL_Q4_DENSE_KEEP` lists it (ablations).
+    fn dense(&mut self, group: &str, names: &[String]) -> Result<GemvMatrix> {
+        if !self.dense_q8 || self.dense_keep.iter().any(|g| g == group) {
             return self.mat(names);
         }
         let (mut blocks, mut row, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
@@ -419,8 +421,8 @@ pub struct Weights {
     /// Q4-17a: the dense trunk matrices' format, "bf16" (as released) or "q8" (`ASTRAL_Q4_DENSE=q8`): GDN
     /// `in_proj_qkv` / `in_proj_z` / `out_proj`, QSA q / k / v / indexer / o, the shared expert (with its gate row),
     /// the PLE key / value projections and lm_head. HC mixers, the router, GDN `in_proj_a` / `in_proj_b` and the MTP
-    /// block stay BF16.
-    pub dense: &'static str,
+    /// block stay BF16. With `ASTRAL_Q4_DENSE_KEEP` (ablations) "q8 keep <groups>": those groups stay BF16.
+    pub dense: String,
 }
 
 impl Weights {
@@ -439,7 +441,26 @@ impl Weights {
             Ok("q8") => true,
             v => return Err(bad(format!("ASTRAL_Q4_DENSE={v:?}: want bf16 or q8"))),
         };
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8 };
+        // ASTRAL_Q4_DENSE_KEEP=g1,g2 (with q8): those groups stay BF16.
+        const GROUPS: [&str; 5] = ["lm_head", "gdn", "qsa", "shared", "ple"];
+        let dense_keep: Vec<String> = match std::env::var("ASTRAL_Q4_DENSE_KEEP") {
+            Ok(v) if !v.is_empty() => v.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(g) = dense_keep.iter().find(|g| !GROUPS.contains(&g.as_str())) {
+            return Err(bad(format!("ASTRAL_Q4_DENSE_KEEP: unknown group {g:?} (want {GROUPS:?})")));
+        }
+        if !dense_q8 && !dense_keep.is_empty() {
+            return Err(bad("ASTRAL_Q4_DENSE_KEEP needs ASTRAL_Q4_DENSE=q8".into()));
+        }
+        let dense = if !dense_q8 {
+            "bf16".to_string()
+        } else if dense_keep.is_empty() {
+            "q8".to_string()
+        } else {
+            format!("q8 keep {}", dense_keep.join(","))
+        };
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep };
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
             if inject {
@@ -478,8 +499,8 @@ impl Weights {
                 }
                 let scale = l.f32s(&format!("{e}.ngram_embedding.weight_scale"))?;
                 Some(Ple {
-                    key: l.dense(&[format!("{b}.ple.key_proj.weight")])?,
-                    value: l.dense(&[format!("{b}.ple.value_proj.weight")])?,
+                    key: l.dense("ple", &[format!("{b}.ple.key_proj.weight")])?,
+                    value: l.dense("ple", &[format!("{b}.ple.value_proj.weight")])?,
                     nk: l.vec(&format!("{b}.ple.norm_key.weight"), true)?,
                     nq: l.vec(&format!("{b}.ple.norm_query.weight"), true)?,
                     nc: l.vec(&format!("{b}.ple.norm_conv.weight"), true)?,
@@ -498,20 +519,20 @@ impl Weights {
                     let a_log = l.f32s(&format!("{a}.A_log"))?;
                     let neg_a: Vec<f32> = a_log.iter().map(|x| -x.exp()).collect();
                     Mixer::Gdn {
-                        wqkvz: l.dense(&[format!("{a}.in_proj_qkv.weight"), format!("{a}.in_proj_z.weight")])?,
+                        wqkvz: l.dense("gdn", &[format!("{a}.in_proj_qkv.weight"), format!("{a}.in_proj_z.weight")])?,
                         wab: l.mat(&[format!("{a}.in_proj_a.weight"), format!("{a}.in_proj_b.weight")])?,
                         conv: l.vec(&format!("{a}.conv1d.weight"), false)?,
                         neg_a: DeviceBuffer::from_slice(ctx, &neg_a)?,
                         dt_bias: l.vec(&format!("{a}.dt_bias"), false)?,
                         norm: l.vec(&format!("{a}.norm.weight"), false)?,
-                        out: l.dense(&[format!("{a}.out_proj.weight")])?,
+                        out: l.dense("gdn", &[format!("{a}.out_proj.weight")])?,
                     }
                 }
                 LayerKind::Qsa => {
                     let a = format!("{b}.self_attn");
                     Mixer::Qsa {
-                        wqkvi: l.dense(&[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight"), format!("{a}.indexer.index_qk_proj.weight")])?,
-                        wo: l.dense(&[format!("{a}.o_proj.weight")])?,
+                        wqkvi: l.dense("qsa", &[format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight"), format!("{a}.indexer.index_qk_proj.weight")])?,
+                        wo: l.dense("qsa", &[format!("{a}.o_proj.weight")])?,
                         q_norm: l.vec(&format!("{a}.q_norm.weight"), true)?,
                         k_norm: l.vec(&format!("{a}.k_norm.weight"), true)?,
                         iq_norm: l.vec(&format!("{a}.indexer.q_layernorm.weight"), true)?,
@@ -525,16 +546,16 @@ impl Weights {
                 router: l.mat(&[format!("{m}.gate.weight")])?,
                 gate_up,
                 down,
-                shared_gu: l.dense(&[format!("{m}.shared_expert.gate_proj.weight"), format!("{m}.shared_expert.up_proj.weight"), format!("{m}.shared_expert_gate.weight")])?,
-                shared_down: l.dense(&[format!("{m}.shared_expert.down_proj.weight")])?,
+                shared_gu: l.dense("shared", &[format!("{m}.shared_expert.gate_proj.weight"), format!("{m}.shared_expert.up_proj.weight"), format!("{m}.shared_expert_gate.weight")])?,
+                shared_down: l.dense("shared", &[format!("{m}.shared_expert.down_proj.weight")])?,
             };
             layers.push(Layer { ple, attn_hc: hc(&mut l, &format!("{b}.attn_hyper_connection"), true)?, mixer, mlp_hc: hc(&mut l, &format!("{b}.mlp_hyper_connection"), true)?, moe });
             progress(li);
         }
         let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
-        let lm_head = l.dense(&["lm_head.weight".to_string()])?;
+        let lm_head = l.dense("lm_head", &["lm_head.weight".to_string()])?;
         let bytes = l.bytes;
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense: if dense_q8 { "q8" } else { "bf16" } })
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense })
     }
 }
 
@@ -1578,7 +1599,7 @@ impl Session {
             return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
         }
         let sp = self.w.spec.clone();
-        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false };
+        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new() };
         let w = MtpWeights::load(&mut l, &sp)?;
         let q = &sp.qsa;
         let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);
