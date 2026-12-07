@@ -5,7 +5,7 @@
 
 use crate::{compare, ErrorStats, Rng};
 use astral_core::Result;
-use astral_gpu::{Context, DeviceBuffer, Event, Stream};
+use astral_gpu::{Context, DevMut, DeviceBuffer, Event, Stream};
 use astral_kernels::backend::{rmsnorm_chain, CpuBackend, CudaBackend};
 use astral_kernels::ops::{GemmMxfp4MmaF32, Gemv, GemvMatrix, GemvMxfp4F32, GemvType, RmsNormF32};
 use astral_kernels::{reference, KernelRegistry};
@@ -58,7 +58,54 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_moe_group_cases(ctx, &mut out)?;
     q4_moe_sort_cases(ctx, &mut out)?;
     q4_p1_cases(ctx, &mut out)?;
+    q4_hc_tile_cases(ctx, &mut out)?;
     Ok(out)
+}
+
+/// Q4-14e: `astral_q4_hc_mix_tiled` against `astral_q4_hc_mix` bit for bit (the sub-layer input and the inject scales):
+/// Qwen4's shape (4 streams, hidden 2048, lowrank 256) at launches of one partial tile, one full tile, a full and a
+/// partial one, and several, without the inject scales (the final mixer), a lowrank that is not a multiple of 32 with
+/// padded dz rows, a small shape, and 8 and 1 tokens (verify and decode: both settings take astral_q4_hc_mix).
+fn q4_hc_tile_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x14E);
+    let cases: [(u32, u32, u32, u32, usize, bool); 10] = [
+        (4, 2048, 256, 8, 260, true),
+        (4, 2048, 256, 9, 260, true),
+        (4, 2048, 256, 32, 260, true),
+        (4, 2048, 256, 33, 260, true),
+        (4, 2048, 256, 128, 260, true),
+        (4, 2048, 256, 128, 260, false),
+        (4, 2048, 200, 37, 207, true),
+        (2, 64, 32, 21, 34, true),
+        (4, 2048, 256, 1, 260, true),
+        (4, 2048, 96, 70, 100, false),
+    ];
+    for (s, h, r, t, ds, with_inj) in cases {
+        let (su, hu, ru, tu) = (s as usize, h as usize, r as usize, t as usize);
+        let n = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * su * hu, 2.0))?;
+        let dz = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * ds, 3.0))?;
+        let up: Vec<u16> = rng.vec_f32(su * hu * ru, 0.2).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let up = DeviceBuffer::from_slice(ctx, &up)?;
+        let mut run = |tile: bool| -> Result<(Vec<f32>, Vec<f32>)> {
+            q4.set_hc_tile(tile);
+            let mut inp = DeviceBuffer::<f32>::zeroed(ctx, tu * hu)?;
+            let mut inj = DeviceBuffer::<f32>::zeroed(ctx, tu * su)?;
+            let ij: Option<&mut dyn DevMut<f32>> = if with_inj { Some(&mut inj) } else { None };
+            q4.hc_mix(&stream, &n, &dz, ds, &up, r, &mut inp, ij, s, h, t)?;
+            stream.synchronize()?;
+            Ok((inp.to_vec()?, inj.to_vec()?))
+        };
+        let (a, b) = (run(false)?, run(true)?);
+        let same = a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits()) && a.1.iter().zip(&b.1).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nonzero = b.0.iter().filter(|v| **v != 0.0).count();
+        let case = format!("streams {s} hidden {h} lowrank {r} tokens {t} dz stride {ds}{}: vs astral_q4_hc_mix, bit for bit", if with_inj { "" } else { ", no inject" });
+        out.push(exact("astral_q4_hc_mix_tiled", case, same && nonzero > b.0.len() / 2, Some(format!("{nonzero} of {} outputs nonzero", b.0.len()))));
+    }
+    q4.set_hc_tile(true);
+    Ok(())
 }
 
 /// Q4-14: `Qwen4Ops::argmax_rows` against the host's first-largest argmax: random vocabulary-sized rows, and

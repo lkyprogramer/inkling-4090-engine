@@ -1151,6 +1151,12 @@ impl Session {
         self.ops.gemv.moe_sort()
     }
 
+    /// Q4-14e: whether prefill launches (more than 8 tokens) run the gated-residual mix in token tiles
+    /// ([`astral_kernels::qwen4::Qwen4Ops::set_hc_tile`]; `ASTRAL_HC_TILE`, default on). Only the time changes.
+    pub fn hc_tile(&self) -> bool {
+        self.ops.q4.hc_tile()
+    }
+
     /// Q4-14d: the P1 prefill paths on (`ASTRAL_P1_PREFILL`, default "off"): "dense", "moe" or "all".
     pub fn p1_prefill(&self) -> &'static str {
         match self.ops.gemv.p1_prefill() {

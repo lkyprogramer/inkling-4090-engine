@@ -119,6 +119,124 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix(const float* 
     if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
 }
 
+// Q4-14e: astral_q4_hc_mix over HC_TT tokens per block, for prefill launches; each warp owns two columns. A block
+// loads its tokens' SiLU inputs into shared memory once; a warp reads its columns' up rows once per group of HC_TG
+// tokens instead of once per token (the per-token grid re-read 4 MiB of up per token from L2), forms the lanes' partial
+// dot products (each activation read from shared memory serves both columns) and reduces the group's HC_TG sums
+// together: at lane distances 16, 8, ... each lane keeps the half of its values whose bit matches its own and adds the
+// partner's (the steps that remain add as warp_sum does), so with groups of 16 lanes 2 m and 2 m + 1 end with token
+// m's sum after 16 shuffles instead of 80. Each sum is the same tree as warp_sum's xor butterfly (pairs at distance 16, then 8, 4, 2,
+// 1; float addition commutes), and every output is computed as astral_q4_hc_mix computes it (lane partial sums over
+// r = lane + 32 j in order, then the streams k in order), so the results are the same bit for bit. The group loop
+// stays rolled: fully unrolled 32-token bodies ran several times slower than their instruction and memory counts
+// (instruction fetch); groups of 16 measured fastest (8 and 4 slower). R <= 32 HC_RJ, H a multiple of 16. grid = (H / 16, ceil(T / HC_TT)), 256
+// threads, shared HC_TT R floats.
+#define HC_TT 32u
+#define HC_TG 16u
+#define HC_RJ 8u
+// One halving step at lane distance D over values (m, m + HS), m < HS: keep the one whose bit D matches the lane's.
+template <unsigned D, unsigned HS>
+__device__ __forceinline__ void hc_half_step(float (&v)[HC_TG], unsigned lane) {
+    const bool hi = (lane & D) != 0u;
+#pragma unroll
+    for (unsigned m = 0; m < HS; ++m) {
+        const float keep = hi ? v[m + HS] : v[m];
+        const float send = hi ? v[m] : v[m + HS];
+        v[m] = keep + __shfl_xor_sync(0xffffffffu, send, D);
+    }
+}
+// v[m] for m < HC_TG on every lane -> v[0] on the lanes l with (l >> HC_TGS) % HC_TG = m: the xor-butterfly sum of value m.
+#if HC_TG == 16
+#define HC_TGS 1u
+__device__ __forceinline__ void hc_group_sum(float (&v)[HC_TG], unsigned lane) {
+    hc_half_step<16, 8>(v, lane);
+    hc_half_step<8, 4>(v, lane);
+    hc_half_step<4, 2>(v, lane);
+    hc_half_step<2, 1>(v, lane);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 1);
+}
+#elif HC_TG == 8
+#define HC_TGS 2u
+__device__ __forceinline__ void hc_group_sum(float (&v)[HC_TG], unsigned lane) {
+    hc_half_step<16, 4>(v, lane);
+    hc_half_step<8, 2>(v, lane);
+    hc_half_step<4, 1>(v, lane);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 2);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 1);
+}
+#elif HC_TG == 4
+#define HC_TGS 3u
+__device__ __forceinline__ void hc_group_sum(float (&v)[HC_TG], unsigned lane) {
+    hc_half_step<16, 2>(v, lane);
+    hc_half_step<8, 1>(v, lane);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 4);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 2);
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 1);
+}
+#endif
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_tiled(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
+                                                                         const u16* __restrict__ up, unsigned R, float* __restrict__ in,
+                                                                         float* __restrict__ inj, unsigned S, unsigned H, unsigned T) { PDL_WAIT();
+    extern __shared__ float a[];   // [HC_TT][R]; rows past the launch's last token are not written and their sums not used
+    const unsigned t0 = blockIdx.y * HC_TT, nt = min(HC_TT, T - t0), lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const float inv_s = 1.0f / (float)S;
+    for (unsigned r = threadIdx.x; r < R; r += blockDim.x) {   // all of this thread's loads first, then the SiLUs
+        float x[HC_TT];
+#pragma unroll
+        for (unsigned tt = 0; tt < HC_TT; ++tt) x[tt] = tt < nt ? dz[(u64)(t0 + tt) * dz_stride + r] : 0.0f;
+#pragma unroll
+        for (unsigned tt = 0; tt < HC_TT; ++tt)
+            if (tt < nt) a[tt * R + r] = silu(x[tt] * inv_s);
+    }
+    if (inj && blockIdx.x == 0 && threadIdx.x < S)
+        for (unsigned tt = 0; tt < nt; ++tt) inj[(u64)(t0 + tt) * S + threadIdx.x] = 2.0f * sigm(dz[(u64)(t0 + tt) * dz_stride + R + threadIdx.x] * inv_s);
+    __syncthreads();
+    const unsigned i0 = blockIdx.x * 16u + 2u * warp, i1 = i0 + 1u;
+    if (i0 >= H) return;
+    const unsigned nj = lane < R ? (R - lane + 31u) / 32u : 0u;   // this lane's terms r = lane + 32 j < R
+    const unsigned m = (lane >> HC_TGS) & (HC_TG - 1u);            // the group token whose sum this lane ends with
+#pragma unroll 1
+    for (unsigned g = 0; g < HC_TT && g < nt; g += HC_TG) {
+        const unsigned tt = g + m;
+        const bool own = tt < nt;
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+        for (unsigned k = 0; k < S; ++k) {
+            const u16* row0 = up + ((u64)k * H + i0) * R;
+            float w0[HC_RJ], w1[HC_RJ], v0[HC_TG], v1[HC_TG];
+#pragma unroll
+            for (unsigned j = 0; j < HC_RJ; ++j) {
+                w0[j] = j < nj ? bf16f(row0[lane + 32u * j]) : 0.0f;
+                w1[j] = j < nj ? bf16f(row0[R + lane + 32u * j]) : 0.0f;
+            }
+            const float n0 = own ? n[((u64)(t0 + tt) * S + k) * H + i0] : 0.0f;
+            const float n1 = own ? n[((u64)(t0 + tt) * S + k) * H + i1] : 0.0f;
+#pragma unroll
+            for (unsigned q = 0; q < HC_TG; ++q) {
+                const float* at = a + (g + q) * R;
+                float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                for (unsigned j = 0; j < HC_RJ; ++j)
+                    if (j < nj) {
+                        const float x = at[lane + 32u * j];
+                        d0 = fmaf(w0[j], x, d0);
+                        d1 = fmaf(w1[j], x, d1);
+                    }
+                v0[q] = d0;
+                v1[q] = d1;
+            }
+            hc_group_sum(v0, lane);
+            hc_group_sum(v1, lane);
+            acc0 = fmaf(sigm(v0[0]), n0, acc0);
+            acc1 = fmaf(sigm(v1[0]), n1, acc1);
+        }
+        if (own && (lane & ((1u << HC_TGS) - 1u)) == 0u) {
+            in[(u64)(t0 + tt) * H + i0] = acc0 * inv_s;
+            in[(u64)(t0 + tt) * H + i1] = acc1 * inv_s;
+        }
+    }
+}
+
 // x[t][k][i] += y[t][i] * inj[t][k]. grid = (ceil(S H / 256), T).
 extern "C" __global__ void astral_q4_hc_inject(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
     const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;

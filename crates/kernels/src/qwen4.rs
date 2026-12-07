@@ -24,6 +24,12 @@ fn need(what: &str, have: usize, want: usize) -> Result<()> {
 pub const Q4_HD: u32 = 256;
 /// Kept blocks per split of the sparse reader (`SPARSE_SB`).
 pub const SPARSE_SB: u32 = 16;
+/// Tokens per block of `astral_q4_hc_mix_tiled` (`HC_TT`); each block covers 16 columns.
+pub const HC_TT: u32 = 32;
+/// Largest lowrank `astral_q4_hc_mix_tiled` takes (32 `HC_RJ`).
+pub const HC_TILE_MAX_R: u32 = 256;
+/// Launches of more tokens than this (prefill) take `astral_q4_hc_mix_tiled`; verify and decode keep `astral_q4_hc_mix`.
+pub const HC_TILE_MIN_T: u32 = 8;
 /// Largest router top-k of [`Qwen4Ops::router`].
 pub const ROUTER_MAX_K: u32 = 16;
 
@@ -50,6 +56,9 @@ pub struct Qwen4Ops {
     embed_streams: Function,
     rms_groups: Function,
     hc_mix: Function,
+    /// Q4-14e: `astral_q4_hc_mix_tiled` and whether prefill launches use it ([`Qwen4Ops::set_hc_tile`]).
+    hc_mix_tiled: Function,
+    hc_tile: bool,
     hc_inject: Function,
     fp8_rows: Function,
     ple_gate: Function,
@@ -81,12 +90,14 @@ fn grid1(n: u64) -> u32 {
 impl Qwen4Ops {
     pub fn new(reg: &KernelRegistry) -> Result<Self> {
         let f = |n: &str| reg.function("qwen4", n);
-        Ok(Self {
+        let mut q = Self {
             add: f("astral_q4_add")?,
             mul_sigmoid: f("astral_q4_mul_sigmoid")?,
             embed_streams: f("astral_q4_embed_streams")?,
             rms_groups: f("astral_q4_rms_groups")?,
             hc_mix: f("astral_q4_hc_mix")?,
+            hc_mix_tiled: f("astral_q4_hc_mix_tiled")?,
+            hc_tile: true,
             hc_inject: f("astral_q4_hc_inject")?,
             fp8_rows: f("astral_q4_fp8_rows")?,
             ple_gate: f("astral_q4_ple_gate")?,
@@ -109,7 +120,26 @@ impl Qwen4Ops {
             copy_cols: f("astral_q4_copy_cols")?,
             draft_attn: f("astral_q4d_attn")?,
             argmax_rows: f("astral_q4_argmax_rows")?,
-        })
+        };
+        // Q4-14e (default on): ASTRAL_HC_TILE=0 keeps astral_q4_hc_mix for every launch.
+        match std::env::var_os("ASTRAL_HC_TILE") {
+            None => {}
+            Some(v) if v == "1" => q.hc_tile = true,
+            Some(v) if v == "0" => q.hc_tile = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_HC_TILE={}: want 0 or 1", v.to_string_lossy()))),
+        }
+        Ok(q)
+    }
+
+    /// Q4-14e: with `on` (the default; `ASTRAL_HC_TILE=0` turns it off) [`Qwen4Ops::hc_mix`] runs launches of more
+    /// than [`HC_TILE_MIN_T`] tokens with lowrank at most [`HC_TILE_MAX_R`] and hidden a multiple of 16 through
+    /// `astral_q4_hc_mix_tiled` (the same bits).
+    pub fn set_hc_tile(&mut self, on: bool) {
+        self.hc_tile = on;
+    }
+
+    pub fn hc_tile(&self) -> bool {
+        self.hc_tile
     }
 
     fn go(f: &Function, s: &Stream, cfg: LaunchConfig, p: &mut [*mut std::ffi::c_void]) -> Result<()> {
@@ -290,8 +320,13 @@ impl Qwen4Ops {
             None => 0,
         };
         let (mut pn, mut pd, mut ds, mut pu, mut r, mut pi, mut pj, mut st, mut h) = (n.dptr(), dz.dptr(), dz_stride as u32, up.dptr(), lowrank, input.dptr(), pinj, streams, hidden);
-        let mut p = [param(&mut pn), param(&mut pd), param(&mut ds), param(&mut pu), param(&mut r), param(&mut pi), param(&mut pj), param(&mut st), param(&mut h)];
-        Self::go(&self.hc_mix, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p)
+        let mut t = ntok;
+        let mut p = [param(&mut pn), param(&mut pd), param(&mut ds), param(&mut pu), param(&mut r), param(&mut pi), param(&mut pj), param(&mut st), param(&mut h), param(&mut t)];
+        if self.hc_tile && ntok > HC_TILE_MIN_T && lowrank <= HC_TILE_MAX_R && hidden.is_multiple_of(16) {
+            let cfg = Self::cfg((hidden / 16, ntok.div_ceil(HC_TT), 1), 256, 4 * HC_TT * lowrank);
+            return Self::go(&self.hc_mix_tiled, s, cfg, &mut p);
+        }
+        Self::go(&self.hc_mix, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.
