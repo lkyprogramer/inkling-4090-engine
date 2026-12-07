@@ -32,6 +32,9 @@ pub const HC_TILE_MAX_R: u32 = 256;
 pub const HC_TILE_MIN_T: u32 = 8;
 /// Largest router top-k of [`Qwen4Ops::router`].
 pub const ROUTER_MAX_K: u32 = 16;
+/// M4-B: query rows per block of `astral_q4_idx_score_rt`, and the most shared memory their queries may take.
+pub const IDX_RT: u32 = 16;
+pub const IDX_RT_SMEM: u32 = 48 << 10;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +71,9 @@ pub struct Qwen4Ops {
     idx_store: Function,
     idx_blocks: Function,
     idx_score: Function,
+    /// M4-B: `astral_q4_idx_score_rt` and whether `idx_select` uses it ([`Qwen4Ops::set_idx_rows`]).
+    idx_score_rt: Function,
+    idx_rows: bool,
     idx_topk: Function,
     attn_sparse: Function,
     attn_sparse_merge: Function,
@@ -110,6 +116,8 @@ impl Qwen4Ops {
             idx_store: f("astral_q4_idx_store")?,
             idx_blocks: f("astral_q4_idx_blocks")?,
             idx_score: f("astral_q4_idx_score")?,
+            idx_score_rt: f("astral_q4_idx_score_rt")?,
+            idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
@@ -133,7 +141,20 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.hc_tile = false,
             Some(v) => return Err(invalid(format!("ASTRAL_HC_TILE={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // M4-B (default on): ASTRAL_Q4_IDX_ROWS=0 keeps astral_q4_idx_score for every launch.
+        match std::env::var_os("ASTRAL_Q4_IDX_ROWS") {
+            None => {}
+            Some(v) if v == "1" => q.idx_rows = true,
+            Some(v) if v == "0" => q.idx_rows = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_ROWS={}: want 0 or 1", v.to_string_lossy()))),
+        }
         Ok(q)
+    }
+
+    /// M4-B: with `on` (the default; `ASTRAL_Q4_IDX_ROWS=0` turns it off) [`Qwen4Ops::idx_select`] scores through
+    /// `astral_q4_idx_score_rt` (the same bits) where one row of queries fits [`IDX_RT_SMEM`].
+    pub fn set_idx_rows(&mut self, on: bool) {
+        self.idx_rows = on;
     }
 
     /// Q4-14e: with `on` (the default; `ASTRAL_HC_TILE=0` turns it off) [`Qwen4Ops::hc_mix`] runs launches of more
@@ -567,12 +588,21 @@ impl Qwen4Ops {
         if rows == 0 {
             return Err(invalid(format!("qwen4 idx_select: score buffer of {} values, under one row of {nbmax}", scores.dlen())));
         }
+        // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
+        let row_bytes = 4 * ih * idim;
+        let rt = if self.idx_rows && idim <= 256 && idim.is_multiple_of(32) && row_bytes <= IDX_RT_SMEM { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
             let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb, mut first) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax, t0);
-            let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
-            Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;
+            if rt > 0 {
+                let (mut gr, mut rr) = (g, rt);
+                let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
+                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(8), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
+            } else {
+                let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
+                Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;
+            }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];
             Self::go(&self.idx_topk, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;

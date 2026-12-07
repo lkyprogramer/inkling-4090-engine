@@ -406,6 +406,46 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const floa
     if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
 }
 
+// M4-B: astral_q4_idx_score over a tile of rt query rows per block. The tile's queries are staged in shared memory and
+// each warp keeps its block key in registers across the rows (astral_q4_idx_score reads the key once per row and
+// query). Every score is the same operations in the same order as there (the lane's fmaf chain over j = lane + 32 i,
+// warp_sum, the heads in order, the division), so the scores are bit for bit astral_q4_idx_score's.
+// grid = (ceil(nbmax / 8), ceil(rows / rt)), 256 threads, dynamic shared memory rt x ih x idim floats; idim <= 256, a
+// multiple of 32.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                                                         float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                         unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                         unsigned t0, unsigned rows, unsigned rt) { PDL_WAIT();
+    extern __shared__ float qs[];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned r0 = blockIdx.y * rt, rn = min(rt, rows - r0);
+    const unsigned b = blockIdx.x * 8u + warp;
+    const unsigned p0 = (unsigned)pos_p[0] + t0;
+    // The tile's last row sees the most blocks: a block of warps past all of them has nothing to score.
+    if (blockIdx.x * 8u >= min((p0 + r0 + rn) / c, nbmax)) return;
+    const unsigned w = ih * idim, nj = idim >> 5;
+    for (unsigned i = threadIdx.x; i < rn * w; i += blockDim.x) qs[i] = qi[(u64)(t0 + r0) * w + i];
+    __syncthreads();
+    if (b >= nbmax) return;
+    float k[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) k[i] = i < nj ? bkeys[(u64)b * idim + lane + 32u * i] : 0.0f;
+    for (unsigned r = 0; r < rn; ++r) {
+        const unsigned t = r0 + r;
+        if (b >= (p0 + t + 1u) / c) continue;
+        float acc = 0.0f;
+        for (unsigned h = 0; h < ih; ++h) {
+            const float* q = qs + (r * ih + h) * idim + lane;
+            float d = 0.0f;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; ++i)
+                if (i < nj) d = fmaf(q[32u * i], k[i], d);
+            acc += fmaxf(warp_sum(d), 0.0f);
+        }
+        if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
+    }
+}
+
 // Inclusive scan of v over the block (1024 threads); also returns the block total.
 __device__ unsigned block_scan(unsigned v, unsigned* total) {
     __shared__ unsigned ws[32];
