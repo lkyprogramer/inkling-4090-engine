@@ -974,6 +974,8 @@ pub struct Session {
     pub w: Weights,
     stream: Stream,
     ops: Ops,
+    /// Q4-17f: the kernel modules, shared with the DFlash2 draft (one copy of each module on the device).
+    reg: KernelRegistry,
     plan: ExecutionPlan,
     /// GDN and QSA state slots, indexed by `Visit::state_slot`.
     gdn: Vec<MixState>,
@@ -1176,6 +1178,7 @@ impl Session {
             w,
             stream: Stream::new(ctx)?,
             ops,
+            reg,
             plan,
             gdn,
             qsa,
@@ -1568,7 +1571,10 @@ impl Session {
             return Err(bad("attach the draft before the first token".into()));
         }
         let h = self.w.spec.hidden as usize;
-        let d = GpuDraft::open(&self.ctx, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
+        // Q4-17f: with the weight arena (ASTRAL_Q4_ARENA=1) the draft's weights, ring, buffers and tap buffer are carved
+        // from one more VMM range, as the trunk's weights are; the draft launches the trunk's kernel modules.
+        let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
+        let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
         if self.s.lmax < d.spec.block {
             return Err(bad(format!("lmax {} below the draft block {}", self.s.lmax, d.spec.block)));
         }
@@ -1588,6 +1594,7 @@ impl Session {
         }
         let stride = slots.len() * h;
         let cat = DeviceBuffer::zeroed(&self.ctx, self.s.tmax * stride)?;
+        d.arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
         let bytes = d.weight_bytes + d.state_bytes + cat.bytes() as u64;
         self.plan = plan;
         self.taps = Some(Taps { cat, stride });

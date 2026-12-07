@@ -73,6 +73,8 @@ pub struct GpuDraft {
     pub dense: &'static str,
     /// Device bytes of the ring and the buffers.
     pub state_bytes: u64,
+    /// Q4-17f: with the weight arena, (bytes carved, bytes mapped) of the draft's own VMM range (`Session::attach_draft`).
+    pub arena: Option<(usize, usize)>,
     /// Rows of the context ring.
     pub ring: u32,
     layers: Vec<Layer>,
@@ -126,8 +128,9 @@ impl GpuDraft {
     /// Loads the draft checkpoint in `dir` (`config.json`, `model.safetensors`; every tensor BF16
     /// with the shape the configuration implies, nothing else present) for a target of hidden size
     /// `target_hidden` whose LM head has `lm_rows` rows, launching up to `tmax` tokens at a time.
-    /// `embed` gives the target's raw embedding row of a token (the mask rows).
-    pub fn open(ctx: &Arc<Context>, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
+    /// `embed` gives the target's raw embedding row of a token (the mask rows). `reg` holds the kernel modules (the
+    /// target's: Q4-17f, one copy on the device).
+    pub fn open(ctx: &Arc<Context>, reg: &KernelRegistry, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
         let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
         let s = DraftSpec::from_value(&v)?;
         let (h, hd, kvw, qw) = (s.hidden, s.head_dim, s.kv_heads * s.head_dim, s.heads * s.head_dim);
@@ -213,7 +216,6 @@ impl GpuDraft {
         weight_bytes += (pred.bytes() + succ.bytes() + hidden_norm.bytes() + norm.bytes()) as u64;
         weight_bytes += layers.iter().map(|l| [&l.abase, &l.mbase, &l.in_ln, &l.post_ln, &l.q_norm, &l.k_norm].iter().map(|b| b.bytes() as u64).sum::<u64>()).sum::<u64>();
         let mask_row = embed(s.mask_token)?;
-        let reg = KernelRegistry::load(ctx)?;
         if mask_row.len() != h || target_hidden != h {
             return Err(bad(format!("target width {target_hidden} / mask row {} differ from the draft width {h}", mask_row.len())));
         }
@@ -254,9 +256,10 @@ impl GpuDraft {
             token: DeviceBuffer::zeroed(ctx, nb)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
-            ops: DsparkOps::new(&reg)?,
-            q4: Qwen4Ops::new(&reg)?,
+            ops: DsparkOps::new(reg)?,
+            q4: Qwen4Ops::new(reg)?,
             state_bytes: 0,
+            arena: None,
             target_hidden,
             weight_bytes,
             dense: if q8 { "q8" } else { "bf16" },
