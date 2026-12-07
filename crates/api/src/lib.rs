@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Synthetic Minds LTD
-//! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini.
+//! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini and (Q4-15) Qwen4.
 //!
-//! Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/completions`,
+//! Endpoints: `GET /health` (the process is up), `GET /ready` (a request would be queued now),
+//! `GET /v1/models`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
 //! `POST /tokenize`. One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
@@ -16,6 +17,8 @@
 pub mod chat;
 pub mod engine;
 pub mod http;
+pub mod qwen4chat;
+pub mod qwen4engine;
 
 use astral_core::{AstralError, Result};
 use chat::{OutputParser, Part, Specials};
@@ -23,7 +26,8 @@ use engine::{Engine, EngineConfig, Event, Job};
 use serde_json::{json, Value};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use qwen4chat::{Qwen4Chat, Qwen4Parser};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,10 +42,75 @@ pub struct ServerConfig {
     pub model_name: String,
 }
 
+/// Q4-15: a model's chat protocol.
+enum Proto {
+    Inkling(Specials),
+    Qwen4(Box<Qwen4Chat>),
+}
+
+impl Proto {
+    fn stop_ids(&self) -> Vec<u32> {
+        match self {
+            Self::Inkling(sp) => sp.stop_ids(),
+            Self::Qwen4(q) => q.stop_ids(),
+        }
+    }
+}
+
+/// The answer parser of a chat request.
+enum Parser {
+    Inkling(OutputParser),
+    Qwen4(Qwen4Parser),
+}
+
+impl Parser {
+    fn push(&mut self, t: u32, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
+        match self {
+            Self::Inkling(p) => p.push(t, tk),
+            Self::Qwen4(p) => p.push(t, tk),
+        }
+    }
+
+    fn finish(&mut self, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
+        match self {
+            Self::Inkling(p) => p.finish(tk),
+            Self::Qwen4(p) => p.finish(tk),
+        }
+    }
+
+    fn content(&self) -> &str {
+        match self {
+            Self::Inkling(p) => &p.content,
+            Self::Qwen4(p) => &p.content,
+        }
+    }
+
+    fn content_mut(&mut self) -> &mut String {
+        match self {
+            Self::Inkling(p) => &mut p.content,
+            Self::Qwen4(p) => &mut p.content,
+        }
+    }
+
+    fn reasoning(&self) -> &str {
+        match self {
+            Self::Inkling(p) => &p.reasoning,
+            Self::Qwen4(p) => &p.reasoning,
+        }
+    }
+
+    fn tool_calls(&self, prefix: &str) -> std::result::Result<Vec<Value>, String> {
+        match self {
+            Self::Inkling(p) => p.tool_calls(prefix),
+            Self::Qwen4(p) => p.tool_calls(prefix),
+        }
+    }
+}
+
 struct App {
     engine: Arc<Engine>,
     tok: tokenizers::Tokenizer,
-    sp: Specials,
+    proto: Proto,
     model: String,
     next_id: AtomicU64,
     /// Start time of the server: part of the tool-call ids, so histories that cross a restart do not collide.
@@ -58,19 +127,60 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let tok = tokenizers::Tokenizer::from_file(cfg.tokenizer_dir.join("tokenizer.json")).map_err(|e| AstralError::Invalid(format!("tokenizer: {e}")))?;
     let sp = Specials::from_tokenizer(&tok).map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
-    let app = Arc::new(App { engine, tok, sp, model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() });
-    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
+    let app = App { engine, tok, proto: Proto::Inkling(sp), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() };
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen4ServerConfig {
+    pub engine: qwen4engine::Qwen4Config,
+    /// The release's `tokenizer-compat/tokenizer.json`.
+    pub tokenizer: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub model_name: String,
+}
+
+/// Q4-15: loads Qwen4 and serves until the process is stopped.
+pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
+    let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
+    let engine = qwen4engine::start(cfg.engine.clone())?;
+    let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
+    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() };
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+}
+
+/// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
+const SPARE_CONNECTIONS: usize = 32;
+
+/// A connection slot, given back when its thread ends (or is never started).
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
+    let app = Arc::new(app);
+    let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
-    eprintln!(
-        "astral: serving {} on http://{addr} (context {}, {})",
-        cfg.model_name,
-        app.engine.capacity,
-        if app.engine.draft { format!("DSpark draft, k = {}", app.engine.k) } else { "no draft".into() }
-    );
+    eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
+    let limit = queue.saturating_add(SPARE_CONNECTIONS);
+    let open = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+        let Ok(mut stream) = conn else { continue };
+        if open.fetch_add(1, Ordering::Relaxed) >= limit {
+            open.fetch_sub(1, Ordering::Relaxed);
+            let _ = http::respond_error(&mut stream, 503, "server busy: too many connections");
+            continue;
+        }
+        let slot = Slot(open.clone());
         let app = app.clone();
         let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
+            let _slot = slot;
             let _ = handle(&app, stream);
         });
     }
@@ -89,6 +199,8 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => http::respond(&mut stream, 200, "text/plain", b"ok"),
+        ("GET", "/ready") if app.engine.ready() => http::respond(&mut stream, 200, "text/plain", b"ready"),
+        ("GET", "/ready") => http::respond_error(&mut stream, 503, "server busy: request queue is full"),
         ("GET", "/v1/models") => http::respond_json(
             &mut stream,
             200,
@@ -105,7 +217,7 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
                 _ => generate(app, &mut stream, &body, true),
             }
         }
-        (_, "/health" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
+        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
         _ => http::respond_error(&mut stream, 404, "not found"),
     }
 }
@@ -153,6 +265,14 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
     let text = if chat_req || body.get("messages").is_some() {
         let msgs = body.get("messages").ok_or("missing messages")?;
+        if let Proto::Qwen4(q) = &app.proto {
+            match body.get("tool_choice") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s == "auto" => {}
+                Some(v) => return Err(format!("tool_choice {v} is not supported (auto only)")),
+            }
+            return q.render(msgs, body.get("tools"), qwen4chat::Options::from_body(body)?);
+        }
         let effort = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
         let effort = thinking_alias(body, effort)?;
         chat::render(msgs, body.get("tools"), effort.as_ref())?
@@ -258,13 +378,20 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
+    let mut parser = match &app.proto {
+        Proto::Inkling(sp) => Parser::Inkling(OutputParser::new(sp.clone())),
+        Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
+            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools"))),
+            Err(e) => return http::respond_error(stream, 400, &e),
+        },
+    };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, cancel, tx, trace };
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, cancel, tx, trace };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
@@ -279,7 +406,6 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
     }
     let mut pending = http::PendingResponse::new(streaming);
-    let mut parser = OutputParser::new(app.sp.clone());
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
     let mut completion_tokens = 0;
@@ -338,7 +464,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         if let Some((part, delta)) = delta {
             if part == Part::Content {
                 let full = if chat_req {
-                    &mut parser.content
+                    parser.content_mut()
                 } else {
                     completion.push_str(&delta);
                     &mut completion
@@ -393,7 +519,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens });
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
-        let full = if chat_req { &parser.content } else { &completion };
+        let full: &str = if chat_req { parser.content() } else { &completion };
         send_delta(stream, Part::Content, &full[sent..])?;
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
@@ -420,9 +546,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         return http::sse_send(stream, "[DONE]");
     }
     let resp = if chat_req {
-        let mut msg = json!({ "role": "assistant", "content": parser.content });
-        if !parser.reasoning.is_empty() {
-            msg["reasoning_content"] = json!(parser.reasoning);
+        let mut msg = json!({ "role": "assistant", "content": parser.content() });
+        if !parser.reasoning().is_empty() {
+            msg["reasoning_content"] = json!(parser.reasoning());
         }
         if !tool_calls.is_empty() {
             msg["tool_calls"] = json!(tool_calls);
@@ -448,7 +574,7 @@ mod tests {
 
         let sp = super::Specials::from_tokenizer(tok).unwrap();
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: tok.clone(), sp, model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
+        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();

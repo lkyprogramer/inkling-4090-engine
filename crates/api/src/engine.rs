@@ -52,7 +52,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn cancelled_in_queue(&self) -> bool {
+    pub(crate) fn cancelled_in_queue(&self) -> bool {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         if cancelled && let Some(trace) = &self.trace {
             trace.record(
@@ -162,27 +162,51 @@ impl Engine {
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
+        let queue = cfg.queue;
+        Self::start_with(
+            queue,
+            move || {
+                let s = load(&cfg)?;
+                let (capacity, draft) = (s.capacity(), s.spec_enabled());
+                Ok((s, capacity, draft, cfg.k))
+            },
+            |mut s, rx| run(&mut s, rx),
+        )
+    }
+
+    /// Starts an engine thread: `load` builds the backend there and gives its context capacity, whether it
+    /// drafts and its drafts per round; `serve` then runs the jobs until the queue closes.
+    pub(crate) fn start_with<B: 'static>(
+        queue: usize,
+        load: impl FnOnce() -> Result<(B, u32, bool, usize)> + Send + 'static,
+        serve: impl FnOnce(B, JobReceiver) + Send + 'static,
+    ) -> Result<Arc<Engine>> {
         let request_log =
             std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
-        let (tx, rx) = JobQueue::bounded(cfg.queue);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool)>>();
-        let k = cfg.k;
+        let (tx, rx) = JobQueue::bounded(queue);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
         std::thread::Builder::new()
             .name("astral-engine".into())
             .spawn(move || {
-                let mut s = match load(&cfg) {
-                    Ok(s) => s,
+                let (b, capacity, draft, k) = match load() {
+                    Ok(x) => x,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((s.capacity(), s.spec_enabled())));
-                run(&mut s, rx);
+                let _ = ready_tx.send(Ok((capacity, draft, k)));
+                serve(b, rx);
             })
             .map_err(|e| AstralError::Invalid(format!("engine thread: {e}")))?;
-        let (capacity, draft) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
+        let (capacity, draft, k) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
         Ok(Arc::new(Engine { tx, capacity, draft, k, request_log }))
+    }
+
+    /// Whether a new request would be queued now: the engine runs and its queue has room.
+    pub fn ready(&self) -> bool {
+        let p = self.tx.pending.lock().unwrap();
+        !p.closed && p.jobs.len() < self.tx.capacity
     }
 
     /// Queues a request; `Err` when the queue is full (the caller answers 503).

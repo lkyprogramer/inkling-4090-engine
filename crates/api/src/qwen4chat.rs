@@ -1,0 +1,811 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Synthetic Minds LTD
+//! Qwen4 chat protocol (Q4-15), as the release's `encoding_qwen4.py` builds it: a conversation is a list
+//! of segments, scaffolding (control-token strings recognised) or data (encoded as ordinary text, so message text
+//! cannot become a control token); each segment is tokenised on its own and the ids are concatenated. An answer is
+//! parsed by control-token ids: reasoning until `</think>`, then content; tool calls sit between
+//! `<tool_call>` and `</tool_call>` as XML-ish `<function=..>` / `<parameter=..>` text whose values are typed by the
+//! tool's JSON schema, as the release's SGLang detector (`qwen4_detector.py`) does.
+//!
+//! Text only: image, video and audio parts are refused. JSON written into the prompt (tool schemas, non-string
+//! argument values) follows Python's `json.dumps(ensure_ascii=False)` layout; floats print as serde_json prints
+//! them, which can differ from Python's repr (`1e-5` against `1e-05`).
+
+use crate::chat::{Part, TokenDecoder};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use tokenizers::Tokenizer;
+
+/// Control-token ids of the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Controls {
+    pub im_start: u32,
+    pub im_end: u32,
+    pub think_open: u32,
+    pub think_close: u32,
+    pub tool_open: u32,
+    pub tool_close: u32,
+    pub endoftext: u32,
+}
+
+/// Effective reasoning effort (the system line "Reasoning effort is set to <effort>.").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    XHigh,
+    High,
+    Low,
+    Off,
+}
+
+impl Effort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Effort::XHigh => "xhigh",
+            Effort::High => "high",
+            Effort::Low => "low",
+            Effort::Off => "off",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "xhigh" => Some(Effort::XHigh),
+            "high" => Some(Effort::High),
+            "low" => Some(Effort::Low),
+            "off" | "none" => Some(Effort::Off),
+            _ => None,
+        }
+    }
+
+    /// The release's THINKING_MAPPING: `(enable_thinking, reasoning_effort)` to the effective effort; a
+    /// conflict or an unknown value is an error (`"none"` is taken as `"off"`).
+    pub fn resolve(enable_thinking: Option<bool>, effort: Option<&str>) -> Result<Self, String> {
+        let e = match effort {
+            None => None,
+            Some(s) => Some(Effort::parse(s).ok_or_else(|| format!("reasoning_effort {s:?}: Qwen4 takes xhigh, high, low or off"))?),
+        };
+        match (enable_thinking, e) {
+            (None, None) | (Some(true), None) => Ok(Effort::High),
+            (None, Some(e)) => Ok(e),
+            (Some(false), None) | (Some(false), Some(Effort::Off)) => Ok(Effort::Off),
+            (Some(true), Some(Effort::Off)) => Err("conflicting thinking settings: enable_thinking true with reasoning_effort off".into()),
+            (Some(true), Some(e)) => Ok(e),
+            (Some(false), Some(e)) => Err(format!("conflicting thinking settings: enable_thinking false with reasoning_effort {}", e.name())),
+        }
+    }
+}
+
+/// Request options that shape the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub effort: Effort,
+    /// False: reasoning of assistant turns before the last user turn is dropped.
+    pub preserve_thinking: bool,
+}
+
+impl Options {
+    /// From a request body: `reasoning_effort`, `enable_thinking` and `preserve_thinking`, each also read from
+    /// `chat_template_kwargs`.
+    pub fn from_body(body: &Value) -> Result<Self, String> {
+        let get = |k: &str| match body.get(k) {
+            None | Some(Value::Null) => body.get("chat_template_kwargs").and_then(|o| o.get(k)).filter(|v| !v.is_null()),
+            v => v,
+        };
+        let flag = |k: &str| match get(k) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(v) => Err(format!("{k} must be a boolean, got {v}")),
+        };
+        let effort = match get("reasoning_effort") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(v) => return Err(format!("reasoning_effort must be a string, got {v}")),
+        };
+        Ok(Self { effort: Effort::resolve(flag("enable_thinking")?, effort)?, preserve_thinking: flag("preserve_thinking")?.unwrap_or(true) })
+    }
+}
+
+/// The tokenizer twice (scaffolding with the control tokens, data without) and the control ids.
+pub struct Qwen4Chat {
+    pub tok: Tokenizer,
+    data: Tokenizer,
+    pub c: Controls,
+}
+
+const IM_START: &str = "<|im_start|>";
+const IM_END: &str = "<|im_end|>";
+const THINK_O: &str = "<think>";
+const THINK_C: &str = "</think>";
+const TOOL_O: &str = "<tool_call>";
+const TOOL_C: &str = "</tool_call>";
+
+/// Python `json.dumps(v, ensure_ascii=False)`: ", " and ": " separators, keys in order.
+pub fn py_json(v: &Value) -> String {
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, x)| format!("{}: {}", Value::String(k.clone()), py_json(x))).collect::<Vec<_>>().join(", ")),
+        _ => v.to_string(),
+    }
+}
+
+/// Python's `str.isspace`: Unicode whitespace and the separators U+001C..U+001F.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// Python `str(x)` of a JSON id (strings as they are).
+fn id_text(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
+/// Python `_as_text`: strings as they are, anything else as JSON.
+fn as_text(v: &Value) -> String {
+    v.as_str().map_or_else(|| py_json(v), str::to_string)
+}
+
+impl Qwen4Chat {
+    /// From the release's `tokenizer-compat/tokenizer.json`.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let tok = Tokenizer::from_bytes(&raw).map_err(|e| format!("tokenizer: {e}"))?;
+        let mut j: Value = serde_json::from_slice(&raw).map_err(|e| format!("tokenizer json: {e}"))?;
+        drop(raw);
+        // Without the added tokens every control-token string is ordinary text: the encoder's allow_special=False.
+        j["added_tokens"] = json!([]);
+        let data = Tokenizer::from_bytes(j.to_string()).map_err(|e| format!("data tokenizer: {e}"))?;
+        drop(j);
+        Self::with(tok, data)
+    }
+
+    /// From the two tokenizers (the second without added tokens).
+    pub fn with(tok: Tokenizer, data: Tokenizer) -> Result<Self, String> {
+        let id = |s: &str| tok.token_to_id(s).ok_or_else(|| format!("tokenizer has no {s}"));
+        let c = Controls {
+            im_start: id(IM_START)?,
+            im_end: id(IM_END)?,
+            think_open: id(THINK_O)?,
+            think_close: id(THINK_C)?,
+            tool_open: id(TOOL_O)?,
+            tool_close: id(TOOL_C)?,
+            endoftext: id("<|endoftext|>")?,
+        };
+        let all = [c.im_start, c.im_end, c.think_open, c.think_close, c.tool_open, c.tool_close, c.endoftext];
+        if (1..all.len()).any(|i| all[..i].contains(&all[i])) {
+            return Err("protocol control token ids must be distinct".into());
+        }
+        Ok(Self { tok, data, c })
+    }
+
+    /// Tokens that end a generation.
+    pub fn stop_ids(&self) -> Vec<u32> {
+        vec![self.c.im_end, self.c.endoftext]
+    }
+
+    fn enc(t: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+        if !text.is_empty() {
+            out.extend_from_slice(t.encode(text, false).map_err(|e| format!("tokenize: {e}"))?.get_ids());
+        }
+        Ok(())
+    }
+
+    /// A scaffolding segment.
+    fn sp(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+        Self::enc(&self.tok, out, text)
+    }
+
+    /// A data segment.
+    fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+        Self::enc(&self.data, out, text)
+    }
+
+    /// The prompt of a chat request with the generation prompt (`<|im_start|>assistant
+<think>`, and
+    /// `</think>` when the effort is off).
+    pub fn render(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<Vec<u32>, String> {
+        let msgs = normalize_messages(messages, opt.preserve_thinking)?;
+        let tools = normalize_tools(tools)?;
+        let mut out = Vec::new();
+        // The effort line is a system turn of its own, first; the tools go into it.
+        self.sp(&mut out, &format!("{IM_START}system\n"))?;
+        let effort = format!("Reasoning effort is set to {}.", opt.effort.name());
+        self.dt(&mut out, &effort)?;
+        if !tools.is_empty() {
+            self.sp(&mut out, "\n\n")?;
+            self.tools_block(&mut out, &tools)?;
+        }
+        self.sp(&mut out, &format!("{IM_END}\n"))?;
+        for m in &msgs {
+            match m.get("role").and_then(Value::as_str) {
+                Some("system") => {
+                    self.sp(&mut out, &format!("{IM_START}system\n"))?;
+                    self.content(&mut out, m.get("content"))?;
+                    self.sp(&mut out, &format!("{IM_END}\n"))?;
+                }
+                Some("user") => {
+                    self.sp(&mut out, &format!("{IM_START}user\n"))?;
+                    self.content(&mut out, m.get("content"))?;
+                    self.sp(&mut out, &format!("{IM_END}\n"))?;
+                }
+                Some("tool") => {
+                    self.sp(&mut out, &format!("{IM_START}tool\n"))?;
+                    self.content(&mut out, m.get("content"))?;
+                    self.sp(&mut out, &format!("\n{IM_END}\n"))?;
+                }
+                Some("assistant") => self.assistant(&mut out, m)?,
+                r => return Err(format!("unsupported message role {r:?}")),
+            }
+        }
+        self.sp(&mut out, &format!("{IM_START}assistant\n"))?;
+        self.sp(&mut out, THINK_O)?;
+        if opt.effort == Effort::Off {
+            self.sp(&mut out, THINK_C)?;
+        }
+        Ok(out)
+    }
+
+    /// The data segments of a content field (each part its own segment).
+    fn content_parts(content: Option<&Value>) -> Result<Vec<String>, String> {
+        match content {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::String(s)) => Ok(vec![s.clone()]),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .map(|p| match p {
+                    Value::String(s) => Ok(s.clone()),
+                    Value::Object(o) => match o.get("type").and_then(Value::as_str) {
+                        Some("text") => Ok(o.get("text").and_then(Value::as_str).unwrap_or("").to_string()),
+                        Some(t @ ("image" | "image_url" | "video" | "video_url" | "audio" | "audio_url")) => Err(format!("content part {t}: this server takes text only")),
+                        t => Err(format!("unsupported content part type {t:?}")),
+                    },
+                    v => Err(format!("unsupported content part {v}")),
+                })
+                .collect(),
+            Some(v) => Ok(vec![py_json(v)]),
+        }
+    }
+
+    fn content(&self, out: &mut Vec<u32>, content: Option<&Value>) -> Result<(), String> {
+        for p in Self::content_parts(content)? {
+            self.dt(out, &p)?;
+        }
+        Ok(())
+    }
+
+    fn assistant(&self, out: &mut Vec<u32>, m: &Value) -> Result<(), String> {
+        self.sp(out, &format!("{IM_START}assistant\n"))?;
+        let mut parts = Self::content_parts(m.get("content"))?;
+        // Only the outer whitespace of the content is canonicalised: from the first non-empty part on (a part
+        // that empties passes the trim to the next), and likewise back from the last.
+        for p in parts.iter_mut() {
+            if p.is_empty() {
+                continue;
+            }
+            *p = p.trim_start_matches(py_space).to_string();
+            if !p.is_empty() {
+                break;
+            }
+        }
+        for p in parts.iter_mut().rev() {
+            if p.is_empty() {
+                continue;
+            }
+            *p = p.trim_end_matches(py_space).to_string();
+            if !p.is_empty() {
+                break;
+            }
+        }
+        self.sp(out, THINK_O)?;
+        self.dt(out, reasoning_text(m.get("reasoning_content")).trim_matches(py_space))?;
+        self.sp(out, THINK_C)?;
+        for p in &parts {
+            self.dt(out, p)?;
+        }
+        if let Some(calls) = m.get("tool_calls").filter(|v| !v.is_null()) {
+            let calls = calls.as_array().ok_or("tool_calls must be a list")?;
+            for tc in calls {
+                self.tool_call(out, tc)?;
+            }
+        }
+        self.sp(out, IM_END)?;
+        self.sp(out, "\n")
+    }
+
+    fn tool_call(&self, out: &mut Vec<u32>, tc: &Value) -> Result<(), String> {
+        let (name, args) = match tc.get("function") {
+            Some(f @ Value::Object(_)) => (f.get("name"), f.get("arguments")),
+            _ => (tc.get("name"), tc.get("arguments")),
+        };
+        let name = name.and_then(Value::as_str).unwrap_or("");
+        let mut body = format!("<function={name}>\n");
+        for (k, v) in arguments(args)? {
+            body.push_str(&format!("<parameter={k}>\n{}\n</parameter>\n", as_text(&v)));
+        }
+        body.push_str("</function>\n");
+        self.sp(out, &format!("{TOOL_O}\n"))?;
+        self.dt(out, &body)?;
+        self.sp(out, TOOL_C)
+    }
+
+    fn tools_block(&self, out: &mut Vec<u32>, tools: &[Value]) -> Result<(), String> {
+        self.sp(out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?;
+        for t in tools {
+            self.dt(out, &py_json(t))?;
+            self.sp(out, "\n")?;
+        }
+        self.sp(out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
+        self.sp(out, &format!("{TOOL_O}\n"))?;
+        self.dt(out, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")?;
+        self.sp(out, TOOL_C)
+    }
+
+    /// The parser of an answer to a prompt rendered with `opt`.
+    pub fn parser(&self, opt: Options, tools: Option<&Value>) -> Qwen4Parser {
+        Qwen4Parser {
+            c: self.c,
+            part: if opt.effort == Effort::Off { Part::Content } else { Part::Reasoning },
+            decoder: TokenDecoder::default(),
+            reasoning: String::new(),
+            content: String::new(),
+            calls: Vec::new(),
+            tools: tools.cloned().unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Python `_reasoning_to_text`.
+fn reasoning_text(r: Option<&Value>) -> String {
+    match r {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|p| match p {
+                Value::String(s) => s.clone(),
+                Value::Object(o) if matches!(o.get("type"), None | Some(Value::Null)) || o.get("type").and_then(Value::as_str) == Some("text") => {
+                    o.get("text").and_then(Value::as_str).unwrap_or("").to_string()
+                }
+                v => as_text(v),
+            })
+            .collect(),
+        Some(v) => as_text(v),
+    }
+}
+
+/// Python `_normalize_arguments` (strict): ordered `(key, value)` pairs.
+fn arguments(a: Option<&Value>) -> Result<Vec<(String, Value)>, String> {
+    let parsed;
+    let a = match a {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            parsed = serde_json::from_str::<Value>(s.trim()).map_err(|_| format!("tool arguments are not valid JSON: {s:?}"))?;
+            &parsed
+        }
+        Some(v) => v,
+    };
+    match a {
+        Value::Object(o) => Ok(o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Value::Array(items) => {
+            let mut v = Vec::new();
+            for it in items {
+                let o = it.as_object().ok_or_else(|| format!("list argument element must be an object, got {it}"))?;
+                v.extend(o.iter().map(|(k, x)| (k.clone(), x.clone())));
+            }
+            Ok(v)
+        }
+        v => Err(format!("unsupported tool arguments {v}")),
+    }
+}
+
+/// Python `_normalize_tools`.
+fn normalize_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
+    let Some(list) = tools.filter(|t| !t.is_null()) else { return Ok(Vec::new()) };
+    let list = list.as_array().ok_or("tools must be a list")?;
+    list.iter()
+        .map(|t| {
+            let o = t.as_object().ok_or_else(|| format!("unsupported tool spec {t}"))?;
+            Ok(if o.get("type").and_then(Value::as_str) == Some("function") && o.contains_key("function") {
+                t.clone()
+            } else if let Some(f) = o.get("function") {
+                json!({ "type": "function", "function": f })
+            } else {
+                json!({ "type": "function", "function": t })
+            })
+        })
+        .collect()
+}
+
+/// Python `normalize_messages`: developer as system, `reasoning` as `reasoning_content`, reasoning before
+/// the last user turn dropped unless `preserve`, and each run of tool results put in the order of the calls
+/// they answer when every result names a call of the preceding assistant turn.
+fn normalize_messages(messages: &Value, preserve: bool) -> Result<Vec<Value>, String> {
+    let list = messages.as_array().ok_or("messages must be a list")?;
+    let mut msgs: Vec<Value> = Vec::with_capacity(list.len());
+    for m in list {
+        let mut m = m.as_object().ok_or_else(|| format!("message must be an object, got {m}"))?.clone();
+        match m.get("role").and_then(Value::as_str) {
+            Some("developer") => {
+                m.insert("role".into(), json!("system"));
+            }
+            Some("system" | "user" | "assistant" | "tool") => {}
+            r => return Err(format!("unsupported message role {r:?}: Qwen4 takes system, developer, user, assistant and tool")),
+        }
+        if !m.contains_key("reasoning_content")
+            && let Some(r) = m.remove("reasoning")
+        {
+            m.insert("reasoning_content".into(), r);
+        }
+        msgs.push(Value::Object(m));
+    }
+    if !preserve && let Some(last) = msgs.iter().rposition(|m| m["role"] == "user") {
+        for m in msgs[..last].iter_mut().filter(|m| m["role"] == "assistant") {
+            m["reasoning_content"] = json!([]);
+        }
+    }
+    Ok(reorder_tool_results(msgs))
+}
+
+fn call_index(calls: Option<&Value>) -> Vec<(String, usize)> {
+    let mut index: Vec<(String, usize)> = Vec::new();
+    for (pos, tc) in calls.and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let Some(id) = tc.as_object().and_then(|o| o.get("id")).filter(|v| !v.is_null()) else { continue };
+        let key = id_text(id);
+        if !index.iter().any(|(k, _)| *k == key) {
+            index.push((key, pos + 1));
+        }
+    }
+    index
+}
+
+fn reorder_tool_results(msgs: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut index = Vec::new();
+    let mut it = msgs.into_iter().peekable();
+    while let Some(m) = it.next() {
+        if m["role"] != "tool" {
+            if m["role"] == "assistant" {
+                index = call_index(m.get("tool_calls"));
+            }
+            out.push(m);
+            continue;
+        }
+        let mut run = vec![m];
+        while it.peek().is_some_and(|n| n["role"] == "tool") {
+            run.push(it.next().expect("peeked"));
+        }
+        let pos: Vec<Option<usize>> = run
+            .iter()
+            .map(|tm| {
+                let o = tm.as_object().expect("messages are objects");
+                let cid = if o.contains_key("tool_call_id") { o.get("tool_call_id") } else { o.get("id") };
+                cid.filter(|v| !v.is_null()).and_then(|c| index.iter().find(|(k, _)| *k == id_text(c)).map(|&(_, p)| p))
+            })
+            .collect();
+        if pos.iter().all(Option::is_some) {
+            let mut keyed: Vec<(usize, usize, Value)> = run.into_iter().enumerate().map(|(off, tm)| (pos[off].expect("all resolved"), off, tm)).collect();
+            keyed.sort_by_key(|&(p, off, _)| (p, off));
+            out.extend(keyed.into_iter().map(|(_, _, tm)| tm));
+        } else {
+            out.extend(run);
+        }
+    }
+    out
+}
+
+/// Incremental parse of a Qwen4 answer: feed tokens, get text deltas of the reasoning and the content.
+pub struct Qwen4Parser {
+    c: Controls,
+    part: Part,
+    decoder: TokenDecoder,
+    pub reasoning: String,
+    pub content: String,
+    /// The text of each tool call (between the control tokens) and whether it was closed.
+    calls: Vec<(String, bool)>,
+    tools: Value,
+}
+
+impl Qwen4Parser {
+    /// Feeds one generated token; returns a text delta of the reasoning or the content.
+    pub fn push(&mut self, tok: u32, tk: &Tokenizer) -> Option<(Part, String)> {
+        let c = self.c;
+        let next = if tok == c.think_close && self.part == Part::Reasoning {
+            Some(Part::Content)
+        } else if tok == c.tool_open && self.part != Part::ToolCall {
+            Some(Part::ToolCall)
+        } else if tok == c.tool_close && self.part == Part::ToolCall {
+            Some(Part::Content)
+        } else {
+            None
+        };
+        if let Some(p) = next {
+            let tail = self.finish(tk);
+            if self.part == Part::ToolCall {
+                self.calls.last_mut().expect("a call is open").1 = true;
+            }
+            if p == Part::ToolCall {
+                self.calls.push((String::new(), false));
+            }
+            self.part = p;
+            return tail;
+        }
+        let delta = self.decoder.push(tok, tk)?;
+        self.record(delta)
+    }
+
+    pub fn finish(&mut self, tk: &Tokenizer) -> Option<(Part, String)> {
+        let tail = self.decoder.finish(tk)?;
+        self.record(tail)
+    }
+
+    fn record(&mut self, delta: String) -> Option<(Part, String)> {
+        match self.part {
+            Part::Reasoning => self.reasoning.push_str(&delta),
+            Part::Content => self.content.push_str(&delta),
+            Part::ToolCall => {
+                self.calls.last_mut().expect("a call is open").0.push_str(&delta);
+                return None;
+            }
+            Part::Header => return None,
+        }
+        Some((self.part, delta))
+    }
+
+    /// Tool calls made by the answer, as OpenAI `tool_calls` entries (`call_<prefix>_<i>` ids). An unclosed
+    /// or malformed call invalidates the batch.
+    pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
+        let mut v = Vec::new();
+        for (i, (raw, closed)) in self.calls.iter().enumerate() {
+            if !closed {
+                return Err(format!("tool call {i} is missing </tool_call>"));
+            }
+            let (name, args) = parse_call(raw, &self.tools).ok_or_else(|| format!("tool call {i}: invalid function/parameter markup"))?;
+            v.push(json!({
+                "id": format!("call_{prefix}_{i}"),
+                "type": "function",
+                "function": { "name": name, "arguments": Value::Object(args).to_string() },
+            }));
+        }
+        Ok(v)
+    }
+}
+
+/// Strips one leading line break (`
+` or `
+`).
+fn eat_newline(s: &str) -> Option<&str> {
+    s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n'))
+}
+
+/// `
+<function=NAME>
+BODY</function>
+` (the text between the control tokens) to the name and the arguments.
+pub fn parse_call(raw: &str, tools: &Value) -> Option<(String, Map<String, Value>)> {
+    let rest = eat_newline(raw)?.strip_prefix("<function=")?;
+    let gt = rest.find('>')?;
+    let name = rest[..gt].trim_matches(py_space).to_string();
+    let rest = eat_newline(&rest[gt + 1..])?;
+    let end = rest.rfind("</function>")?;
+    let tail = &rest[end + "</function>".len()..];
+    if !(tail == "\n" || tail == "\r\n") || name.is_empty() {
+        return None;
+    }
+    let body = rest[..end].replace("\r\n", "\n");
+    let schemas = properties(&name, tools);
+    let mut args = Map::new();
+    let mut at = 0;
+    while let Some(off) = body[at..].find("<parameter=") {
+        let start = at + off;
+        if start != 0 && !body[..start].ends_with('\n') {
+            at = start + 1;
+            continue;
+        }
+        let Some(gt) = body[start..].find('>') else { break };
+        let key_end = start + gt;
+        let key = &body[start + "<parameter=".len()..key_end];
+        let vstart = key_end + 1;
+        let Some(value_from) = body[vstart..].strip_prefix('\n').map(|_| vstart + 1) else {
+            at = vstart;
+            continue;
+        };
+        let Some(close) = body[value_from..].find("\n</parameter>") else { break };
+        let raw_value = &body[value_from..value_from + close];
+        args.insert(key.to_string(), decode_value(raw_value, schemas.and_then(|s| s.get(key))));
+        at = value_from + close + "\n</parameter>".len();
+    }
+    Some((name, args))
+}
+
+fn properties<'a>(name: &str, tools: &'a Value) -> Option<&'a Map<String, Value>> {
+    tools.as_array()?.iter().find_map(|t| {
+        let f = t.get("function").filter(|_| t.get("type").and_then(Value::as_str) == Some("function"))?;
+        (f.get("name").and_then(Value::as_str) == Some(name)).then(|| f.get("parameters").and_then(|p| p.get("properties")).and_then(Value::as_object)).flatten()
+    })
+}
+
+/// The detector's JSON-schema type of a parameter.
+fn schema_type(s: &Value) -> Option<String> {
+    let o = s.as_object()?;
+    match o.get("type") {
+        Some(Value::String(t)) => return Some(t.to_lowercase()),
+        Some(Value::Array(ts)) => return Some(ts.iter().find(|t| *t != "null").map_or("null".into(), |t| id_text(t).to_lowercase())),
+        _ => {}
+    }
+    for k in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(cs)) = o.get(k) {
+            return cs.iter().filter_map(schema_type).find(|t| t != "null");
+        }
+    }
+    if o.contains_key("properties") {
+        return Some("object".into());
+    }
+    if o.contains_key("items") {
+        return Some("array".into());
+    }
+    let vals: Vec<&Value> = o.get("enum")?.as_array()?.iter().filter(|v| !v.is_null()).collect();
+    Some(
+        if vals.is_empty() {
+            "null"
+        } else if vals.iter().all(|v| v.is_string()) {
+            "string"
+        } else if vals.iter().all(|v| v.is_boolean()) {
+            "boolean"
+        } else if vals.iter().all(|v| v.is_i64() || v.is_u64()) {
+            "integer"
+        } else if vals.iter().all(|v| v.is_number()) {
+            "number"
+        } else {
+            return None;
+        }
+        .into(),
+    )
+}
+
+/// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
+fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
+    let kind = schema.and_then(schema_type);
+    if kind.as_deref() == Some("string") {
+        return json!(raw);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(raw) else { return json!(raw) };
+    let ok = match kind.as_deref() {
+        None => true,
+        Some("integer") => {
+            if let Some(f) = v.as_f64().filter(|f| !v.is_i64() && !v.is_u64() && f.fract() == 0.0 && f.abs() < 9.0e15) {
+                return json!(f as i64);
+            }
+            v.is_i64() || v.is_u64()
+        }
+        Some("number") => v.is_number(),
+        Some("boolean") => v.is_boolean(),
+        Some("object") => v.is_object(),
+        Some("array") => v.is_array(),
+        Some("null") => v.is_null(),
+        Some(_) => true,
+    };
+    if ok { v } else { json!(raw) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A word-level stand-in tokenizer: every text segment one id per character, control strings their own ids.
+    fn toy() -> Qwen4Chat {
+        let specials = [IM_START, IM_END, THINK_O, THINK_C, TOOL_O, TOOL_C, "<|endoftext|>"];
+        let mut vocab: std::collections::HashMap<String, u32> = (0u8..128).map(|b| ((b as char).to_string(), u32::from(b))).collect();
+        vocab.insert("[UNK]".into(), 500);
+        let build = |with: bool| {
+            let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab.clone().into_iter().collect()).unk_token("[UNK]".into()).build().unwrap();
+            let mut t = Tokenizer::new(model);
+            let split = tokenizers::pre_tokenizers::split::Split::new(tokenizers::pre_tokenizers::split::SplitPattern::Regex(r"[\s\S]".into()), tokenizers::SplitDelimiterBehavior::Isolated, false);
+            t.with_pre_tokenizer(Some(split.unwrap()));
+            t.with_decoder(Some(tokenizers::decoders::fuse::Fuse::new()));
+            if with {
+                t.add_special_tokens(&specials.iter().map(|s| tokenizers::AddedToken::from(s.to_string(), true)).collect::<Vec<_>>());
+            }
+            t
+        };
+        Qwen4Chat::with(build(true), build(false)).unwrap()
+    }
+
+    fn text(q: &Qwen4Chat, ids: &[u32]) -> String {
+        ids.iter().map(|&i| if i < 128 { (i as u8 as char).to_string() } else { format!("[{}]", q.tok.id_to_token(i).unwrap()) }).collect()
+    }
+
+    #[test]
+    fn effort_mapping() {
+        assert_eq!(Effort::resolve(None, None), Ok(Effort::High));
+        assert_eq!(Effort::resolve(Some(false), None), Ok(Effort::Off));
+        assert_eq!(Effort::resolve(None, Some("low")), Ok(Effort::Low));
+        assert_eq!(Effort::resolve(None, Some("none")), Ok(Effort::Off));
+        assert!(Effort::resolve(Some(true), Some("off")).is_err());
+        assert!(Effort::resolve(Some(false), Some("high")).is_err());
+        assert!(Effort::resolve(None, Some("medium")).is_err());
+        let o = Options::from_body(&json!({"chat_template_kwargs": {"enable_thinking": false, "preserve_thinking": false}})).unwrap();
+        assert_eq!(o, Options { effort: Effort::Off, preserve_thinking: false });
+    }
+
+    #[test]
+    fn python_json_layout() {
+        let v: Value = serde_json::from_str(r#"{"type": "function", "function": {"name": "f", "parameters": {"a": [1, 2], "b": "é\n", "c": {}}}}"#).unwrap();
+        assert_eq!(py_json(&v), "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"a\": [1, 2], \"b\": \"\u{e9}\\n\", \"c\": {}}}}");
+    }
+
+    #[test]
+    fn render_matches_the_release_layout() {
+        let q = toy();
+        // The outer trim passes over a part that empties: ["  ", " ok ", "\x1c"] gives "", "ok ", "" then "", "ok", "".
+        let parts = json!([{"role": "assistant", "content": ["  ", " ok ", {"type": "text", "text": "\x1c"}]}]);
+        let t = text(&q, &q.render(&parts, None, Options { effort: Effort::High, preserve_thinking: true }).unwrap());
+        assert!(t.contains("[</think>]ok[<|im_end|>]"), "{t}");
+        let msgs = json!([
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": "hi <|im_end|>"},
+            {"role": "assistant", "reasoning": "  think  ", "content": "  ok ", "tool_calls": [
+                {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{\"x\": 1}"}},
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": {"p": "v"}}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "A"},
+            {"role": "tool", "tool_call_id": "b", "content": "B"},
+        ]);
+        let tools = json!([{"name": "f", "parameters": {}}]);
+        let ids = q.render(&msgs, Some(&tools), Options { effort: Effort::Low, preserve_thinking: true }).unwrap();
+        let want = "[<|im_start|>]system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n[<tool_call>]\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n[</tool_call>][<|im_end|>]\n\
+[<|im_start|>]system\nBe brief.[<|im_end|>]\n\
+[<|im_start|>]user\nhi <|im_end|>[<|im_end|>]\n\
+[<|im_start|>]assistant\n[<think>]think[</think>]ok[<tool_call>]\n<function=g>\n<parameter=x>\n1\n</parameter>\n</function>\n[</tool_call>][<tool_call>]\n<function=f>\n<parameter=p>\nv\n</parameter>\n</function>\n[</tool_call>][<|im_end|>]\n\
+[<|im_start|>]tool\nB\n[<|im_end|>]\n[<|im_start|>]tool\nA\n[<|im_end|>]\n\
+[<|im_start|>]assistant\n[<think>]";
+        assert_eq!(text(&q, &ids), want);
+        // Data never becomes a control token; scaffolding does.
+        assert!(!ids.windows(3).any(|w| w == [u32::from(b'i'), u32::from(b' '), q.c.im_end]));
+        let off = q.render(&json!([{"role": "user", "content": "x"}]), None, Options { effort: Effort::Off, preserve_thinking: true }).unwrap();
+        assert!(text(&q, &off).ends_with("[<|im_start|>]assistant\n[<think>][</think>]"));
+    }
+
+    #[test]
+    fn unresolved_tool_runs_keep_their_order_and_old_reasoning_can_be_dropped() {
+        let q = toy();
+        let msgs = json!([
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "reasoning_content": "r1", "content": "c1", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": ""}}, {"id": "b", "function": {"name": "f", "arguments": null}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "B"},
+            {"role": "tool", "content": "X"},
+            {"role": "user", "content": "u2"},
+        ]);
+        let t = text(&q, &q.render(&msgs, None, Options { effort: Effort::High, preserve_thinking: false }).unwrap());
+        assert!(t.contains("[<think>][</think>]c1"), "{t}");
+        assert!(t.find("tool\nB").unwrap() < t.find("tool\nX").unwrap());
+        assert!(q.render(&json!([{"role": "user", "content": [{"type": "image_url"}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
+        assert!(q.render(&json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
+    }
+
+    #[test]
+    fn parser_splits_reasoning_content_and_tool_calls() {
+        let q = toy();
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"n": {"type": "integer"}, "s": {"type": "string"}, "o": {"type": "object"}}}}}]);
+        let mut p = q.parser(Options { effort: Effort::High, preserve_thinking: true }, Some(&tools));
+        let feed = |p: &mut Qwen4Parser, s: &str| {
+            for ch in s.chars() {
+                p.push(u32::from(ch as u8), &q.tok);
+            }
+        };
+        feed(&mut p, "plan");
+        p.push(q.c.think_close, &q.tok);
+        feed(&mut p, "ok");
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=f>\n<parameter=n>\n2.0\n</parameter>\n<parameter=s>\n007\n</parameter>\n<parameter=o>\n[1]\n</parameter>\n<parameter=z>\n{\"k\": 1}\n</parameter>\n</function>\n");
+        p.push(q.c.tool_close, &q.tok);
+        p.finish(&q.tok);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "ok"));
+        let calls = p.tool_calls("x").unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "f");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"n": 2, "s": "007", "o": "[1]", "z": {"k": 1}}));
+        let mut open = q.parser(Options { effort: Effort::Off, preserve_thinking: true }, None);
+        open.push(q.c.tool_open, &q.tok);
+        assert!(open.tool_calls("x").is_err());
+        assert!(parse_call("\n<function=f>\nno newline</function>", &Value::Null).is_none());
+    }
+}

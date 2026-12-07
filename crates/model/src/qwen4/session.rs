@@ -1934,13 +1934,39 @@ impl Session {
 
     /// The prompt in launches of `tmax`; returns the logits after its last token.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_chunks(tokens, || false)?;
+        self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+    }
+
+    /// Q4-15: [`Session::prefill`] asking `stop` before each launch; None when it stopped part-way (the
+    /// session then holds part of the prompt: reset() it).
+    pub fn prefill_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
+        if !self.prefill_chunks(tokens, stop)? {
+            return Ok(None);
+        }
+        Ok(Some(self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)?))
+    }
+
+    /// Q4-15: [`Session::prefill_greedy`] asking `stop` before each launch, as [`Session::prefill_until`].
+    pub fn prefill_greedy_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<u32>> {
+        if !self.prefill_chunks(tokens, stop)? {
+            return Ok(None);
+        }
+        Ok(Some(self.greedy_rows(1)?[0]))
+    }
+
+    /// The prompt in launches of `tmax`; false when `stop` said so before one.
+    fn prefill_chunks(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<bool> {
         if tokens.is_empty() {
             return Err(bad("empty prompt".into()));
         }
         for chunk in tokens.chunks(self.s.tmax) {
+            if stop() {
+                return Ok(false);
+            }
             self.plain(chunk, 1, None, None, None)?;
         }
-        self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
+        Ok(true)
     }
 
     /// One token; returns the logits after it.
@@ -1951,12 +1977,7 @@ impl Session {
 
     /// Q4-14: [`Session::prefill`] returning the greedy choice after the prompt.
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
-        if tokens.is_empty() {
-            return Err(bad("empty prompt".into()));
-        }
-        for chunk in tokens.chunks(self.s.tmax) {
-            self.plain(chunk, 1, None, None, None)?;
-        }
+        self.prefill_chunks(tokens, || false)?;
         Ok(self.greedy_rows(1)?[0])
     }
 
