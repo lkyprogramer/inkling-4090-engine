@@ -1052,6 +1052,8 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// and after the run a reset session prefills the round's committed context and proposes again; `fresh_check`
 /// reports whether the anchor and drafts are equal and the logits bit for bit (the incremental MTP state against a
 /// fresh one).
+/// Q4-17 / XB-01: `draft dir` `none` runs only the plain decoding (no draft, lmax 1, no `--sweep` or MTP options); its
+/// report holds the id count instead of the ids.
 /// Writes `<out>.json`.
 fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_loader::safetensors_set::SafetensorsSet;
@@ -1083,14 +1085,17 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     }
     let ids = read_ids(&args[i..])?;
     let mtp = draft_dir == "mtp";
-    if mtp && sweep.is_some() {
-        return Err(bad("--sweep takes a DFlash2 draft, not mtp".into()));
+    let none = draft_dir == "none";
+    if (mtp || none) && sweep.is_some() {
+        return Err(bad("--sweep takes a DFlash2 draft".into()));
     }
     if !mtp && mtp_opts {
         return Err(bad("--depth, --hnorm, --rotate and --fresh-check take the mtp draft".into()));
     }
     let ddir = std::path::Path::new(draft_dir);
-    let block = if mtp {
+    let block = if none {
+        1
+    } else if mtp {
         depths.iter().max().expect("depths is not empty") + 1
     } else {
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(ddir.join("config.json"))?).map_err(|e| bad(format!("draft config: {e}")))?;
@@ -1136,6 +1141,22 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     } else {
         None
     };
+    if none {
+        marks.push(("end", ctx.mem_info()?));
+        let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, tmax)?;
+        let plain = plain.unwrap_or_default();
+        let (pre, dec) = (plain["prefill_ms"].as_f64().unwrap_or(0.0), plain["decode_ms"].as_f64().unwrap_or(0.0));
+        let report = json!({"dir": dir, "draft": "none", "ids": ids.len(), "capacity": cap, "tmax": tmax, "lmax": block, "plan_fingerprint": fp_plain,
+                            "load_seconds": load_s, "gemv_shared": sess.gemv_shared(), "greedy": if sess.gpu_greedy() { "gpu" } else { "host" },
+                            "moe_group": sess.moe_group(), "moe_sort": sess.moe_sort(), "p1_prefill": sess.p1_prefill(), "hc_tile": sess.hc_tile(),
+                            "plain": plain, "memory": mem});
+        std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+        if !ledger_ok {
+            return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
+        }
+        eprintln!("qwen4-spec: plain only: {} ids, capacity {cap}, prefill {pre:.0} ms, {} steps in {dec:.0} ms", ids.len(), n - 1);
+        return Ok(true);
+    }
     let tl = Instant::now();
     let draft_bytes = if mtp { sess.attach_mtp(hnorms[0], block - 1)? } else { sess.attach_draft(ddir)? };
     let draft_load_s = tl.elapsed().as_secs_f64();
