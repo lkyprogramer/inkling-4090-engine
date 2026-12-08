@@ -1867,7 +1867,8 @@ impl Gemv {
         let (f, cfg) = if rowblock {
             (&self.rb[m.ty.idx()], LaunchConfig { grid: (m.n, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 })
         } else {
-            let w = if self.narrow > 0 && matches!(m.ty, GemvType::F32 | GemvType::Bf16 | GemvType::Q8_0) && m.n.div_ceil(Self::ROWS_PER_BLOCK) * slots < 128 { self.narrow } else { Self::ROWS_PER_BLOCK };
+            let w =
+                if self.narrow > 0 && matches!(m.ty, GemvType::F32 | GemvType::Bf16 | GemvType::Q8_0) && m.n.div_ceil(Self::ROWS_PER_BLOCK) * slots < 128 { self.narrow } else { Self::ROWS_PER_BLOCK };
             (&self.f[m.ty.idx()], LaunchConfig { grid: (m.n.div_ceil(w), slots, 1), block: (32 * w, 1, 1), shared_mem_bytes: 0 })
         };
         // SAFETY: params match gemv.cu (both entry kinds share one signature); plane sizes
