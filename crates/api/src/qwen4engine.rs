@@ -8,7 +8,7 @@
 use crate::engine::{Engine, Event, Job};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::draft_ref::DraftSpec;
-use astral_model::qwen4::session::{Session, Weights};
+use astral_model::qwen4::session::{PrefixCache, Session, Weights};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -33,6 +33,8 @@ pub struct Qwen4Config {
 struct Backend {
     s: Session,
     block: usize,
+    /// Q4-18 (`ASTRAL_Q4_REUSE=1`, default off): the computed prefix kept between requests.
+    pc: Option<PrefixCache>,
 }
 
 /// Loads the model on a new engine thread and returns once it is ready to serve.
@@ -87,7 +89,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s.commit(0)?;
         s.reset()?;
     }
-    Ok(Backend { s, block })
+    Ok(Backend { s, block, pc: std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(PrefixCache::default) })
 }
 
 /// What a request did, for its receipt.
@@ -101,6 +103,9 @@ struct Stats {
     emitted: usize,
     /// The tokens sent, for the receipt (G3 compares them with the CLI).
     tokens: Vec<u32>,
+    /// Q4-18: the prefix path ("continue", "rewind", "cold"; empty without reuse) and the prompt tokens it skipped.
+    reuse: &'static str,
+    reused: usize,
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
@@ -111,7 +116,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 json!({
                     "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                     "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens,
+                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused,
                 }),
             );
         }
@@ -127,10 +132,26 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     let mut st = Stats::default();
     let mut reset = false;
     let result = (|| {
-        b.s.reset()?;
+        let start = match b.pc.as_mut() {
+            Some(pc) => {
+                let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
+                (st.reuse, st.reused) = (how, n);
+                n
+            }
+            None => {
+                b.s.reset()?;
+                0
+            }
+        };
         reset = true;
-        run_tokens(b, job, &mut st)
+        run_tokens(b, job, &mut st, start)
     })();
+    if let Some(pc) = b.pc.as_mut() {
+        match &result {
+            Ok(f) if *f != "cancelled" => pc.finished(&b.s, &job.prompt, &st.tokens),
+            _ => pc.forget(),
+        }
+    }
     end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
     let finish = result?;
     if finish != "cancelled" {
@@ -152,16 +173,21 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     (st.emitted >= job.max_tokens).then_some("length")
 }
 
-fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats) -> Result<&'static str> {
-    let block = b.block as u64;
-    let s = &mut b.s;
+fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
+    let Backend { s, block, pc } = b;
+    let block = *block as u64;
+    // Q4-18: the state already holds the prompt's first `start` tokens.
+    let rest = &job.prompt[start..];
     let stop = || job.cancel.load(Ordering::Relaxed);
     let cap = u64::from(s.capacity);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let t0 = Instant::now();
     if let Some((temp, top_p, seed)) = job.sampling {
         st.mode = "plain-sampled";
-        let Some(l) = s.prefill_until(&job.prompt, stop)? else { return Ok("cancelled") };
+        let Some(l) = s.prefill_until(rest, stop)? else { return Ok("cancelled") };
+        if let Some(pc) = pc.as_mut() {
+            pc.prefilled(s, &job.prompt)?;
+        }
         st.prefill_ms = ms(t0);
         let td = Instant::now();
         let mut t = sample(&l, temp, top_p, seed, s.committed());
@@ -178,7 +204,10 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats) -> Result<&'static str
         st.decode_ms = ms(td);
         return Ok(fin.unwrap_or("length"));
     }
-    let Some(mut t) = s.prefill_greedy_until(&job.prompt, stop)? else { return Ok("cancelled") };
+    let Some(mut t) = s.prefill_greedy_until(rest, stop)? else { return Ok("cancelled") };
+    if let Some(pc) = pc.as_mut() {
+        pc.prefilled(s, &job.prompt)?;
+    }
     st.prefill_ms = ms(t0);
     let td = Instant::now();
     let mut fin = emit(job, st, t);

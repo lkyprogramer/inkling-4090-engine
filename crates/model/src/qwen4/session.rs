@@ -1001,6 +1001,90 @@ struct Snapshot {
     ple_history: Vec<i64>,
 }
 
+/// Q4-18: the in-place state at a committed boundary ([`Session::checkpoint`]), kept apart from the verify snapshot:
+/// GDN conv tails and recurrences, PLE conv histories and token history, and the draft's context ring. The QSA rows
+/// past the boundary need no copy: they are rewritten before anything reads them, as after a rollback.
+pub struct Checkpoint {
+    pos: u32,
+    resets: u64,
+    gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    ple_conv: Vec<DeviceBuffer<f32>>,
+    ple_history: Vec<i64>,
+    draft: Vec<DeviceBuffer<f32>>,
+}
+
+impl Checkpoint {
+    /// The boundary it holds.
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+}
+
+/// Q4-18: what one session keeps between requests to skip a prompt's computed prefix: the tokens its state holds
+/// (when known) and the last prompt with the checkpoint taken right after its prefill. A new prompt that extends the
+/// held tokens continues from the state; one that extends the last prompt rewinds to its checkpoint (a chat client
+/// sends the history again, the assistant's turn re-rendered); any other starts cold. The prefill of the rest runs in
+/// other launches than a cold one, so the P1 path's results are close to, not bit-identical with, a cold prefill.
+#[derive(Default)]
+pub struct PrefixCache {
+    hist: Option<Vec<u32>>,
+    ck_prompt: Vec<u32>,
+    ck: Option<Checkpoint>,
+}
+
+impl PrefixCache {
+    /// Prepares `s` for `prompt` (reset, rewound or left as it is); returns how many of its tokens the state holds
+    /// and the path: "continue", "rewind" or "cold".
+    pub fn begin(&mut self, s: &mut Session, prompt: &[u32]) -> Result<(usize, &'static str)> {
+        if let Some(h) = &self.hist
+            && !h.is_empty()
+            && h.len() < prompt.len()
+            && prompt.starts_with(h)
+            && s.committed() == h.len() as u64
+            && s.usable().is_ok()
+        {
+            return Ok((h.len(), "continue"));
+        }
+        if let Some(ck) = &self.ck
+            && !self.ck_prompt.is_empty()
+            && self.ck_prompt.len() < prompt.len()
+            && prompt.starts_with(&self.ck_prompt)
+            && s.rewind(ck).is_ok()
+        {
+            self.hist = Some(self.ck_prompt.clone());
+            return Ok((self.ck_prompt.len(), "rewind"));
+        }
+        self.hist = None;
+        s.reset()?;
+        Ok((0, "cold"))
+    }
+
+    /// After `prompt`'s prefill: the checkpoint at its end.
+    pub fn prefilled(&mut self, s: &mut Session, prompt: &[u32]) -> Result<()> {
+        self.ck_prompt.clear();
+        s.checkpoint(&mut self.ck)?;
+        self.ck_prompt = prompt.to_vec();
+        self.hist = Some(prompt.to_vec());
+        Ok(())
+    }
+
+    /// After a request that ran to its end: `out` is what it generated, in order; the state holds the prompt and the
+    /// first `committed() - prompt.len()` of them (otherwise, e.g. a consumed stop token, the held tokens are unknown).
+    pub fn finished(&mut self, s: &Session, prompt: &[u32], out: &[u32]) {
+        let held = s.committed() as usize;
+        self.hist = (held >= prompt.len() && held <= prompt.len() + out.len()).then(|| {
+            let mut h = prompt.to_vec();
+            h.extend_from_slice(&out[..held - prompt.len()]);
+            h
+        });
+    }
+
+    /// The held tokens are unknown (a cancelled or failed request); the checkpoint stays until the next reset.
+    pub fn forget(&mut self) {
+        self.hist = None;
+    }
+}
+
 fn txn_err(e: TxnError) -> AstralError {
     bad(format!("state transaction: {e}"))
 }
@@ -1221,6 +1305,8 @@ pub struct Session {
     kv8: bool,
     /// Q4-17R: the L2 weight read-ahead (`ASTRAL_Q4_AHEAD`).
     ahead: Option<Ahead>,
+    /// Q4-18: resets so far (a checkpoint taken before the last one no longer matches the QSA rows).
+    resets: u64,
 }
 
 impl Session {
@@ -1411,6 +1497,7 @@ impl Session {
             gpu_greedy,
             mtp: None,
             ahead: Ahead::from_env(ctx)?,
+            resets: 0,
         })
     }
 
@@ -1443,8 +1530,82 @@ impl Session {
         &self.plan
     }
 
+    /// Q4-18: copies the in-place state at the committed boundary into `ck` (its buffers allocated on first use).
+    pub fn checkpoint(&mut self, ck: &mut Option<Checkpoint>) -> Result<()> {
+        self.usable()?;
+        if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
+            return Err(bad("checkpoint: an open step, an MTP draft or a looped plan".into()));
+        }
+        if ck.is_none() {
+            let z = |b: &DeviceBuffer<f32>| DeviceBuffer::<f32>::zeroed(&self.ctx, b.len());
+            let mut gdn = Vec::with_capacity(self.gdn.len());
+            for m in &self.gdn {
+                let MixState::Gdn { conv, ssm } = m else {
+                    return Err(bad("a QSA state among the GDN slots".into()));
+                };
+                gdn.push((z(conv)?, z(ssm)?));
+            }
+            let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
+            *ck = Some(Checkpoint { pos: 0, resets: 0, gdn, ple_conv, ple_history: Vec::new(), draft: Vec::new() });
+        }
+        let c = ck.as_mut().expect("allocated above");
+        let Session { gdn, ple_conv, ple_history, stream, draft, ctx, pos, resets, .. } = self;
+        for (m, (c2, s2)) in gdn.iter().zip(&mut c.gdn) {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            c2.copy_from_device_async(conv, stream)?;
+            s2.copy_from_device_async(ssm, stream)?;
+        }
+        for (c2, p) in c.ple_conv.iter_mut().zip(ple_conv.iter()) {
+            c2.copy_from_device_async(p, stream)?;
+        }
+        match draft.as_ref() {
+            Some(d) => d.save_ring(ctx, stream, &mut c.draft)?,
+            None => c.draft.clear(),
+        }
+        stream.synchronize()?;
+        c.ple_history.clone_from(ple_history);
+        (c.pos, c.resets) = (*pos, *resets);
+        Ok(())
+    }
+
+    /// Q4-18: back to `ck`'s boundary, which the session has run past without a reset since.
+    pub fn rewind(&mut self, ck: &Checkpoint) -> Result<()> {
+        self.usable()?;
+        if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
+            return Err(bad("rewind: an open step, an MTP draft or a looped plan".into()));
+        }
+        if ck.resets != self.resets || u64::from(ck.pos) > self.committed() || ck.gdn.len() != self.gdn.len() || ck.ple_conv.len() != self.ple_conv.len() || ck.draft.is_empty() != self.draft.is_none() {
+            return Err(bad(format!("rewind to {} from {}: not this session's run", ck.pos, self.committed())));
+        }
+        self.poisoned = true;
+        for (m, (c2, s2)) in self.gdn.iter_mut().zip(&ck.gdn) {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            conv.copy_from_device_async(c2, &self.stream)?;
+            ssm.copy_from_device_async(s2, &self.stream)?;
+        }
+        for (p, c2) in self.ple_conv.iter_mut().zip(&ck.ple_conv) {
+            p.copy_from_device_async(c2, &self.stream)?;
+        }
+        if let Some(d) = self.draft.as_mut() {
+            d.load_ring(&self.stream, &ck.draft)?;
+        }
+        self.stream.synchronize()?;
+        self.ple_history.clone_from(&ck.ple_history);
+        self.pos = ck.pos;
+        self.txn.reset();
+        self.txn.advance(u64::from(ck.pos)).map_err(txn_err)?;
+        self.pending.clear();
+        self.poisoned = false;
+        Ok(())
+    }
+
     /// Forget the request: zero every state, reset the PLE token history and the position.
     pub fn reset(&mut self) -> Result<()> {
+        self.resets += 1;
         for mix in self.gdn.iter_mut().chain(self.qsa.iter_mut()) {
             match mix {
                 MixState::Gdn { conv, ssm } => {

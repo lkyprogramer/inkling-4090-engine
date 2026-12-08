@@ -34,7 +34,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         Some("qwen4-txn") if args.len() >= 4 => cmd_qwen4_txn(&args[1], &args[2], &args[3..]),
         Some("qwen4-prof") if args.len() >= 4 => cmd_qwen4_prof(&args[1], &args[2], &args[3..]),
         Some("qwen4-spec") if args.len() >= 5 => cmd_qwen4_spec(&args[1], &args[2], &args[3], &args[4..]),
+        Some("qwen4-turns") if args.len() >= 5 => cmd_qwen4_turns(&args[1], &args[2], &args[3], &args[4..]),
         Some("qwen4-mtp") if args.len() >= 4 => cmd_qwen4_mtp(&args[1], &args[2], &args[3..]),
         Some("qwen4-mtp-ref") if args.len() >= 3 => cmd_qwen4_mtp_ref(&args[1], &args[2], &args[3..]),
         Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
@@ -1065,6 +1066,126 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// Q4-17 / XB-01: `draft dir` `none` runs only the plain decoding (no draft, lmax 1, no `--sweep` or MTP options); its
 /// report holds the id count instead of the ids.
 /// Writes `<out>.json`.
+/// `qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--capacity n] [--tmax n] [--n N] <ids...|@file>`: Q4-18,
+/// one session reused across turns ([`astral_model::qwen4::session::PrefixCache`]) against a cold one. Turn i's prompt is
+/// the ids' first `a_i` tokens, or with `--chain` the previous turn's prompt, what it generated and the ids
+/// `a_{i-1}..a_i`. Each turn generates at least N tokens greedily (speculative rounds with a draft). The reused pass runs
+/// first; the cold pass then takes the same prompts, each from a reset session. Writes `<out>.json`: per turn the path,
+/// the skipped tokens, prefill and decode ms of both passes, their first N tokens and how many of them agree.
+fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
+    use astral_model::qwen4::draft_ref::DraftSpec;
+    use astral_model::qwen4::session::{PrefixCache, Session, Weights};
+    use serde_json::json;
+    use std::time::Instant;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-turns: {m}"));
+    let (mut capacity, mut n, mut i, mut tmax, mut chain, mut turns) = (0u32, 128usize, 0usize, 128usize, false, Vec::<usize>::new());
+    while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--chain" {
+            chain = true;
+            i += 1;
+            continue;
+        }
+        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
+        match args[i].as_str() {
+            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
+            "--n" => n = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("n {v}")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=1024).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=1024)")))?,
+            "--turns" => turns = v.split(',').map(|x| x.parse::<usize>().ok().filter(|&t| t > 0)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(format!("turns {v}")))?,
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+    let ids = read_ids(&args[i..])?;
+    if turns.is_empty() || turns.windows(2).any(|w| w[0] >= w[1]) || turns.last().is_some_and(|&l| l > ids.len()) {
+        return Err(bad(format!("--turns must rise and end at most at {} ids", ids.len())));
+    }
+    let none = draft_dir == "none";
+    let block = if none {
+        1
+    } else {
+        let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(draft_dir).join("config.json"))?).map_err(|e| bad(format!("draft config: {e}")))?;
+        DraftSpec::from_value(&cfg)?.block
+    };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let w = Weights::load(&ctx, std::path::Path::new(dir), |_| {})?;
+    let longest = turns.last().copied().unwrap_or(0) + if chain { turns.len() * (n + block) } else { 0 };
+    let cap = capacity.max((longest + n + 2 * block + 1) as u32).next_multiple_of(w.spec.qsa.compress);
+    let mut sess = Session::new(&ctx, w, cap, tmax, block)?;
+    if !none {
+        sess.attach_draft(std::path::Path::new(draft_dir))?;
+    }
+    // At least n greedy tokens after a prefill whose choice is `t` (speculative rounds with a draft).
+    let generate = |sess: &mut Session, mut t: u32| -> Result<Vec<u32>> {
+        let mut toks = vec![t];
+        while toks.len() < n {
+            if none {
+                t = sess.step_greedy(t)?;
+                toks.push(t);
+                continue;
+            }
+            let drafts = sess.propose(t, None)?;
+            let mut step = vec![t];
+            step.extend_from_slice(&drafts);
+            let choice = sess.verify_greedy(&step)?;
+            let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
+            sess.commit(acc)?;
+            toks.extend_from_slice(&drafts[..acc]);
+            t = choice[acc];
+            toks.push(t);
+        }
+        Ok(toks)
+    };
+    // Warm-up, so that neither pass pays for first-use allocations.
+    let a = sess.prefill_greedy(&ids[..ids.len().min(16)])?;
+    generate(&mut sess, a)?;
+    sess.reset()?;
+    let mut pc = PrefixCache::default();
+    let (mut prompts, mut reused, mut prev, mut prev_len) = (Vec::new(), Vec::new(), Vec::<u32>::new(), 0usize);
+    for &a in &turns {
+        let prompt = if chain && !prev.is_empty() {
+            let mut p = prev.clone();
+            p.extend_from_slice(&ids[prev_len..a]);
+            p
+        } else {
+            ids[..a].to_vec()
+        };
+        let tp = Instant::now();
+        let (start, how) = pc.begin(&mut sess, &prompt)?;
+        let t = sess.prefill_greedy(&prompt[start..])?;
+        pc.prefilled(&mut sess, &prompt)?;
+        let pre = ms(tp);
+        let td = Instant::now();
+        let toks = generate(&mut sess, t)?;
+        let dec = ms(td);
+        pc.finished(&sess, &prompt, &toks);
+        prev = prompt.clone();
+        prev.extend_from_slice(&toks);
+        prev_len = a;
+        reused.push((how, start, pre, dec, toks));
+        prompts.push(prompt);
+    }
+    let mut rows = Vec::new();
+    for (prompt, (how, start, rpre, rdec, rt)) in prompts.iter().zip(&reused) {
+        sess.reset()?;
+        let tp = Instant::now();
+        let t = sess.prefill_greedy(prompt)?;
+        let pre = ms(tp);
+        let td = Instant::now();
+        let toks = generate(&mut sess, t)?;
+        let dec = ms(td);
+        let m = n.min(rt.len()).min(toks.len());
+        let same = rt[..m].iter().zip(&toks[..m]).take_while(|(x, y)| x == y).count();
+        eprintln!("qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; {same} of {m} tokens agree", prompt.len());
+        rows.push(json!({"prompt": prompt.len(), "path": how, "skipped": start, "first_equal": rt[0] == toks[0], "common_prefix": same, "equal": same == m,
+                         "reuse": {"prefill_ms": rpre, "decode_ms": rdec, "generated": rt.len(), "tokens": &rt[..m]},
+                         "cold": {"prefill_ms": pre, "decode_ms": dec, "generated": toks.len(), "tokens": &toks[..m]}}));
+    }
+    let report = json!({"dir": dir, "draft": draft_dir, "chain": chain, "n": n, "tmax": tmax, "capacity": cap, "turns": rows});
+    std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
+    Ok(true)
+}
+
 fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_loader::safetensors_set::SafetensorsSet;
     use astral_model::qwen4::draft::ProposalDetail;

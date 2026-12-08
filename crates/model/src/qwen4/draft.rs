@@ -428,3 +428,29 @@ impl GpuDraft {
         Ok(drafts)
     }
 }
+
+impl GpuDraft {
+    /// Q4-18: copies the context ring (every layer's K, then every layer's V) into `dst`, allocated on first use.
+    pub fn save_ring(&self, ctx: &std::sync::Arc<Context>, st: &Stream, dst: &mut Vec<DeviceBuffer<f32>>) -> Result<()> {
+        if dst.is_empty() {
+            for b in self.kc.iter().chain(&self.vc) {
+                dst.push(DeviceBuffer::<f32>::zeroed(ctx, b.len())?);
+            }
+        }
+        for (d, s) in dst.iter_mut().zip(self.kc.iter().chain(&self.vc)) {
+            d.copy_from_device_async(s, st)?;
+        }
+        Ok(())
+    }
+
+    /// Q4-18: the context ring back from a [`GpuDraft::save_ring`] copy.
+    pub fn load_ring(&mut self, st: &Stream, src: &[DeviceBuffer<f32>]) -> Result<()> {
+        if src.len() != self.kc.len() + self.vc.len() {
+            return Err(bad(format!("ring copy of {} buffers for {} layers", src.len(), self.kc.len())));
+        }
+        for (d, s) in self.kc.iter_mut().chain(self.vc.iter_mut()).zip(src) {
+            d.copy_from_device_async(s, st)?;
+        }
+        Ok(())
+    }
+}
