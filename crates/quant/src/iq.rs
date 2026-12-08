@@ -30,7 +30,11 @@ fn gb(g: u64, j: usize) -> f32 {
 }
 
 fn signed(v: f32, signs: u8, j: usize) -> f32 {
-    if signs & KMASK_IQ2XS[j] != 0 { -v } else { v }
+    if signs & KMASK_IQ2XS[j] != 0 {
+        -v
+    } else {
+        v
+    }
 }
 
 /// `dequantize_row_iq2_xxs`, one 66-byte block: d (f16), 32 u16 of grid indices, signs and scales.
@@ -135,12 +139,7 @@ pub fn dequant_iq1_m(b: &[u8; 56], y: &mut [f32; QK_K]) {
         let s = u32::from(sc[ib / 2]);
         let dl = [d * (2 * ((s >> (6 * (ib % 2))) & 0x7) + 1) as f32, d * (2 * ((s >> (6 * (ib % 2) + 3)) & 0x7) + 1) as f32];
         let (qs, qh) = (&b[4 * ib..4 * ib + 4], [u32::from(b[32 + 2 * ib]), u32::from(b[32 + 2 * ib + 1])]);
-        let idx = [
-            u32::from(qs[0]) | ((qh[0] << 8) & 0x700),
-            u32::from(qs[1]) | ((qh[0] << 4) & 0x700),
-            u32::from(qs[2]) | ((qh[1] << 8) & 0x700),
-            u32::from(qs[3]) | ((qh[1] << 4) & 0x700),
-        ];
+        let idx = [u32::from(qs[0]) | ((qh[0] << 8) & 0x700), u32::from(qs[1]) | ((qh[0] << 4) & 0x700), u32::from(qs[2]) | ((qh[1] << 8) & 0x700), u32::from(qs[3]) | ((qh[1] << 4) & 0x700)];
         let delta = [qh[0] & 0x08, qh[0] & 0x80, qh[1] & 0x08, qh[1] & 0x80].map(|m| if m != 0 { -IQ1_DELTA } else { IQ1_DELTA });
         for l in 0..4 {
             let g = IQ1S_GRID[idx[l] as usize];
@@ -176,14 +175,7 @@ mod tests {
     /// Real blocks of the ISTA IQ3_S GGUF against llama.cpp's `dequantize_row_*` (532d674), bit for bit.
     #[test]
     fn real_blocks_match_llama_cpp_bit_for_bit() {
-        for (name, ty) in [
-            ("iq1_m", GgmlType::Iq1M),
-            ("iq2_xxs", GgmlType::Iq2Xxs),
-            ("iq2_xs", GgmlType::Iq2Xs),
-            ("iq2_s", GgmlType::Iq2S),
-            ("iq3_xxs", GgmlType::Iq3Xxs),
-            ("iq3_s", GgmlType::Iq3S),
-        ] {
+        for (name, ty) in [("iq1_m", GgmlType::Iq1M), ("iq2_xxs", GgmlType::Iq2Xxs), ("iq2_xs", GgmlType::Iq2Xs), ("iq2_s", GgmlType::Iq2S), ("iq3_xxs", GgmlType::Iq3Xxs), ("iq3_s", GgmlType::Iq3S)] {
             let (b, want) = fixture(name);
             let got = dequantize(ty, &b, want.len()).unwrap();
             assert_eq!(got.len(), 8 * QK_K, "{name}");
