@@ -781,8 +781,9 @@ struct Ops {
     q4: Qwen4Ops,
 }
 
-/// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>`, off by
-/// default; `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads). At a visit's start a
+/// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>` for one-token
+/// launches, off by default; `ASTRAL_Q4_AHEAD_V=<blocks>` for verify launches of 2 to 8 tokens, default the same;
+/// `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads). At a visit's start a
 /// side lane reads the rest of the visit's dense weights (the mixer's output projection, the MoE
 /// gated residual, the router and the shared expert), then the next visit's first (its gated residual
 /// and the mixer's input projections), while the kernels before them leave bandwidth unused. Reads
@@ -796,6 +797,7 @@ struct Ahead {
     sink: DeviceBuffer<u32>,
     launches: u32,
     grid: u32,
+    grid_v: u32,
     budget: usize,
 }
 
@@ -804,6 +806,10 @@ impl Ahead {
         let grid = match std::env::var("ASTRAL_Q4_AHEAD").as_deref() {
             Err(_) | Ok("0") => return Ok(None),
             Ok(v) => v.parse::<u32>().ok().filter(|g| (1..=1024).contains(g)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD={v} (0 to 1024 blocks)")))?,
+        };
+        let grid_v = match std::env::var("ASTRAL_Q4_AHEAD_V").as_deref() {
+            Err(_) => grid,
+            Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_V={v} (0 to 1024 blocks)")))?,
         };
         let mb = match std::env::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
             Err(_) => 64,
@@ -818,13 +824,18 @@ impl Ahead {
             sink: DeviceBuffer::from_slice(ctx, &[0u32; 64])?,
             launches: 0,
             grid,
+            grid_v,
             budget: mb << 20,
         }))
     }
 
     /// Queues the read of `tail` (the rest of this visit's layer) then `head` (the next visit's) on a lane
     /// forked from `stream`, up to the byte budget.
-    fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, tail: &Layer, head: Option<&Layer>) -> Result<()> {
+    fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, t: usize, tail: &Layer, head: Option<&Layer>) -> Result<()> {
+        let grid = if t == 1 { self.grid } else { self.grid_v };
+        if grid == 0 {
+            return Ok(());
+        }
         let mut parts: Vec<(u64, usize)> = Vec::with_capacity(AHEAD_SPANS);
         let mat = |m: &GemvMatrix, p: &mut Vec<(u64, usize)>| {
             p.push((m.qs.device_ptr(), m.qs.bytes()));
@@ -874,7 +885,7 @@ impl Ahead {
         let lane = (self.launches & 1) as usize;
         self.fork.record(stream)?;
         self.lanes[lane].wait_event(&self.fork)?;
-        q4.read_ahead(&self.lanes[lane], &s, count, &mut self.turn, self.launches, &mut self.sink, self.grid)?;
+        q4.read_ahead(&self.lanes[lane], &s, count, &mut self.turn, self.launches, &mut self.sink, grid)?;
         self.forked[lane] = true;
         Ok(())
     }
@@ -2177,7 +2188,7 @@ impl Session {
             let layer = &w.layers[v.weight_layer as usize];
             if let Some(a) = ahead.as_deref_mut() {
                 let head = plan.visits.get(vi + 1).map(|n| &w.layers[n.weight_layer as usize]);
-                a.launch(&ops.q4, stream, layer, head)?;
+                a.launch(&ops.q4, stream, t, layer, head)?;
             }
             if let Some(f) = teacher
                 && li > 0
