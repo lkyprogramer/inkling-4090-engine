@@ -117,6 +117,8 @@ pub struct GpuDraft {
     token: DeviceBuffer<i32>,
     /// `[position]` of the rows a call writes (context or block).
     pos: DeviceBuffer<i32>,
+    /// Q4-20: whether proposals replay a captured graph (`ASTRAL_Q4_GRAPH=2`), and the graph once captured.
+    graph: (bool, Option<astral_gpu::GraphExec>),
     zero_ids: DeviceBuffer<i32>,
     ops: DsparkOps,
     q4: Qwen4Ops,
@@ -263,6 +265,7 @@ impl GpuDraft {
             gate: z(nd * s.selector_rank)?,
             chance: z(nd)?,
             floor,
+            graph: (std::env::var("ASTRAL_Q4_GRAPH").is_ok_and(|v| v == "2"), None),
             token: DeviceBuffer::zeroed(ctx, nb)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
@@ -349,7 +352,8 @@ impl GpuDraft {
     /// block at positions `pos..pos + block`; the context must hold positions `..pos`. With
     /// `detail`, also the candidates and the selector gate of every draft row.
     #[allow(clippy::too_many_arguments)]
-    pub fn propose(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, anchor_row: &[f32], anchor: u32, pos: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
+        /// The kernels of [`Self::propose`] after its uploads, on `st` (captured by Q4-20).
+    fn propose_kernels(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix) -> Result<()> {
         let s = &self.spec;
         let (h, nb) = (s.hidden, s.block);
         let nd = nb - 1;
@@ -358,20 +362,6 @@ impl GpuDraft {
         let (qw, kvw) = (heads * HEAD_DIM, kvh * HEAD_DIM);
         let qkvw = qw + 2 * kvw;
         let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
-        if anchor_row.len() != h || lm_head.k as usize != h {
-            return Err(bad(format!("anchor row of {} / LM head of width {} for hidden {h}", anchor_row.len(), lm_head.k)));
-        }
-        // Host uploads: the stream is idle (every call ends synchronised).
-        let mut x = Vec::with_capacity(nb * h);
-        x.extend_from_slice(anchor_row);
-        for _ in 1..nb {
-            x.extend_from_slice(&self.mask_row);
-        }
-        self.xin.copy_from_slice(&x)?;
-        self.pos.copy_from_slice(&[i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?])?;
-        let mut tok = vec![0i32; nb];
-        tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
-        self.token.copy_from_slice(&tok)?;
         let at = DevIndex::of(&self.pos, 0)?;
         let ids = self.zero_ids.view(0, nb)?;
         for (l, lw) in self.layers.iter().enumerate() {
@@ -405,6 +395,50 @@ impl GpuDraft {
         self.ops.df2_topk(st, &self.logits, lm_head.n, s.vocab as u32, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
         gemv.launch_ids(st, &self.sel, &rows, hu, &mut self.gate, &ids)?;
         self.ops.df2_select(st, &self.cand_i, &self.cand_v, &self.gate, &self.pred, &self.succ, s.selector_rank as u32, s.vocab as u32, &self.token, nd as u32, 0.0, &mut self.chance, None)?;
+        Ok(())
+    }
+
+    pub fn propose(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, anchor_row: &[f32], anchor: u32, pos: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
+        let s = &self.spec;
+        let (h, nb) = (s.hidden, s.block);
+        let nd = nb - 1;
+        let (hu, nbu) = (h as u32, nb as u32);
+        let (heads, kvh) = (s.heads as u32, s.kv_heads as u32);
+        let (qw, kvw) = (heads * HEAD_DIM, kvh * HEAD_DIM);
+        let qkvw = qw + 2 * kvw;
+        let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
+        if anchor_row.len() != h || lm_head.k as usize != h {
+            return Err(bad(format!("anchor row of {} / LM head of width {} for hidden {h}", anchor_row.len(), lm_head.k)));
+        }
+        // Host uploads: the stream is idle (every call ends synchronised).
+        let mut x = Vec::with_capacity(nb * h);
+        x.extend_from_slice(anchor_row);
+        for _ in 1..nb {
+            x.extend_from_slice(&self.mask_row);
+        }
+        self.xin.copy_from_slice(&x)?;
+        self.pos.copy_from_slice(&[i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?])?;
+        let mut tok = vec![0i32; nb];
+        tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
+        self.token.copy_from_slice(&tok)?;
+        // Q4-20: with ASTRAL_Q4_GRAPH=2 the kernels below are captured once and replayed (the inputs above live in fixed
+        // device buffers and every launch's shape is the block's).
+        if self.graph.0 && self.graph.1.is_none() {
+            st.begin_capture()?;
+            let body = self.propose_kernels(gemv, st, lm_head);
+            let end = st.end_capture();
+            match body.and(end) {
+                Ok(g) => self.graph.1 = Some(g),
+                Err(e) => {
+                    eprintln!("qwen4 draft: graph capture failed, launching eagerly from now on: {e}");
+                    self.graph.0 = false;
+                }
+            }
+        }
+        match self.graph.1.as_ref().filter(|_| self.graph.0) {
+            Some(g) => g.launch(st)?,
+            None => self.propose_kernels(gemv, st, lm_head)?,
+        }
         st.synchronize()?;
         if let Some(d) = detail {
             d.cand_ids = self.cand_i.to_vec()?;
