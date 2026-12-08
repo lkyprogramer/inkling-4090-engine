@@ -1235,6 +1235,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         configs.rotate_left(rotate % nc);
         let plain_toks = plain.as_ref().map(|p| p["tokens"].clone()).unwrap_or_default();
         let mut runs = Vec::with_capacity(nc);
+        let want_chance = std::env::var_os("ASTRAL_SPEC_CHANCE").is_some_and(|v| v == "1");
         for (ci, &(hn, d)) in configs.iter().enumerate() {
             // The plain run left the session reset.
             if ci > 0 {
@@ -1255,7 +1256,9 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 let keep = mtp && checks.contains(&rounds.len());
                 let mut lg = Vec::new();
                 let ta = Instant::now();
-                let drafts = if mtp { sess.propose_mtp(anchor, d, keep.then_some(&mut lg))? } else { sess.propose(anchor, None)? };
+                // Q4-17T: ASTRAL_SPEC_CHANCE=1 keeps the DFlash2 selector's chance of each draft in the round.
+                let mut det = astral_model::qwen4::draft::ProposalDetail::default();
+                let drafts = if mtp { sess.propose_mtp(anchor, d, keep.then_some(&mut lg))? } else { sess.propose(anchor, want_chance.then_some(&mut det))? };
                 let draft_ms = ms(ta);
                 let mut step = vec![anchor];
                 step.extend_from_slice(&drafts);
@@ -1277,6 +1280,9 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 toks.push(bonus);
                 rounds.push(json!({"pos": pos, "anchor": anchor, "drafts": drafts, "accepted": acc, "bonus": bonus,
                                    "draft_ms": draft_ms, "verify_ms": verify_ms, "commit_ms": commit_ms}));
+                if want_chance {
+                    rounds.last_mut().expect("just pushed")["chance"] = json!(det.chance);
+                }
                 anchor = bonus;
             }
             let decode_ms = ms(td);

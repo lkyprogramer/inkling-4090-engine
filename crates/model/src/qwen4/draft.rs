@@ -60,6 +60,8 @@ pub struct ProposalDetail {
     pub cand_ids: Vec<i32>,
     pub cand_logits: Vec<f32>,
     pub gate: Vec<f32>,
+    /// Q4-17T: the selector's chance of each pick (`df2_select`).
+    pub chance: Vec<f32>,
 }
 
 /// The draft's weights, its context ring and the block buffers.
@@ -400,6 +402,7 @@ impl GpuDraft {
             d.cand_ids = self.cand_i.to_vec()?;
             d.cand_logits = self.cand_v.to_vec()?;
             d.gate = self.gate.to_vec()?;
+            d.chance = self.chance.to_vec()?;
         }
         Ok(self.token.to_vec()?[1..].iter().map(|&t| t as u32).collect())
     }
