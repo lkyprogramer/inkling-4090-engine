@@ -11,6 +11,10 @@
 
 use astral_core::{AstralError, Result};
 
+pub mod iq;
+#[rustfmt::skip]
+mod iq_tables;
+
 /// GGML tensor element types, by their on-disk `ggml_type` id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GgmlType {
@@ -157,13 +161,20 @@ impl GgmlType {
             Q6K => (256, 210),
             Q8K => (256, 292),
             Iq4Xs => (256, 136),
+            Iq2Xxs => (256, 66),
+            Iq2Xs => (256, 74),
+            Iq2S => (256, 82),
+            Iq3Xxs => (256, 98),
+            Iq3S => (256, 110),
+            Iq1M => (256, 56),
             _ => return None,
         })
     }
 
     /// Whether [`dequantize`] supports this type.
     pub fn can_dequantize(self) -> bool {
-        matches!(self, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Mxfp4)
+        use GgmlType::*;
+        matches!(self, F32 | F16 | Bf16 | Q8_0 | Nvfp4 | Mxfp4 | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S | Iq1M)
     }
 }
 
@@ -393,6 +404,13 @@ pub fn repack_mxfp4_mma(blocks: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, V
     Ok((q, sc))
 }
 
+/// Q4-17Q H1: every N-byte block of `bytes` through an IQ decoder (sizes checked by [`dequantize`]).
+fn iq_blocks<const N: usize>(bytes: &[u8], out: &mut [f32], f: fn(&[u8; N], &mut [f32; iq::QK_K])) {
+    for (o, b) in out.as_chunks_mut::<{ iq::QK_K }>().0.iter_mut().zip(bytes.as_chunks::<N>().0) {
+        f(b, o);
+    }
+}
+
 /// Dequantises `n` elements of type `ty` from `bytes` (which must hold exactly that many).
 pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     let (blk, sz) = ty.layout().ok_or_else(|| AstralError::Unsupported(format!("layout of {}", ty.name())))?;
@@ -431,6 +449,12 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
                 dequant_mxfp4(b, o);
             }
         }
+        GgmlType::Iq2Xxs => iq_blocks(bytes, &mut out, iq::dequant_iq2_xxs),
+        GgmlType::Iq2Xs => iq_blocks(bytes, &mut out, iq::dequant_iq2_xs),
+        GgmlType::Iq2S => iq_blocks(bytes, &mut out, iq::dequant_iq2_s),
+        GgmlType::Iq3Xxs => iq_blocks(bytes, &mut out, iq::dequant_iq3_xxs),
+        GgmlType::Iq3S => iq_blocks(bytes, &mut out, iq::dequant_iq3_s),
+        GgmlType::Iq1M => iq_blocks(bytes, &mut out, iq::dequant_iq1_m),
         other => return Err(AstralError::Unsupported(format!("dequantize {}", other.name()))),
     }
     Ok(out)
