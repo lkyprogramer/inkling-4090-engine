@@ -285,6 +285,94 @@ GEMV_IQ_ENTRY(astral_gemv_iq2_s, 7)
 GEMV_IQ_ENTRY(astral_gemv_iq3_xxs, 8)
 GEMV_IQ_ENTRY(astral_gemv_iq3_s, 9)
 
+// Q4-17Q H2b step 1: gemv_iq's arithmetic for r <= 4 slots (sl) of expert e that share each block decode: per slot the
+// same lane split, order and reduction, so each output is astral_gemv_iq*'s bit for bit (C0 against H2a).
+template <int F>
+__device__ __forceinline__ void iq_slots4(const u8* __restrict__ row, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                          unsigned K, unsigned x_stride, const unsigned (&sl)[4], unsigned r, unsigned n, unsigned lane,
+                                          const float* __restrict__ mat_scale, unsigned e) {
+    float acc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
+    const unsigned bpr = K >> 8;
+    for (unsigned u = lane; u < 16u * bpr; u += 32u) {
+        float w[16];
+        const float scale = iq_unit<F>(row + (u >> 4) * IqBlock<F>::B, (u >> 1) & 7u, u & 1u, w);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((unsigned)i < r) {
+                const float4* xb = reinterpret_cast<const float4*>(x + (u64)sl[i] * x_stride + (u64)u * 16u);
+                float p = 0.0f;
+#pragma unroll
+                for (unsigned q = 0; q < 4; ++q) {
+                    const float4 v = __ldg(xb + q);
+                    p = fmaf(w[4u * q], v.x, p); p = fmaf(w[4u * q + 1u], v.y, p); p = fmaf(w[4u * q + 2u], v.z, p); p = fmaf(w[4u * q + 3u], v.w, p);
+                }
+                acc[i] = fmaf(scale, p, acc[i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if ((unsigned)i < r) {
+            float a = acc[i];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
+        }
+    }
+}
+
+// astral_gemv_nvfp4_grouped / _sorted for the IQ types (same parameters, aux unused).
+#define GEMV_IQ_GROUP_ENTRIES(T, F)                                                                                 \
+    extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_##T##_grouped(                                  \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y,    \
+        unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ ids,          \
+        const float* __restrict__ mat_scale, unsigned n_mats, unsigned slots) { PDL_WAIT();                       \
+        (void)aux; (void)mat_aux;                                                                                  \
+        const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;                                          \
+        const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;                                                  \
+        if (n >= N) return;                                                                                        \
+        const unsigned s = blockIdx.y, top = n_mats - 1u;                                                          \
+        const unsigned e = min((unsigned)ids[s], top);                                                             \
+        const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;                                      \
+        const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;                          \
+        u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);            \
+        if ((unsigned)(__ffsll((long long)m) - 1) != s) return;                                                    \
+        const u8* row = qs + e * mat_qs + (u64)n * (K >> 8) * IqBlock<F>::B;                                       \
+        while (m) {                                                                                                \
+            unsigned sl[4], r = 0u;                                                                                \
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                        \
+                if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; r = (unsigned)i + 1u; } else { sl[i] = sl[0]; } \
+            }                                                                                                      \
+            iq_slots4<F>(row, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);                                 \
+        }                                                                                                          \
+    }                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_##T##_sorted(                                   \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y,    \
+        unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ order,        \
+        const int* __restrict__ start, const float* __restrict__ mat_scale, unsigned slots) { PDL_WAIT();         \
+        (void)aux; (void)mat_aux;                                                                                  \
+        const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;                                          \
+        const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;                                                  \
+        if (n >= N) return;                                                                                        \
+        const unsigned e = blockIdx.y;                                                                             \
+        const unsigned end = min((unsigned)start[e + 1], slots), b = min((unsigned)start[e], end);                 \
+        if (b == end) return;                                                                                      \
+        const u8* row = qs + e * mat_qs + (u64)n * (K >> 8) * IqBlock<F>::B;                                       \
+        for (unsigned i0 = b; i0 < end; i0 += 4u) {                                                                \
+            const unsigned r = min(4u, end - i0);                                                                  \
+            unsigned sl[4];                                                                                        \
+            _Pragma("unroll") for (int i = 0; i < 4; ++i) sl[i] = min((unsigned)order[min(i0 + (unsigned)i, end - 1u)], slots - 1u); \
+            iq_slots4<F>(row, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);                                 \
+        }                                                                                                          \
+    }
+GEMV_IQ_GROUP_ENTRIES(iq1_m, 4)
+GEMV_IQ_GROUP_ENTRIES(iq2_xxs, 5)
+GEMV_IQ_GROUP_ENTRIES(iq2_xs, 6)
+GEMV_IQ_GROUP_ENTRIES(iq2_s, 7)
+GEMV_IQ_GROUP_ENTRIES(iq3_xxs, 8)
+GEMV_IQ_GROUP_ENTRIES(iq3_s, 9)
+
 // Q4-14b / Q4-14c: astral_gemv_nvfp4's arithmetic for r <= 4 slots (sl) of expert e that share each weight load: per
 // slot the same lane split, order and reduction, so each output is that kernel's bit for bit.
 __device__ __forceinline__ void nvfp4_slots4(const u8* __restrict__ wq, const u8* __restrict__ wd, const float* __restrict__ x,

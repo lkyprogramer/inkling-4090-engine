@@ -1522,8 +1522,8 @@ fn iq_ggml(t: GemvType) -> astral_quant::GgmlType {
 
 /// Q4-17Q H2a: the IQ expert GEMV (`astral_gemv_iq*`) vs `astral_quant::iq` (bit-exact to llama.cpp) for the six
 /// types of the ISTA GSQ-RCO GGUF, at the Qwen4 expert shapes (gate_up 1024 x 2048, down 2048 x 512), through the id
-/// path with per-expert scales; the grouped path (2..=64 slots) must fall back to the same bits, and a slot's
-/// output must not depend on how many slots share the launch.
+/// path with per-expert scales; the grouped (2..=64 slots) and sorted (prefill) kernels must give the same bits, and a
+/// slot's output must not depend on how many slots share the launch.
 fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let gemv = Gemv::new(&reg)?;
@@ -1562,6 +1562,11 @@ fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             let dids = DeviceBuffer::from_slice(ctx, &ids)?;
             let mut dg = DeviceBuffer::<f32>::zeroed(ctx, ids.len() * n)?;
             gemv.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut dg, &dids)?;
+            // H2b step 1: the sorted kernel (prefill) too.
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, ids.len())?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let mut ds = DeviceBuffer::<f32>::zeroed(ctx, ids.len() * n)?;
+            gemv.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            gemv.launch_sorted(&stream, &m, &dx, k as u32, &mut ds, &order, &start, ids.len() as u32)?;
             let mut one = Vec::with_capacity(ids.len() * n);
             for (sl, &e) in ids.iter().enumerate() {
                 let x1 = DeviceBuffer::from_slice(ctx, &x[sl * k..(sl + 1) * k])?;
@@ -1570,9 +1575,9 @@ fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
                 one.extend(y1.to_vec()?);
             }
             stream.synchronize()?;
-            let g = dg.to_vec()?;
-            let same = got.iter().zip(&g).chain(got.iter().zip(&one)).all(|(a, b)| a.to_bits() == b.to_bits());
-            out.push(exact("astral_gemv_iq launch-invariant", format!("{ty:?} n{n} k{k}: grouped + 1-slot == ids"), same, None));
+            let (g, so) = (dg.to_vec()?, ds.to_vec()?);
+            let same = got.iter().zip(&g).chain(got.iter().zip(&one)).chain(got.iter().zip(&so)).all(|(a, b)| a.to_bits() == b.to_bits());
+            out.push(exact("astral_gemv_iq launch-invariant", format!("{ty:?} n{n} k{k}: grouped + sorted + 1-slot == ids"), same, None));
         }
     }
     Ok(())

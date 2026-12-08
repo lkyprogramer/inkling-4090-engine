@@ -473,6 +473,9 @@ pub struct Gemv {
     /// Q4-14c: `astral_moe_sort_slots`, `astral_gemv_nvfp4_sorted` and whether the MoE uses them ([`Gemv::set_moe_sort`]).
     sort_slots: Function,
     sorted: Function,
+    /// Q4-17Q H2b step 1: `astral_gemv_<iq>_grouped` / `_sorted` in [`GemvType`]'s IQ order (bits of `astral_gemv_<iq>`).
+    grouped_iq: [Function; 6],
+    sorted_iq: [Function; 6],
     moe_sort: bool,
     /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
     tf32: Function,
@@ -735,6 +738,8 @@ impl Gemv {
             moe_group: true,
             sort_slots: f("astral_moe_sort_slots")?,
             sorted: f("astral_gemv_nvfp4_sorted")?,
+            grouped_iq: [f("astral_gemv_iq1_m_grouped")?, f("astral_gemv_iq2_xxs_grouped")?, f("astral_gemv_iq2_xs_grouped")?, f("astral_gemv_iq2_s_grouped")?, f("astral_gemv_iq3_xxs_grouped")?, f("astral_gemv_iq3_s_grouped")?],
+            sorted_iq: [f("astral_gemv_iq1_m_sorted")?, f("astral_gemv_iq2_xxs_sorted")?, f("astral_gemv_iq2_xs_sorted")?, f("astral_gemv_iq2_s_sorted")?, f("astral_gemv_iq3_xxs_sorted")?, f("astral_gemv_iq3_s_sorted")?],
             moe_sort: true,
             tf32: f("astral_gemm_bf16_tf32")?,
             tf32_s: f("astral_gemm_bf16_tf32_s")?,
@@ -925,7 +930,12 @@ impl Gemv {
     /// `astral_gemv_nvfp4_sorted`). Every output keeps the bits of `launch_ids`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_sorted(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32) -> Result<()> {
-        if m.ty != GemvType::Nvfp4 || slots == 0 || order.dlen() < slots as usize || start.dlen() <= m.n_mats as usize {
+        let fs = match m.ty {
+            GemvType::Nvfp4 => &self.sorted,
+            t if t.iq_block_bytes().is_some() => &self.sorted_iq[t.idx() - GemvType::Iq1M.idx()],
+            _ => return Err(invalid(format!("gemv sorted: {:?} has no sorted kernel", m.ty))),
+        };
+        if slots == 0 || order.dlen() < slots as usize || start.dlen() <= m.n_mats as usize {
             return Err(invalid(format!("gemv sorted: {:?}, {slots} slots, order {}, start {}", m.ty, order.dlen(), start.dlen())));
         }
         Self::check(m, x.dlen(), x_stride, y.dlen(), slots)?;
@@ -952,7 +962,7 @@ impl Gemv {
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), m.n_mats, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: params match astral_gemv_nvfp4_sorted in gemv.cu; plane sizes were validated at upload and x / y by
         // `check`; start holds n_mats + 1 entries and order `slots`, and the kernel clamps both to the launch's slots.
-        unsafe { self.sorted.launch(cfg, stream, &mut params) }
+        unsafe { fs.launch(cfg, stream, &mut params) }
     }
 
     /// Reserves `floats` of device memory for deterministic split-K in [`Gemv::launch_mma`]. With it,
@@ -1859,7 +1869,12 @@ impl Gemv {
     /// `launch_ids`. Other launches, or with [`Gemv::set_moe_group`] off, take `launch_ids`.
     pub fn launch_ids_grouped(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
         let slots = ids.dlen() as u32;
-        if !self.moe_group || m.ty != GemvType::Nvfp4 || !(2..=64).contains(&slots) {
+        let fg = match m.ty {
+            GemvType::Nvfp4 => &self.grouped,
+            t if t.iq_block_bytes().is_some() => &self.grouped_iq[t.idx() - GemvType::Iq1M.idx()],
+            _ => return self.launch_ids(stream, m, x, x_stride, y, ids),
+        };
+        if !self.moe_group || !(2..=64).contains(&slots) {
             return self.launch_ids(stream, m, x, x_stride, y, ids);
         }
         Self::check(m, x.dlen(), x_stride, y.dlen(), slots)?;
@@ -1886,7 +1901,7 @@ impl Gemv {
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), slots, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: params match astral_gemv_nvfp4_grouped in gemv.cu; plane sizes were validated at upload and x / y
         // by `check`; slots <= 64 (two ballots), and device ids are clamped to n_mats - 1 inside the kernel.
-        unsafe { self.grouped.launch(cfg, stream, &mut params) }
+        unsafe { fg.launch(cfg, stream, &mut params) }
     }
 
     /// [`Gemv::launch_ids`] with host ids, range-checked then uploaded (tests).
