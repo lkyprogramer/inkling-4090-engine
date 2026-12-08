@@ -1558,7 +1558,14 @@ fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
             let nz = got.iter().filter(|v| **v != 0.0).count();
             let error = err_vs_l1(&got, &want, &l1);
             let info = Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len()));
-            out.push(CaseResult { kernel: "astral_gemm_iq_mma", case: format!("{ty:?} n{n} k{k} {slots} slots: vs f16-activation reference"), error, tolerance: 1e-5, pass: nz == got.len() && error.max_scaled <= 1e-5, info });
+            out.push(CaseResult {
+                kernel: "astral_gemm_iq_mma",
+                case: format!("{ty:?} n{n} k{k} {slots} slots: vs f16-activation reference"),
+                error,
+                tolerance: 1e-5,
+                pass: nz == got.len() && error.max_scaled <= 1e-5,
+                info,
+            });
         }
     }
     Ok(())
