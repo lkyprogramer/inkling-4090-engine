@@ -244,14 +244,14 @@ impl Load<'_> {
     /// tensor as stored; no matrix scale (the blocks hold absolute values). Experts keep the checkpoint's order.
     fn experts_iq(&mut self, li: usize, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
         let g = self.experts_gguf.as_ref().ok_or_else(|| bad("no experts GGUF".into()))?;
-        let t = |n: &str, dims: [usize; 3]| -> Result<(&astral_loader::TensorInfo, GemvType)> {
+        let t = |n: &str, dims: [usize; 3]| -> Result<(astral_loader::TensorInfo, GemvType)> {
             let name = format!("blk.{li}.ffn_{n}_exps.weight");
-            let t = g.tensor(&name).ok_or_else(|| bad(format!("experts GGUF: no {name}")))?;
-            let ty = GemvType::from_iq(t.ty).ok_or_else(|| bad(format!("{name}: {:?} is not an IQ type", t.ty)))?;
-            if t.dims.iter().map(|&d| d as usize).ne(dims) {
-                return Err(bad(format!("{name}: dims {:?}, expected {dims:?}", t.dims)));
+            let ti = g.tensor(&name).ok_or_else(|| bad(format!("experts GGUF: no {name}")))?;
+            let ty = GemvType::from_iq(ti.ty).ok_or_else(|| bad(format!("{name}: {:?} is not an IQ type", ti.ty)))?;
+            if ti.dims.iter().map(|&d| d as usize).ne(dims) {
+                return Err(bad(format!("{name}: dims {:?}, expected {dims:?}", ti.dims)));
             }
-            Ok((t, ty))
+            Ok((ti.clone(), ty))
         };
         let (gt, gty) = t("gate", [hidden, inter, experts])?;
         let (ut, uty) = t("up", [hidden, inter, experts])?;
@@ -260,7 +260,7 @@ impl Load<'_> {
             return Err(bad(format!("layer {li}: gate {gty:?} and up {uty:?} differ")));
         }
         let pe = inter * gty.row_bytes(hidden as u32).0;
-        let (gb, ub) = (g.read_tensor(gt)?, g.read_tensor(ut)?);
+        let (gb, ub) = (g.read_tensor(&gt)?, g.read_tensor(&ut)?);
         if gb.len() != experts * pe || ub.len() != experts * pe {
             return Err(bad(format!("layer {li}: gate / up {} / {} bytes, expected {}", gb.len(), ub.len(), experts * pe)));
         }
@@ -269,7 +269,7 @@ impl Load<'_> {
             gq.extend_from_slice(&gb[e * pe..(e + 1) * pe]);
             gq.extend_from_slice(&ub[e * pe..(e + 1) * pe]);
         }
-        let dq = g.read_tensor(dt)?;
+        let dq = g.read_tensor(&dt)?;
         let gate_up = GemvMatrix::upload(self.ctx, gty, 2 * inter as u32, hidden as u32, experts as u32, &gq, &[], None)?;
         let down = GemvMatrix::upload(self.ctx, dty, hidden as u32, inter as u32, experts as u32, &dq, &[], None)?;
         self.bytes += gate_up.bytes() + down.bytes();
