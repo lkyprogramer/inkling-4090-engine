@@ -73,7 +73,7 @@ use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4Ops};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
-use astral_loader::safetensors_set::SafetensorsSet;
+use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
 use std::ops::Range;
 use std::path::Path;
@@ -376,9 +376,11 @@ struct Ple {
     nc: DeviceBuffer<f32>,
     conv: DeviceBuffer<f32>,
     hash: PleHash,
-    /// `…ngram_embedding` (full name); shards `{table}.shard_{i}.weight`.
-    table: String,
+    /// M4-E: the table's parts (`…ngram_embedding.shard_{i}.weight`), located once at load.
+    parts: Vec<TensorLoc>,
     rows_per_part: usize,
+    /// M4-E: threads that read a launch's rows (`ASTRAL_Q4_PLE_READERS`, 1 to 64, default 8).
+    readers: usize,
     scale: f32,
 }
 
@@ -522,6 +524,16 @@ impl Weights {
                 if !problems.is_empty() {
                     return Err(bad(format!("PLE hash constants: {problems:?}")));
                 }
+                let parts = (0..p.parts)
+                    .map(|i| {
+                        let n = format!("{table}.shard_{i}.weight");
+                        set.locate(&n).filter(|l| l.tensor().dtype == t0.dtype && l.tensor().shape == t0.shape).ok_or_else(|| bad(format!("PLE table part {n}: missing or unlike shard 0")))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let readers = match std::env::var_os("ASTRAL_Q4_PLE_READERS") {
+                    None => 8,
+                    Some(v) => v.to_str().and_then(|x| x.parse::<usize>().ok()).filter(|n| (1..=64).contains(n)).ok_or_else(|| bad(format!("ASTRAL_Q4_PLE_READERS={v:?}: 1 to 64")))?,
+                };
                 let scale = l.f32s(&format!("{e}.ngram_embedding.weight_scale"))?;
                 Some(Ple {
                     key: l.dense("ple", &[format!("{b}.ple.key_proj.weight")])?,
@@ -531,8 +543,9 @@ impl Weights {
                     nc: l.vec(&format!("{b}.ple.norm_conv.weight"), true)?,
                     conv: l.vec(&format!("{b}.ple.conv1d.weight"), false)?,
                     hash,
-                    table,
+                    parts,
                     rows_per_part,
+                    readers,
                     scale: *scale.first().ok_or_else(|| bad("empty PLE weight_scale".into()))?,
                 })
             } else {
@@ -641,6 +654,9 @@ struct P1Moe {
 /// M4-A2: rows per launch of the sparse attention reader. Its split workspace (heads x splits x 258 floats per row,
 /// about 545 KB at Qwen4's shape) is sized for this many rows instead of `tmax`.
 const SPARSE_ROWS: usize = 128;
+
+/// M4-E: PLE rows per reader thread before a launch's rows are split (a decode or verify launch reads on the caller's).
+const PLE_ROWS_PER_READER: usize = 512;
 
 /// M4-A2: the launch's first position and those of its later `SPARSE_ROWS` blocks, `pos + j SPARSE_ROWS`.
 fn row_positions(pos: u32, t: usize) -> Vec<i32> {
@@ -1913,7 +1929,8 @@ impl Session {
 
     /// Host-side inputs of one launch: embedding rows, PLE table rows (advancing the token history), position.
     /// M4-A1: only the launch's rows are built and copied (the kernels read `tokens.len()` rows), so a decode step
-    /// no longer moves `tmax` rows.
+    /// no longer moves `tmax` rows. M4-E: PLE rows are read from parts located at load (no name built or looked up
+    /// per row), a prefill launch's on up to `readers` threads; the bytes are the same whichever thread read them.
     fn upload(&mut self, tokens: &[u32]) -> Result<()> {
         let s = &self.w.spec;
         let h = s.hidden as usize;
@@ -1938,10 +1955,24 @@ impl Session {
             if ids.len() * d != bytes.len() {
                 return Err(bad(format!("PLE: {} row ids of {d} bytes for {} tokens of {}", ids.len(), tokens.len(), s.ple.embed_dim)));
             }
-            for (j, &r) in ids.iter().enumerate() {
-                let r = usize::try_from(r).map_err(|_| bad(format!("PLE row id {r}")))?;
-                let name = format!("{}.shard_{}.weight", p.table, r / p.rows_per_part);
-                self.w.set.read_range(&name, ((r % p.rows_per_part) * d) as u64, &mut bytes[j * d..(j + 1) * d])?;
+            let (parts, rpp, set) = (&p.parts, p.rows_per_part, &*self.w.set);
+            let read = |ids: &[i64], out: &mut [u8]| -> Result<()> {
+                for (&r, o) in ids.iter().zip(out.chunks_exact_mut(d)) {
+                    let (l, row) = usize::try_from(r).ok().and_then(|r| Some((parts.get(r / rpp)?, r % rpp))).ok_or_else(|| bad(format!("PLE row id {r}")))?;
+                    set.read_located(l, (row * d) as u64, o)?;
+                }
+                Ok(())
+            };
+            let n = p.readers.min(ids.len().div_ceil(PLE_ROWS_PER_READER)).max(1);
+            if n == 1 {
+                read(&ids, &mut bytes)?;
+            } else {
+                let per = ids.len().div_ceil(n);
+                let read = &read;
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = ids.chunks(per).zip(bytes.chunks_mut(per * d)).map(|(i, o)| sc.spawn(move || read(i, o))).collect();
+                    hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("PLE reader thread panicked".into()))?)
+                })?;
             }
             self.s.ple_rows.copy_prefix_from_slice(&bytes)?;
         }

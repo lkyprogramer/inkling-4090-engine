@@ -16,6 +16,20 @@ fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("safetensors set: {m}"))
 }
 
+/// A tensor found once by name ([`SafetensorsSet::locate`]), for repeated reads without the name lookups
+/// ([`SafetensorsSet::read_located`]).
+#[derive(Debug, Clone)]
+pub struct TensorLoc {
+    shard: usize,
+    t: StTensor,
+}
+
+impl TensorLoc {
+    pub fn tensor(&self) -> &StTensor {
+        &self.t
+    }
+}
+
 pub struct SafetensorsSet {
     dir: PathBuf,
     shards: Vec<(String, Safetensors)>,
@@ -96,6 +110,18 @@ impl SafetensorsSet {
     pub fn shard_of(&self, name: &str) -> Option<&str> {
         let &i = self.index.get(name)?;
         Some(self.shards[i].0.as_str())
+    }
+
+    /// Where tensor `name` is, for [`SafetensorsSet::read_located`].
+    pub fn locate(&self, name: &str) -> Option<TensorLoc> {
+        let &shard = self.index.get(name)?;
+        Some(TensorLoc { shard, t: self.shards[shard].1.tensor(name)?.clone() })
+    }
+
+    /// [`SafetensorsSet::read_range`] of a located tensor: the same bounds check, no name lookup.
+    pub fn read_located(&self, loc: &TensorLoc, start: u64, out: &mut [u8]) -> Result<()> {
+        let (_, st) = self.shards.get(loc.shard).ok_or_else(|| bad(format!("{}: shard {} of {}", loc.t.name, loc.shard, self.shards.len())))?;
+        st.read_range_into(&loc.t, start, out)
     }
 
     /// Reads `out.len()` bytes of tensor `name` starting `start` bytes into it.
@@ -184,6 +210,14 @@ mod tests {
         assert_eq!(s.shard_of("b"), Some("s2.safetensors"));
         assert_eq!(s.names().collect::<Vec<_>>(), vec!["a", "b"]);
         assert_eq!(s.read("b", 8).unwrap(), vec![2, 2]);
+        // M4-E: a located read is the named read, with the same bounds.
+        let l = s.locate("b").unwrap();
+        assert_eq!(l.tensor().len, 2);
+        let mut out = [0u8; 1];
+        s.read_located(&l, 1, &mut out).unwrap();
+        assert_eq!(out, [2]);
+        assert!(s.read_located(&l, 2, &mut out).is_err());
+        assert!(s.locate("zz").is_none());
     }
 
     #[test]
