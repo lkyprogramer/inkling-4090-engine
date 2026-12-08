@@ -1070,8 +1070,10 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// one session reused across turns ([`astral_model::qwen4::session::PrefixCache`]) against a cold one. Turn i's prompt is
 /// the ids' first `a_i` tokens, or with `--chain` the previous turn's prompt, what it generated and the ids
 /// `a_{i-1}..a_i`. Each turn generates at least N tokens greedily (speculative rounds with a draft). The reused pass runs
-/// first; the cold pass then takes the same prompts, each from a reset session. Writes `<out>.json`: per turn the path,
-/// the skipped tokens, prefill and decode ms of both passes, their first N tokens and how many of them agree.
+/// first. Then per turn, from a reset session: P0, the launches that built the reused state replayed (the logits after
+/// the prompt must equal the reused ones bit for bit), and P1, a cold prefill of the whole prompt (the KL of its first
+/// logits row against the reused one, and the generated tokens). Writes `<out>.json`: per turn the path, the skipped
+/// tokens, the replay check, prefill and decode ms of both passes, their first N tokens and how many of them agree.
 fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::draft_ref::DraftSpec;
     use astral_model::qwen4::session::{PrefixCache, Session, Weights};
@@ -1115,11 +1117,19 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
     if !none {
         sess.attach_draft(std::path::Path::new(draft_dir))?;
     }
-    // At least n greedy tokens after a prefill whose choice is `t` (speculative rounds with a draft).
-    let generate = |sess: &mut Session, mut t: u32| -> Result<Vec<u32>> {
+    // The launches that built a state, replayed from a reset for the P0 check.
+    #[derive(Clone)]
+    enum Op {
+        Prefill(Vec<u32>),
+        Verify(Vec<u32>, usize),
+        Step(u32),
+    }
+    // At least n greedy tokens after a prefill whose choice is `t` (speculative rounds with a draft), logged to `ops`.
+    let generate = |sess: &mut Session, mut t: u32, ops: &mut Vec<Op>| -> Result<Vec<u32>> {
         let mut toks = vec![t];
         while toks.len() < n {
             if none {
+                ops.push(Op::Step(t));
                 t = sess.step_greedy(t)?;
                 toks.push(t);
                 continue;
@@ -1130,18 +1140,35 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
             let choice = sess.verify_greedy(&step)?;
             let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
             sess.commit(acc)?;
+            ops.push(Op::Verify(step, acc));
             toks.extend_from_slice(&drafts[..acc]);
             t = choice[acc];
             toks.push(t);
         }
         Ok(toks)
     };
+    let argmax = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+    // KL(p || q) of two logits rows, in nats.
+    let kl = |p: &[f32], q: &[f32]| -> f64 {
+        let lse = |l: &[f32]| {
+            let m = l.iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x)) as f64;
+            m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+        };
+        let (lp, lq) = (lse(p), lse(q));
+        let mut s = 0.0;
+        for (&a, &b) in p.iter().zip(q) {
+            let la = a as f64 - lp;
+            s += la.exp() * (la - (b as f64 - lq));
+        }
+        s
+    };
     // Warm-up, so that neither pass pays for first-use allocations.
     let a = sess.prefill_greedy(&ids[..ids.len().min(16)])?;
-    generate(&mut sess, a)?;
+    generate(&mut sess, a, &mut Vec::new())?;
     sess.reset()?;
     let mut pc = PrefixCache::default();
     let (mut prompts, mut reused, mut prev, mut prev_len) = (Vec::new(), Vec::new(), Vec::<u32>::new(), 0usize);
+    let (mut lineage, mut ck_lineage, mut lineages) = (Vec::<Op>::new(), Vec::<Op>::new(), Vec::new());
     for &a in &turns {
         let prompt = if chain && !prev.is_empty() {
             let mut p = prev.clone();
@@ -1152,32 +1179,59 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
         };
         let tp = Instant::now();
         let (start, how) = pc.begin(&mut sess, &prompt)?;
-        let t = sess.prefill_greedy(&prompt[start..])?;
+        match how {
+            "cold" => lineage.clear(),
+            "rewind" => lineage.clone_from(&ck_lineage),
+            _ => {}
+        }
+        let logits = sess.prefill(&prompt[start..])?;
+        lineage.push(Op::Prefill(prompt[start..].to_vec()));
         pc.prefilled(&mut sess, &prompt)?;
         let pre = ms(tp);
+        ck_lineage.clone_from(&lineage);
+        lineages.push(lineage.clone());
         let td = Instant::now();
-        let toks = generate(&mut sess, t)?;
+        let toks = generate(&mut sess, argmax(&logits), &mut lineage)?;
         let dec = ms(td);
         pc.finished(&sess, &prompt, &toks);
         prev = prompt.clone();
         prev.extend_from_slice(&toks);
         prev_len = a;
-        reused.push((how, start, pre, dec, toks));
+        reused.push((how, start, pre, dec, toks, logits));
         prompts.push(prompt);
     }
     let mut rows = Vec::new();
-    for (prompt, (how, start, rpre, rdec, rt)) in prompts.iter().zip(&reused) {
+    for ((prompt, (how, start, rpre, rdec, rt, rl)), ops) in prompts.iter().zip(&reused).zip(&lineages) {
+        // P0: the reused state's launches replayed from a reset give the same logits, bit for bit.
+        sess.reset()?;
+        let mut last = Vec::new();
+        for op in ops {
+            match op {
+                Op::Prefill(v) => last = sess.prefill(v)?,
+                Op::Verify(v, acc) => {
+                    sess.verify_greedy(v)?;
+                    sess.commit(*acc)?;
+                }
+                Op::Step(t) => {
+                    sess.step_greedy(*t)?;
+                }
+            }
+        }
+        let replay_bitwise = last.len() == rl.len() && last.iter().zip(rl).all(|(x, y)| x.to_bits() == y.to_bits());
+        // P1: a cold prefill of the whole prompt.
         sess.reset()?;
         let tp = Instant::now();
-        let t = sess.prefill_greedy(prompt)?;
+        let cl = sess.prefill(prompt)?;
         let pre = ms(tp);
         let td = Instant::now();
-        let toks = generate(&mut sess, t)?;
+        let toks = generate(&mut sess, argmax(&cl), &mut Vec::new())?;
         let dec = ms(td);
         let m = n.min(rt.len()).min(toks.len());
         let same = rt[..m].iter().zip(&toks[..m]).take_while(|(x, y)| x == y).count();
-        eprintln!("qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; {same} of {m} tokens agree", prompt.len());
-        rows.push(json!({"prompt": prompt.len(), "path": how, "skipped": start, "first_equal": rt[0] == toks[0], "common_prefix": same, "equal": same == m,
+        let first_kl = kl(&cl, rl);
+        eprintln!("qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; replay bitwise {replay_bitwise}; first KL {first_kl:.2e}; {same} of {m} tokens agree", prompt.len());
+        rows.push(json!({"prompt": prompt.len(), "path": how, "skipped": start, "replay_bitwise": replay_bitwise, "replay_launches": ops.len(), "first_kl": first_kl,
+                         "first_equal": rt[0] == toks[0], "common_prefix": same, "equal": same == m,
                          "reuse": {"prefill_ms": rpre, "decode_ms": rdec, "generated": rt.len(), "tokens": &rt[..m]},
                          "cold": {"prefill_ms": pre, "decode_ms": dec, "generated": toks.len(), "tokens": &toks[..m]}}));
     }
