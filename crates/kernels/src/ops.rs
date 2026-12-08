@@ -478,6 +478,10 @@ pub struct Gemv {
     /// Q4-19: warps per block of the one-warp-per-row launches that would fill fewer than 128 blocks
     /// (`ASTRAL_GEMV_NARROW` 1, 2 or 4; 0, the default, keeps 8). A row's lanes and sums do not depend on the block.
     narrow: u32,
+    /// Q4-19c: `astral_gemv_{bf16,q8_0}_ilp` (four strides' loads issued together, the same bits) for the one-warp-per-row
+    /// launches when `ilp` (`ASTRAL_GEMV_ILP=1`).
+    f_ilp: [Function; 2],
+    ilp: bool,
     shared_rows: u32,
     shared_min_n: u32,
     /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
@@ -762,6 +766,8 @@ impl Gemv {
                 Ok("4") => 4,
                 _ => 0,
             },
+            f_ilp: [f("astral_gemv_bf16_ilp")?, f("astral_gemv_q8_0_ilp")?],
+            ilp: std::env::var("ASTRAL_GEMV_ILP").is_ok_and(|v| v == "1"),
             shared_rows: 1,
             shared_min_n: 0,
             grouped: f("astral_gemv_nvfp4_grouped")?,
@@ -1869,7 +1875,12 @@ impl Gemv {
         } else {
             let w =
                 if self.narrow > 0 && matches!(m.ty, GemvType::F32 | GemvType::Bf16 | GemvType::Q8_0) && m.n.div_ceil(Self::ROWS_PER_BLOCK) * slots < 128 { self.narrow } else { Self::ROWS_PER_BLOCK };
-            (&self.f[m.ty.idx()], LaunchConfig { grid: (m.n.div_ceil(w), slots, 1), block: (32 * w, 1, 1), shared_mem_bytes: 0 })
+            let f = match m.ty {
+                GemvType::Bf16 if self.ilp => &self.f_ilp[0],
+                GemvType::Q8_0 if self.ilp => &self.f_ilp[1],
+                _ => &self.f[m.ty.idx()],
+            };
+            (f, LaunchConfig { grid: (m.n.div_ceil(w), slots, 1), block: (32 * w, 1, 1), shared_mem_bytes: 0 })
         };
         // SAFETY: params match gemv.cu (both entry kinds share one signature); plane sizes
         // validated at upload and x/y sizes by the callers via `check`; device ids are clamped

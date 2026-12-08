@@ -51,7 +51,7 @@ __device__ __forceinline__ float ue4m3_half(unsigned x) {
                    : __uint_as_float(((e + 119u) << 23) | (m << 20)); // (1 + m/8) * 2^(e-7) * 0.5
 }
 
-template <int WT>
+template <int WT, bool ILP = false>
 __device__ __forceinline__ void gemv(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
                                      float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride,
                                      const int* __restrict__ ids, const float* __restrict__ mat_scale, unsigned n_mats) {
@@ -74,7 +74,21 @@ __device__ __forceinline__ void gemv(const u8* __restrict__ qs, const u8* __rest
     } else if constexpr (WT == 1) {  // BF16, K % 4 == 0
         const uint2* w = reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(qs + e * mat_qs) + (u64)n * K);
         const float4* xv = reinterpret_cast<const float4*>(xs);
-        for (unsigned i = lane; i < (K >> 2); i += 32u) {
+        unsigned i = lane;
+        if constexpr (ILP) {  // Q4-19c: four strides' loads issued together, summed in the same order
+            for (; i + 96u < (K >> 2); i += 128u) {
+                uint2 a[4];
+                float4 b[4];
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) { a[j] = __ldg(w + i + 32u * j); b[j] = __ldg(xv + i + 32u * j); }
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    acc = fmaf(bf16f(a[j].x & 0xffffu), b[j].x, acc); acc = fmaf(bf16f(a[j].x >> 16), b[j].y, acc);
+                    acc = fmaf(bf16f(a[j].y & 0xffffu), b[j].z, acc); acc = fmaf(bf16f(a[j].y >> 16), b[j].w, acc);
+                }
+            }
+        }
+        for (; i < (K >> 2); i += 32u) {
             const uint2 a = __ldg(w + i);
             const float4 b = __ldg(xv + i);
             acc = fmaf(bf16f(a.x & 0xffffu), b.x, acc); acc = fmaf(bf16f(a.x >> 16), b.y, acc);
@@ -83,7 +97,32 @@ __device__ __forceinline__ void gemv(const u8* __restrict__ qs, const u8* __rest
     } else if constexpr (WT == 2) {  // Q8_0, K % 32 == 0: each lane takes 8 values (a quarter block)
         const u8* wq = qs + e * mat_qs + (u64)n * K;
         const u16* wd = reinterpret_cast<const u16*>(aux + e * mat_aux) + (u64)n * (K >> 5);
-        for (unsigned i = lane; i < (K >> 3); i += 32u) {
+        unsigned i = lane;
+        if constexpr (ILP) {  // Q4-19c: four strides' loads issued together, summed in the same order
+            for (; i + 96u < (K >> 3); i += 128u) {
+                uint2 q[4];
+                float d[4];
+                float4 b0[4], b1[4];
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    const unsigned ii = i + 32u * j;
+                    q[j] = __ldg(reinterpret_cast<const uint2*>(wq) + ii);
+                    d[j] = __half2float(__ushort_as_half(__ldg(wd + (ii >> 2))));
+                    b0[j] = __ldg(reinterpret_cast<const float4*>(xs) + 2 * ii);
+                    b1[j] = __ldg(reinterpret_cast<const float4*>(xs) + 2 * ii + 1);
+                }
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    float p = 0.0f;
+                    p = fmaf((float)(signed char)(q[j].x), b0[j].x, p);       p = fmaf((float)(signed char)(q[j].x >> 8), b0[j].y, p);
+                    p = fmaf((float)(signed char)(q[j].x >> 16), b0[j].z, p); p = fmaf((float)(signed char)(q[j].x >> 24), b0[j].w, p);
+                    p = fmaf((float)(signed char)(q[j].y), b1[j].x, p);       p = fmaf((float)(signed char)(q[j].y >> 8), b1[j].y, p);
+                    p = fmaf((float)(signed char)(q[j].y >> 16), b1[j].z, p); p = fmaf((float)(signed char)(q[j].y >> 24), b1[j].w, p);
+                    acc = fmaf(d[j], p, acc);
+                }
+            }
+        }
+        for (; i < (K >> 3); i += 32u) {
             const uint2 q = __ldg(reinterpret_cast<const uint2*>(wq) + i);
             const float d = __half2float(__ushort_as_half(__ldg(wd + (i >> 2))));
             const float4 b0 = __ldg(reinterpret_cast<const float4*>(xs) + 2 * i);
@@ -134,6 +173,15 @@ GEMV_ENTRY(astral_gemv_f32, 0)
 GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
+#define GEMV_ILP_ENTRY(NAME, WT)                                                                               \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, \
+        unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ ids,       \
+        const float* __restrict__ mat_scale, unsigned n_mats) { PDL_WAIT();                                                \
+        gemv<WT, true>(qs, aux, x, y, N, K, mat_qs, mat_aux, x_stride, ids, mat_scale, n_mats);                \
+    }
+GEMV_ILP_ENTRY(astral_gemv_bf16_ilp, 1)
+GEMV_ILP_ENTRY(astral_gemv_q8_0_ilp, 2)
 
 // Q4-17Q H2a: routed experts as raw GGUF IQ blocks (256 elements a block; aux unused; F = 4 IQ1_M, 5 IQ2_XXS,
 // 6 IQ2_XS, 7 IQ2_S, 8 IQ3_XXS, 9 IQ3_S, GemvType's order). One warp per output row as gemv<WT>; a lane takes the
