@@ -814,6 +814,8 @@ struct Ahead {
     grid: u32,
     grid_v: u32,
     budget: usize,
+    /// Q4-19b: also read the HC mixers' BF16 up matrices (`ASTRAL_Q4_AHEAD_UP=1`).
+    up: bool,
 }
 
 impl Ahead {
@@ -841,6 +843,11 @@ impl Ahead {
             grid,
             grid_v,
             budget: mb << 20,
+            up: match std::env::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
+                Err(_) | Ok("0") => false,
+                Ok("1") => true,
+                Ok(v) => return Err(bad(format!("ASTRAL_Q4_AHEAD_UP={v} (0 or 1)"))),
+            },
         }))
     }
 
@@ -863,11 +870,17 @@ impl Ahead {
             Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
         }
         mat(&tail.mlp_hc.dz, &mut parts);
+        if self.up {
+            parts.push((tail.mlp_hc.up.device_ptr(), tail.mlp_hc.up.bytes()));
+        }
         mat(&tail.moe.router, &mut parts);
         mat(&tail.moe.shared_gu, &mut parts);
         mat(&tail.moe.shared_down, &mut parts);
         if let Some(n) = head {
             mat(&n.attn_hc.dz, &mut parts);
+            if self.up {
+                parts.push((n.attn_hc.up.device_ptr(), n.attn_hc.up.bytes()));
+            }
             match &n.mixer {
                 Mixer::Gdn { wqkvz, wab, .. } => {
                     mat(wqkvz, &mut parts);
