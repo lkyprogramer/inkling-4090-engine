@@ -348,11 +348,7 @@ impl GpuDraft {
         st.synchronize()
     }
 
-    /// The `block - 1` draft tokens after `anchor` (raw target embedding row `anchor_row`) for the
-    /// block at positions `pos..pos + block`; the context must hold positions `..pos`. With
-    /// `detail`, also the candidates and the selector gate of every draft row.
-    #[allow(clippy::too_many_arguments)]
-        /// The kernels of [`Self::propose`] after its uploads, on `st` (captured by Q4-20).
+    /// The kernels of [`Self::propose`] after its uploads, on `st` (captured by Q4-20).
     fn propose_kernels(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix) -> Result<()> {
         let s = &self.spec;
         let (h, nb) = (s.hidden, s.block);
@@ -398,15 +394,13 @@ impl GpuDraft {
         Ok(())
     }
 
+    /// The `block - 1` draft tokens after `anchor` (raw target embedding row `anchor_row`) for the
+    /// block at positions `pos..pos + block`; the context must hold positions `..pos`. With
+    /// `detail`, also the candidates and the selector gate of every draft row.
+    #[allow(clippy::too_many_arguments)]
     pub fn propose(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, anchor_row: &[f32], anchor: u32, pos: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
         let s = &self.spec;
         let (h, nb) = (s.hidden, s.block);
-        let nd = nb - 1;
-        let (hu, nbu) = (h as u32, nb as u32);
-        let (heads, kvh) = (s.heads as u32, s.kv_heads as u32);
-        let (qw, kvw) = (heads * HEAD_DIM, kvh * HEAD_DIM);
-        let qkvw = qw + 2 * kvw;
-        let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
         if anchor_row.len() != h || lm_head.k as usize != h {
             return Err(bad(format!("anchor row of {} / LM head of width {} for hidden {h}", anchor_row.len(), lm_head.k)));
         }
