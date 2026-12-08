@@ -36,9 +36,11 @@ typedef unsigned short u16;
 __device__ __forceinline__ float bf16f(unsigned b) { return __uint_as_float(b << 16); }
 
 __device__ __forceinline__ float e2m1_doubled(unsigned q) {
-    const unsigned m = q & 7u;
-    const float v = (m < 4u) ? (float)m : (m == 7u ? 12.0f : (float)(2u * m - 4u)); // 0 1 2 3 4 6 8 12
-    return (q & 8u) ? -v : v;
+    // 0 1 2 3 4 6 8 12 from a nibble table, made a float without I2F (2^23 + v as bits minus 2^23 is v exactly) and the sign
+    // xored in: the same values, -0 included, as (float) of the table entry and its negation (Q4-17Q H2c step 4).
+    const unsigned v = (0xc8643210u >> ((q & 7u) << 2)) & 0xfu;
+    const float f = __uint_as_float(0x4b000000u | v) - 8388608.0f;
+    return __uint_as_float(__float_as_uint(f) ^ ((q & 8u) << 28));
 }
 
 // ggml_ue4m3_to_fp32: unsigned E4M3 (bias 7), 0x00 and 0x7F -> 0, result halved.
@@ -159,7 +161,9 @@ __device__ __forceinline__ float iq_f16(unsigned h) { return __half2float(__usho
 // sign is xored in, so the value (including -0 for v = 0) is that of (float)v and -v.
 __device__ __forceinline__ float iq_u8f(unsigned v) { return __uint_as_float(0x4b000000u | v) - 8388608.0f; }
 __device__ __forceinline__ float iq_gs(u64 g, unsigned j, unsigned signs, unsigned sj) {
-    const float v = iq_u8f((unsigned)(g >> (8u * j)) & 0xffu);
+    // step 4: one PRMT places byte j of g under the 0x4b exponent (bits 0x4b0000vv), as iq_u8f's or does
+    const unsigned word = j < 4u ? (unsigned)g : (unsigned)(g >> 32);
+    const float v = __uint_as_float(__byte_perm(word, 0x4b000000u, 0x7440u | (j & 3u))) - 8388608.0f;
     return __uint_as_float(__float_as_uint(v) ^ (((signs >> sj) & 1u) << 31));
 }
 
