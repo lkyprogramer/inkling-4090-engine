@@ -470,6 +470,11 @@ pub struct Gemv {
     shared: [Function; 3],
     /// Q4-17a2: the same for Q8_0 with f32 activations (`astral_gemv_q8_0_x{2,4,8}`).
     shared_q8: [Function; 3],
+    /// Q4-17V: `astral_gemv_q8_0_x{2,4,8}r{2,4}` (2 and 4 rows per warp), used for matrices of at least `q8_rows_min_n`
+    /// rows when `q8_rows` is 2 or 4 (`ASTRAL_Q8_WARP_ROWS`, default 1; `ASTRAL_Q8_WARP_ROWS_MIN_N`, default 4096).
+    shared_q8_r: [[Function; 3]; 2],
+    q8_rows: u32,
+    q8_rows_min_n: u32,
     shared_rows: u32,
     shared_min_n: u32,
     /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
@@ -738,6 +743,16 @@ impl Gemv {
             launch_invariant: false,
             shared: [f("astral_gemv_bf16_x2")?, f("astral_gemv_bf16_x4")?, f("astral_gemv_bf16_x8")?],
             shared_q8: [f("astral_gemv_q8_0_x2")?, f("astral_gemv_q8_0_x4")?, f("astral_gemv_q8_0_x8")?],
+            shared_q8_r: [
+                [f("astral_gemv_q8_0_x2r2")?, f("astral_gemv_q8_0_x4r2")?, f("astral_gemv_q8_0_x8r2")?],
+                [f("astral_gemv_q8_0_x2r4")?, f("astral_gemv_q8_0_x4r4")?, f("astral_gemv_q8_0_x8r4")?],
+            ],
+            q8_rows: match std::env::var("ASTRAL_Q8_WARP_ROWS").as_deref() {
+                Ok("2") => 2,
+                Ok("4") => 4,
+                _ => 1,
+            },
+            q8_rows_min_n: std::env::var("ASTRAL_Q8_WARP_ROWS_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
             shared_rows: 1,
             shared_min_n: 0,
             grouped: f("astral_gemv_nvfp4_grouped")?,
@@ -1863,6 +1878,13 @@ impl Gemv {
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK), slots.div_ceil(b), 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
         if m.ty == GemvType::Q8_0 {
             let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
+            if self.q8_rows > 1 && m.n >= self.q8_rows_min_n {
+                let r = self.q8_rows;
+                let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK * r), slots.div_ceil(b), 1), ..cfg };
+                // SAFETY: params match GEMV_Q8_SHARED_R_ENTRY (the same list as GEMV_Q8_SHARED_ENTRY); rows past n are
+                // clamped and not stored by the kernel.
+                return unsafe { self.shared_q8_r[(r / 4) as usize][i].launch(cfg, stream, &mut params) };
+            }
             // SAFETY: params match GEMV_Q8_SHARED_ENTRY in gemv.cu; plane sizes validated at upload, x / y by the
             // callers via `check`; n_mats == 1, so every slot reads matrix 0 (as the clamped ids of `raw` would).
             return unsafe { self.shared_q8[i].launch(cfg, stream, &mut params) };
