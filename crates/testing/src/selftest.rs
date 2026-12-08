@@ -60,6 +60,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_moe_group_cases(ctx, &mut out)?;
     q4_moe_sort_cases(ctx, &mut out)?;
     q4_p1_cases(ctx, &mut out)?;
+    q4_iq_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_sparse_group_cases(ctx, &mut out)?;
@@ -1483,7 +1484,98 @@ fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, k: usize) -
                 b
             })
             .collect(),
+        // Q4-17Q H2a: random IQ blocks (every grid index and sign pattern is valid) with a block scale of 0.002..0.012.
+        t => {
+            let bb = t.iq_block_bytes().expect("IQ type");
+            (0..elems / 256)
+                .flat_map(|_| {
+                    let mut b: Vec<u8> = (0..bb).map(|_| rng.next_u64() as u8).collect();
+                    let d = astral_quant::f32_to_f16(0.002 + (rng.next_u64() % 100) as f32 * 1e-4);
+                    if t == GemvType::Iq1M {
+                        // IQ1_M keeps its f16 scale in the top nibbles of the four scale words (bytes 48..56).
+                        for i in 0..4 {
+                            b[49 + 2 * i] = (b[49 + 2 * i] & 0x0f) | ((((d >> (4 * i)) & 0xf) as u8) << 4);
+                        }
+                    } else {
+                        b[..2].copy_from_slice(&d.to_le_bytes());
+                    }
+                    b
+                })
+                .collect()
+        }
     }
+}
+
+/// The GGUF type of an IQ [`GemvType`].
+fn iq_ggml(t: GemvType) -> astral_quant::GgmlType {
+    use astral_quant::GgmlType as G;
+    match t {
+        GemvType::Iq1M => G::Iq1M,
+        GemvType::Iq2Xxs => G::Iq2Xxs,
+        GemvType::Iq2Xs => G::Iq2Xs,
+        GemvType::Iq2S => G::Iq2S,
+        GemvType::Iq3Xxs => G::Iq3Xxs,
+        GemvType::Iq3S => G::Iq3S,
+        t => panic!("{t:?} is not an IQ type"),
+    }
+}
+
+/// Q4-17Q H2a: the IQ expert GEMV (`astral_gemv_iq*`) vs `astral_quant::iq` (bit-exact to llama.cpp) for the six
+/// types of the ISTA GSQ-RCO GGUF, at the Qwen4 expert shapes (gate_up 1024 x 2048, down 2048 x 512), through the id
+/// path with per-expert scales; the grouped path (2..=64 slots) must fall back to the same bits, and a slot's
+/// output must not depend on how many slots share the launch.
+fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let gemv = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A3);
+    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S];
+    for ty in types {
+        for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
+            let mats = 3usize;
+            let raw = random_ggml(&mut rng, ty, mats, n, k);
+            let scales = [0.5f32, 2.0, 1.25];
+            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(&scales))?;
+            let w = astral_quant::dequantize(iq_ggml(ty), &raw, mats * n * k)?;
+            let ids = [2i32, 0, 1, 2, 2, 0];
+            let x = rng.vec_f32(ids.len() * k, 1.0);
+            let dx = DeviceBuffer::from_slice(ctx, &x)?;
+            let mut dy = DeviceBuffer::<f32>::zeroed(ctx, ids.len() * n)?;
+            gemv.launch_ids_checked(&stream, &m, &dx, k as u32, &mut dy, &ids)?;
+            let got = dy.to_vec()?;
+            let (mut want, mut l1) = (vec![0f32; ids.len() * n], vec![0f64; ids.len() * n]);
+            for (sl, &e) in ids.iter().enumerate() {
+                for r in 0..n {
+                    let row = &w[(e as usize * n + r) * k..(e as usize * n + r + 1) * k];
+                    let (mut acc, mut a) = (0f64, 0f64);
+                    for (wv, xv) in row.iter().zip(&x[sl * k..(sl + 1) * k]) {
+                        acc += *wv as f64 * *xv as f64;
+                        a += (*wv as f64 * *xv as f64).abs();
+                    }
+                    want[sl * n + r] = (acc * scales[e as usize] as f64) as f32;
+                    l1[sl * n + r] = a * scales[e as usize] as f64;
+                }
+            }
+            let error = err_vs_l1(&got, &want, &l1);
+            out.push(CaseResult { kernel: "astral_gemv_iq (ids)", case: format!("{ty:?} n{n} k{k}"), error, tolerance: 4e-6, pass: error.max_scaled <= 4e-6, info: None });
+            // Grouped entry (falls back for IQ) and one-slot launches: the same bits.
+            let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+            let mut dg = DeviceBuffer::<f32>::zeroed(ctx, ids.len() * n)?;
+            gemv.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut dg, &dids)?;
+            let mut one = Vec::with_capacity(ids.len() * n);
+            for (sl, &e) in ids.iter().enumerate() {
+                let x1 = DeviceBuffer::from_slice(ctx, &x[sl * k..(sl + 1) * k])?;
+                let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, n)?;
+                gemv.launch_ids_checked(&stream, &m, &x1, k as u32, &mut y1, &[e])?;
+                one.extend(y1.to_vec()?);
+            }
+            stream.synchronize()?;
+            let g = dg.to_vec()?;
+            let same = got.iter().zip(&g).chain(got.iter().zip(&one)).all(|(a, b)| a.to_bits() == b.to_bits());
+            out.push(exact("astral_gemv_iq launch-invariant", format!("{ty:?} n{n} k{k}: grouped + 1-slot == ids"), same, None));
+        }
+    }
+    Ok(())
 }
 
 /// Q4-10a: a launch-invariant [`Gemv`] gives each of 128 tokens the same output bits in one launch of 128 as in
@@ -1787,6 +1879,7 @@ fn gemv_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         GemvType::Bf16 => astral_quant::GgmlType::Bf16,
         GemvType::Q8_0 => astral_quant::GgmlType::Q8_0,
         GemvType::Nvfp4 => astral_quant::GgmlType::Nvfp4,
+        t => iq_ggml(t),
     };
     for &(ty, n, k) in cases {
         let mats = 3usize;

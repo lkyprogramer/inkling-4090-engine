@@ -133,6 +133,158 @@ GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
 
+// Q4-17Q H2a: routed experts as raw GGUF IQ blocks (256 elements a block; aux unused; F = 4 IQ1_M, 5 IQ2_XXS,
+// 6 IQ2_XS, 7 IQ2_S, 8 IQ3_XXS, 9 IQ3_S, GemvType's order). One warp per output row as gemv<WT>; a lane takes the
+// 16-element units u = lane, lane + 32, ... (block u / 16, 32-element group (u / 2) % 8, half u % 2), sums the 16
+// grid values (signed integers; IQ1_M's shifted by 1/8) times x in element order, then acc = fmaf(scale, p, acc) with
+// the unit's scale as dequantize_row_* computes it. Decode, verify and prefill all call this kernel, so a row's bits
+// do not depend on the launch (spec == plain). astral_quant::iq decodes the same blocks on the CPU (selftest oracle).
+#include "iq_tables.cuh"
+
+template <int F> struct IqBlock;
+template <> struct IqBlock<4> { static constexpr unsigned B = 56; };
+template <> struct IqBlock<5> { static constexpr unsigned B = 66; };
+template <> struct IqBlock<6> { static constexpr unsigned B = 74; };
+template <> struct IqBlock<7> { static constexpr unsigned B = 82; };
+template <> struct IqBlock<8> { static constexpr unsigned B = 98; };
+template <> struct IqBlock<9> { static constexpr unsigned B = 110; };
+
+__device__ __forceinline__ unsigned iq_u16(const u8* b, unsigned i) { return (unsigned)__ldg(b + i) | ((unsigned)__ldg(b + i + 1) << 8); }
+__device__ __forceinline__ unsigned iq_u32(const u8* b, unsigned i) { return iq_u16(b, i) | (iq_u16(b, i + 2) << 16); }
+__device__ __forceinline__ float iq_f16(unsigned h) { return __half2float(__ushort_as_half((unsigned short)h)); }
+// Byte j of a grid entry, negated when bit j of signs is set.
+__device__ __forceinline__ float iq_gs(u64 g, unsigned j, unsigned signs, unsigned sj) {
+    const float v = (float)((g >> (8u * j)) & 0xffu);
+    return (signs & (1u << sj)) ? -v : v;
+}
+
+// The 16 weights (w, unscaled) and the scale of half h of 32-element group g of block b.
+template <int F>
+__device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, float* w) {
+    if constexpr (F == 4) {  // IQ1_M
+        const unsigned s0 = iq_u16(b, 48), s1 = iq_u16(b, 50), s2 = iq_u16(b, 52), s3 = iq_u16(b, 54);
+        const float d = iq_f16((s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u));
+        const unsigned sc[4] = {s0, s1, s2, s3};
+        const float scale = d * (float)(2u * ((sc[g >> 1] >> (6u * (g & 1u) + 3u * h)) & 7u) + 1u);
+        const unsigned qh = __ldg(b + 32u + 2u * g + h);
+#pragma unroll
+        for (unsigned l = 0; l < 2; ++l) {
+            const unsigned idx = (unsigned)__ldg(b + 4u * g + 2u * h + l) | ((qh << (l ? 4u : 8u)) & 0x700u);
+            const float delta = (qh & (l ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+            const u64 gr = iq1s_grid[idx];
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) w[8u * l + j] = (float)(signed char)((gr >> (8u * j)) & 0xffu) + delta;
+        }
+        return scale;
+    } else if constexpr (F == 5) {  // IQ2_XXS
+        const unsigned o = 2u + 8u * g, a1 = iq_u32(b, o + 4u);
+        const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(a1 >> 28)) * 0.25f;
+#pragma unroll
+        for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
+            const u64 gr = iq2xxs_grid[__ldg(b + o + l)];
+            const unsigned signs = ksigns_iq2xs[(a1 >> (7u * l)) & 127u];
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) w[8u * i + j] = iq_gs(gr, j, signs, j);
+        }
+        return scale;
+    } else if constexpr (F == 6 || F == 7) {  // IQ2_XS, IQ2_S
+        const unsigned sb = __ldg(b + (F == 6 ? 66u : 74u) + g);
+        const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(h ? sb >> 4 : sb & 0xfu)) * 0.25f;
+#pragma unroll
+        for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
+            u64 gr;
+            unsigned signs;
+            if constexpr (F == 6) {
+                const unsigned q = iq_u16(b, 2u + 2u * (4u * g + l));
+                gr = iq2xs_grid[q & 511u];
+                signs = ksigns_iq2xs[q >> 9];
+            } else {
+                const unsigned qh = __ldg(b + 66u + g);
+                gr = iq2s_grid[(unsigned)__ldg(b + 2u + 4u * g + l) | ((qh << (8u - 2u * l)) & 0x300u)];
+                signs = __ldg(b + 34u + 4u * g + l);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) w[8u * i + j] = iq_gs(gr, j, signs, j);
+        }
+        return scale;
+    } else if constexpr (F == 8) {  // IQ3_XXS
+        const unsigned a = iq_u32(b, 66u + 4u * g);
+        const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(a >> 28)) * 0.5f;
+#pragma unroll
+        for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
+            const unsigned signs = ksigns_iq2xs[(a >> (7u * l)) & 127u];
+            const u64 g1 = iq3xxs_grid[__ldg(b + 2u + 8u * g + 2u * l)], g2 = iq3xxs_grid[__ldg(b + 3u + 8u * g + 2u * l)];
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                w[8u * i + j] = iq_gs(g1, j, signs, j);
+                w[8u * i + j + 4u] = iq_gs(g2, j, signs, j + 4u);
+            }
+        }
+        return scale;
+    } else {  // IQ3_S
+        const unsigned sb = __ldg(b + 106u + (g >> 1));
+        const float scale = iq_f16(iq_u16(b, 0)) * (float)(1u + 2u * ((g & 1u) ? sb >> 4 : sb & 0xfu));
+        const unsigned qh = __ldg(b + 66u + g);
+#pragma unroll
+        for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
+            const unsigned i1 = (unsigned)__ldg(b + 2u + 8u * g + 2u * l) | ((qh << (8u - 2u * l)) & 256u);
+            const unsigned i2 = (unsigned)__ldg(b + 3u + 8u * g + 2u * l) | ((qh << (7u - 2u * l)) & 256u);
+            const u64 g1 = iq3s_grid[i1], g2 = iq3s_grid[i2];
+            const unsigned signs = __ldg(b + 74u + 4u * g + l);
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                w[8u * i + j] = iq_gs(g1, j, signs, j);
+                w[8u * i + j + 4u] = iq_gs(g2, j, signs, j + 4u);
+            }
+        }
+        return scale;
+    }
+}
+
+template <int F>
+__device__ __forceinline__ void gemv_iq(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N, unsigned K,
+                                        u64 mat_qs, unsigned x_stride, const int* __restrict__ ids, const float* __restrict__ mat_scale,
+                                        unsigned n_mats) {
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= N) return;
+    const unsigned s = blockIdx.y;
+    const unsigned e = ids ? min((unsigned)ids[s], n_mats - 1u) : s;
+    const float* xs = x + (u64)s * x_stride;
+    const unsigned bpr = K >> 8;
+    const u8* row = qs + e * mat_qs + (u64)n * bpr * IqBlock<F>::B;
+    float acc = 0.0f;
+    for (unsigned u = lane; u < 16u * bpr; u += 32u) {
+        float w[16];
+        const float scale = iq_unit<F>(row + (u >> 4) * IqBlock<F>::B, (u >> 1) & 7u, u & 1u, w);
+        const float4* xb = reinterpret_cast<const float4*>(xs + (u64)u * 16u);
+        float p = 0.0f;
+#pragma unroll
+        for (unsigned q = 0; q < 4; ++q) {
+            const float4 v = __ldg(xb + q);
+            p = fmaf(w[4u * q], v.x, p); p = fmaf(w[4u * q + 1u], v.y, p); p = fmaf(w[4u * q + 2u], v.z, p); p = fmaf(w[4u * q + 3u], v.w, p);
+        }
+        acc = fmaf(scale, p, acc);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[(u64)s * N + n] = mat_scale ? acc * mat_scale[e] : acc;
+}
+
+#define GEMV_IQ_ENTRY(NAME, F)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, \
+        unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride, const int* __restrict__ ids,       \
+        const float* __restrict__ mat_scale, unsigned n_mats) { PDL_WAIT();                                     \
+        (void)aux; (void)mat_aux;                                                                              \
+        gemv_iq<F>(qs, x, y, N, K, mat_qs, x_stride, ids, mat_scale, n_mats);                                  \
+    }
+GEMV_IQ_ENTRY(astral_gemv_iq1_m, 4)
+GEMV_IQ_ENTRY(astral_gemv_iq2_xxs, 5)
+GEMV_IQ_ENTRY(astral_gemv_iq2_xs, 6)
+GEMV_IQ_ENTRY(astral_gemv_iq2_s, 7)
+GEMV_IQ_ENTRY(astral_gemv_iq3_xxs, 8)
+GEMV_IQ_ENTRY(astral_gemv_iq3_s, 9)
+
 // Q4-14b / Q4-14c: astral_gemv_nvfp4's arithmetic for r <= 4 slots (sl) of expert e that share each weight load: per
 // slot the same lane split, order and reduction, so each output is that kernel's bit for bit.
 __device__ __forceinline__ void nvfp4_slots4(const u8* __restrict__ wq, const u8* __restrict__ wd, const float* __restrict__ x,

@@ -287,6 +287,14 @@ pub enum GemvType {
     Q8_0,
     /// Repacked NVFP4 (`astral_quant::repack_nvfp4`).
     Nvfp4,
+    /// Q4-17Q H2a: raw GGUF IQ blocks (256 elements a block, no aux plane; `astral_quant::iq` decodes them), routed
+    /// experts only: [`Gemv::launch_ids`] and the paths that fall back to it.
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
 }
 
 impl GemvType {
@@ -302,7 +310,35 @@ impl GemvType {
             GemvType::Bf16 => (2 * k, 0),
             GemvType::Q8_0 => (k, k / 32 * 2),
             GemvType::Nvfp4 => (k / 2, k / 16),
+            t => (k / 256 * t.iq_block_bytes().unwrap_or(0), 0),
         }
+    }
+
+    /// Bytes of one 256-element block of an IQ type; None for the others.
+    pub fn iq_block_bytes(self) -> Option<usize> {
+        Some(match self {
+            GemvType::Iq1M => 56,
+            GemvType::Iq2Xxs => 66,
+            GemvType::Iq2Xs => 74,
+            GemvType::Iq2S => 82,
+            GemvType::Iq3Xxs => 98,
+            GemvType::Iq3S => 110,
+            _ => return None,
+        })
+    }
+
+    /// The IQ type of a GGUF tensor type, if the experts can use it.
+    pub fn from_iq(t: astral_quant::GgmlType) -> Option<Self> {
+        use astral_quant::GgmlType as G;
+        Some(match t {
+            G::Iq1M => GemvType::Iq1M,
+            G::Iq2Xxs => GemvType::Iq2Xxs,
+            G::Iq2Xs => GemvType::Iq2Xs,
+            G::Iq2S => GemvType::Iq2S,
+            G::Iq3Xxs => GemvType::Iq3Xxs,
+            G::Iq3S => GemvType::Iq3S,
+            _ => return None,
+        })
     }
 
     fn k_multiple(self) -> u32 {
@@ -310,6 +346,7 @@ impl GemvType {
             GemvType::F32 | GemvType::Bf16 => 4,
             GemvType::Q8_0 => 32,
             GemvType::Nvfp4 => 64,
+            _ => 256,
         }
     }
 }
@@ -375,7 +412,8 @@ impl GemvMatrix {
 
 /// `astral_gemv_{f32,bf16,q8_0,nvfp4}(qs, aux, x, y, N, K, mat_qs, mat_aux, x_stride, ids, mat_scale, n_mats)`.
 pub struct Gemv {
-    f: [Function; 4],
+    /// [`GemvType`]'s order: f32, bf16, q8_0, nvfp4, then the six IQ types (Q4-17Q H2a).
+    f: [Function; 10],
     /// int8-activation (dp4a) kernels for Q8_0 and NVFP4, and the activation quantiser.
     fq: [Function; 2],
     fq_r1: Function,
@@ -625,7 +663,18 @@ impl Gemv {
     pub fn new(reg: &KernelRegistry) -> Result<Self> {
         let f = |n: &str| reg.function("gemv", n);
         Ok(Self {
-            f: [f("astral_gemv_f32")?, f("astral_gemv_bf16")?, f("astral_gemv_q8_0")?, f("astral_gemv_nvfp4")?],
+            f: [
+                f("astral_gemv_f32")?,
+                f("astral_gemv_bf16")?,
+                f("astral_gemv_q8_0")?,
+                f("astral_gemv_nvfp4")?,
+                f("astral_gemv_iq1_m")?,
+                f("astral_gemv_iq2_xxs")?,
+                f("astral_gemv_iq2_xs")?,
+                f("astral_gemv_iq2_s")?,
+                f("astral_gemv_iq3_xxs")?,
+                f("astral_gemv_iq3_s")?,
+            ],
             fq: [f("astral_gemv_q8_0_dp4a")?, f("astral_gemv_nvfp4_dp4a")?],
             fq_r1: f("astral_gemv_nvfp4_dp4a_r1")?,
             fq_s: [f("astral_gemv_nvfp4_s1")?, f("astral_gemv_nvfp4_s2")?, f("astral_gemv_nvfp4_s4")?],

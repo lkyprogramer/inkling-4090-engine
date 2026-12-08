@@ -74,6 +74,7 @@ use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
+use astral_loader::Gguf;
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
 use std::ops::Range;
 use std::path::Path;
@@ -98,6 +99,8 @@ struct Load<'a> {
     /// Q4-17a: [`Load::dense`] converts to Q8_0 (`ASTRAL_Q4_DENSE=q8`), except the groups in `dense_keep`.
     dense_q8: bool,
     dense_keep: Vec<String>,
+    /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
+    experts_gguf: Option<Gguf>,
 }
 
 /// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
@@ -233,6 +236,43 @@ impl Load<'_> {
         let gate_up = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &gq, &ga, Some(&gs))?;
         let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &dq, &da, Some(&ds))?;
         self.bytes += gate_up.bytes() + down.bytes() + 8 * experts;
+        Ok((gate_up, down))
+    }
+
+    /// Q4-17Q H-S: the routed experts of layer `li` from the GGUF's raw IQ blocks (no requantisation): `gate_up`
+    /// stacks each expert's gate rows then its up rows (one type, as llama.cpp's quantiser keeps them), `down` is the
+    /// tensor as stored; no matrix scale (the blocks hold absolute values). Experts keep the checkpoint's order.
+    fn experts_iq(&mut self, li: usize, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
+        let g = self.experts_gguf.as_ref().ok_or_else(|| bad("no experts GGUF".into()))?;
+        let t = |n: &str, dims: [usize; 3]| -> Result<(&astral_loader::TensorInfo, GemvType)> {
+            let name = format!("blk.{li}.ffn_{n}_exps.weight");
+            let t = g.tensor(&name).ok_or_else(|| bad(format!("experts GGUF: no {name}")))?;
+            let ty = GemvType::from_iq(t.ty).ok_or_else(|| bad(format!("{name}: {:?} is not an IQ type", t.ty)))?;
+            if t.dims.iter().map(|&d| d as usize).ne(dims) {
+                return Err(bad(format!("{name}: dims {:?}, expected {dims:?}", t.dims)));
+            }
+            Ok((t, ty))
+        };
+        let (gt, gty) = t("gate", [hidden, inter, experts])?;
+        let (ut, uty) = t("up", [hidden, inter, experts])?;
+        let (dt, dty) = t("down", [inter, hidden, experts])?;
+        if gty != uty {
+            return Err(bad(format!("layer {li}: gate {gty:?} and up {uty:?} differ")));
+        }
+        let pe = inter * gty.row_bytes(hidden as u32).0;
+        let (gb, ub) = (g.read_tensor(gt)?, g.read_tensor(ut)?);
+        if gb.len() != experts * pe || ub.len() != experts * pe {
+            return Err(bad(format!("layer {li}: gate / up {} / {} bytes, expected {}", gb.len(), ub.len(), experts * pe)));
+        }
+        let mut gq = Vec::with_capacity(2 * experts * pe);
+        for e in 0..experts {
+            gq.extend_from_slice(&gb[e * pe..(e + 1) * pe]);
+            gq.extend_from_slice(&ub[e * pe..(e + 1) * pe]);
+        }
+        let dq = g.read_tensor(dt)?;
+        let gate_up = GemvMatrix::upload(self.ctx, gty, 2 * inter as u32, hidden as u32, experts as u32, &gq, &[], None)?;
+        let down = GemvMatrix::upload(self.ctx, dty, hidden as u32, inter as u32, experts as u32, &dq, &[], None)?;
+        self.bytes += gate_up.bytes() + down.bytes();
         Ok((gate_up, down))
     }
 }
@@ -440,6 +480,8 @@ pub struct Weights {
     /// Q4-17e: with `ASTRAL_Q4_ARENA=1` the weights were carved from one VMM range (`Context::bump_scope`):
     /// (bytes carved, bytes of physical memory mapped); none with one `cuMemAlloc` per tensor plane (the default).
     pub arena: Option<(usize, usize)>,
+    /// Q4-17Q: the routed experts' formats, "nvfp4" (the checkpoint) or "gguf" with the per-layer type counts.
+    pub experts: String,
 }
 
 impl Weights {
@@ -487,7 +529,12 @@ impl Weights {
             v => return Err(bad(format!("ASTRAL_Q4_ARENA={v:?}: want 0 or 1"))),
         };
         let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep };
+        // Q4-17Q H-S (default unset): ASTRAL_Q4_EXPERTS_GGUF=<file> loads the routed experts of every trunk layer from
+        // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0); the MTP block's
+        // experts stay as they are.
+        let experts_gguf = std::env::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, experts_gguf };
+        let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
             if inject {
@@ -579,7 +626,12 @@ impl Weights {
                 }
             };
             let m = format!("{b}.mlp");
-            let (gate_up, down) = l.experts(&format!("{m}.experts"), s.moe.experts as usize, s.moe.inter as usize, h)?;
+            let (gate_up, down) = if l.experts_gguf.is_some() {
+                l.experts_iq(li, s.moe.experts as usize, s.moe.inter as usize, h)?
+            } else {
+                l.experts(&format!("{m}.experts"), s.moe.experts as usize, s.moe.inter as usize, h)?
+            };
+            *expert_types.entry(format!("{:?}/{:?}", gate_up.ty, down.ty)).or_default() += 1;
             let moe = Moe {
                 router: l.mat(&[format!("{m}.gate.weight")])?,
                 gate_up,
@@ -594,7 +646,11 @@ impl Weights {
         let lm_head = l.dense("lm_head", &["lm_head.weight".to_string()])?;
         let bytes = l.bytes;
         let arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena })
+        let experts = match &l.experts_gguf {
+            None => "nvfp4".to_string(),
+            Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
+        };
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena, experts })
     }
 }
 
@@ -1660,7 +1716,7 @@ impl Session {
             return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
         }
         let sp = self.w.spec.clone();
-        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new() };
+        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new(), experts_gguf: None };
         let w = MtpWeights::load(&mut l, &sp)?;
         let q = &sp.qsa;
         let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);
@@ -2405,8 +2461,10 @@ fn layer_forward(
         // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
         // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.
         // Q4-14d (P1, opt-in): the sorted slots of a prefill run on tensor cores with f16 activations instead.
-        let p1 = t > 8 && ops.gemv.p1_prefill().1;
-        let sorted = t > 8 && ops.gemv.moe_sort();
+        // Q4-17Q H2a: IQ experts (GGUF blocks) have only the per-row GEMV, which every launch shape takes.
+        let nv = l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4;
+        let p1 = nv && t > 8 && ops.gemv.p1_prefill().1;
+        let sorted = nv && t > 8 && ops.gemv.moe_sort();
         if p1 {
             let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
             ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;

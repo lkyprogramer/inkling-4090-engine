@@ -143,7 +143,7 @@ fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model::qwen4::se
     Ok((
         json!({
             "total": total, "used": marks.iter().map(|(n, (f, t))| json!({"mark": n, "used": (t - f) as u64})).collect::<Vec<_>>(),
-            "weight_bytes": weight_bytes, "dense": sess.w.dense, "kv": sess.kv_mode(), "weight_arena": sess.w.arena, "workspace_estimate": astral_model::qwen4::memory::workspace_estimate(&sess.w.spec, tmax as u64),
+            "weight_bytes": weight_bytes, "dense": sess.w.dense, "experts": sess.w.experts, "kv": sess.kv_mode(), "weight_arena": sess.w.arena, "workspace_estimate": astral_model::qwen4::memory::workspace_estimate(&sess.w.spec, tmax as u64),
             "ledger": ledger.iter().map(|r| json!({"name": r.0, "planned": r.1, "allocated": r.2})).collect::<Vec<_>>(),
             "ledger_match": ok, "state_allocated": ledger.iter().map(|r| r.2).sum::<u64>(),
         }),
@@ -1159,7 +1159,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         let report = json!({"dir": dir, "draft": "none", "ids": ids.len(), "capacity": cap, "tmax": tmax, "lmax": block, "plan_fingerprint": fp_plain,
                             "load_seconds": load_s, "gemv_shared": sess.gemv_shared(), "greedy": if sess.gpu_greedy() { "gpu" } else { "host" },
                             "moe_group": sess.moe_group(), "moe_sort": sess.moe_sort(), "p1_prefill": sess.p1_prefill(), "hc_tile": sess.hc_tile(),
-                            "dense": sess.w.dense, "kv": sess.kv_mode(), "weight_arena": sess.w.arena, "plain": plain, "memory": mem});
+                            "dense": sess.w.dense, "experts": sess.w.experts, "kv": sess.kv_mode(), "weight_arena": sess.w.arena, "plain": plain, "memory": mem});
         std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
         if !ledger_ok {
             return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
@@ -1183,7 +1183,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s, "draft_load_seconds": draft_load_s,
                             "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "draft_dense": ddense, "draft_arena": darena, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
                             "greedy": if sess.gpu_greedy() { "gpu" } else { "host" }, "moe_group": sess.moe_group(), "moe_sort": sess.moe_sort(), "p1_prefill": sess.p1_prefill(), "hc_tile": sess.hc_tile(),
-                            "dense": sess.w.dense, "kv": sess.kv_mode(), "weight_arena": sess.w.arena});
+                            "dense": sess.w.dense, "experts": sess.w.experts, "kv": sess.kv_mode(), "weight_arena": sess.w.arena});
     if mtp {
         report["mtp"] = json!({"depths": depths, "hnorms": hnorms.iter().map(|h| h.name()).collect::<Vec<_>>(), "experts": "nvfp4", "rotate": rotate, "fresh_check": checks});
     }
