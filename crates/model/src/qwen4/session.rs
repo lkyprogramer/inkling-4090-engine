@@ -2391,7 +2391,8 @@ impl Session {
         self.poisoned = true;
         self.upload(tokens)?;
         // Q4-20: a one-token logits launch with nothing recorded replays the captured graph (ASTRAL_Q4_GRAPH=1).
-        let graphable = self.graph.on && t == 1 && nl == 1 && trace.is_none() && teacher.is_none() && dump.is_none() && self.mtp.is_none() && self.lw.is_none() && self.draft.is_none() && !self.recording;
+        let graphable =
+            self.graph.on && t == 1 && nl == 1 && trace.is_none() && teacher.is_none() && dump.is_none() && self.mtp.is_none() && self.lw.is_none() && self.draft.is_none() && !self.recording;
         if graphable && self.graph.exec.is_none() {
             self.stream.begin_capture()?;
             let body = self.launch_kernels(t, nl, None, None, None);
