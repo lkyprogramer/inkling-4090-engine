@@ -1229,7 +1229,10 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
         let m = n.min(rt.len()).min(toks.len());
         let same = rt[..m].iter().zip(&toks[..m]).take_while(|(x, y)| x == y).count();
         let first_kl = kl(&cl, rl);
-        eprintln!("qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; replay bitwise {replay_bitwise}; first KL {first_kl:.2e}; {same} of {m} tokens agree", prompt.len());
+        eprintln!(
+            "qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; replay bitwise {replay_bitwise}; first KL {first_kl:.2e}; {same} of {m} tokens agree",
+            prompt.len()
+        );
         rows.push(json!({"prompt": prompt.len(), "path": how, "skipped": start, "replay_bitwise": replay_bitwise, "replay_launches": ops.len(), "first_kl": first_kl,
                          "first_equal": rt[0] == toks[0], "common_prefix": same, "equal": same == m,
                          "reuse": {"prefill_ms": rpre, "decode_ms": rdec, "generated": rt.len(), "tokens": &rt[..m]},
