@@ -122,6 +122,7 @@ api_table! {
         cuEventDestroy_v2(CUevent);
         cuEventRecord(CUevent, CUstream);
         cuEventSynchronize(CUevent);
+        cuStreamWaitEvent(CUstream, CUevent, u32);
         cuModuleLoadData(*mut CUmodule, *const c_void);
         cuModuleUnload(CUmodule);
         cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);

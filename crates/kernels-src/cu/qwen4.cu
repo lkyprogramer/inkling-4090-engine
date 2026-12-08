@@ -1097,3 +1097,30 @@ extern "C" __global__ void __launch_bounds__(32 * Q4D_WARPS) astral_q4d_attn(con
     }
     out[(u64)t * heads * Q4D_HD + h * Q4D_HD + d] = den > 0.0f ? num / den : 0.0f;
 }
+
+// Q4-17R: L2 weight read-ahead (after NInfer's weight_read_ahead). A side stream reads the given
+// spans of 128-byte lines through L2 only (one word of every 32-byte sector), so the kernels that
+// come to them find them in L2. Launches alternate between two lanes and take turns by `turn`:
+// one that sees a later launch started stops. Reads only; the sink store keeps the loads.
+#define Q4_AHEAD_SPANS 16
+struct Q4AheadSpans { u64 data[Q4_AHEAD_SPANS]; long long lines[Q4_AHEAD_SPANS]; };
+extern "C" __global__ void __launch_bounds__(128) astral_q4_read_ahead(Q4AheadSpans s, int count, unsigned* turn, unsigned id, unsigned* sink) {
+    const long long step = (long long)gridDim.x * blockDim.x;
+    const long long self = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (self == 0) asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(turn), "r"(id) : "memory");
+    unsigned acc = 0, poll = 0;
+    bool yield = false;
+    for (int i = 0; i < count && !yield; ++i) {
+        const u8* base = reinterpret_cast<const u8*>(s.data[i]);
+        for (long long w = self; w < s.lines[i]; w += step) {
+            if ((poll++ & 3u) == 0u) {
+                unsigned seen;
+                asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(seen) : "l"(turn));
+                if (((seen - id) & 63u) - 1u < 31u) { yield = true; break; }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) acc ^= __ldcg(reinterpret_cast<const unsigned*>(base + w * 128 + 32 * r));
+        }
+    }
+    if (acc == 0x9E3779B9u) *sink = acc;
+}

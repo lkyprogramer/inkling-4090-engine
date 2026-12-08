@@ -646,6 +646,14 @@ impl Stream {
     pub fn context(&self) -> &Arc<Context> {
         &self.ctx
     }
+
+    /// Work queued on this stream after the call waits for `event`'s last record.
+    pub fn wait_event(&self, event: &Event) -> Result<()> {
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: live stream and event in the same context; flags 0.
+        check("cuStreamWaitEvent", unsafe { (d.fns.cuStreamWaitEvent)(self.raw, event.raw, 0) })
+    }
 }
 
 impl Drop for Stream {
@@ -676,6 +684,17 @@ impl Event {
         let mut raw = std::ptr::null_mut();
         // SAFETY: out-pointer to a local; flags 0 = default (timing enabled).
         check("cuEventCreate", unsafe { (d.fns.cuEventCreate)(&mut raw, 0) })?;
+        Ok(Self { raw, ctx: ctx.clone() })
+    }
+
+    /// An event without timing (cheaper to record), for ordering streams only.
+    pub fn new_untimed(ctx: &Arc<Context>) -> Result<Self> {
+        ctx.bind()?;
+        let d = drv()?;
+        let mut raw = std::ptr::null_mut();
+        const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
+        // SAFETY: out-pointer to a local; destroyed in Drop.
+        check("cuEventCreate", unsafe { (d.fns.cuEventCreate)(&mut raw, CU_EVENT_DISABLE_TIMING) })?;
         Ok(Self { raw, ctx: ctx.clone() })
     }
 

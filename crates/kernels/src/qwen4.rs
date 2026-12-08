@@ -99,6 +99,18 @@ pub struct Qwen4Ops {
     copy_cols: Function,
     draft_attn: Function,
     argmax_rows: Function,
+    read_ahead: Function,
+}
+
+/// Q4-17R: spans per [`Qwen4Ops::read_ahead`] launch (`Q4_AHEAD_SPANS`).
+pub const AHEAD_SPANS: usize = 16;
+
+/// Q4-17R: the 128-byte-line spans of one read-ahead launch (`Q4AheadSpans`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AheadSpans {
+    pub data: [u64; AHEAD_SPANS],
+    pub lines: [i64; AHEAD_SPANS],
 }
 
 fn grid1(n: u64) -> u32 {
@@ -144,6 +156,7 @@ impl Qwen4Ops {
             copy_cols: f("astral_q4_copy_cols")?,
             draft_attn: f("astral_q4d_attn")?,
             argmax_rows: f("astral_q4_argmax_rows")?,
+            read_ahead: f("astral_q4_read_ahead")?,
         };
         // Q4-14e (default on): ASTRAL_HC_TILE=0 keeps astral_q4_hc_mix for every launch.
         match std::env::var_os("ASTRAL_HC_TILE") {
@@ -201,6 +214,22 @@ impl Qwen4Ops {
 
     fn cfg(grid: (u32, u32, u32), block: u32, smem: u32) -> LaunchConfig {
         LaunchConfig { grid, block: (block, 1, 1), shared_mem_bytes: smem }
+    }
+
+    /// Q4-17R: reads the first `count` spans of `s` into L2 on `stream` with `grid` blocks of 128
+    /// threads; `turn` is the lanes' shared word, `id` this launch's number. Every span must be
+    /// 128-byte aligned and lie inside a live allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_ahead(&self, stream: &Stream, s: &AheadSpans, count: usize, turn: &mut impl DevMut<u32>, id: u32, sink: &mut impl DevMut<u32>, grid: u32) -> Result<()> {
+        if count == 0 || count > AHEAD_SPANS || grid == 0 || turn.dlen() == 0 || sink.dlen() == 0 {
+            return Err(invalid(format!("read_ahead: {count} spans, grid {grid}")));
+        }
+        if s.data[..count].iter().zip(&s.lines[..count]).any(|(&d, &l)| !d.is_multiple_of(128) || l < 0) {
+            return Err(invalid("read_ahead: unaligned span".into()));
+        }
+        let (mut ps, mut pc, mut pt, mut pi, mut pk) = (*s, count as i32, turn.dptr(), id, sink.dptr());
+        let mut p = [param(&mut ps), param(&mut pc), param(&mut pt), param(&mut pi), param(&mut pk)];
+        Self::go(&self.read_ahead, stream, Self::cfg((grid, 1, 1), 128, 0), &mut p)
     }
 
     /// `x += y` over `n` floats.

@@ -67,10 +67,10 @@ use super::ple_hash::PleHash;
 use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
+use astral_gpu::{Context, Dev, DeviceBuffer, Event, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
-use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, NormGate, Qwen4Ops};
+use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
@@ -781,6 +781,116 @@ struct Ops {
     q4: Qwen4Ops,
 }
 
+/// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>`, off by
+/// default; `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads). At a visit's start a
+/// side lane reads the rest of the visit's dense weights (the mixer's output projection, the MoE
+/// gated residual, the router and the shared expert), then the next visit's first (its gated residual
+/// and the mixer's input projections), while the kernels before them leave bandwidth unused. Reads
+/// only: the outputs are unchanged.
+struct Ahead {
+    lanes: [Stream; 2],
+    fork: Event,
+    join: [Event; 2],
+    forked: [bool; 2],
+    turn: DeviceBuffer<u32>,
+    sink: DeviceBuffer<u32>,
+    launches: u32,
+    grid: u32,
+    budget: usize,
+}
+
+impl Ahead {
+    fn from_env(ctx: &Arc<Context>) -> Result<Option<Self>> {
+        let grid = match std::env::var("ASTRAL_Q4_AHEAD").as_deref() {
+            Err(_) | Ok("0") => return Ok(None),
+            Ok(v) => v.parse::<u32>().ok().filter(|g| (1..=1024).contains(g)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD={v} (0 to 1024 blocks)")))?,
+        };
+        let mb = match std::env::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
+            Err(_) => 64,
+            Ok(v) => v.parse::<usize>().ok().filter(|m| (1..=1024).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_MB={v} (1 to 1024)")))?,
+        };
+        Ok(Some(Self {
+            lanes: [Stream::new(ctx)?, Stream::new(ctx)?],
+            fork: Event::new_untimed(ctx)?,
+            join: [Event::new_untimed(ctx)?, Event::new_untimed(ctx)?],
+            forked: [false; 2],
+            turn: DeviceBuffer::from_slice(ctx, &[0u32; 64])?,
+            sink: DeviceBuffer::from_slice(ctx, &[0u32; 64])?,
+            launches: 0,
+            grid,
+            budget: mb << 20,
+        }))
+    }
+
+    /// Queues the read of `tail` (the rest of this visit's layer) then `head` (the next visit's) on a lane
+    /// forked from `stream`, up to the byte budget.
+    fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, tail: &Layer, head: Option<&Layer>) -> Result<()> {
+        let mut parts: Vec<(u64, usize)> = Vec::with_capacity(AHEAD_SPANS);
+        let mat = |m: &GemvMatrix, p: &mut Vec<(u64, usize)>| {
+            p.push((m.qs.device_ptr(), m.qs.bytes()));
+            if m.aux.bytes() > 0 {
+                p.push((m.aux.device_ptr(), m.aux.bytes()));
+            }
+        };
+        match &tail.mixer {
+            Mixer::Gdn { out, .. } => mat(out, &mut parts),
+            Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
+        }
+        mat(&tail.mlp_hc.dz, &mut parts);
+        mat(&tail.moe.router, &mut parts);
+        mat(&tail.moe.shared_gu, &mut parts);
+        mat(&tail.moe.shared_down, &mut parts);
+        if let Some(n) = head {
+            mat(&n.attn_hc.dz, &mut parts);
+            match &n.mixer {
+                Mixer::Gdn { wqkvz, wab, .. } => {
+                    mat(wqkvz, &mut parts);
+                    mat(wab, &mut parts);
+                }
+                Mixer::Qsa { wqkvi, .. } => mat(wqkvi, &mut parts),
+            }
+        }
+        let mut s = AheadSpans::default();
+        let (mut count, mut bytes) = (0usize, 0usize);
+        for (ptr, len) in parts {
+            // Whole lines inside the allocation.
+            let (first, end) = (ptr.next_multiple_of(128), (ptr + len as u64) / 128 * 128);
+            if end <= first {
+                continue;
+            }
+            let n = (end - first) as usize;
+            if count == AHEAD_SPANS || bytes + n > self.budget {
+                break;
+            }
+            s.data[count] = first;
+            s.lines[count] = (n / 128) as i64;
+            count += 1;
+            bytes += n;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        self.launches = self.launches.wrapping_add(1);
+        let lane = (self.launches & 1) as usize;
+        self.fork.record(stream)?;
+        self.lanes[lane].wait_event(&self.fork)?;
+        q4.read_ahead(&self.lanes[lane], &s, count, &mut self.turn, self.launches, &mut self.sink, self.grid)?;
+        self.forked[lane] = true;
+        Ok(())
+    }
+
+    /// `stream` waits for the lanes forked since the last join.
+    fn join(&mut self, stream: &Stream) -> Result<()> {
+        for lane in 0..2 {
+            if std::mem::take(&mut self.forked[lane]) {
+                self.join[lane].record(&self.lanes[lane])?;
+                stream.wait_event(&self.join[lane])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One layer's input and output streams over a whole prompt (`[tokens][streams * hidden]`), its
 /// attention input (`[tokens][hidden]`) and, for a QSA layer, every token's kept blocks
 /// (ascending): what [`Session::dump`] returns.
@@ -1098,6 +1208,8 @@ pub struct Session {
     mtp: Option<MtpDraft>,
     /// Q4-17b: the trunk's QSA K / V are FP8 (`ASTRAL_Q4_KV=fp8`); the MTP draft's stay f16.
     kv8: bool,
+    /// Q4-17R: the L2 weight read-ahead (`ASTRAL_Q4_AHEAD`).
+    ahead: Option<Ahead>,
 }
 
 impl Session {
@@ -1287,6 +1399,7 @@ impl Session {
             recording: false,
             gpu_greedy,
             mtp: None,
+            ahead: Ahead::from_env(ctx)?,
         })
     }
 
@@ -2047,7 +2160,7 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, .. } = self;
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
@@ -2057,9 +2170,15 @@ impl Session {
         // LQ-PW05: the record's row widths and its next GDN visit.
         let (qkvz_row, vh2) = (((2 * sp.gdn.key_heads + sp.gdn.value_heads) * sp.gdn.key_dim + sp.gdn.value_heads * sp.gdn.value_dim) as usize, 2 * sp.gdn.value_heads as usize);
         let mut gdn_rec = 0usize;
-        for v in &plan.visits {
+        // Q4-17R: decode and verify launches only (prefill reads its weights once per chunk at full width).
+        let mut ahead = ahead.as_mut().filter(|_| t <= 8);
+        for (vi, v) in plan.visits.iter().enumerate() {
             let li = v.visit as usize;
             let layer = &w.layers[v.weight_layer as usize];
+            if let Some(a) = ahead.as_deref_mut() {
+                let head = plan.visits.get(vi + 1).map(|n| &w.layers[n.weight_layer as usize]);
+                a.launch(&ops.q4, stream, layer, head)?;
+            }
             if let Some(f) = teacher
                 && li > 0
             {
@@ -2174,6 +2293,9 @@ impl Session {
             ops.q4.hc_mix(stream, &s.n, &s.dz, fh.dz.n as usize, &fh.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
             let last = s.inp.view((t - nl) * h as usize, nl * h as usize)?;
             mm(ops, stream, &w.lm_head, &last, &mut s.logits, nl, &s.zero_ids)?;
+        }
+        if let Some(a) = ahead {
+            a.join(stream)?;
         }
         stream.synchronize()?;
         self.pos += nt;
