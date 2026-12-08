@@ -930,24 +930,27 @@ impl Ahead {
     }
 }
 
-/// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing recorded (no trace,
-/// teacher, dump, draft, MTP, loop or state record) is captured as a CUDA graph and later ones replay it. The launch's
+/// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing traced (no trace,
+/// teacher, dump, MTP or loop) is captured as a CUDA graph and later ones replay it; with 2 also each shape of up to
+/// lmax tokens with logits for all (verify steps), keyed by tokens and whether the state-only record is written. The launch's
 /// inputs (embedding and PLE rows, position) are uploaded to fixed device buffers before it, every grid is fixed for one
 /// token, and the read-ahead lanes join inside, so a replay runs the same kernels on the same buffers as an eager launch.
 struct DecodeGraph {
-    on: bool,
-    exec: Option<astral_gpu::GraphExec>,
+    level: u8,
+    /// Keyed by (tokens, logits rows, recording the state-only rows).
+    execs: Vec<((usize, usize, bool), astral_gpu::GraphExec)>,
     replays: u64,
 }
 
 impl DecodeGraph {
     fn from_env() -> Result<Self> {
-        let on = match std::env::var("ASTRAL_Q4_GRAPH").as_deref() {
-            Err(_) | Ok("0") => false,
-            Ok("1") => true,
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_GRAPH={v} (0 or 1)"))),
+        let level = match std::env::var("ASTRAL_Q4_GRAPH").as_deref() {
+            Err(_) | Ok("0") => 0,
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_GRAPH={v} (0, 1 or 2)"))),
         };
-        Ok(Self { on, exec: None, replays: 0 })
+        Ok(Self { level, execs: Vec::new(), replays: 0 })
     }
 }
 
@@ -2390,24 +2393,32 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
-        // Q4-20: a one-token logits launch with nothing recorded replays the captured graph (ASTRAL_Q4_GRAPH=1).
-        let graphable =
-            self.graph.on && t == 1 && nl == 1 && trace.is_none() && teacher.is_none() && dump.is_none() && self.mtp.is_none() && self.lw.is_none() && self.draft.is_none() && !self.recording;
-        if graphable && self.graph.exec.is_none() {
+        // Q4-20: a launch with logits and nothing traced replays the graph captured for its shape (ASTRAL_Q4_GRAPH=1: one
+        // token; 2: also every launch of at most lmax tokens, as verify steps are).
+        let key = (t, nl, self.recording);
+        let graphable = self.graph.level > 0
+            && (t == 1 || (self.graph.level > 1 && t <= self.s.lmax))
+            && nl == t
+            && trace.is_none()
+            && teacher.is_none()
+            && dump.is_none()
+            && self.mtp.is_none()
+            && self.lw.is_none();
+        if graphable && !self.graph.execs.iter().any(|(k, _)| *k == key) {
             self.stream.begin_capture()?;
             let body = self.launch_kernels(t, nl, None, None, None);
             let end = self.stream.end_capture();
             match body.and(end) {
-                Ok(g) => self.graph.exec = Some(g),
+                Ok(g) => self.graph.execs.push((key, g)),
                 Err(e) => {
                     // Nothing ran during the capture: the eager launch below does the work.
-                    eprintln!("qwen4: decode graph capture failed, launching eagerly from now on: {e}");
-                    self.graph.on = false;
+                    eprintln!("qwen4: graph capture of {t} tokens failed, launching eagerly from now on: {e}");
+                    self.graph.level = 0;
                 }
             }
         }
-        match self.graph.exec.as_ref().filter(|_| graphable && self.graph.on) {
-            Some(g) => {
+        match self.graph.execs.iter().find(|(k, _)| graphable && self.graph.level > 0 && *k == key) {
+            Some((_, g)) => {
                 g.launch(&self.stream)?;
                 self.graph.replays += 1;
             }
