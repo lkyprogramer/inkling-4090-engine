@@ -120,6 +120,9 @@ pub struct GpuDraft {
     zero_ids: DeviceBuffer<i32>,
     ops: DsparkOps,
     q4: Qwen4Ops,
+    /// Q4-17T: `ASTRAL_Q4_DRAFT_FLOOR=f` (0 < f < 1, default off) keeps the drafts while the product of the selector's
+    /// chances stays at or above f; the rest are dropped before the verify (a round may then verify the anchor alone).
+    floor: Option<f32>,
 }
 
 fn bf16_f32(b: &[u8]) -> Vec<f32> {
@@ -151,6 +154,10 @@ impl GpuDraft {
             Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
             Ok("q8") => true,
             v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16 or q8"))),
+        };
+        let floor = match std::env::var("ASTRAL_Q4_DRAFT_FLOOR").as_deref() {
+            Err(_) => None,
+            Ok(v) => Some(v.parse::<f32>().ok().filter(|f| *f > 0.0 && *f < 1.0).ok_or_else(|| bad(format!("ASTRAL_Q4_DRAFT_FLOOR={v} (0 < f < 1)")))?),
         };
         let set = SafetensorsSet::open(dir)?;
         let taps = s.target_layer_ids.len();
@@ -255,6 +262,7 @@ impl GpuDraft {
             cand_i: DeviceBuffer::zeroed(ctx, nd * DF2_TOPK as usize)?,
             gate: z(nd * s.selector_rank)?,
             chance: z(nd)?,
+            floor,
             token: DeviceBuffer::zeroed(ctx, nb)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
@@ -404,6 +412,19 @@ impl GpuDraft {
             d.gate = self.gate.to_vec()?;
             d.chance = self.chance.to_vec()?;
         }
-        Ok(self.token.to_vec()?[1..].iter().map(|&t| t as u32).collect())
+        let mut drafts: Vec<u32> = self.token.to_vec()?[1..].iter().map(|&t| t as u32).collect();
+        if let Some(f) = self.floor {
+            let chance = self.chance.to_vec()?;
+            let (mut p, mut k) = (1f32, 0usize);
+            while k < drafts.len().min(chance.len()) {
+                p *= chance[k];
+                if p < f {
+                    break;
+                }
+                k += 1;
+            }
+            drafts.truncate(k);
+        }
+        Ok(drafts)
     }
 }
