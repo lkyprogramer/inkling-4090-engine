@@ -931,6 +931,126 @@ extern "C" __global__ void astral_q4_router(const float* __restrict__ logits, un
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Q4-19 (ASTRAL_Q4_FAST_SMALL=1): small decode kernels with their loads issued ahead. Each computes every value
+// with the same operations in the same order as the kernel it replaces, so the outputs are the same bits.
+
+// astral_q4_rms_groups for group == 2048 and 256 threads: each thread's 8 values (i = tid + 256 j) and weights are
+// loaded once into registers; ss sums them in the same order (j = 0..7), y the same products.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048(const float* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
+                                                                            unsigned w_period, float* __restrict__ y, unsigned y_stride,
+                                                                            unsigned group, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    const float* xr = x + (u64)t * x_stride + (u64)g * group;
+    float v[8], wv[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) v[j] = xr[threadIdx.x + 256u * j];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) wv[j] = w[((u64)g * group + threadIdx.x + 256u * j) % w_period];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+    const float inv = rsqrtf(block_sum(ss) / (float)group + eps);
+    float* yr = y + (u64)t * y_stride + (u64)g * group;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) yr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
+}
+
+// astral_q4_hc_mix for S == 4 and R == 256: a warp's 32 up values (4 streams x 8 per lane) and 4 stream inputs are
+// loaded before the SiLU table is built; the dot products, sums and the mix are those of astral_q4_hc_mix.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
+                                                                          const u16* __restrict__ up, unsigned R, float* __restrict__ in,
+                                                                          float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
+    extern __shared__ float a[];   // [R]
+    const unsigned t = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned i = blockIdx.x * 8u + warp;
+    unsigned short wv[4][8];
+    float nv[4];
+    if (i < H) {
+#pragma unroll
+        for (unsigned k = 0; k < 4u; ++k) {
+            const u16* row = up + ((u64)k * H + i) * 256u;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) wv[k][j] = __ldg(row + lane + 32u * j);
+            nv[k] = n[((u64)t * 4u + k) * H + i];
+        }
+    }
+    const float* d = dz + (u64)t * dz_stride;
+    const float inv_s = 1.0f / (float)S;
+    for (unsigned r = threadIdx.x; r < R; r += blockDim.x) a[r] = silu(d[r] * inv_s);
+    if (inj && blockIdx.x == 0 && threadIdx.x < S) inj[(u64)t * S + threadIdx.x] = 2.0f * sigm(d[R + threadIdx.x] * inv_s);
+    __syncthreads();
+    if (i >= H) return;
+    float acc = 0.0f;
+#pragma unroll
+    for (unsigned k = 0; k < 4u; ++k) {
+        float dot = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) dot = fmaf(bf16f(wv[k][j]), a[lane + 32u * j], dot);
+        dot = warp_sum(dot);
+        acc = fmaf(sigm(dot), nv[k], acc);
+    }
+    if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
+}
+
+// astral_q4_router for E == 32 J: each lane's J logits (e = lane + 32 j) are loaded once into registers; the max, the
+// sum, the k picks (same ties) and the weights are those of astral_q4_router.
+template <unsigned J>
+__device__ __forceinline__ void router_reg(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, int* __restrict__ ids,
+                                           float* __restrict__ w) {
+    const unsigned t = blockIdx.x, lane = threadIdx.x;
+    const float* l = logits + (u64)t * E;
+    float lv[J];
+#pragma unroll
+    for (unsigned j = 0; j < J; ++j) lv[j] = l[lane + 32u * j];
+    float mx = -INFINITY;
+#pragma unroll
+    for (unsigned j = 0; j < J; ++j) mx = fmaxf(mx, lv[j]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float z = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < J; ++j) z += expf(lv[j] - mx);
+    z = warp_sum(z);
+    unsigned taken = 0u;
+    float wsum = 0.0f, wv[16];
+    int iv[16];
+    for (unsigned r = 0; r < k && r < 16u; ++r) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (unsigned j = 0; j < J; ++j) {
+            if (taken & (1u << j)) continue;
+            const float v = lv[j];
+            const int e = (int)(lane + 32u * j);
+            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
+        const float p = expf(bv - mx) / z;
+        wv[r] = p;
+        iv[r] = bi;
+        wsum += p;
+    }
+    if (lane == 0) {
+        for (unsigned r = 0; r < k && r < 16u; ++r) {
+            ids[(u64)t * k + r] = iv[r];
+            w[(u64)t * k + r] = norm ? wv[r] / wsum : wv[r];
+        }
+    }
+}
+#define ROUTER_REG(J)                                                                                                     \
+    extern "C" __global__ void astral_q4_router_r##J(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, \
+                                                     int* __restrict__ ids, float* __restrict__ w) { PDL_WAIT();             \
+        router_reg<J>(logits, E, k, norm, ids, w);                                                                            \
+    }
+ROUTER_REG(4)
+ROUTER_REG(8)
+ROUTER_REG(16)
+
 // Q4-14 greedy choice on the device: out[r] = the first index of the largest of row r's n logits (rows
 // stride apart), as the host's argmax (a NaN never wins; a row with nothing above -inf gives 0). One block
 // per row, blockDim.x a multiple of 32 (<= 1024): each thread keeps the first largest of its stride, then

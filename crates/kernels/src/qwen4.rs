@@ -100,6 +100,12 @@ pub struct Qwen4Ops {
     draft_attn: Function,
     argmax_rows: Function,
     read_ahead: Function,
+    /// Q4-19: `astral_q4_rms_groups_2048`, `astral_q4_hc_mix_s4r256`, `astral_q4_router_r{4,8,16}` and whether
+    /// decode launches use them (`ASTRAL_Q4_FAST_SMALL=1`; the same bits).
+    rms_groups_2048: Function,
+    hc_mix_s4r256: Function,
+    router_r: [Function; 3],
+    fast_small: bool,
 }
 
 /// Q4-17R: spans per [`Qwen4Ops::read_ahead`] launch (`Q4_AHEAD_SPANS`).
@@ -157,7 +163,19 @@ impl Qwen4Ops {
             draft_attn: f("astral_q4d_attn")?,
             argmax_rows: f("astral_q4_argmax_rows")?,
             read_ahead: f("astral_q4_read_ahead")?,
+            rms_groups_2048: f("astral_q4_rms_groups_2048")?,
+            hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
+            router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
+            fast_small: false,
         };
+        // Q4-19 (default off): ASTRAL_Q4_FAST_SMALL=1 runs rms_groups (group 2048), hc_mix (4 streams, lowrank 256,
+        // untiled) and the router (128, 256 or 512 experts) through kernels that load ahead (the same bits).
+        match std::env::var_os("ASTRAL_Q4_FAST_SMALL") {
+            None => {}
+            Some(v) if v == "1" => q.fast_small = true,
+            Some(v) if v == "0" => q.fast_small = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_FAST_SMALL={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-14e (default on): ASTRAL_HC_TILE=0 keeps astral_q4_hc_mix for every launch.
         match std::env::var_os("ASTRAL_HC_TILE") {
             None => {}
@@ -361,7 +379,8 @@ impl Qwen4Ops {
         need("rms y", y.dlen(), (nt - 1) * y_stride + width)?;
         let (mut px, mut xs, mut pw, mut wp, mut py, mut ys, mut g, mut e) = (x.dptr(), x_stride as u32, w.dptr(), w.dlen() as u32, y.dptr(), y_stride as u32, group, eps);
         let mut p = [param(&mut px), param(&mut xs), param(&mut pw), param(&mut wp), param(&mut py), param(&mut ys), param(&mut g), param(&mut e)];
-        Self::go(&self.rms_groups, s, Self::cfg((groups, ntok, 1), 256, 0), &mut p)
+        let f = if self.fast_small && group == 2048 { &self.rms_groups_2048 } else { &self.rms_groups };
+        Self::go(f, s, Self::cfg((groups, ntok, 1), 256, 0), &mut p)
     }
 
     /// Gated-residual mix: `n` normalised streams `[t][streams * hidden]`, `dz` the down / inject
@@ -406,7 +425,8 @@ impl Qwen4Ops {
             let cfg = Self::cfg((hidden / 16, ntok.div_ceil(HC_TT), 1), 256, 4 * HC_TT * lowrank);
             return Self::go(&self.hc_mix_tiled, s, cfg, &mut p);
         }
-        Self::go(&self.hc_mix, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
+        let f = if self.fast_small && streams == 4 && lowrank == 256 { &self.hc_mix_s4r256 } else { &self.hc_mix };
+        Self::go(f, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.
@@ -877,7 +897,13 @@ impl Qwen4Ops {
         need("router weights", w.dlen(), nt * k as usize)?;
         let (mut pl, mut e, mut kk, mut nm, mut pi, mut pw) = (logits.dptr(), experts, k, u32::from(norm_topk), ids.dptr(), w.dptr());
         let mut p = [param(&mut pl), param(&mut e), param(&mut kk), param(&mut nm), param(&mut pi), param(&mut pw)];
-        Self::go(&self.router, s, Self::cfg((ntok, 1, 1), 32, 0), &mut p)
+        let f = match experts {
+            128 if self.fast_small => &self.router_r[0],
+            256 if self.fast_small => &self.router_r[1],
+            512 if self.fast_small => &self.router_r[2],
+            _ => &self.router,
+        };
+        Self::go(f, s, Self::cfg((ntok, 1, 1), 32, 0), &mut p)
     }
 
     /// Q4-14: `out[r]` = the greedy choice of row `r` of `rows` rows of `n` logits (`stride` apart): the first
