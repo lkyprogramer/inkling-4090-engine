@@ -149,7 +149,9 @@ template <> struct IqBlock<7> { static constexpr unsigned B = 82; };
 template <> struct IqBlock<8> { static constexpr unsigned B = 98; };
 template <> struct IqBlock<9> { static constexpr unsigned B = 110; };
 
-__device__ __forceinline__ unsigned iq_u16(const u8* b, unsigned i) { return (unsigned)__ldg(b + i) | ((unsigned)__ldg(b + i + 1) << 8); }
+// Every IQ block size is even and a row starts at a block, so all u16 fields are 2-byte aligned: one 16-bit load
+// each (H2c step 1; the values, and so every output, are those of the byte-wise reads they replace).
+__device__ __forceinline__ unsigned iq_u16(const u8* b, unsigned i) { return (unsigned)__ldg(reinterpret_cast<const unsigned short*>(b + i)); }
 __device__ __forceinline__ unsigned iq_u32(const u8* b, unsigned i) { return iq_u16(b, i) | (iq_u16(b, i + 2) << 16); }
 __device__ __forceinline__ float iq_f16(unsigned h) { return __half2float(__ushort_as_half((unsigned short)h)); }
 // Byte j of a grid entry, negated when bit j of signs is set.
@@ -167,22 +169,23 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
         const unsigned sc[4] = {s0, s1, s2, s3};
         const float scale = d * (float)(2u * ((sc[g >> 1] >> (6u * (g & 1u) + 3u * h)) & 7u) + 1u);
         const unsigned qh = __ldg(b + 32u + 2u * g + h);
+        const unsigned q2 = iq_u16(b, 4u * g + 2u * h);
 #pragma unroll
         for (unsigned l = 0; l < 2; ++l) {
-            const unsigned idx = (unsigned)__ldg(b + 4u * g + 2u * h + l) | ((qh << (l ? 4u : 8u)) & 0x700u);
+            const unsigned idx = ((q2 >> (8u * l)) & 0xffu) | ((qh << (l ? 4u : 8u)) & 0x700u);
             const float delta = (qh & (l ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
-            const u64 gr = iq1s_grid[idx];
+            const u64 gr = __ldg(iq1s_grid + idx);
 #pragma unroll
             for (unsigned j = 0; j < 8; ++j) w[8u * l + j] = (float)(signed char)((gr >> (8u * j)) & 0xffu) + delta;
         }
         return scale;
     } else if constexpr (F == 5) {  // IQ2_XXS
-        const unsigned o = 2u + 8u * g, a1 = iq_u32(b, o + 4u);
+        const unsigned o = 2u + 8u * g, a1 = iq_u32(b, o + 4u), q2 = iq_u16(b, o + 2u * h);
         const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(a1 >> 28)) * 0.25f;
 #pragma unroll
         for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
-            const u64 gr = iq2xxs_grid[__ldg(b + o + l)];
-            const unsigned signs = ksigns_iq2xs[(a1 >> (7u * l)) & 127u];
+            const u64 gr = __ldg(iq2xxs_grid + ((q2 >> (8u * i)) & 0xffu));
+            const unsigned signs = __ldg(ksigns_iq2xs + ((a1 >> (7u * l)) & 127u));
 #pragma unroll
             for (unsigned j = 0; j < 8; ++j) w[8u * i + j] = iq_gs(gr, j, signs, j);
         }
@@ -190,18 +193,19 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
     } else if constexpr (F == 6 || F == 7) {  // IQ2_XS, IQ2_S
         const unsigned sb = __ldg(b + (F == 6 ? 66u : 74u) + g);
         const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(h ? sb >> 4 : sb & 0xfu)) * 0.25f;
+        unsigned q2 = 0u, s2 = 0u, qh = 0u;
+        if constexpr (F == 7) { q2 = iq_u16(b, 2u + 4u * g + 2u * h); s2 = iq_u16(b, 34u + 4u * g + 2u * h); qh = __ldg(b + 66u + g); }
 #pragma unroll
         for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
             u64 gr;
             unsigned signs;
             if constexpr (F == 6) {
                 const unsigned q = iq_u16(b, 2u + 2u * (4u * g + l));
-                gr = iq2xs_grid[q & 511u];
-                signs = ksigns_iq2xs[q >> 9];
+                gr = __ldg(iq2xs_grid + (q & 511u));
+                signs = __ldg(ksigns_iq2xs + (q >> 9));
             } else {
-                const unsigned qh = __ldg(b + 66u + g);
-                gr = iq2s_grid[(unsigned)__ldg(b + 2u + 4u * g + l) | ((qh << (8u - 2u * l)) & 0x300u)];
-                signs = __ldg(b + 34u + 4u * g + l);
+                gr = __ldg(iq2s_grid + (((q2 >> (8u * i)) & 0xffu) | ((qh << (8u - 2u * l)) & 0x300u)));
+                signs = (s2 >> (8u * i)) & 0xffu;
             }
 #pragma unroll
             for (unsigned j = 0; j < 8; ++j) w[8u * i + j] = iq_gs(gr, j, signs, j);
@@ -212,8 +216,9 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
         const float scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(a >> 28)) * 0.5f;
 #pragma unroll
         for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
-            const unsigned signs = ksigns_iq2xs[(a >> (7u * l)) & 127u];
-            const u64 g1 = iq3xxs_grid[__ldg(b + 2u + 8u * g + 2u * l)], g2 = iq3xxs_grid[__ldg(b + 3u + 8u * g + 2u * l)];
+            const unsigned signs = __ldg(ksigns_iq2xs + ((a >> (7u * l)) & 127u));
+            const unsigned q2 = iq_u16(b, 2u + 8u * g + 2u * l);
+            const u64 g1 = __ldg(iq3xxs_grid + (q2 & 0xffu)), g2 = __ldg(iq3xxs_grid + (q2 >> 8));
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 w[8u * i + j] = iq_gs(g1, j, signs, j);
@@ -225,12 +230,14 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
         const unsigned sb = __ldg(b + 106u + (g >> 1));
         const float scale = iq_f16(iq_u16(b, 0)) * (float)(1u + 2u * ((g & 1u) ? sb >> 4 : sb & 0xfu));
         const unsigned qh = __ldg(b + 66u + g);
+        const unsigned s2 = iq_u16(b, 74u + 4u * g + 2u * h);
 #pragma unroll
         for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
-            const unsigned i1 = (unsigned)__ldg(b + 2u + 8u * g + 2u * l) | ((qh << (8u - 2u * l)) & 256u);
-            const unsigned i2 = (unsigned)__ldg(b + 3u + 8u * g + 2u * l) | ((qh << (7u - 2u * l)) & 256u);
-            const u64 g1 = iq3s_grid[i1], g2 = iq3s_grid[i2];
-            const unsigned signs = __ldg(b + 74u + 4u * g + l);
+            const unsigned q2 = iq_u16(b, 2u + 8u * g + 2u * l);
+            const unsigned i1 = (q2 & 0xffu) | ((qh << (8u - 2u * l)) & 256u);
+            const unsigned i2 = (q2 >> 8) | ((qh << (7u - 2u * l)) & 256u);
+            const u64 g1 = __ldg(iq3s_grid + i1), g2 = __ldg(iq3s_grid + i2);
+            const unsigned signs = (s2 >> (8u * i)) & 0xffu;
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 w[8u * i + j] = iq_gs(g1, j, signs, j);
@@ -254,6 +261,7 @@ __device__ __forceinline__ void gemv_iq(const u8* __restrict__ qs, const float* 
     const unsigned bpr = K >> 8;
     const u8* row = qs + e * mat_qs + (u64)n * bpr * IqBlock<F>::B;
     float acc = 0.0f;
+#pragma unroll 4
     for (unsigned u = lane; u < 16u * bpr; u += 32u) {
         float w[16];
         const float scale = iq_unit<F>(row + (u >> 4) * IqBlock<F>::B, (u >> 1) & 7u, u & 1u, w);
