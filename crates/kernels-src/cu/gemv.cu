@@ -155,9 +155,12 @@ __device__ __forceinline__ unsigned iq_u16(const u8* b, unsigned i) { return (un
 __device__ __forceinline__ unsigned iq_u32(const u8* b, unsigned i) { return iq_u16(b, i) | (iq_u16(b, i + 2) << 16); }
 __device__ __forceinline__ float iq_f16(unsigned h) { return __half2float(__ushort_as_half((unsigned short)h)); }
 // Byte j of a grid entry, negated when bit j of signs is set.
+// H2c step 3: no I2F (a quarter of the FMA rate on sm_89). 2^23 + v as bits minus 2^23 is v exactly (v < 256), and the
+// sign is xored in, so the value (including -0 for v = 0) is that of (float)v and -v.
+__device__ __forceinline__ float iq_u8f(unsigned v) { return __uint_as_float(0x4b000000u | v) - 8388608.0f; }
 __device__ __forceinline__ float iq_gs(u64 g, unsigned j, unsigned signs, unsigned sj) {
-    const float v = (float)((g >> (8u * j)) & 0xffu);
-    return (signs & (1u << sj)) ? -v : v;
+    const float v = iq_u8f((unsigned)(g >> (8u * j)) & 0xffu);
+    return __uint_as_float(__float_as_uint(v) ^ (((signs >> sj) & 1u) << 31));
 }
 
 // The 16 weights (w, unscaled) and the scale of half h of 32-element group g of block b.
@@ -176,7 +179,7 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
             const float delta = (qh & (l ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
             const u64 gr = __ldg(iq1s_grid + idx);
 #pragma unroll
-            for (unsigned j = 0; j < 8; ++j) w[8u * l + j] = (float)(signed char)((gr >> (8u * j)) & 0xffu) + delta;
+            for (unsigned j = 0; j < 8; ++j) w[8u * l + j] = (iq_u8f(((unsigned)(gr >> (8u * j)) & 0xffu) ^ 0x80u) - 128.0f) + delta;
         }
         return scale;
     } else if constexpr (F == 5) {  // IQ2_XXS
