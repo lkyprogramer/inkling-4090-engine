@@ -437,6 +437,11 @@ pub struct Gemv {
     mma: [Function; 2],
     mma2: [Function; 2],
     mma3: [Function; 2],
+    /// Q4-17Q H2b step 2: `astral_gemm_<iq>_mma` in [`GemvType`]'s IQ order (f16 activations only).
+    mma_iq: [Function; 6],
+    /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
+    /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
+    iq_mma: bool,
     mma4: Function,
     mma4_situ: Function,
     mma5: Function,
@@ -695,6 +700,14 @@ impl Gemv {
             mma: [f("astral_gemm_q8_0_mma")?, f("astral_gemm_nvfp4_mma")?],
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
+            mma_iq: [
+                f("astral_gemm_iq1_m_mma")?,
+                f("astral_gemm_iq2_xxs_mma")?,
+                f("astral_gemm_iq2_xs_mma")?,
+                f("astral_gemm_iq2_s_mma")?,
+                f("astral_gemm_iq3_xxs_mma")?,
+                f("astral_gemm_iq3_s_mma")?,
+            ],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
             mma5: f("astral_gemm_nvfp4_mma5")?,
@@ -755,6 +768,7 @@ impl Gemv {
                 f("astral_gemv_iq3_s_sorted")?,
             ],
             moe_sort: true,
+            iq_mma: !matches!(std::env::var("ASTRAL_Q4_IQ_MMA").as_deref(), Ok("0")),
             tf32: f("astral_gemm_bf16_tf32")?,
             tf32_s: f("astral_gemm_bf16_tf32_s")?,
             tf32q: f("astral_gemm_q8_0_tf32")?,
@@ -847,6 +861,11 @@ impl Gemv {
     /// The [`Gemv::set_moe_sort`] setting.
     pub fn moe_sort(&self) -> bool {
         self.moe_sort
+    }
+
+    /// Q4-17Q H2b step 2: whether P1 prefill takes the tensor-core kernel for IQ experts (`ASTRAL_Q4_IQ_MMA`).
+    pub fn iq_mma(&self) -> bool {
+        self.iq_mma
     }
 
     /// Q4-14d (both off by default; `ASTRAL_P1_PREFILL=dense|moe|all`): callers route launches of more than 8 tokens
@@ -1106,8 +1125,12 @@ impl Gemv {
         let fi = match m.ty {
             GemvType::Q8_0 => 0,
             GemvType::Nvfp4 => 1,
+            t if t.iq_block_bytes().is_some() => 2 + t.idx() - GemvType::Iq1M.idx(),
             t => return Err(invalid(format!("launch_mma: {t:?} has no tensor-core kernel"))),
         };
+        if fi >= 2 && (x.h.is_none() || !m.n.is_multiple_of(64)) {
+            return Err(invalid(format!("launch_mma: {:?} needs f16 activations and n % 64 == 0 (n {})", m.ty, m.n)));
+        }
         if n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots || !m.n.is_multiple_of(16) {
             return Err(invalid(format!("launch_mma: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k)));
         }
@@ -1120,7 +1143,7 @@ impl Gemv {
         let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
         let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
         // f16 path (dequantised weights, f16 activations) when the activations carry an f16 copy.
-        if let Some(h) = x.h.as_ref().filter(|_| m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_INT8").is_none()) {
+        if let Some(h) = x.h.as_ref().filter(|_| fi >= 2 || (m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_INT8").is_none())) {
             let mut ph = h.device_ptr();
             let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
             let mut nm = m.n_mats;
@@ -1171,10 +1194,11 @@ impl Gemv {
                 param(&mut partial),
             ];
             let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            // SAFETY: params match GEMM_MMA3_ENTRY in gemv.cu; planes validated at upload, the
+            let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
+            // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
             // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
             // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
-            unsafe { self.mma3[fi].launch(cfg, stream, &mut params) }?;
+            unsafe { f3.launch(cfg, stream, &mut params) }?;
             if let Some(w) = ws {
                 let (mut pw, mut po, mut nn, mut ns) = (w.device_ptr(), y.dptr(), y_len, splits);
                 let mut sp = [param(&mut pw), param(&mut po), param(&mut nn), param(&mut ns)];

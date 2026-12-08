@@ -1649,6 +1649,122 @@ extern "C" __global__ void astral_sum_splits_f32(const float* __restrict__ ws, f
 GEMM_MMA3_ENTRY(astral_gemm_q8_0_mma3, 2)
 GEMM_MMA3_ENTRY(astral_gemm_nvfp4_mma3, 3)
 
+// Q4-17Q H2b step 2: the routed IQ experts of a prefill on tensor cores (P1 work items, f16 activations as
+// gemm_mma3). Each 64-wide K stage is decoded into shared memory as f16 code values (the signed grid integers, IQ1_M's
+// shifted by 1/8: all exact in f16) with one f32 scale per (row, 16-element unit). A k16 mma covers exactly one unit,
+// so every unit's partial sum starts from zero and is added to the f32 accumulator times its scale:
+// y = sum_u scale_u * (sum_{j in u} code_j * f16(x_j)), the GEMV's arithmetic with f16 activations and the tensor
+// cores' summation order inside a unit. Lossy against astral_gemv_iq* (C1), like P1 against P0.
+template <int F>
+__device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __half* __restrict__ xh, float* __restrict__ y,
+                                            unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
+                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+                                            unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,
+                                            unsigned kt_per_split, unsigned partial) {
+    __shared__ __align__(16) __half sa[G2_ROWS * G3_BROWH];
+    __shared__ float ssc[G2_ROWS * 4];
+    __shared__ __align__(16) __half sb[MMA_TOK * G3_BROWH];
+    __shared__ unsigned xrow[MMA_TOK];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G2_ROWS;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
+    if (count == 0 || row0 >= N) return;
+    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    __syncthreads();
+    const unsigned ntiles = (count + 7u) / 8u;
+    const unsigned bpr = K >> 8;
+    const u8* wbase = qs + e * mat_qs;
+    const unsigned KT_ALL = K / 64u;
+    const unsigned kt0 = blockIdx.z * kt_per_split;
+    if (kt0 >= KT_ALL) return;
+    const unsigned KT = min(kt_per_split, KT_ALL - kt0);
+    const bool split = gridDim.z > 1 && !partial;
+    if (partial) y += (u64)blockIdx.z * y_rows * N;
+    float acc[8][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    for (unsigned ktl = 0; ktl < KT; ++ktl) {
+        const unsigned k0 = (kt0 + ktl) * 64u;
+        for (unsigned c = tid; c < ntiles * 64u; c += blockDim.x) {
+            const unsigned j = c >> 3, part = c & 7u;
+            cp_async16(sb + j * G3_BROWH + part * 8u, xh + (u64)xrow[j] * K + k0 + part * 8u);
+        }
+        cp_async_commit();
+        for (unsigned c = tid; c < G2_ROWS * 4u; c += blockDim.x) {
+            const unsigned r = c >> 2, uu = c & 3u, u = (k0 >> 4) + uu;
+            float w[16];
+            const u8* rowp = wbase + (u64)(row0 + r) * bpr * IqBlock<F>::B;
+            ssc[r * 4u + uu] = iq_unit<F>(rowp + (u >> 4) * IqBlock<F>::B, (u >> 1) & 7u, u & 1u, w);
+            __half2* dst = reinterpret_cast<__half2*>(sa + r * G3_BROWH + uu * 16u);
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) dst[j] = __floats2half2_rn(w[2u * j], w[2u * j + 1u]);
+        }
+        cp_async_wait<0>();
+        __syncthreads();
+#pragma unroll
+        for (unsigned ks = 0; ks < 4; ++ks) {
+            unsigned a[4];
+            a[0] = *reinterpret_cast<const unsigned*>(sa + rl * G3_BROWH + ks * 16u + 2u * t);
+            a[1] = *reinterpret_cast<const unsigned*>(sa + rh * G3_BROWH + ks * 16u + 2u * t);
+            a[2] = *reinterpret_cast<const unsigned*>(sa + rl * G3_BROWH + ks * 16u + 2u * t + 8u);
+            a[3] = *reinterpret_cast<const unsigned*>(sa + rh * G3_BROWH + ks * 16u + 2u * t + 8u);
+            const float sl = ssc[rl * 4u + ks], sh = ssc[rh * 4u + ks];
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                if (nt < ntiles) {
+                    const __half* br = sb + (nt * 8u + g) * G3_BROWH + ks * 16u + 2u * t;
+                    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    mma_f16(d, a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
+                    acc[nt][0] = fmaf(sl, d[0], acc[nt][0]);
+                    acc[nt][1] = fmaf(sl, d[1], acc[nt][1]);
+                    acc[nt][2] = fmaf(sh, d[2], acc[nt][2]);
+                    acc[nt][3] = fmaf(sh, d[3], acc[nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) {
+        if (nt < ntiles) {
+            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+            if (j0 < count) {
+                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
+                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
+            }
+            if (j1 < count) {
+                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
+                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
+            }
+        }
+    }
+}
+
+#define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,                       \
+        float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, \
+        const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows,     \
+        unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT(); \
+        (void)aux; (void)mat_aux;                                                                                   \
+        gemm_iq_mma<F>(qs, xh, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
+                       kt_per_split, partial);                                                                      \
+    }
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq1_m_mma, 4)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_xxs_mma, 5)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_xs_mma, 6)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_s_mma, 7)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_xxs_mma, 8)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_s_mma, 9)
+
 // =============================================================================================
 // NVFP4 decode GEMV v2: the block's int8 activations (K bytes + K/32 scales) are staged in
 // shared memory once; weights stream with ld.global.nc.L1::no_allocate (no L1 pollution).

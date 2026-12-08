@@ -61,6 +61,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_moe_sort_cases(ctx, &mut out)?;
     q4_p1_cases(ctx, &mut out)?;
     q4_iq_cases(ctx, &mut out)?;
+    q4_iq_mma_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_sparse_group_cases(ctx, &mut out)?;
@@ -1504,6 +1505,63 @@ fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, k: usize) -
                 .collect()
         }
     }
+}
+
+/// Q4-17Q H2b step 2: `astral_gemm_<iq>_mma` (P1 work items, f16 activations) vs the CPU decoders with f16-rounded
+/// activations, for the six IQ types at both expert shapes, with clamped ids and per-expert scales.
+fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A4);
+    let mats = 8usize;
+    let mut ids: Vec<i32> = (0..72 * 4).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+    ids[5] = -1;
+    ids[77] = 999;
+    let slots = ids.len();
+    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S];
+    for ty in types {
+        for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
+            let raw = random_ggml(&mut rng, ty, mats, n, k);
+            let w = astral_quant::dequantize(iq_ggml(ty), &raw, mats * n * k)?;
+            let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
+            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(scales.as_slice()))?;
+            let x = rng.vec_f32(slots * k, 1.0);
+            let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &ids)?);
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let max_items = mats + slots.div_ceil(astral_kernels::ops::MMA_TOKENS);
+            let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+            let mut qa = QAct::with_f16(ctx, k as u32, slots as u32)?;
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            let ni = g.moe_mma_items(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx)?;
+            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qa)?;
+            g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+            stream.synchronize()?;
+            let got = y.to_vec()?;
+            let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
+            for (s, &id) in ids.iter().enumerate() {
+                let e = (id as u32).min(mats as u32 - 1) as usize;
+                let xr: Vec<f64> = x[s * k..(s + 1) * k].iter().map(|&v| f64::from(astral_quant::round_through_f16(v))).collect();
+                for r in 0..n {
+                    let (mut acc, mut a) = (0f64, 0f64);
+                    for (wv, xv) in w[(e * n + r) * k..(e * n + r + 1) * k].iter().zip(&xr) {
+                        let p = f64::from(*wv) * xv;
+                        acc += p;
+                        a += p.abs();
+                    }
+                    want[s * n + r] = (acc * f64::from(scales[e])) as f32;
+                    l1[s * n + r] = a * f64::from(scales[e]);
+                }
+            }
+            let nz = got.iter().filter(|v| **v != 0.0).count();
+            let error = err_vs_l1(&got, &want, &l1);
+            let info = Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len()));
+            out.push(CaseResult { kernel: "astral_gemm_iq_mma", case: format!("{ty:?} n{n} k{k} {slots} slots: vs f16-activation reference"), error, tolerance: 1e-5, pass: nz == got.len() && error.max_scaled <= 1e-5, info });
+        }
+    }
+    Ok(())
 }
 
 /// The GGUF type of an IQ [`GemvType`].

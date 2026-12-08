@@ -2461,10 +2461,10 @@ fn layer_forward(
         // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
         // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.
         // Q4-14d (P1, opt-in): the sorted slots of a prefill run on tensor cores with f16 activations instead.
-        // Q4-17Q H2a / H2b step 1: IQ experts (GGUF blocks) have no tensor-core path; their grouped and sorted kernels
-        // keep the per-row GEMV's bits, so every launch shape gives each row the same output.
+        // Q4-17Q H2a / H2b: IQ experts (GGUF blocks): grouped and sorted kernels keep the per-row GEMV's bits; under P1
+        // a prefill takes their tensor-core kernel (step 2) unless ASTRAL_Q4_IQ_MMA=0.
         let nv = l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4;
-        let p1 = nv && t > 8 && ops.gemv.p1_prefill().1;
+        let p1 = t > 8 && ops.gemv.p1_prefill().1 && (nv || ops.gemv.iq_mma());
         let sorted = t > 8 && ops.gemv.moe_sort();
         if p1 {
             let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
