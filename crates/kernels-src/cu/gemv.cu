@@ -2975,11 +2975,7 @@ GEMM_Q8_TF32_ENTRY(astral_gemm_q8_0_tf32_s, 1, 2)
 // the tile or the entry; they differ from gemm_q8_tf32's by the activations' rounding and the mma's internal sums. On
 // SM89 the f16 mma with f32 sums has twice the TF32 rate. Grid, staging and limits as gemm_q8_tf32.
 #define TF_XP16 40   // f32 activation smem row of the f16 entries: 32 + 8 pad (conflict-free 8-byte fragment reads)
-__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
+// (mma_f16, the m16n8k16 f16 mma with f32 sums, is defined above for the NVFP4 / Q8_0 f16 GEMMs.)
 // Two f32 to f16 (round to nearest even), lo in the low half.
 __device__ __forceinline__ unsigned f16x2_rn(float2 v) {
     const __half2 h = __floats2half2_rn(v.x, v.y);
