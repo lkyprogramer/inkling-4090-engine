@@ -1576,7 +1576,8 @@ impl Session {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("rewind: an open step, an MTP draft or a looped plan".into()));
         }
-        if ck.resets != self.resets || u64::from(ck.pos) > self.committed() || ck.gdn.len() != self.gdn.len() || ck.ple_conv.len() != self.ple_conv.len() || ck.draft.is_empty() != self.draft.is_none() {
+        if ck.resets != self.resets || u64::from(ck.pos) > self.committed() || ck.gdn.len() != self.gdn.len() || ck.ple_conv.len() != self.ple_conv.len() || ck.draft.is_empty() != self.draft.is_none()
+        {
             return Err(bad(format!("rewind to {} from {}: not this session's run", ck.pos, self.committed())));
         }
         self.poisoned = true;
