@@ -101,6 +101,8 @@ struct Load<'a> {
     dense_keep: Vec<String>,
     /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
     experts_gguf: Option<Gguf>,
+    /// C1: the trunk's HC mixers' down / inject stacks in Q8_0 (`ASTRAL_Q4_HC_Q8=1`, a numeric change).
+    hc_q8: bool,
 }
 
 /// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
@@ -191,6 +193,11 @@ impl Load<'_> {
         if !self.dense_q8 || self.dense_keep.iter().any(|g| g == group) {
             return self.mat(names);
         }
+        self.q8(names)
+    }
+
+    /// The BF16 stack `names` as one Q8_0 matrix (see [`Self::dense`]).
+    fn q8(&mut self, names: &[String]) -> Result<GemvMatrix> {
         let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
         for name in names {
             let (dtype, shape, b) = self.read(name)?;
@@ -533,14 +540,21 @@ impl Weights {
         // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0); the MTP block's
         // experts stay as they are.
         let experts_gguf = std::env::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, experts_gguf };
+        // C1 (default 0): ASTRAL_Q4_HC_Q8=1 loads the trunk's HC down / inject stacks (and the final mixer's) in Q8_0.
+        let hc_q8 = match std::env::var("ASTRAL_Q4_HC_Q8").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_HC_Q8={v:?}: want 0 or 1"))),
+        };
+        let dense = if hc_q8 { format!("{dense} + hc q8") } else { dense };
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, experts_gguf, hc_q8 };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
             if inject {
                 dz.push(format!("{base}.block_inject_weight.weight"));
             }
-            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: l.mat(&dz)?, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: if l.hc_q8 { l.q8(&dz)? } else { l.mat(&dz)? }, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
             if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
                 return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
             }
@@ -2002,7 +2016,7 @@ impl Session {
             return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
         }
         let sp = self.w.spec.clone();
-        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new(), experts_gguf: None };
+        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new(), experts_gguf: None, hc_q8: false };
         let w = MtpWeights::load(&mut l, &sp)?;
         let q = &sp.qsa;
         let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);
