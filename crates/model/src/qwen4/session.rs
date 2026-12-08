@@ -554,7 +554,8 @@ impl Weights {
             if inject {
                 dz.push(format!("{base}.block_inject_weight.weight"));
             }
-            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: if l.hc_q8 { l.q8(&dz)? } else { l.mat(&dz)? }, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            let hc =
+                Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: if l.hc_q8 { l.q8(&dz)? } else { l.mat(&dz)? }, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
             if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
                 return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
             }
