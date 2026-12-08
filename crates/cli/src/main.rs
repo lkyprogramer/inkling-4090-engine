@@ -1323,7 +1323,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
             }
             t = sess.step_greedy(t)?;
         }
-        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1});
+        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1, "graph_replays": sess.graph_replays()});
         sess.reset()?;
         Some(r)
     } else {

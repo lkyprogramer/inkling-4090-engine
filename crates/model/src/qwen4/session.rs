@@ -930,6 +930,27 @@ impl Ahead {
     }
 }
 
+/// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing recorded (no trace,
+/// teacher, dump, draft, MTP, loop or state record) is captured as a CUDA graph and later ones replay it. The launch's
+/// inputs (embedding and PLE rows, position) are uploaded to fixed device buffers before it, every grid is fixed for one
+/// token, and the read-ahead lanes join inside, so a replay runs the same kernels on the same buffers as an eager launch.
+struct DecodeGraph {
+    on: bool,
+    exec: Option<astral_gpu::GraphExec>,
+    replays: u64,
+}
+
+impl DecodeGraph {
+    fn from_env() -> Result<Self> {
+        let on = match std::env::var("ASTRAL_Q4_GRAPH").as_deref() {
+            Err(_) | Ok("0") => false,
+            Ok("1") => true,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_GRAPH={v} (0 or 1)"))),
+        };
+        Ok(Self { on, exec: None, replays: 0 })
+    }
+}
+
 /// One layer's input and output streams over a whole prompt (`[tokens][streams * hidden]`), its
 /// attention input (`[tokens][hidden]`) and, for a QSA layer, every token's kept blocks
 /// (ascending): what [`Session::dump`] returns.
@@ -1333,6 +1354,8 @@ pub struct Session {
     kv8: bool,
     /// Q4-17R: the L2 weight read-ahead (`ASTRAL_Q4_AHEAD`).
     ahead: Option<Ahead>,
+    /// Q4-20: the captured one-token launch (`ASTRAL_Q4_GRAPH=1`).
+    graph: DecodeGraph,
     /// Q4-18: resets so far (a checkpoint taken before the last one no longer matches the QSA rows).
     resets: u64,
 }
@@ -1525,8 +1548,14 @@ impl Session {
             gpu_greedy,
             mtp: None,
             ahead: Ahead::from_env(ctx)?,
+            graph: DecodeGraph::from_env()?,
             resets: 0,
         })
+    }
+
+    /// Q4-20: how many one-token launches replayed the captured graph.
+    pub fn graph_replays(&self) -> u64 {
+        self.graph.replays
     }
 
     /// Q4-14: whether the `*_greedy` calls pick on the GPU.
@@ -2352,7 +2381,7 @@ impl Session {
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
     /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`); with
     /// `dump`, the listed layers' inputs, outputs and kept blocks appended.
-    fn launch(&mut self, tokens: &[u32], nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, mut dump: Option<&mut [LayerDump]>) -> Result<()> {
+    fn launch(&mut self, tokens: &[u32], nl: usize, trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, dump: Option<&mut [LayerDump]>) -> Result<()> {
         let t = tokens.len();
         if t == 0 || t > self.s.tmax || nl > t || nl > self.s.lmax || self.pos as usize + t > self.capacity as usize {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
@@ -2361,6 +2390,36 @@ impl Session {
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;
+        // Q4-20: a one-token logits launch with nothing recorded replays the captured graph (ASTRAL_Q4_GRAPH=1).
+        let graphable = self.graph.on && t == 1 && nl == 1 && trace.is_none() && teacher.is_none() && dump.is_none() && self.mtp.is_none() && self.lw.is_none() && self.draft.is_none() && !self.recording;
+        if graphable && self.graph.exec.is_none() {
+            self.stream.begin_capture()?;
+            let body = self.launch_kernels(t, nl, None, None, None);
+            let end = self.stream.end_capture();
+            match body.and(end) {
+                Ok(g) => self.graph.exec = Some(g),
+                Err(e) => {
+                    // Nothing ran during the capture: the eager launch below does the work.
+                    eprintln!("qwen4: decode graph capture failed, launching eagerly from now on: {e}");
+                    self.graph.on = false;
+                }
+            }
+        }
+        match self.graph.exec.as_ref().filter(|_| graphable && self.graph.on) {
+            Some(g) => {
+                g.launch(&self.stream)?;
+                self.graph.replays += 1;
+            }
+            None => self.launch_kernels(t, nl, trace, teacher, dump)?,
+        }
+        self.stream.synchronize()?;
+        self.pos += t as u32;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// The kernels of [`Self::launch`] after its uploads, on `self.stream` (captured by Q4-20 for one-token launches).
+    fn launch_kernels(&mut self, t: usize, nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, mut dump: Option<&mut [LayerDump]>) -> Result<()> {
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, .. } = self;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
@@ -2498,9 +2557,6 @@ impl Session {
         if let Some(a) = ahead {
             a.join(stream)?;
         }
-        stream.synchronize()?;
-        self.pos += nt;
-        self.poisoned = false;
         Ok(())
     }
 

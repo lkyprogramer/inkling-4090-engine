@@ -47,6 +47,43 @@ impl Stream {
     }
 }
 
+impl Stream {
+    /// Starts capturing this stream's work (thread-local mode), for callers that cannot hand the work to
+    /// [`Stream::capture`] as a closure. Every begin must be followed by [`Stream::end_capture`].
+    pub fn begin_capture(&self) -> Result<()> {
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: live stream; thread-local mode so other threads are unaffected.
+        check("cuStreamBeginCapture_v2", unsafe { (d.fns.cuStreamBeginCapture_v2)(self.raw, sys::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) })
+    }
+
+    /// Ends the capture started by [`Stream::begin_capture`] and instantiates the graph (the stream is usable
+    /// again either way).
+    pub fn end_capture(&self) -> Result<GraphExec> {
+        self.ctx.bind()?;
+        let d = drv()?;
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        // SAFETY: ends the capture this stream is in; out-pointer to a local.
+        let end = check("cuStreamEndCapture", unsafe { (d.fns.cuStreamEndCapture)(self.raw, &mut graph) });
+        let destroy = |g: sys::CUgraph| {
+            if !g.is_null() {
+                // SAFETY: graph created by capture, destroyed once.
+                unsafe { (d.fns.cuGraphDestroy)(g) };
+            }
+        };
+        if let Err(e) = end {
+            destroy(graph);
+            return Err(e);
+        }
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        // SAFETY: valid graph; out-pointer to a local.
+        let inst = check("cuGraphInstantiateWithFlags", unsafe { (d.fns.cuGraphInstantiateWithFlags)(&mut exec, graph, 0) });
+        destroy(graph);
+        inst?;
+        Ok(GraphExec { raw: exec, ctx: self.ctx.clone() })
+    }
+}
+
 impl GraphExec {
     pub fn launch(&self, stream: &Stream) -> Result<()> {
         self.ctx.bind()?;
