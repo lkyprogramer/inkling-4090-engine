@@ -439,6 +439,10 @@ pub struct Gemv {
     mma3: [Function; 2],
     /// Q4-17Q H2b step 2: `astral_gemm_<iq>_mma` in [`GemvType`]'s IQ order (f16 activations only).
     mma_iq: [Function; 6],
+    /// Q4-21: `astral_gemm_iq3_s_s8` and whether [`Gemv::launch_mma`] runs IQ3_S experts on it (`ASTRAL_Q4_IQ_S8=1`,
+    /// opt-in: int8 activations).
+    iq_s8_fn: Function,
+    iq_s8: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -728,6 +732,8 @@ impl Gemv {
             mma: [f("astral_gemm_q8_0_mma")?, f("astral_gemm_nvfp4_mma")?],
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
+            iq_s8_fn: f("astral_gemm_iq3_s_s8")?,
+            iq_s8: matches!(std::env::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -932,6 +938,11 @@ impl Gemv {
     }
 
     /// Q4-17Q H2b step 2: whether P1 prefill takes the tensor-core kernel for IQ experts (`ASTRAL_Q4_IQ_MMA`).
+    /// Q4-21: with `on` [`Gemv::launch_mma`] runs IQ3_S matrices on `astral_gemm_iq3_s_s8` (`ASTRAL_Q4_IQ_S8=1`).
+    pub fn set_iq_s8(&mut self, on: bool) {
+        self.iq_s8 = on;
+    }
+
     pub fn iq_mma(&self) -> bool {
         self.iq_mma
     }
@@ -1339,32 +1350,59 @@ impl Gemv {
                 // SAFETY: y holds at least y_rows * n floats (checked above).
                 unsafe { self.zero.launch(zc, stream, &mut zp) }?;
             }
-            let mut params = [
-                param(&mut pq),
-                param(&mut pa),
-                param(&mut ph),
-                param(&mut py),
-                param(&mut n),
-                param(&mut k),
-                param(&mut mq),
-                param(&mut ma),
-                param(&mut pi),
-                param(&mut pxi),
-                param(&mut pyi),
-                param(&mut il),
-                param(&mut xr),
-                param(&mut yr),
-                param(&mut psc),
-                param(&mut nm),
-                param(&mut ktps),
-                param(&mut partial),
-            ];
             let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
-            // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
-            // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
-            // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
-            unsafe { f3.launch(cfg, stream, &mut params) }?;
+            if self.iq_s8 && m.ty == GemvType::Iq3S && m.k.is_multiple_of(256) {
+                let mut params = [
+                    param(&mut pq),
+                    param(&mut px),
+                    param(&mut pd),
+                    param(&mut py),
+                    param(&mut n),
+                    param(&mut k),
+                    param(&mut mq),
+                    param(&mut pi),
+                    param(&mut pxi),
+                    param(&mut pyi),
+                    param(&mut il),
+                    param(&mut xr),
+                    param(&mut yr),
+                    param(&mut psc),
+                    param(&mut nm),
+                    param(&mut ktps),
+                    param(&mut partial),
+                ];
+                // SAFETY: params match astral_gemm_iq3_s_s8; the IQ3_S plane was validated at upload (k / 256 blocks of 110
+                // bytes per row), the int8 / scale planes hold max_slots >= x_rows rows of k, the work lists cover n_items /
+                // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index; n % 64 and
+                // k % 256 checked.
+                unsafe { self.iq_s8_fn.launch(cfg, stream, &mut params) }?;
+            } else {
+                let mut params = [
+                    param(&mut pq),
+                    param(&mut pa),
+                    param(&mut ph),
+                    param(&mut py),
+                    param(&mut n),
+                    param(&mut k),
+                    param(&mut mq),
+                    param(&mut ma),
+                    param(&mut pi),
+                    param(&mut pxi),
+                    param(&mut pyi),
+                    param(&mut il),
+                    param(&mut xr),
+                    param(&mut yr),
+                    param(&mut psc),
+                    param(&mut nm),
+                    param(&mut ktps),
+                    param(&mut partial),
+                ];
+                let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
+                // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
+                // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
+                // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
+                unsafe { f3.launch(cfg, stream, &mut params) }?;
+            }
             if let Some(w) = ws {
                 let (mut pw, mut po, mut nn, mut ns) = (w.device_ptr(), y.dptr(), y_len, splits);
                 let mut sp = [param(&mut pw), param(&mut po), param(&mut nn), param(&mut ns)];

@@ -1887,6 +1887,151 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
     }
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_IQ_S8=1): the routed IQ3_S experts of a prefill on int8 tensor cores, the work items of
+// gemm_iq_mma (64 rows x up to 64 tokens per block, split K as there). The weights are decoded to their signed grid
+// integers (odd, |v| <= 15: exact in int8) with one f32 scale d (1 + 2 s) per 32; the activations are the int8 values
+// of astral_quantize_x_q8 (per-32 scale). Each 32-wide group is one m16n8k32 step whose integer sum, times
+// (weight scale x activation scale), is added to the f32 sum in k order. Lossy against gemm_iq_mma by the activations'
+// int8 rounding (as ASTRAL_Q4_DENSE_S8 for the dense layers). Two stages in flight: the next stage's activations by
+// cp.async and its raw weight fields in registers while the current stage runs; the grid in shared memory.
+// grid = (N / 64, items, splits), 128 threads; N % 64 == 0, K % 256 == 0.
+#define IS8_LD 80   // int8 smem row: 64 + 16 pad (conflict-free 32-bit fragment loads)
+extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq,
+                                                                      const float* __restrict__ xd, float* __restrict__ y, unsigned N,
+                                                                      unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
+                                                                      const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,
+                                                                      unsigned idx_len, unsigned x_rows, unsigned y_rows,
+                                                                      const float* __restrict__ mat_scale, unsigned n_mats,
+                                                                      unsigned kt_per_split, unsigned partial) { PDL_WAIT();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
+    __shared__ __align__(16) signed char sb[2][MMA_TOK][IS8_LD];
+    __shared__ __align__(16) float ssc[2][G2_ROWS][2];
+    __shared__ __align__(16) float sxd[2][MMA_TOK][2];
+    __shared__ unsigned sgrid[512];
+    __shared__ unsigned xrow[MMA_TOK];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G2_ROWS;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
+    if (count == 0 || row0 >= N) return;
+    const unsigned KT_ALL = K / 64u;
+    const unsigned kt0 = blockIdx.z * kt_per_split;
+    if (kt0 >= KT_ALL) return;
+    const unsigned KT = min(kt_per_split, KT_ALL - kt0);
+    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    for (unsigned i = tid; i < 512u; i += blockDim.x) sgrid[i] = iq3s_grid[i];
+    __syncthreads();
+    const unsigned ntiles = (count + 7u) / 8u, ntok = ntiles * 8u;
+    const unsigned kb = K >> 5;
+    const bool split = gridDim.z > 1 && !partial;
+    if (partial) y += (u64)blockIdx.z * y_rows * N;
+    // Decode task of this thread: row r of the tile, 32-group gg of the 64-wide stage.
+    const unsigned dr = tid >> 1, dg = tid & 1u;
+    const u8* drow = qs + e * mat_qs + (u64)(row0 + dr) * (K >> 8) * 110u;
+    struct Raw { unsigned d, q01, q23, q45, q67, qh, s01, s23, sb; };
+    auto fetch = [&](unsigned kt) {
+        const unsigned G = (kt0 + kt) * 2u + dg, gi = G & 7u;
+        const u8* b = drow + (u64)(G >> 3) * 110u;
+        Raw w;
+        w.d = iq_u16(b, 0);
+        w.q01 = iq_u16(b, 2u + 8u * gi); w.q23 = iq_u16(b, 4u + 8u * gi); w.q45 = iq_u16(b, 6u + 8u * gi); w.q67 = iq_u16(b, 8u + 8u * gi);
+        w.qh = __ldg(b + 66u + gi);
+        w.s01 = iq_u16(b, 74u + 4u * gi); w.s23 = iq_u16(b, 76u + 4u * gi);
+        w.sb = (__ldg(b + 106u + (gi >> 1)) >> (4u * (gi & 1u))) & 0xfu;
+        return w;
+    };
+    auto decode = [&](unsigned buf, const Raw& w) {
+        const unsigned q[4] = {w.q01, w.q23, w.q45, w.q67};
+        const unsigned signs = w.s01 | (w.s23 << 16);
+        unsigned o[8];
+#pragma unroll
+        for (unsigned p = 0; p < 8u; ++p) {
+            const unsigned idx = ((q[p >> 1] >> (8u * (p & 1u))) & 0xffu) | (((w.qh >> p) & 1u) << 8);
+            const unsigned v = sgrid[idx];
+            const unsigned m = ((((signs >> (4u * p)) & 0xfu) * 0x00204081u) & 0x01010101u) * 0xffu;
+            o[p] = __vsub4(v ^ m, m);   // bytes with a set sign bit negated (two's complement)
+        }
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u]) = make_uint4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[4], o[5], o[6], o[7]);
+        ssc[buf][dr][dg] = iq_f16(w.d) * (float)(1u + 2u * w.sb);
+    };
+    auto issue = [&](unsigned buf, unsigned kt) {
+        const unsigned k0 = (kt0 + kt) * 64u;
+        for (unsigned c = tid; c < ntok * 4u; c += blockDim.x) {
+            const unsigned j = c >> 2, part = c & 3u;
+            cp_async16(&sb[buf][j][part * 16u], xq + (u64)xrow[j] * K + k0 + part * 16u);
+        }
+        if (tid < ntok) cp_async8(&sxd[buf][tid][0], xd + (u64)xrow[tid] * kb + (k0 >> 5));
+        cp_async_commit();
+    };
+    float acc[8][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    issue(0u, 0u);
+    decode(0u, fetch(0u));
+    cp_async_wait<0>();
+    __syncthreads();
+    for (unsigned kt = 0; kt < KT; ++kt) {
+        const unsigned buf = kt & 1u;
+        const bool more = kt + 1u < KT;
+        Raw nw;
+        if (more) {
+            issue(buf ^ 1u, kt + 1u);
+            nw = fetch(kt + 1u);
+        }
+#pragma unroll
+        for (unsigned kk = 0; kk < 2u; ++kk) {
+            const unsigned c0 = kk * 32u + 4u * t;
+            const unsigned a0 = *reinterpret_cast<const unsigned*>(&sa[buf][rl][c0]);
+            const unsigned a1 = *reinterpret_cast<const unsigned*>(&sa[buf][rh][c0]);
+            const unsigned a2 = *reinterpret_cast<const unsigned*>(&sa[buf][rl][c0 + 16u]);
+            const unsigned a3 = *reinterpret_cast<const unsigned*>(&sa[buf][rh][c0 + 16u]);
+            const float sl = ssc[buf][rl][kk], sh = ssc[buf][rh][kk];
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                if (nt < ntiles) {
+                    const unsigned j = nt * 8u + g, j0 = nt * 8u + 2u * t;
+                    const unsigned b0 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0]);
+                    const unsigned b1 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0 + 16u]);
+                    const float x0 = sxd[buf][j0][kk], x1 = sxd[buf][j0 + 1u][kk];
+                    int c[4];
+                    mma_k32(c, a0, a1, a2, a3, b0, b1);
+                    acc[nt][0] = fmaf((float)c[0], sl * x0, acc[nt][0]);
+                    acc[nt][1] = fmaf((float)c[1], sl * x1, acc[nt][1]);
+                    acc[nt][2] = fmaf((float)c[2], sh * x0, acc[nt][2]);
+                    acc[nt][3] = fmaf((float)c[3], sh * x1, acc[nt][3]);
+                }
+            }
+        }
+        if (more) decode(buf ^ 1u, nw);
+        cp_async_wait<0>();
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) {
+        if (nt < ntiles) {
+            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+            if (j0 < count) {
+                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
+                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
+            }
+            if (j1 < count) {
+                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
+                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
+            }
+        }
+    }
+#endif
+}
+
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
         const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,                       \

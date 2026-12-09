@@ -63,6 +63,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_p1_cases(ctx, &mut out)?;
     q4_iq_cases(ctx, &mut out)?;
     q4_iq_mma_cases(ctx, &mut out)?;
+    q4_iq_s8_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_topk2_cases(ctx, &mut out)?;
@@ -1654,6 +1655,68 @@ fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
                 info,
             });
         }
+    }
+    Ok(())
+}
+
+/// Q4-21: `astral_gemm_iq3_s_s8` (`Gemv::set_iq_s8`) vs the CPU decoder on the int8 activations it reads (values times
+/// per-32 scales from `QAct::to_host`), at both expert shapes with clamped ids and per-expert scales, and one shape whose
+/// grid splits K (few items), whose partial sums go through the deterministic split workspace.
+fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A58);
+    let mats = 8usize;
+    for (n, k, slots) in [(1024usize, 2048usize, 288usize), (2048, 512, 288), (1024, 2048, 9)] {
+        let mut ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+        ids[5] = -1;
+        ids[slots - 1] = 999;
+        let raw = random_ggml(&mut rng, GemvType::Iq3S, mats, n, k);
+        let w = astral_quant::dequantize(astral_quant::GgmlType::Iq3S, &raw, mats * n * k)?;
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Iq3S, n as u32, k as u32, mats as u32, &raw, &[], Some(scales.as_slice()))?;
+        let x = rng.vec_f32(slots * k, 1.0);
+        let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &ids)?);
+        let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+        let max_items = mats + slots.div_ceil(astral_kernels::ops::MMA_TOKENS);
+        let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+        let mut qa = QAct::with_f16(ctx, k as u32, slots as u32)?;
+        let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+        g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+        let ni = g.moe_mma_items(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx)?;
+        g.quantize(&stream, &dx, k as u32, slots as u32, &mut qa)?;
+        g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+        stream.synchronize()?;
+        let got = y.to_vec()?;
+        let (xq, xd) = qa.to_host()?;
+        let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
+        for (s, &id) in ids.iter().enumerate() {
+            let e = (id as u32).min(mats as u32 - 1) as usize;
+            let xr: Vec<f64> = (0..k).map(|i| f64::from(xq[s * k + i]) * f64::from(xd[(s * k + i) / 32])).collect();
+            for r in 0..n {
+                let (mut acc, mut a) = (0f64, 0f64);
+                for (wv, xv) in w[(e * n + r) * k..(e * n + r + 1) * k].iter().zip(&xr) {
+                    let p = f64::from(*wv) * xv;
+                    acc += p;
+                    a += p.abs();
+                }
+                want[s * n + r] = (acc * f64::from(scales[e])) as f32;
+                l1[s * n + r] = a * f64::from(scales[e]);
+            }
+        }
+        let nz = got.iter().filter(|v| **v != 0.0).count();
+        let error = err_vs_l1(&got, &want, &l1);
+        out.push(CaseResult {
+            kernel: "astral_gemm_iq3_s_s8",
+            case: format!("Iq3S n{n} k{k} {slots} slots: vs int8-activation reference"),
+            error,
+            tolerance: 1e-5,
+            pass: nz == got.len() && error.max_scaled <= 1e-5,
+            info: Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len())),
+        });
     }
     Ok(())
 }
