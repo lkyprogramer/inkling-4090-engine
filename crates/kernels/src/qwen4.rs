@@ -92,6 +92,9 @@ pub struct Qwen4Ops {
     /// M4-D: `astral_q4_attn_sparse8_g` and whether `attn_sparse8` uses it ([`Qwen4Ops::set_sparse_group`]).
     attn_sparse8_g: Function,
     sparse_group: bool,
+    /// Q4-21: `astral_q4_attn_sparse8_mma` and whether launches of more than 16 tokens take it (`ASTRAL_Q4_ATTN_MMA=1`, opt-in).
+    attn_sparse8_mma: Function,
+    attn_mma: bool,
     router: Function,
     rep_rows: Function,
     swiglu: Function,
@@ -157,6 +160,8 @@ impl Qwen4Ops {
             attn_sparse8: f("astral_q4_attn_sparse8")?,
             attn_sparse8_g: f("astral_q4_attn_sparse8_g")?,
             sparse_group: true,
+            attn_sparse8_mma: f("astral_q4_attn_sparse8_mma")?,
+            attn_mma: false,
             router: f("astral_q4_router")?,
             rep_rows: f("astral_q4_rep_rows")?,
             swiglu: f("astral_q4_swiglu")?,
@@ -194,6 +199,13 @@ impl Qwen4Ops {
             Some(v) if v == "1" => q.idx_rows = true,
             Some(v) if v == "0" => q.idx_rows = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_ROWS={}: want 0 or 1", v.to_string_lossy()))),
+        }
+        // Q4-21 (default off, P1): ASTRAL_Q4_ATTN_MMA=1 runs prefill launches of the sparse attention on tensor cores.
+        match std::env::var_os("ASTRAL_Q4_ATTN_MMA") {
+            None => {}
+            Some(v) if v == "1" => q.attn_mma = true,
+            Some(v) if v == "0" => q.attn_mma = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_ATTN_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
         // M4-D (default on): ASTRAL_Q4_SPARSE_G=0 keeps astral_q4_attn_sparse8 for every launch.
         match std::env::var_os("ASTRAL_Q4_SPARSE_G") {
@@ -919,7 +931,9 @@ impl Qwen4Ops {
             param(&mut ms),
         ];
         let hg = heads / kvh;
-        if self.sparse_group && ntok > SPARSE_G_MIN_T && hg <= SPARSE_HG && c <= 4 {
+        if self.attn_mma && ntok > 16 && hg <= SPARSE_HG && c <= 4 {
+            Self::go(&self.attn_sparse8_mma, s, Self::cfg((kvh, max_splits, ntok), 128, 0), &mut p)?;
+        } else if self.sparse_group && ntok > SPARSE_G_MIN_T && hg <= SPARSE_HG && c <= 4 {
             Self::go(&self.attn_sparse8_g, s, Self::cfg((kvh, max_splits, ntok), 128 * hg, 0), &mut p)?;
         } else {
             Self::go(&self.attn_sparse8, s, Self::cfg((heads, max_splits, ntok), 128, 0), &mut p)?;

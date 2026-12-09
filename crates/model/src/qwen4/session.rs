@@ -738,7 +738,7 @@ fn row_positions(pos: u32, t: usize) -> Vec<i32> {
 struct Scratch {
     tmax: usize,
     lmax: usize,
-    /// Q4-21 (P1, opt-in, launches of more than 8 tokens): `ASTRAL_Q4_HC_MMA=1` runs the gated-residual mix through a TF32 GEMM
+    /// Q4-21 (P1, opt-in, launches of more than 16 tokens: never a verify): `ASTRAL_Q4_HC_MMA=1` runs the gated-residual mix through a TF32 GEMM
     /// into `hcd` (`[tmax][S H]`) from `hca` (`[tmax][lowrank]`), empty when off; `ASTRAL_Q4_P1_ROUTER=1` the router through
     /// [`mm`].
     hca: DeviceBuffer<f32>,
@@ -2815,7 +2815,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let shw = (h * stn) as usize;
     ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
-    if nt > 8 && s.hc_mma {
+    if nt > 16 && s.hc_mma {
         // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
@@ -2929,7 +2929,7 @@ fn layer_forward(
         let tk = t * k as usize;
         // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input; Q4-21
         // (ASTRAL_Q4_P1_ROUTER=1) moves a prefill's router onto the tensor cores too.
-        if s.p1_router && t > 8 {
+        if s.p1_router && t > 16 {
             mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
         } else {
             ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;

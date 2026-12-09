@@ -866,6 +866,160 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_attn_sparse8_g(cons
         out[1] = L;
     }
 }
+// Q4-21 (opt-in ASTRAL_Q4_ATTN_MMA=1, launches of more than 16 tokens): astral_q4_attn_sparse8_g on tensor cores (P1: the
+// partials differ). One block of 4 warps per (KV head, split, token) stages the split's up to 64 slots (K bytes by slot, V
+// bytes by dim, zero past the split); warp w scores slots [16 w, 16 w + 16) of all the group's heads with
+// mma.m16n8k16 (K bytes exact in f16, the queries rounded to f16, f32 sums), times the K scale and the softmax scale. The
+// split's max per head M and p = exp(s - M) rounded to f16 (L sums the rounded p) feed the second product: warp w makes
+// dims [64 w, 64 w + 64) of sum over slots of p V (V bytes times the V scale in f32, then rounded to f16). The partials
+// {M, L, acc} go where astral_q4_attn_sparse8_g puts them (heads per KV head at most 8, c at most 4).
+#define SPARSE_KST 272
+#define SPARSE_VST 80
+__device__ __forceinline__ unsigned q4_h2u(__half2 h) { return *reinterpret_cast<unsigned*>(&h); }
+__device__ __forceinline__ unsigned q4_e4m3x2_h(unsigned short v) {
+    return q4_h2u(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v, __NV_E4M3)));
+}
+__device__ __forceinline__ unsigned q4_e4m3x2_scaled(unsigned short v, float s0, float s1) {
+    const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v, __NV_E4M3)));
+    return q4_h2u(__floats2half2_rn(f.x * s0, f.y * s1));
+}
+__device__ __forceinline__ void q4_mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_attn_sparse8_mma(const float* __restrict__ q, const u8* __restrict__ kc,
+                                                                             const u8* __restrict__ vc, const float* __restrict__ ks,
+                                                                             const float* __restrict__ vs, float* __restrict__ part,
+                                                                             const int* __restrict__ kept, const int* __restrict__ nkept,
+                                                                             unsigned K, const int* __restrict__ pos_p, unsigned heads,
+                                                                             unsigned kvh, float scale, unsigned c, unsigned capacity,
+                                                                             unsigned max_splits) { PDL_WAIT();
+    __shared__ __align__(16) u8 kb[SPARSE_SB * 4 * SPARSE_KST];
+    __shared__ __align__(16) u8 vt[Q4_HD * SPARSE_VST];
+    __shared__ __align__(16) __half pt[SPARSE_HG][SPARSE_SB * 4 + 8];
+    __shared__ float kss[SPARSE_SB * 4], vss[SPARSE_SB * 4], wred[4][SPARSE_HG], mh[SPARSE_HG];
+    const unsigned g = blockIdx.x, sp = blockIdx.y, z = blockIdx.z, hg = heads / kvh;
+    const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
+    const unsigned nb = (pos + 1u) / c, nk = (unsigned)nkept[z];
+    const unsigned bsplits = (nk + SPARSE_SB - 1u) / SPARSE_SB;
+    if (sp >= sparse_splits(nk, nb, c, pos) || sp >= max_splits) return;
+    const int* kbl = kept + (u64)z * K;
+    const bool tail = sp == bsplits;
+    const unsigned nslot = tail ? pos + 1u - nb * c : min(SPARSE_SB, nk - sp * SPARSE_SB) * c;
+    for (unsigned i = threadIdx.x; i < SPARSE_SB * 4u * 64u; i += blockDim.x) {   // per slot: 32 8-byte words of K, then 32 of V
+        const unsigned s = i >> 6, isv = (i >> 5) & 1u, wd = i & 31u;
+        uint2 w = make_uint2(0u, 0u);
+        float sc = 0.0f;
+        if (s < nslot) {
+            const unsigned j = tail ? nb * c + s : (unsigned)kbl[sp * SPARSE_SB + s / c] * c + s % c;
+            const u64 row = (u64)j * kvh + g;
+            w = *reinterpret_cast<const uint2*>((isv ? vc : kc) + row * Q4_HD + wd * 8u);
+            if (wd == 0u) sc = (isv ? vs : ks)[row];
+        }
+        if (isv) {
+            const u8* b = reinterpret_cast<const u8*>(&w);
+#pragma unroll
+            for (unsigned e = 0; e < 8u; ++e) vt[(wd * 8u + e) * SPARSE_VST + s] = b[e];
+        } else {
+            *reinterpret_cast<uint2*>(kb + s * SPARSE_KST + wd * 8u) = w;
+        }
+        if (wd == 0u) (isv ? vss : kss)[s] = sc;
+    }
+    __syncthreads();
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
+    const bool live = gq < hg;
+    const float* qh = q + ((u64)z * heads + g * hg + (live ? gq : 0u)) * Q4_HD;
+    float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    {
+        const u8* r0 = kb + (warp * 16u + gq) * SPARSE_KST;
+        const u8* r1 = r0 + 8u * SPARSE_KST;
+#pragma unroll 4
+        for (unsigned kk = 0; kk < Q4_HD / 16u; ++kk) {
+            const unsigned d0 = kk * 16u + t4 * 2u;
+            const unsigned a[4] = {q4_e4m3x2_h(*reinterpret_cast<const unsigned short*>(r0 + d0)),
+                                   q4_e4m3x2_h(*reinterpret_cast<const unsigned short*>(r1 + d0)),
+                                   q4_e4m3x2_h(*reinterpret_cast<const unsigned short*>(r0 + d0 + 8u)),
+                                   q4_e4m3x2_h(*reinterpret_cast<const unsigned short*>(r1 + d0 + 8u))};
+            unsigned b0 = 0u, b1 = 0u;
+            if (live) {
+                const float2 x = *reinterpret_cast<const float2*>(qh + d0), y = *reinterpret_cast<const float2*>(qh + d0 + 8u);
+                b0 = q4_h2u(__floats2half2_rn(x.x, x.y));
+                b1 = q4_h2u(__floats2half2_rn(y.x, y.y));
+            }
+            q4_mma16816(sc, a, b0, b1);
+        }
+    }
+    // sc[0], sc[1]: slot s0, heads 2 t4 and 2 t4 + 1; sc[2], sc[3]: slot s0 + 8.
+    const unsigned s0 = warp * 16u + gq;
+    float v[4];
+#pragma unroll
+    for (unsigned e = 0; e < 4u; ++e) {
+        const unsigned s = s0 + (e >> 1) * 8u;
+        v[e] = s < nslot ? sc[e] * kss[s] * scale : -INFINITY;
+    }
+    float m0 = fmaxf(v[0], v[2]), m1 = fmaxf(v[1], v[3]);
+    for (int o = 4; o < 32; o <<= 1) {
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, o));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, o));
+    }
+    if (gq == 0u) { wred[warp][2u * t4] = m0; wred[warp][2u * t4 + 1u] = m1; }
+    __syncthreads();
+    if (threadIdx.x < SPARSE_HG) mh[threadIdx.x] = fmaxf(fmaxf(wred[0][threadIdx.x], wred[1][threadIdx.x]), fmaxf(wred[2][threadIdx.x], wred[3][threadIdx.x]));
+    __syncthreads();
+    float l0 = 0.0f, l1 = 0.0f;
+#pragma unroll
+    for (unsigned e = 0; e < 4u; ++e) {
+        const unsigned hh = 2u * t4 + (e & 1u), s = s0 + (e >> 1) * 8u;
+        const __half ph = __float2half_rn(v[e] == -INFINITY ? 0.0f : expf(v[e] - mh[hh]));
+        pt[hh][s] = ph;
+        if (e & 1u) l1 += __half2float(ph); else l0 += __half2float(ph);
+    }
+    for (int o = 4; o < 32; o <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, o);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, o);
+    }
+    __syncthreads();   // every warp is done with wred (maxima) and has written its p
+    if (gq == 0u) { wred[warp][2u * t4] = l0; wred[warp][2u * t4 + 1u] = l1; }
+    float o[4][4];
+#pragma unroll
+    for (unsigned mi = 0; mi < 4u; ++mi) o[mi][0] = o[mi][1] = o[mi][2] = o[mi][3] = 0.0f;
+#pragma unroll
+    for (unsigned kq = 0; kq < SPARSE_SB * 4u / 16u; ++kq) {
+        const unsigned sl = kq * 16u + t4 * 2u;
+        const unsigned b0 = *reinterpret_cast<const unsigned*>(&pt[gq][sl]), b1 = *reinterpret_cast<const unsigned*>(&pt[gq][sl + 8u]);
+        const float v0 = vss[sl], v1 = vss[sl + 1u], v8 = vss[sl + 8u], v9 = vss[sl + 9u];
+#pragma unroll
+        for (unsigned mi = 0; mi < 4u; ++mi) {
+            const u8* r0 = vt + ((warp * 4u + mi) * 16u + gq) * SPARSE_VST;
+            const u8* r1 = r0 + 8u * SPARSE_VST;
+            const unsigned a[4] = {q4_e4m3x2_scaled(*reinterpret_cast<const unsigned short*>(r0 + sl), v0, v1),
+                                   q4_e4m3x2_scaled(*reinterpret_cast<const unsigned short*>(r1 + sl), v0, v1),
+                                   q4_e4m3x2_scaled(*reinterpret_cast<const unsigned short*>(r0 + sl + 8u), v8, v9),
+                                   q4_e4m3x2_scaled(*reinterpret_cast<const unsigned short*>(r1 + sl + 8u), v8, v9)};
+            q4_mma16816(o[mi], a, b0, b1);
+        }
+    }
+    // o[mi][0], o[mi][1]: dim (4 warp + mi) 16 + gq, heads 2 t4 and 2 t4 + 1; o[mi][2], o[mi][3]: dim + 8.
+#pragma unroll
+    for (unsigned e = 0; e < 2u; ++e) {
+        const unsigned hh = 2u * t4 + e;
+        if (hh >= hg) continue;
+        float* out = part + (((u64)z * heads + g * hg + hh) * max_splits + sp) * (Q4_HD + 2);
+#pragma unroll
+        for (unsigned mi = 0; mi < 4u; ++mi) {
+            const unsigned d = (warp * 4u + mi) * 16u + gq;
+            out[2 + d] = o[mi][e];
+            out[2 + d + 8u] = o[mi][2u + e];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < hg) {
+        float* out = part + (((u64)z * heads + g * hg + threadIdx.x) * max_splits + sp) * (Q4_HD + 2);
+        out[0] = mh[threadIdx.x];
+        out[1] = (wred[0][threadIdx.x] + wred[1][threadIdx.x]) + (wred[2][threadIdx.x] + wred[3][threadIdx.x]);
+    }
+}
 // grid = (heads, T), 256 threads.
 extern "C" __global__ void astral_q4_attn_sparse_merge(const float* __restrict__ part, float* __restrict__ out, const int* __restrict__ nkept,
                                                        const int* __restrict__ pos_p, unsigned c, unsigned capacity, unsigned max_splits) { PDL_WAIT();
@@ -1246,7 +1400,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_read_ahead(Q4AheadSp
 }
 
 // ---------------------------------------------------------------------------------------------
-// Q4-21 (ASTRAL_Q4_HC_MMA=1, P1, launches of more than 8 tokens): the gated-residual mix as astral_q4_hc_prep (a = silu(dz / S)
+// Q4-21 (ASTRAL_Q4_HC_MMA=1, P1, launches of more than 16 tokens): the gated-residual mix as astral_q4_hc_prep (a = silu(dz / S)
 // and the inject scales, one block per token), a TF32 GEMM d = up a on the [S H][R] BF16 plane (astral_gemm_bf16_tf32) and
 // astral_q4_hc_comb (in = sum over k of sigm(d) n, in astral_q4_hc_mix's order of k, times 1 / S). Only the dot products differ
 // (TF32 activations, the GEMM's order of sums).
