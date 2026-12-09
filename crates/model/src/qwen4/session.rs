@@ -1083,12 +1083,15 @@ struct Snapshot {
 }
 
 /// Q4-18: the in-place state at a committed boundary ([`Session::checkpoint`]), kept apart from the verify snapshot:
-/// GDN conv tails and recurrences, PLE conv histories and token history, and the draft's context ring. The QSA rows
-/// past the boundary need no copy: they are rewritten before anything reads them, as after a rollback.
+/// GDN conv tails and recurrences, PLE conv histories and token history, the draft's context ring, and per QSA state the
+/// raw indexer keys of the block still open at the boundary (pos % c rows): they live in a ring of tmax + c - 1 rows that
+/// a longer run past the boundary overwrites, and the block's key is pooled from them once a later launch completes it.
+/// The other QSA rows past the boundary need no copy: they are rewritten before anything reads them, as after a rollback.
 pub struct Checkpoint {
     pos: u32,
     resets: u64,
     gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    raw_tail: Vec<DeviceBuffer<f32>>,
     ple_conv: Vec<DeviceBuffer<f32>>,
     ple_history: Vec<i64>,
     draft: Vec<DeviceBuffer<f32>>,
@@ -1663,10 +1666,25 @@ impl Session {
                 gdn.push((z(conv)?, z(ssm)?));
             }
             let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
-            *ck = Some(Checkpoint { pos: 0, resets: 0, gdn, ple_conv, ple_history: Vec::new(), draft: Vec::new() });
+            let q = &self.w.spec.qsa;
+            let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
+            let raw_tail = self.qsa.iter().map(|_| DeviceBuffer::<f32>::zeroed(&self.ctx, tail)).collect::<Result<Vec<_>>>()?;
+            *ck = Some(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: Vec::new() });
         }
         let c = ck.as_mut().expect("allocated above");
-        let Session { gdn, ple_conv, ple_history, stream, draft, ctx, pos, resets, .. } = self;
+        let Session { gdn, qsa, w, ple_conv, ple_history, stream, draft, ctx, pos, resets, .. } = self;
+        let (cmp, idim) = (w.spec.qsa.compress as usize, w.spec.qsa.index_head_dim as usize);
+        let open = *pos as usize % cmp;
+        for (m, t) in qsa.iter().zip(&mut c.raw_tail) {
+            let MixState::Qsa { raw, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            let ring = raw.len() / idim;
+            for j in 0..open {
+                let p = *pos as usize - open + j;
+                t.copy_range_from_async(j * idim, raw, (p % ring) * idim, idim, stream)?;
+            }
+        }
         for (m, (c2, s2)) in gdn.iter().zip(&mut c.gdn) {
             let MixState::Gdn { conv, ssm } = m else {
                 return Err(bad("a QSA state among the GDN slots".into()));
@@ -1693,7 +1711,12 @@ impl Session {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("rewind: an open step, an MTP draft or a looped plan".into()));
         }
-        if ck.resets != self.resets || u64::from(ck.pos) > self.committed() || ck.gdn.len() != self.gdn.len() || ck.ple_conv.len() != self.ple_conv.len() || ck.draft.is_empty() != self.draft.is_none()
+        if ck.resets != self.resets
+            || u64::from(ck.pos) > self.committed()
+            || ck.gdn.len() != self.gdn.len()
+            || ck.raw_tail.len() != self.qsa.len()
+            || ck.ple_conv.len() != self.ple_conv.len()
+            || ck.draft.is_empty() != self.draft.is_none()
         {
             return Err(bad(format!("rewind to {} from {}: not this session's run", ck.pos, self.committed())));
         }
@@ -1704,6 +1727,18 @@ impl Session {
             };
             conv.copy_from_device_async(c2, &self.stream)?;
             ssm.copy_from_device_async(s2, &self.stream)?;
+        }
+        let (cmp, idim) = (self.w.spec.qsa.compress as usize, self.w.spec.qsa.index_head_dim as usize);
+        let open = ck.pos as usize % cmp;
+        for (m, t) in self.qsa.iter_mut().zip(&ck.raw_tail) {
+            let MixState::Qsa { raw, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            let ring = raw.len() / idim;
+            for j in 0..open {
+                let p = ck.pos as usize - open + j;
+                raw.copy_range_from_async((p % ring) * idim, t, j * idim, idim, &self.stream)?;
+            }
         }
         for (p, c2) in self.ple_conv.iter_mut().zip(&ck.ple_conv) {
             p.copy_from_device_async(c2, &self.stream)?;
