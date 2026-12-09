@@ -410,6 +410,12 @@ impl GemvMatrix {
     }
 }
 
+/// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_k{ks}`: two stages of 128 activation and 128 weight rows of 32 ks + 16
+/// bytes, and their 2 x ks x 128 activation and weight scales.
+fn s8_ks_smem(ks: u32) -> u32 {
+    2 * 256 * (32 * ks + 16) + 2 * ks * 256 * 4
+}
+
 /// `astral_gemv_{f32,bf16,q8_0,nvfp4}(qs, aux, x, y, N, K, mat_qs, mat_aux, x_stride, ids, mat_scale, n_mats)`.
 pub struct Gemv {
     /// [`GemvType`]'s order: f32, bf16, q8_0, nvfp4, then the six IQ types (Q4-17Q H2a).
@@ -529,6 +535,10 @@ pub struct Gemv {
     /// ([`Gemv::reserve_s8_workspace`]: the planes and the values they hold).
     s8_l_fn: Function,
     dense_s8: bool,
+    /// Q4-21: `astral_gemm_q8_0_s8_k2` / `_k4` and the Q8_0 blocks per pipeline stage [`Gemv::launch_q8_s8_l`] uses
+    /// (`ASTRAL_Q4_S8_KS`: 1, the default, keeps `astral_gemm_q8_0_s8_l`; the same bits).
+    s8_k_fn: [Function; 2],
+    s8_ks: u32,
     s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
@@ -839,6 +849,8 @@ impl Gemv {
             bf16_m: matches!(std::env::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             dense_s8: false,
+            s8_k_fn: [f("astral_gemm_q8_0_s8_k2")?, f("astral_gemm_q8_0_s8_k4")?],
+            s8_ks: 1,
             s8_ws: std::sync::Mutex::new(None),
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
@@ -881,6 +893,15 @@ impl Gemv {
                 Some(v) if v == "1" => g.dense_s8 = true,
                 Some(v) if v == "0" => g.dense_s8 = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_S8={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-21 (default 1): ASTRAL_Q4_S8_KS=2 or 4 gives the int8 dense GEMM 2 or 4 Q8_0 blocks per pipeline stage.
+            if let Some(v) = std::env::var_os("ASTRAL_Q4_S8_KS") {
+                match v.to_str() {
+                    Some("1") => g.set_s8_ks(1)?,
+                    Some("2") => g.set_s8_ks(2)?,
+                    Some("4") => g.set_s8_ks(4)?,
+                    _ => return Err(invalid(format!("ASTRAL_Q4_S8_KS={}: want 1, 2 or 4", v.to_string_lossy()))),
+                }
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -1086,6 +1107,17 @@ impl Gemv {
         Ok(())
     }
 
+    /// Q4-21: Q8_0 blocks per pipeline stage of the int8 dense GEMM (1, 2 or 4; see `ASTRAL_Q4_S8_KS`).
+    pub fn set_s8_ks(&mut self, ks: u32) -> Result<()> {
+        match ks {
+            1 => {}
+            2 | 4 => self.s8_k_fn[(ks / 2 - 1) as usize].set_max_dynamic_shared(s8_ks_smem(ks))?,
+            _ => return Err(invalid(format!("s8 ks {ks}: want 1, 2 or 4"))),
+        }
+        self.s8_ks = ks;
+        Ok(())
+    }
+
     /// Q4-21: `y[t] = W x[t]` for `t < rows` of a Q8_0 matrix on int8 mma (`astral_gemm_q8_0_s8_l`) from activations
     /// quantised by [`Gemv::quantize`] (`x.k == m.k`); the outputs are bit for bit [`Gemv::launch_items`]'s.
     pub fn launch_q8_s8_l(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, rows: u32, y: &mut impl DevMut<f32>) -> Result<()> {
@@ -1099,12 +1131,14 @@ impl Gemv {
         let (mut pq, mut pa, mut px, mut pxd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), pq8, pd, y.dptr());
         let (mut n, mut k, mut t) = (m.n, m.k, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let ks = self.s8_ks;
+        let (f, smem) = if ks > 1 && (m.k / 32).is_multiple_of(ks) { (&self.s8_k_fn[(ks / 2 - 1) as usize], s8_ks_smem(ks)) } else { (&self.s8_l_fn, 0) };
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: smem };
         let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut pxd), param(&mut py), param(&mut n), param(&mut k), param(&mut t), param(&mut psc)];
         // SAFETY: params match astral_gemm_q8_0_s8_l; the planes were validated at upload (k bytes and k / 32 f16 scales per row), the
         // activations hold `rows` quantised vectors of k (int8 and k / 32 scales) and y rows x n; k % 32 == 0 keeps every 16-byte
         // cp.async inside a row, and rows past `rows` or n read clamped rows and are not stored.
-        unsafe { self.s8_l_fn.launch(cfg, stream, &mut params) }
+        unsafe { f.launch(cfg, stream, &mut params) }
     }
 
     /// Q4-21 (P1): the gated-residual mix of `rows` tokens in one launch: `out[t][h] = sum over k of sigm((up a[t])[k H + h])

@@ -725,6 +725,8 @@ struct P1Moe {
     /// tokens' own rows (the same bits as from their copies).
     xtok: DeviceBuffer<u32>,
     norep: bool,
+    /// Q4-21 (`ASTRAL_Q4_SWQ8=1`): SwiGLU writes `qa` directly (`astral_qw_swiglu_q8`: the same bits as SwiGLU, then quantize).
+    swq8: bool,
 }
 
 /// M4-A2: rows per launch of the sparse attention reader. Its split workspace (heads x splits x 258 floats per row,
@@ -1556,6 +1558,7 @@ impl Session {
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
                     xtok: DeviceBuffer::zeroed(ctx, t * k)?,
                     norep,
+                    swq8: flag("ASTRAL_Q4_SWQ8")?,
                 }),
                 false => None,
             },
@@ -3101,8 +3104,12 @@ fn layer_forward(
                 ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
                 ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, ig, ng, &q.idx, &q.idx, tk as u32)?;
             }
-            ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
-            ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
+            if q.swq8 {
+                ops.qw.swiglu_q8(st, &s.gu, 2 * inter as usize, &mut q.qa, tk as u32)?;
+            } else {
+                ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+                ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
+            }
             ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
         } else {
             if sorted {

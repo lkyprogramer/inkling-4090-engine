@@ -4005,6 +4005,130 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
 #endif
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_S8_KS=2 or 4, with ASTRAL_Q4_DENSE_S8): astral_gemm_q8_0_s8_l with KS Q8_0 blocks (32 KS values of k) per
+// pipeline stage instead of one, so a stage's two barriers and its cp.async wait cover KS times the mma work. Each output is still
+// the same per-block sequence in k order: bit for bit astral_gemm_q8_0_s8_l's. K % (32 KS) == 0. Dynamic shared memory
+// (gemm_s8_ks_smem(KS) bytes). grid = (ceil(N / 128), ceil(T / 128)), 256 threads.
+template <unsigned KS>
+__device__ __forceinline__ void gemm_q8_0_s8_ks(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+                                                const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                const float* __restrict__ mat_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr unsigned LD = 32u * KS + 16u;   // int8 smem row (16-byte aligned; conflict-free ldmatrix for KS 2 and 4)
+    extern __shared__ __align__(16) unsigned char s8ks_smem[];
+    signed char* as = reinterpret_cast<signed char*>(s8ks_smem);                 // [2][GL_BM][LD]
+    u8* bs = s8ks_smem + 2u * GL_BM * LD;                                         // [2][GL_BN][LD]
+    float* xs = reinterpret_cast<float*>(s8ks_smem + 2u * (GL_BM + GL_BN) * LD); // [2][KS][GL_BM]
+    float* ws = xs + 2u * KS * GL_BM;                                              // [2][KS][GL_BN]
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K >> 5, ks = kb / KS;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * GL_BN;
+    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 32u;
+    const unsigned lr = tid >> 1, lc = (tid & 1u) * 16u, sr = tid & 127u;
+    const signed char* ga = xq + (u64)min(m0 + lr, T - 1u) * K + lc;
+    const u8* gb = qs + (u64)min(n0 + lr, N - 1u) * K + lc;
+    const float* gx = xd + (u64)min(m0 + sr, T - 1u) * kb;
+    const u16* gw = sc + (u64)min(n0 + sr, N - 1u) * kb;
+    auto issue = [&](unsigned buf, unsigned s) {
+#pragma unroll
+        for (unsigned q = 0; q < KS; ++q) {
+            cp_async16(as + (buf * GL_BM + lr) * LD + q * 32u + lc, ga + (u64)(s * KS + q) * 32u);
+            cp_async16(bs + (buf * GL_BN + lr) * LD + q * 32u + lc, gb + (u64)(s * KS + q) * 32u);
+            if (tid < 128u) cp_async4(xs + (buf * KS + q) * GL_BM + sr, gx + s * KS + q);
+        }
+        cp_async_commit();
+    };
+    float acc[4][4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    issue(0u, 0u);
+    if (tid >= 128u) {
+#pragma unroll
+        for (unsigned q = 0; q < KS; ++q) ws[q * GL_BN + sr] = __half2float(__ushort_as_half(__ldg(gw + q)));
+    }
+    for (unsigned st = 0; st < ks; ++st) {
+        const unsigned buf = st & 1u;
+        unsigned short nw[KS];
+#pragma unroll
+        for (unsigned q = 0; q < KS; ++q) nw[q] = 0;
+        if (st + 1u < ks) {
+            issue(buf ^ 1u, st + 1u);
+            if (tid >= 128u) {
+#pragma unroll
+                for (unsigned q = 0; q < KS; ++q) nw[q] = __ldg(gw + (st + 1u) * KS + q);
+            }
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned q = 0; q < KS; ++q) {
+            unsigned a[4][4], b[4][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i)
+                ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], as + (buf * GL_BM + wm + i * 16u + (lane & 15u)) * LD + q * 32u + (lane >> 4) * 16u);
+#pragma unroll
+            for (unsigned jj = 0; jj < 2u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                        bs + (buf * GL_BN + wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)) * LD + q * 32u + ((lane >> 3) & 1u) * 16u);
+            const float* xq_ = xs + (buf * KS + q) * GL_BM;
+            const float* wq_ = ws + (buf * KS + q) * GL_BN;
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned c = wn + j * 8u + 2u * t4;
+                const float w0 = wq_[c], w1 = wq_[c + 1u];
+#pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned r = wm + i * 16u + g;
+                    const float x0 = xq_[r], x1 = xq_[r + 8u];
+                    int s[4];
+                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                }
+            }
+        }
+        if (st + 1u < ks && tid >= 128u) {
+#pragma unroll
+            for (unsigned q = 0; q < KS; ++q) ws[((buf ^ 1u) * KS + q) * GL_BN + sr] = __half2float(__ushort_as_half(nw[q]));
+        }
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[0] : 1.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                if (n < N) yr[n] = acc[i][j][2u * h] * ms;
+                if (n + 1u < N) yr[n + 1u] = acc[i][j][2u * h + 1u] * ms;
+            }
+        }
+    }
+#endif
+}
+#define GEMM_S8_KS_ENTRY(NAME, KS)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,                \
+                                                           const signed char* __restrict__ xq, const float* __restrict__ xd,   \
+                                                           float* __restrict__ y, unsigned N, unsigned K, unsigned T,          \
+                                                           const float* __restrict__ mat_scale) {                               \
+        PDL_WAIT();                                                                                                             \
+        gemm_q8_0_s8_ks<KS>(qs, aux, xq, xd, y, N, K, T, mat_scale);                                                            \
+    }
+GEMM_S8_KS_ENTRY(astral_gemm_q8_0_s8_k2, 2)
+GEMM_S8_KS_ENTRY(astral_gemm_q8_0_s8_k4, 4)
+
 // Q4-21 (opt-in ASTRAL_Q4_BF16_L=1, P1, launches of more than 16 rows): BF16 matrices of launch_tf32 on f16 mma in the tiles of
 // astral_gemm_q8_0_f16_l. Activations are rounded to f16 and the BF16 weights converted to f16 (exact unless below f16's normal
 // range) when stored to shared memory; f32 sums in k order. TF32 mma (gemm_bf16_tf32) runs at half the f16 rate on sm_89.

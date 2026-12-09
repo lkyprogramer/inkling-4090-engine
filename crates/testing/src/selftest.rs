@@ -877,10 +877,10 @@ fn bf16_m_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::{MmaWork, QAct};
     let reg = KernelRegistry::load(ctx)?;
-    let g = Gemv::new(&reg)?;
+    let mut g = Gemv::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x4218);
-    for &(n, k, nt, scaled) in &[(2048usize, 2048usize, 600usize, false), (1088, 4096, 305, true), (1024, 512, 256, false)] {
+    for &(n, k, nt, scaled) in &[(2048usize, 2048usize, 600usize, false), (1088, 4096, 305, true), (1024, 512, 256, false), (4096, 2048, 2048, false)] {
         let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
         let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
         let sc = [1.375f32];
@@ -905,6 +905,34 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             same == a.len() && nz > a.len() / 2,
             Some(format!("{same} of {} equal, {nz} nonzero", a.len())),
         ));
+        // Q4-21: 2 and 4 Q8_0 blocks per pipeline stage, bit for bit the one-block kernel; GPU time of 10 launches each.
+        let time = |g: &Gemv, y: &mut DeviceBuffer<f32>| -> Result<f64> {
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..10 {
+                g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, y)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            Ok(f64::from(e0.elapsed_ms(&e1)?) * 100.0)
+        };
+        let t1 = time(&g, &mut y1)?;
+        for ks in [2u32, 4] {
+            g.set_s8_ks(ks)?;
+            let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+            g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y2)?;
+            stream.synchronize()?;
+            let c = y2.to_vec()?;
+            let same2 = c.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+            let tk = time(&g, &mut y2)?;
+            out.push(exact(
+                if ks == 2 { "astral_gemm_q8_0_s8_k2" } else { "astral_gemm_q8_0_s8_k4" },
+                format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_q8_0_s8_l"),
+                same2 == b.len(),
+                Some(format!("{same2} of {} equal; {tk:.1} us vs {t1:.1} us", b.len())),
+            ));
+        }
+        g.set_s8_ks(1)?;
     }
     Ok(())
 }
