@@ -34,7 +34,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1074,6 +1074,8 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// the prompt must equal the reused ones bit for bit), and P1, a cold prefill of the whole prompt (the KL of its first
 /// logits row against the reused one, and the generated tokens). Writes `<out>.json`: per turn the path, the skipped
 /// tokens, the replay check, prefill and decode ms of both passes, their first N tokens and how many of them agree.
+/// `--score` (Q4-18 P1): each reused turn's new text is also scored (NLL, argmax, sampled KL) after the reused prefix, a cold
+/// one and a cold one split elsewhere (the noise floor); the session then has lmax = tmax.
 fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::draft_ref::DraftSpec;
     use astral_model::qwen4::session::{PrefixCache, Session, Weights};
@@ -1081,9 +1083,11 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
     use std::time::Instant;
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-turns: {m}"));
     let (mut capacity, mut n, mut i, mut tmax, mut chain, mut turns) = (0u32, 128usize, 0usize, 128usize, false, Vec::<usize>::new());
+    let mut score = false;
     while i < args.len() && args[i].starts_with("--") {
-        if args[i] == "--chain" {
-            chain = true;
+        if args[i] == "--chain" || args[i] == "--score" {
+            chain |= args[i] == "--chain";
+            score |= args[i] == "--score";
             i += 1;
             continue;
         }
@@ -1113,7 +1117,8 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
     let w = Weights::load(&ctx, std::path::Path::new(dir), |_| {})?;
     let longest = turns.last().copied().unwrap_or(0) + if chain { turns.len() * (n + block) } else { 0 };
     let cap = capacity.max((longest + n + 2 * block + 1) as u32).next_multiple_of(w.spec.qsa.compress);
-    let mut sess = Session::new(&ctx, w, cap, tmax, block)?;
+    // --score: the new text of a reused turn is scored in launches of tmax, so every position of a launch needs its logits.
+    let mut sess = Session::new(&ctx, w, cap, tmax, if score { tmax.max(block) } else { block })?;
     if !none {
         sess.attach_draft(std::path::Path::new(draft_dir))?;
     }
@@ -1233,10 +1238,68 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
             "qwen4-turns: prompt {} ({how}, {start} skipped): prefill {rpre:.0} ms vs cold {pre:.0} ms; replay bitwise {replay_bitwise}; first KL {first_kl:.2e}; {same} of {m} tokens agree",
             prompt.len()
         );
-        rows.push(json!({"prompt": prompt.len(), "path": how, "skipped": start, "replay_bitwise": replay_bitwise, "replay_launches": ops.len(), "first_kl": first_kl,
+        let mut row = json!({"prompt": prompt.len(), "path": how, "skipped": start, "replay_bitwise": replay_bitwise, "replay_launches": ops.len(), "first_kl": first_kl,
                          "first_equal": rt[0] == toks[0], "common_prefix": same, "equal": same == m,
                          "reuse": {"prefill_ms": rpre, "decode_ms": rdec, "generated": rt.len(), "tokens": &rt[..m]},
-                         "cold": {"prefill_ms": pre, "decode_ms": dec, "generated": toks.len(), "tokens": &toks[..m]}}));
+                         "cold": {"prefill_ms": pre, "decode_ms": dec, "generated": toks.len(), "tokens": &toks[..m]}});
+        // --score (Q4-18 P1): the turn's new text prompt[start..] scored after three prefixes: the reused state (its launches
+        // replayed but the last prefill), a cold prefill of prompt[..start] and, as the noise floor, the same cold prefix
+        // split OFF tokens before its end (other launch boundaries, so other P1 arithmetic). Per position the NLL and the
+        // argmax; every 64th position's logits kept for the KL against the cold ones.
+        const SCORE_OFF: usize = 777;
+        if score && *start > SCORE_OFF && prompt.len() > *start + 1 {
+            let tail = &prompt[*start..];
+            let run = |sess: &mut Session, prefix: &dyn Fn(&mut Session) -> Result<()>| -> Result<(Vec<f64>, Vec<u32>, Vec<Vec<f32>>)> {
+                sess.reset()?;
+                prefix(sess)?;
+                let (mut nll, mut am, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+                sess.score(tail, 1, |k, l| {
+                    nll.push(token_nll(l, tail[k]).ok_or_else(|| bad(format!("non-finite logits at new-text position {k}")))?);
+                    am.push(argmax(l));
+                    if k % 64 == 1 {
+                        kept.push(l.to_vec());
+                    }
+                    Ok(())
+                })?;
+                Ok((nll, am, kept))
+            };
+            let last_prefill = ops.len() - 1;
+            let a = run(&mut sess, &|s: &mut Session| {
+                for op in &ops[..last_prefill] {
+                    match op {
+                        Op::Prefill(v) => {
+                            s.prefill(v)?;
+                        }
+                        Op::Verify(v, acc) => {
+                            s.verify_greedy(v)?;
+                            s.commit(*acc)?;
+                        }
+                        Op::Step(t) => {
+                            s.step_greedy(*t)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            let b = run(&mut sess, &|s: &mut Session| s.prefill(&prompt[..*start]).map(|_| ()))?;
+            let c = run(&mut sess, &|s: &mut Session| {
+                s.prefill(&prompt[..*start - SCORE_OFF])?;
+                s.prefill(&prompt[*start - SCORE_OFF..*start]).map(|_| ())
+            })?;
+            let cmp = |x: &(Vec<f64>, Vec<u32>, Vec<Vec<f32>>)| {
+                let n = x.0.len().min(b.0.len()) as f64;
+                let d: Vec<f64> = x.0.iter().zip(&b.0).map(|(p, q)| p - q).collect();
+                let mut kls: Vec<f64> = x.2.iter().zip(&b.2).map(|(p, q)| kl(q, p)).collect();
+                kls.sort_by(f64::total_cmp);
+                json!({"mean_nll": x.0.iter().sum::<f64>() / n, "mean_delta": d.iter().sum::<f64>() / n, "mean_abs_delta": d.iter().map(|v| v.abs()).sum::<f64>() / n,
+                       "max_abs_delta": d.iter().fold(0f64, |m, v| m.max(v.abs())), "argmax_agree": x.1.iter().zip(&b.1).filter(|(p, q)| p == q).count() as f64 / n,
+                       "kl_median": kls.get(kls.len() / 2).copied().unwrap_or(0.0), "kl_max": kls.last().copied().unwrap_or(0.0), "kl_rows": kls.len()})
+            };
+            let (ja, jc) = (cmp(&a), cmp(&c));
+            eprintln!("qwen4-turns: score {} new tokens: reuse {ja} | split {jc}", tail.len() - 1);
+            row["score"] = json!({"positions": tail.len() - 1, "split_off": SCORE_OFF, "cold_mean_nll": b.0.iter().sum::<f64>() / b.0.len() as f64, "reuse": ja, "split": jc});
+        }
+        rows.push(row);
     }
     let report = json!({"dir": dir, "draft": draft_dir, "chain": chain, "n": n, "tmax": tmax, "capacity": cap, "turns": rows});
     std::fs::write(format!("{out}.json"), serde_json::to_string(&report).expect("report serialises"))?;
