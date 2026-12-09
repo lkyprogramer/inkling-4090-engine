@@ -1472,13 +1472,14 @@ impl Session {
             }
         };
         let hc_mma = flag("ASTRAL_Q4_HC_MMA")?;
+        let hc_fuse = hc_mma && flag("ASTRAL_Q4_HC_FUSE")?;
         let sc = Scratch {
             tmax,
             lmax,
             hca: z(if hc_mma { t * r } else { 0 })?,
-            hcd: z(if hc_mma { t * sh } else { 0 })?,
+            hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
-            hc_fuse: hc_mma && flag("ASTRAL_Q4_HC_FUSE")?,
+            hc_fuse,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
