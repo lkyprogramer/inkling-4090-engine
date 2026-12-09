@@ -89,6 +89,10 @@ pub struct Qwen4Ops {
     idx_score_mma: Function,
     idx_mma: bool,
     idx_topk: Function,
+    /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
+    /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
+    idx_topk2: Function,
+    topk2: bool,
     attn_sparse: Function,
     attn_sparse_merge: Function,
     /// Q4-17b: FP8 QSA K / V (`astral_q4_attn_prep8`, `astral_q4_attn_sparse8`).
@@ -164,6 +168,8 @@ impl Qwen4Ops {
             idx_mma: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
+            idx_topk2: f("astral_q4_idx_topk2")?,
+            topk2: false,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
             attn_prep8: f("astral_q4_attn_prep8")?,
@@ -218,6 +224,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.idx_mma = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_TOPK2=1 selects the kept blocks with astral_q4_idx_topk2 (the same output).
+        match std::env::var_os("ASTRAL_Q4_TOPK2") {
+            None => {}
+            Some(v) if v == "1" => q.topk2 = true,
+            Some(v) if v == "0" => q.topk2 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off, P1): ASTRAL_Q4_ATTN_MMA=1 runs prefill launches of the sparse attention on tensor cores.
         match std::env::var_os("ASTRAL_Q4_ATTN_MMA") {
             None => {}
@@ -246,6 +259,11 @@ impl Qwen4Ops {
     /// `astral_q4_idx_score_rt` (the same bits) for index keys of 128 and 1, 2 or 4 index heads.
     pub fn set_idx_rows(&mut self, on: bool) {
         self.idx_rows = on;
+    }
+
+    /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk2` (the same kept blocks and counts).
+    pub fn set_topk2(&mut self, on: bool) {
+        self.topk2 = on;
     }
 
     /// Q4-14e: with `on` (the default; `ASTRAL_HC_TILE=0` turns it off) [`Qwen4Ops::hc_mix`] runs launches of more
@@ -804,7 +822,7 @@ impl Qwen4Ops {
             }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];
-            Self::go(&self.idx_topk, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
+            Self::go(if self.topk2 { &self.idx_topk2 } else { &self.idx_topk }, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
             t0 += g;
         }
         Ok(())
