@@ -83,6 +83,9 @@ pub struct Qwen4Ops {
     /// M4-B: `astral_q4_idx_score_rt` and whether `idx_select` uses it ([`Qwen4Ops::set_idx_rows`]).
     idx_score_rt: Function,
     idx_rows: bool,
+    /// Q4-21: `astral_q4_idx_score_mma` and whether launches of more than 16 tokens score through it (`ASTRAL_Q4_IDX_MMA=1`, opt-in).
+    idx_score_mma: Function,
+    idx_mma: bool,
     idx_topk: Function,
     attn_sparse: Function,
     attn_sparse_merge: Function,
@@ -152,6 +155,8 @@ impl Qwen4Ops {
             idx_blocks: f("astral_q4_idx_blocks")?,
             idx_score: f("astral_q4_idx_score")?,
             idx_score_rt: f("astral_q4_idx_score_rt")?,
+            idx_score_mma: f("astral_q4_idx_score_mma")?,
+            idx_mma: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
             attn_sparse: f("astral_q4_attn_sparse")?,
@@ -199,6 +204,13 @@ impl Qwen4Ops {
             Some(v) if v == "1" => q.idx_rows = true,
             Some(v) if v == "0" => q.idx_rows = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_ROWS={}: want 0 or 1", v.to_string_lossy()))),
+        }
+        // Q4-21 (default off, P1): ASTRAL_Q4_IDX_MMA=1 scores prefill launches' indexer queries on tensor cores.
+        match std::env::var_os("ASTRAL_Q4_IDX_MMA") {
+            None => {}
+            Some(v) if v == "1" => q.idx_mma = true,
+            Some(v) if v == "0" => q.idx_mma = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off, P1): ASTRAL_Q4_ATTN_MMA=1 runs prefill launches of the sparse attention on tensor cores.
         match std::env::var_os("ASTRAL_Q4_ATTN_MMA") {
@@ -725,7 +737,12 @@ impl Qwen4Ops {
         while t0 < ntok {
             let g = rows.min(ntok - t0);
             let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb, mut first) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax, t0);
-            if rt > 0 {
+            if self.idx_mma && idim == 128 && ntok > 16 {
+                let mut gr = g;
+                let mut p =
+                    [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr)];
+                Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+            } else if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);
                 let mut p =
                     [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];

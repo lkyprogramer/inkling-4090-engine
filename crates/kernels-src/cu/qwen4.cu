@@ -1040,6 +1040,89 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_attn_sparse8_mma(con
         out[1] = (wred[0][threadIdx.x] + wred[1][threadIdx.x]) + (wred[2][threadIdx.x] + wred[3][threadIdx.x]);
     }
 }
+// Q4-21 (opt-in ASTRAL_Q4_IDX_MMA=1, launches of more than 16 tokens; P1): astral_q4_idx_score on tensor cores. A block scores
+// 64 query rows of the group against 64 block keys: per index head the 64 x 64 dot products by mma.m16n8k16 (queries and keys
+// rounded to f16, f32 sums), relu, summed over the heads in order, then divided by sqrt(idim). idim 128. Each thread issues all
+// its loads of a tile before it stores any. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
+#define IDXM_LD 136
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                          unsigned t0, unsigned rows) { PDL_WAIT();
+    __shared__ __align__(16) __half qs[64 * IDXM_LD];
+    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
+    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
+    if (r0 >= rows) return;
+    const unsigned rn = min(64u, rows - r0);
+    const unsigned p0 = (unsigned)pos_p[0] + t0;
+    // The tile's last row sees the most blocks.
+    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
+    {
+        float4 v[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            v[i] = b0 + key < nbmax ? *reinterpret_cast<const float4*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
+            d[0] = __floats2half2_rn(v[i].x, v[i].y);
+            d[1] = __floats2half2_rn(v[i].z, v[i].w);
+        }
+    }
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
+    float sum[8][4];
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
+    for (unsigned h = 0; h < ih; ++h) {
+        __syncthreads();   // the previous head's queries are consumed
+        {
+            float4 v[16];
+#pragma unroll
+            for (unsigned i = 0; i < 16u; ++i) {
+                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
+                v[i] = row < rn ? *reinterpret_cast<const float4*>(qi + ((u64)(t0 + r0 + row) * ih + h) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 16u; ++i) {
+                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
+                __half2* d = reinterpret_cast<__half2*>(qs + row * IDXM_LD + c4 * 4u);
+                d[0] = __floats2half2_rn(v[i].x, v[i].y);
+                d[1] = __floats2half2_rn(v[i].z, v[i].w);
+            }
+        }
+        __syncthreads();
+        float acc[8][4];
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+#pragma unroll
+        for (unsigned k0 = 0; k0 < 128u; k0 += 16u) {
+            const __half* qa = qs + (warp * 16u + gq) * IDXM_LD + k0 + t4 * 2u;
+            const unsigned a[4] = {*reinterpret_cast<const unsigned*>(qa), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD),
+                                   *reinterpret_cast<const unsigned*>(qa + 8u), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD + 8u)};
+#pragma unroll
+            for (unsigned n = 0; n < 8u; ++n) {
+                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
+                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
+            }
+        }
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
+    }
+    const float scale = sqrtf((float)idim);
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+        for (unsigned e = 0; e < 4u; ++e) {
+            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
+            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
+        }
+}
+
 // grid = (heads, T), 256 threads.
 extern "C" __global__ void astral_q4_attn_sparse_merge(const float* __restrict__ part, float* __restrict__ out, const int* __restrict__ nkept,
                                                        const int* __restrict__ pos_p, unsigned c, unsigned capacity, unsigned max_splits) { PDL_WAIT();
