@@ -1550,9 +1550,10 @@ impl Session {
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
         let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
         let norep = p1_moe && std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
-        // Q4-21 (ASTRAL_Q4_SCRATCH_ALIAS=1): the GDN, QSA and routed-MoE scratch groups are carved from one VMM range at the
-        // same offset, so they share device memory (about 200 KB per token of tmax). Each group is written before it is read
-        // within its own phase of a layer (mixer, then MoE), and nothing reads one group's buffers in another phase.
+        // Q4-21 (ASTRAL_Q4_SCRATCH_ALIAS=1): the routed-MoE, PLE, GDN and QSA scratch groups are carved from one VMM range at
+        // the same offset (the PLE group after the MoE's `y`, which the PLE step also uses), so they share device memory (about
+        // 240 KB per token of tmax). Each group is written before it is read within its own phase of a layer (PLE, mixer,
+        // MoE), and nothing reads one group's buffers in another phase (the state-only records are copied inside the phase).
         let alias = flag("ASTRAL_Q4_SCRATCH_ALIAS")?;
         let scope = if alias { Some(ctx.bump_scope(1 << 34)?) } else { None };
         let mark = scope.as_ref().map(|s| s.carved()).transpose()?.unwrap_or(0);
@@ -1565,30 +1566,10 @@ impl Session {
             }
             Ok(())
         };
-        let gdn_g = (
-            z(t * (qkvw + vh * dv))?,
-            z(t * 2 * vh)?,
-            z(t * qkvw)?,
-            z(t * vh)?,
-            z(t * vh)?,
-            z(t * vh * dv)?,
-            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
-            z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
-            z(t * vh * dv)?,
-        );
-        next_group(&mut group_end)?;
-        let qsa_g = (
-            z(t * qrow)?,
-            z(t * heads * hd)?,
-            z(t * heads * hd)?,
-            z(t * heads * hd)?,
-            z(t * ih * idim)?,
-            z(score_rows * nbmax)?,
-            DeviceBuffer::<i32>::zeroed(ctx, t * kb)?,
-            DeviceBuffer::<i32>::zeroed(ctx, t)?,
-            z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
-        );
-        next_group(&mut group_end)?;
+        // The routed MoE's `y` first: the PLE step (layer start) writes `y` and its own group together, so the PLE group goes
+        // right after `y`, over the rest of the MoE group (unused in that phase).
+        let moe_y = z(t * k * h)?;
+        let after_y = scope.as_ref().map(|s| s.carved()).transpose()?.unwrap_or(0);
         let moe_g = (
             z(t * ex)?,
             DeviceBuffer::<i32>::zeroed(ctx, t * k)?,
@@ -1612,10 +1593,39 @@ impl Session {
             z(if norep { t.min(8) * k * h } else { t * k * h })?,
             z(t * k * 2 * inter)?,
             z(t * k * inter)?,
-            z(t * k * h)?,
             z(t * (2 * si + 1))?,
             z(t * si)?,
             z(t * h)?,
+        );
+        next_group(&mut group_end)?;
+        if let Some(s) = &scope {
+            group_end = group_end.max(s.carved()?);
+            s.set_carved(after_y)?;
+        }
+        let ple_g = (z(t * e)?, z(t * h)?, z(t * sh)?);
+        next_group(&mut group_end)?;
+        let gdn_g = (
+            z(t * (qkvw + vh * dv))?,
+            z(t * 2 * vh)?,
+            z(t * qkvw)?,
+            z(t * vh)?,
+            z(t * vh)?,
+            z(t * vh * dv)?,
+            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
+            z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
+            z(t * vh * dv)?,
+        );
+        next_group(&mut group_end)?;
+        let qsa_g = (
+            z(t * qrow)?,
+            z(t * heads * hd)?,
+            z(t * heads * hd)?,
+            z(t * heads * hd)?,
+            z(t * ih * idim)?,
+            z(score_rows * nbmax)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t * kb)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t)?,
+            z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
         );
         next_group(&mut group_end)?;
         if let Some(s) = scope {
@@ -1659,9 +1669,9 @@ impl Session {
             nkept: qsa_g.7,
             work: qsa_g.8,
             ple_rows: DeviceBuffer::zeroed(ctx, t * e)?,
-            em: z(t * e)?,
-            value: z(t * h)?,
-            line: z(t * sh)?,
+            em: ple_g.0,
+            value: ple_g.1,
+            line: ple_g.2,
             rl: moe_g.0,
             ids: moe_g.1,
             sort_order: moe_g.2,
@@ -1671,10 +1681,10 @@ impl Session {
             xr: moe_g.6,
             gu: moe_g.7,
             act: moe_g.8,
-            y: moe_g.9,
-            sgu: moe_g.10,
-            sact: moe_g.11,
-            sy: moe_g.12,
+            y: moe_y,
+            sgu: moe_g.9,
+            sact: moe_g.10,
+            sy: moe_g.11,
             zero_ids: DeviceBuffer::zeroed(ctx, t)?,
             pos: DeviceBuffer::zeroed(ctx, t.div_ceil(SPARSE_ROWS))?,
             logits: z(lmax * s.vocab as usize)?,
@@ -2409,7 +2419,7 @@ impl Session {
         mm(ops, stream, &m.w.fc_h, &s.n, &mut s.x, t * stn as usize, &m.zids)?;
         ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
         s.n_ready = false;
-        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None)?;
+        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None, None)?;
         m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
         if head {
             let hc = &m.w.head;
@@ -2797,21 +2807,19 @@ impl Session {
             let next_attn = plan.visits.get(vi + 1).filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none()).map(|n| &w.layers[n.weight_layer as usize].attn_hc);
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates (the GDN ones are
             // copied inside layer_forward, before the MoE phase).
-            let gdn_dst = match (*recording, v.kind == LayerKind::Gdn, rec.as_mut()) {
-                (true, true, Some(r)) => {
-                    let (q, ab) = &mut r.gdn[gdn_rec];
-                    gdn_rec += 1;
-                    Some((q, ab))
+            let (gdn_dst, ple_dst) = match (*recording, rec.as_mut()) {
+                (true, Some(r)) => {
+                    let g = if v.kind == LayerKind::Gdn {
+                        gdn_rec += 1;
+                        r.gdn.get_mut(gdn_rec - 1).map(|(q, ab)| (q, ab))
+                    } else {
+                        None
+                    };
+                    (g, if v.ple_inject { r.ple.get_mut(ple_slot - 1) } else { None })
                 }
-                _ => None,
+                _ => (None, None),
             };
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst)?;
-            if *recording
-                && let Some(r) = rec.as_mut()
-                && v.ple_inject
-            {
-                r.ple[ple_slot - 1].copy_range_from_async(0, &s.line, 0, t * shw, stream)?;
-            }
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst)?;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
@@ -3095,6 +3103,7 @@ fn layer_forward(
     attn_in: TapDst<'_>,
     next_attn: Option<&Hc>,
     gdn_rec: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
+    ple_rec: Option<&mut DeviceBuffer<f32>>,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -3109,6 +3118,10 @@ fn layer_forward(
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
         ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?;
         ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+        // LQ-PW05: a state-only verify keeps the conv input (in this phase: ASTRAL_Q4_SCRATCH_ALIAS reuses `line` later).
+        if let Some(r) = ple_rec {
+            r.copy_range_from_async(0, &s.line, 0, t * shw, st)?;
+        }
         ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
     }
     hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), |s| match (&l.mixer, mix) {
