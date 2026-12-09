@@ -1473,6 +1473,11 @@ impl Session {
         };
         let hc_mma = flag("ASTRAL_Q4_HC_MMA")?;
         let hc_fuse = hc_mma && flag("ASTRAL_Q4_HC_FUSE")?;
+        // Q4-21: under ASTRAL_Q4_MOE_NOREP=1 every launch of more than 8 tokens takes P1's MoE without rep_rows, so the
+        // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
+        let p1_moe = ops.gemv.p1_prefill().1
+            && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
+        let norep = p1_moe && std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
         let sc = Scratch {
             tmax,
             lmax,
@@ -1518,17 +1523,17 @@ impl Session {
             sort_start: DeviceBuffer::zeroed(ctx, ex + 1)?,
             p1: match ops.gemv.p1_prefill().1 {
                 true => Some(P1Moe {
-                    qx: QAct::with_f16(ctx, h as u32, (t * k) as u32)?,
+                    qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
                     qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
                     items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
                     xtok: DeviceBuffer::zeroed(ctx, t * k)?,
-                    norep: std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1"),
+                    norep,
                 }),
                 false => None,
             },
             rw: z(t * k)?,
-            xr: z(t * k * h)?,
+            xr: z(if norep { t.min(8) * k * h } else { t * k * h })?,
             gu: z(t * k * 2 * inter)?,
             act: z(t * k * inter)?,
             y: z(t * k * h)?,
