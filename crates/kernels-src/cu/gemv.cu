@@ -1937,11 +1937,12 @@ __device__ __forceinline__ float iq3s_dec(const Iq3sRaw& r, unsigned g, unsigned
     }
     return scale;
 }
-extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
+template <bool FOLD>
+__device__ __forceinline__ void gemm_iq3s_p(
     const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
     unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
     const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
-    unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();
+    unsigned n_mats, unsigned kt_per_split, unsigned partial) {
     (void)aux; (void)mat_aux;
     __shared__ __align__(16) __half sa[2][G2_ROWS * G3_BROWH];
     __shared__ float ssc[2][G2_ROWS * 4];
@@ -1965,9 +1966,9 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
     const unsigned KT = min(kt_per_split, KT_ALL - kt0);
     const bool split = gridDim.z > 1 && !partial;
     if (partial) y += (u64)blockIdx.z * y_rows * N;
-    float acc[8][4];
+    float acc[8][4], bacc[8][4];
 #pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = bacc[nt][0] = bacc[nt][1] = bacc[nt][2] = bacc[nt][3] = 0.0f;
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
     // This thread's units of every stage: rows (tid / 4) and (tid / 4) + 32, unit tid % 4 of the stage (c = tid + 128 i of
     // gemm_iq_mma's loop).
@@ -1994,10 +1995,22 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
         for (unsigned i = 0; i < 2u; ++i) {
             float w[16];
             const unsigned r = r0 + 32u * i;
-            ssc[buf][r * 4u + uu] = iq3s_dec(raw[i], (u >> 1) & 7u, u & 1u, w);
+            const float sc = iq3s_dec(raw[i], (u >> 1) & 7u, u & 1u, w);
             __half2* dst = reinterpret_cast<__half2*>(&sa[buf][r * G3_BROWH + uu * 16u]);
+            if constexpr (FOLD) {
+                // The unit's odd multiplier 1 + 2 s (<= 31) goes into the codes (|code| <= 15, so every product is an exact f16
+                // integer); the block's d stays outside the mma.
+                const unsigned gg = (u >> 1) & 7u;
+                const float d = iq_f16(raw[i].d), m = (float)(1u + 2u * ((gg & 1u) ? raw[i].sb >> 4 : raw[i].sb & 0xfu));
+                (void)sc;
+                ssc[buf][r * 4u + uu] = d;
 #pragma unroll
-            for (unsigned j = 0; j < 8; ++j) dst[j] = __floats2half2_rn(w[2u * j], w[2u * j + 1u]);
+                for (unsigned j = 0; j < 8; ++j) dst[j] = __floats2half2_rn(w[2u * j] * m, w[2u * j + 1u] * m);
+            } else {
+                ssc[buf][r * 4u + uu] = sc;
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j) dst[j] = __floats2half2_rn(w[2u * j], w[2u * j + 1u]);
+            }
         }
     };
     fetch(kt0 * 64u);
@@ -2028,12 +2041,30 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
             for (unsigned nt = 0; nt < 8; ++nt) {
                 if (nt < ntiles) {
                     const __half* br = B + (nt * 8u + g) * G3_BROWH + ks * 16u + 2u * t;
-                    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    mma_f16(d, a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
-                    acc[nt][0] = fmaf(sl, d[0], acc[nt][0]);
-                    acc[nt][1] = fmaf(sl, d[1], acc[nt][1]);
-                    acc[nt][2] = fmaf(sh, d[2], acc[nt][2]);
-                    acc[nt][3] = fmaf(sh, d[3], acc[nt][3]);
+                    if constexpr (FOLD) {
+                        mma_f16(bacc[nt], a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
+                    } else {
+                        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        mma_f16(d, a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
+                        acc[nt][0] = fmaf(sl, d[0], acc[nt][0]);
+                        acc[nt][1] = fmaf(sl, d[1], acc[nt][1]);
+                        acc[nt][2] = fmaf(sh, d[2], acc[nt][2]);
+                        acc[nt][3] = fmaf(sh, d[3], acc[nt][3]);
+                    }
+                }
+            }
+        }
+        if constexpr (FOLD) {
+            // A 256-element block (four stages) shares d: its sums leave the chain at its last stage, or the split's.
+            if (((kt0 + ktl + 1u) & 3u) == 0u || !more) {
+                const float sl = SC[rl * 4u], sh = SC[rh * 4u];
+#pragma unroll
+                for (unsigned nt = 0; nt < 8; ++nt) {
+                    acc[nt][0] = fmaf(sl, bacc[nt][0], acc[nt][0]);
+                    acc[nt][1] = fmaf(sl, bacc[nt][1], acc[nt][1]);
+                    acc[nt][2] = fmaf(sh, bacc[nt][2], acc[nt][2]);
+                    acc[nt][3] = fmaf(sh, bacc[nt][3], acc[nt][3]);
+                    bacc[nt][0] = bacc[nt][1] = bacc[nt][2] = bacc[nt][3] = 0.0f;
                 }
             }
         }
@@ -2062,6 +2093,19 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
         }
     }
 }
+#define GEMM_IQ3S_P_ENTRY(NAME, FOLD)                                                                               \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,                       \
+        float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, \
+        const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows,     \
+        unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT(); \
+        gemm_iq3s_p<FOLD>(qs, aux, xh, y, N, K, mat_qs, mat_aux, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, \
+                          n_mats, kt_per_split, partial);                                                                \
+    }
+GEMM_IQ3S_P_ENTRY(astral_gemm_iq3_s_mma_p, false)
+// Q4-21 (opt-in ASTRAL_Q4_IQ_PIPE=2, P1): as astral_gemm_iq3_s_mma_p with the unit multipliers folded into the f16 codes and
+// the mma sums of a block chained before its d (one scale FMA per block instead of per unit).
+GEMM_IQ3S_P_ENTRY(astral_gemm_iq3_s_mma_pf, true)
 
 // =============================================================================================
 // NVFP4 decode GEMV v2: the block's int8 activations (K bytes + K/32 scales) are staged in

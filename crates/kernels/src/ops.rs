@@ -512,7 +512,9 @@ pub struct Gemv {
     /// Q4-21: `astral_gemm_iq3_s_mma_p` (software-pipelined, the same bits as `astral_gemm_iq3_s_mma`) and whether IQ3_S
     /// tensor-core launches take it (`ASTRAL_Q4_IQ_PIPE=1`, opt-in).
     mma_iq3s_p: Function,
-    iq_pipe: bool,
+    /// Q4-21: `astral_gemm_iq3_s_mma_pf` (`ASTRAL_Q4_IQ_PIPE=2`, P1: unit multipliers folded into the codes).
+    mma_iq3s_pf: Function,
+    iq_pipe: u8,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
     mma_items: Function,
@@ -813,7 +815,8 @@ impl Gemv {
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
             q8_l: false,
             mma_iq3s_p: f("astral_gemm_iq3_s_mma_p")?,
-            iq_pipe: false,
+            mma_iq3s_pf: f("astral_gemm_iq3_s_mma_pf")?,
+            iq_pipe: 0,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -842,12 +845,14 @@ impl Gemv {
                 Some(v) if v == "0" => g.q8_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_GEMM_L={}: want 0 or 1", v.to_string_lossy()))),
             }
-            // Q4-21 (default off): ASTRAL_Q4_IQ_PIPE=1 runs IQ3_S tensor-core launches software-pipelined (the same bits).
+            // Q4-21 (default off): ASTRAL_Q4_IQ_PIPE=1 runs IQ3_S tensor-core launches software-pipelined (the same bits), 2 also
+            // folds the unit multipliers into the f16 codes (P1).
             match std::env::var_os("ASTRAL_Q4_IQ_PIPE") {
                 None => {}
-                Some(v) if v == "1" => g.iq_pipe = true,
-                Some(v) if v == "0" => g.iq_pipe = false,
-                Some(v) => return Err(invalid(format!("ASTRAL_Q4_IQ_PIPE={}: want 0 or 1", v.to_string_lossy()))),
+                Some(v) if v == "0" => g.iq_pipe = 0,
+                Some(v) if v == "1" => g.iq_pipe = 1,
+                Some(v) if v == "2" => g.iq_pipe = 2,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_IQ_PIPE={}: want 0, 1 or 2", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -1291,7 +1296,9 @@ impl Gemv {
                 param(&mut partial),
             ];
             let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            let f3 = if fi >= 2 && self.iq_pipe && m.ty == GemvType::Iq3S {
+            let f3 = if fi >= 2 && self.iq_pipe == 2 && m.ty == GemvType::Iq3S {
+                &self.mma_iq3s_pf
+            } else if fi >= 2 && self.iq_pipe == 1 && m.ty == GemvType::Iq3S {
                 &self.mma_iq3s_p
             } else if fi >= 2 {
                 &self.mma_iq[fi - 2]
