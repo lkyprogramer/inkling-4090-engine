@@ -509,6 +509,10 @@ pub struct Gemv {
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
     f16q_l: Function,
     q8_l: bool,
+    /// Q4-21: `astral_gemm_bf16_f16_l` and whether BF16 launches of more than 16 rows take it (`ASTRAL_Q4_BF16_L=1`, opt-in,
+    /// P1: f16 mma instead of TF32).
+    bf16_l_fn: Function,
+    bf16_l: bool,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
     mma_items: Function,
@@ -808,6 +812,8 @@ impl Gemv {
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
             q8_l: false,
+            bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
+            bf16_l: false,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -835,6 +841,13 @@ impl Gemv {
                 Some(v) if v == "1" => g.q8_l = true,
                 Some(v) if v == "0" => g.q8_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_GEMM_L={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-21 (default off, P1): ASTRAL_Q4_BF16_L=1 runs BF16 launch_tf32 launches of more than 16 rows on f16 mma.
+            match std::env::var_os("ASTRAL_Q4_BF16_L") {
+                None => {}
+                Some(v) if v == "1" => g.bf16_l = true,
+                Some(v) if v == "0" => g.bf16_l = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_BF16_L={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -961,7 +974,16 @@ impl Gemv {
             // zero-filled, not read.
             return unsafe { f.launch(cfg, stream, &mut params) };
         }
-        let f = if big { &self.tf32 } else { &self.tf32_s };
+        // P1 launches only (more than 16 rows, as the other Q4-21 options), so a row's bits depend on its launch exactly as before.
+        let large = self.bf16_l && m.ty == GemvType::Bf16 && rows > 16;
+        if large {
+            cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        }
+        let f = match big {
+            _ if large => &self.bf16_l_fn,
+            true => &self.tf32,
+            false => &self.tf32_s,
+        };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
         // SAFETY: params match both GEMM_TF32_ENTRY kernels in gemv.cu; the plane was validated at upload and x / y by `check`;
         // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
