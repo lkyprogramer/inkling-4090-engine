@@ -936,7 +936,7 @@ const GRAPH_MAX_TOKENS: usize = 16;
 
 /// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing traced (no trace,
 /// teacher, dump, MTP or loop) is captured as a CUDA graph and later ones replay it; with 2 also each shape of up to
-/// lmax tokens with logits for all (verify steps), keyed by tokens and whether the state-only record is written. The launch's
+/// lmax and [`GRAPH_MAX_TOKENS`] tokens with logits for all (verify steps), keyed by tokens and whether the state-only record is written. The launch's
 /// inputs (embedding and PLE rows, position) are uploaded to fixed device buffers before it, every grid is fixed for one
 /// token, and the read-ahead lanes join inside, so a replay runs the same kernels on the same buffers as an eager launch.
 struct DecodeGraph {
