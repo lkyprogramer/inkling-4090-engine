@@ -743,6 +743,7 @@ struct Scratch {
     /// [`mm`].
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
+    hc_mma: bool,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
@@ -1470,6 +1471,7 @@ impl Session {
             lmax,
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma { t * sh } else { 0 })?,
+            hc_mma,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
@@ -2813,7 +2815,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let shw = (h * stn) as usize;
     ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
-    if nt > 8 && !s.hcd.is_empty() {
+    if nt > 8 && s.hc_mma {
         // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
