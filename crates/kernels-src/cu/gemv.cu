@@ -4119,7 +4119,7 @@ __device__ __forceinline__ void gemm_q8_0_s8_ks(const u8* __restrict__ qs, const
 #endif
 }
 #define GEMM_S8_KS_ENTRY(NAME, KS)                                                                                              \
-    extern "C" __global__ void __launch_bounds__(256) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,                \
+    extern "C" __global__ void __launch_bounds__(256, 2) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,                \
                                                            const signed char* __restrict__ xq, const float* __restrict__ xd,   \
                                                            float* __restrict__ y, unsigned N, unsigned K, unsigned T,          \
                                                            const float* __restrict__ mat_scale) {                               \
@@ -4240,7 +4240,7 @@ __device__ __forceinline__ void gemm_q8_0_s8_g(const u8* __restrict__ qs, const 
 #endif
 }
 #define GEMM_S8_G_ENTRY(NAME, KS)                                                                                               \
-    extern "C" __global__ void __launch_bounds__(256) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,                \
+    extern "C" __global__ void __launch_bounds__(256, 2) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,                \
                                                            const signed char* __restrict__ xq, const float* __restrict__ xd,   \
                                                            float* __restrict__ y, unsigned N, unsigned K, unsigned T,          \
                                                            const float* __restrict__ mat_scale) {                               \
