@@ -930,6 +930,10 @@ impl Ahead {
     }
 }
 
+/// Q4-20: the largest launch replayed as a graph (verify steps: a DFlash2 block is 8). Scoring launches of up to lmax with
+/// logits for every token stay eager: each length would hold a graph of its own.
+const GRAPH_MAX_TOKENS: usize = 16;
+
 /// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing traced (no trace,
 /// teacher, dump, MTP or loop) is captured as a CUDA graph and later ones replay it; with 2 also each shape of up to
 /// lmax tokens with logits for all (verify steps), keyed by tokens and whether the state-only record is written. The launch's
@@ -2398,10 +2402,10 @@ impl Session {
         self.poisoned = true;
         self.upload(tokens)?;
         // Q4-20: a launch with logits and nothing traced replays the graph captured for its shape (ASTRAL_Q4_GRAPH=1: one
-        // token; 2: also every launch of at most lmax tokens, as verify steps are).
+        // token; 2: also every launch of at most lmax and GRAPH_MAX_TOKENS tokens, as verify steps are).
         let key = (t, nl, self.recording);
         let graphable = self.graph.level > 0
-            && (t == 1 || (self.graph.level > 1 && t <= self.s.lmax))
+            && (t == 1 || (self.graph.level > 1 && t <= self.s.lmax.min(GRAPH_MAX_TOKENS)))
             && nl == t
             && trace.is_none()
             && teacher.is_none()
@@ -2457,7 +2461,7 @@ impl Session {
         }
         let mut keys = vec![(1, 1, false)];
         if spec {
-            keys.extend((1..=self.s.lmax).map(|t| (t, t, state_only)));
+            keys.extend((1..=self.s.lmax.min(GRAPH_MAX_TOKENS)).map(|t| (t, t, state_only)));
         }
         for k in keys {
             if self.graph.level > 0 && !self.graph.execs.iter().any(|(e, _)| *e == k) {
