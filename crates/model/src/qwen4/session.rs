@@ -2603,11 +2603,7 @@ impl Session {
             };
             // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the MLP inject also normalises the next visit's attention streams, unless that visit
             // starts with a PLE inject or the loop / teacher machinery may rewrite the streams in between.
-            let next_attn = plan
-                .visits
-                .get(vi + 1)
-                .filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none())
-                .map(|n| &w.layers[n.weight_layer as usize].attn_hc);
+            let next_attn = plan.visits.get(vi + 1).filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none()).map(|n| &w.layers[n.weight_layer as usize].attn_hc);
             layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn)?;
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates.
             if *recording && let Some(r) = rec.as_mut() {
@@ -2835,18 +2831,7 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
 /// given: dumps only, it synchronises the stream), run `sub` (which leaves its output in `s.o`),
 /// inject it back.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn hc_step(
-    ops: &Ops,
-    st: &Stream,
-    sp: &Qwen4Spec,
-    hc: &Hc,
-    s: &mut Scratch,
-    nt: u32,
-    tap: TapDst<'_>,
-    next: Option<&Hc>,
-    sub: impl FnOnce(&mut Scratch) -> Result<()>,
-) -> Result<()> {
+fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: TapDst<'_>, next: Option<&Hc>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
     // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the previous step's inject already left this step's normalised streams in `n`.
