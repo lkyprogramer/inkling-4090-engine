@@ -2014,16 +2014,17 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
     issue(0u, 0u);
     decode(0u, fetch(0u));
+    // Raw weight fields two stages ahead: nw (stage kt + 1, fetched one iteration earlier) is decoded after stage kt's mma
+    // while the loads of stage kt + 2 are in flight.
+    Raw nw = fetch(KT > 1u ? 1u : 0u);
     cp_async_wait<0>();
     __syncthreads();
     for (unsigned kt = 0; kt < KT; ++kt) {
         const unsigned buf = kt & 1u;
         const bool more = kt + 1u < KT;
-        Raw nw;
-        if (more) {
-            issue(buf ^ 1u, kt + 1u);
-            nw = fetch(kt + 1u);
-        }
+        Raw nw2 = nw;
+        if (more) issue(buf ^ 1u, kt + 1u);
+        if (kt + 2u < KT) nw2 = fetch(kt + 2u);
 #pragma unroll
         for (unsigned kk = 0; kk < 2u; ++kk) {
             // ldmatrix.x4 roles (int8 pairs as b16): A matrices (rows 0-7 / 8-15) x (bytes 0-15 / 16-31) = a0, a1, a2, a3;
@@ -2053,6 +2054,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             }
         }
         if (more) decode(buf ^ 1u, nw);
+        nw = nw2;
         cp_async_wait<0>();
         __syncthreads();
     }
@@ -3911,15 +3913,17 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_f16_l(const u
 // bit for bit P0's. Values reach shared memory by cp.async (double buffered) and the fragments by ldmatrix (int8 pairs as b16).
 // K % 32 == 0; rows past T or N read clamped rows and are not stored. grid = (ceil(N / 128), ceil(T / 128)), 256 threads.
 #define S8_LD 48   // int8 smem row: 32 + 16 pad (16-byte aligned rows; conflict-free ldmatrix)
+#define S8_NS 3    // stages in flight
 extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8* __restrict__ qs, const u8* __restrict__ aux,
                                                                         const signed char* __restrict__ xq, const float* __restrict__ xd,
                                                                         float* __restrict__ y, unsigned N, unsigned K, unsigned T,
                                                                         const float* __restrict__ mat_scale) { PDL_WAIT();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) signed char as[2][GL_BM][S8_LD];
-    __shared__ __align__(16) u8 bs[2][GL_BN][S8_LD];
-    __shared__ float xs[2][GL_BM];
-    __shared__ float ws[2][GL_BN];
+    // S8_NS stages in flight (cp.async groups; the weight scales by registers two stages ahead).
+    __shared__ __align__(16) signed char as[S8_NS][GL_BM][S8_LD];
+    __shared__ __align__(16) u8 bs[S8_NS][GL_BN][S8_LD];
+    __shared__ float xs[S8_NS][GL_BM];
+    __shared__ float ws[S8_NS][GL_BN];
     const u16* sc = reinterpret_cast<const u16*>(aux);
     const unsigned kb = K >> 5;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
@@ -3942,18 +3946,18 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
     issue(0u, 0u);
-    if (tid >= 128u) ws[0][sr] = __half2float(__ushort_as_half(__ldg(gw)));
+    if (kb > 1u) issue(1u, 1u); else cp_async_commit();
+    if (tid >= 128u) {
+        ws[0][sr] = __half2float(__ushort_as_half(__ldg(gw)));
+        if (kb > 1u) ws[1][sr] = __half2float(__ushort_as_half(__ldg(gw + 1u)));
+    }
     for (unsigned kt = 0; kt < kb; ++kt) {
-        const unsigned buf = kt & 1u;
+        const unsigned buf = kt % S8_NS, nbuf = (kt + 2u) % S8_NS;
         unsigned short nw = 0;
-        if (kt + 1u < kb) {
-            issue(buf ^ 1u, kt + 1u);
-            if (tid >= 128u) nw = __ldg(gw + kt + 1u);
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncthreads();
+        if (kt + 2u < kb && tid >= 128u) nw = __ldg(gw + kt + 2u);
+        cp_async_wait<1>();   // stage kt's group has landed (stage kt + 1's may still be in flight)
+        __syncthreads();      // ... for every thread; and stage kt - 1's buffers (= nbuf) are no longer read
+        if (kt + 2u < kb) issue(nbuf, kt + 2u); else cp_async_commit();
         unsigned a[4][4], b[4][2];
 #pragma unroll
         for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][(lane >> 4) * 16u]);
@@ -3976,8 +3980,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
                 acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
             }
         }
-        if (kt + 1u < kb && tid >= 128u) ws[buf ^ 1u][sr] = __half2float(__ushort_as_half(nw));
-        __syncthreads();
+        if (kt + 2u < kb && tid >= 128u) ws[nbuf][sr] = __half2float(__ushort_as_half(nw));
     }
     const float ms = mat_scale ? mat_scale[0] : 1.0f;
 #pragma unroll
