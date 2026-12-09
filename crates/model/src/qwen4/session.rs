@@ -1473,8 +1473,7 @@ impl Session {
         let hc_fuse = hc_mma && flag("ASTRAL_Q4_HC_FUSE")?;
         // Q4-21: under ASTRAL_Q4_MOE_NOREP=1 every launch of more than 8 tokens takes P1's MoE without rep_rows, so the
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
-        let p1_moe = ops.gemv.p1_prefill().1
-            && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
+        let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
         let norep = p1_moe && std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
         let sc = Scratch {
             tmax,
