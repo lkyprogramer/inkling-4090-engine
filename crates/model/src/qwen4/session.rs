@@ -989,6 +989,16 @@ pub struct LayerDump {
     pub kept_only: bool,
 }
 
+/// Q4-21: the host rows of one launch ([`Session::prepare`]).
+struct Staged {
+    tokens: Vec<u32>,
+    /// The PLE history before and after the tokens.
+    hist_in: Vec<i64>,
+    hist_out: Vec<i64>,
+    emb: Vec<u16>,
+    ple: Option<Vec<u8>>,
+}
+
 /// Where [`hc_step`] puts the attention input it mixes.
 enum TapDst<'a> {
     None,
@@ -1340,6 +1350,11 @@ pub struct Session {
     /// PLE conv histories, one per PLE visit, in visit order.
     ple_conv: Vec<DeviceBuffer<f32>>,
     ple_history: Vec<i64>,
+    /// Q4-21 (`ASTRAL_Q4_PF_OVERLAP=1`): the next prefill launch's tokens ([`Self::prefill_chunks`]) and their host rows, built
+    /// while the current launch runs ([`Self::upload`]).
+    pf_overlap: bool,
+    prefetch: Option<Vec<u32>>,
+    staged: Option<Staged>,
     s: Scratch,
     pub capacity: u32,
     pub pos: u32,
@@ -1568,6 +1583,9 @@ impl Session {
             qsa,
             ple_conv,
             ple_history,
+            pf_overlap: std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1"),
+            prefetch: None,
+            staged: None,
             s: sc,
             capacity,
             pos: 0,
@@ -2390,6 +2408,23 @@ impl Session {
     /// no longer moves `tmax` rows. M4-E: PLE rows are read from parts located at load (no name built or looked up
     /// per row), a prefill launch's on up to `readers` threads; the bytes are the same whichever thread read them.
     fn upload(&mut self, tokens: &[u32]) -> Result<()> {
+        // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): a prefill launch may find its rows built while the previous launch ran; they are used
+        // only for the same tokens after the same PLE history, so the bytes copied are those built here otherwise.
+        let st = match self.staged.take() {
+            Some(s) if s.tokens == tokens && s.hist_in == self.ple_history => s,
+            _ => self.prepare(tokens, &self.ple_history)?,
+        };
+        self.s.emb.copy_prefix_from_slice(&st.emb)?;
+        if let Some(b) = &st.ple {
+            self.s.ple_rows.copy_prefix_from_slice(b)?;
+        }
+        self.ple_history = st.hist_out;
+        self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
+    }
+
+    /// The host side of [`Self::upload`]: embedding rows and PLE rows of `tokens` after PLE history `hist` (left unchanged;
+    /// the history after them is returned in the result).
+    fn prepare(&self, tokens: &[u32], hist: &[i64]) -> Result<Staged> {
         let s = &self.w.spec;
         let h = s.hidden as usize;
         let emb_name = format!("{PREFIX}embed_tokens.weight");
@@ -2404,10 +2439,11 @@ impl Session {
                 *d = u16::from_le_bytes(*c);
             }
         }
-        self.s.emb.copy_prefix_from_slice(&rows)?;
+        let mut hist_out = hist.to_vec();
+        let mut ple = None;
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
             let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
-            let ids = p.hash.ids(&mut self.ple_history, &toks);
+            let ids = p.hash.ids(&mut hist_out, &toks);
             let d = s.ple.head_dim() as usize;
             let mut bytes = vec![0u8; tokens.len() * s.ple.embed_dim as usize];
             if ids.len() * d != bytes.len() {
@@ -2432,9 +2468,9 @@ impl Session {
                     hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("PLE reader thread panicked".into()))?)
                 })?;
             }
-            self.s.ple_rows.copy_prefix_from_slice(&bytes)?;
+            ple = Some(bytes);
         }
-        self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
+        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple })
     }
 
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
@@ -2470,6 +2506,11 @@ impl Session {
                 self.graph.replays += 1;
             }
             None => self.launch_kernels(t, nl, trace, teacher, dump)?,
+        }
+        // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): the next prefill launch's rows are built while this one runs (a failure is left to
+        // its own upload to report).
+        if let Some(next) = self.prefetch.take() {
+            self.staged = self.prepare(&next, &self.ple_history).ok();
         }
         self.stream.synchronize()?;
         self.pos += t as u32;
@@ -2696,11 +2737,19 @@ impl Session {
         if tokens.is_empty() {
             return Err(bad("empty prompt".into()));
         }
-        for chunk in tokens.chunks(self.s.tmax) {
+        let chunks: Vec<&[u32]> = tokens.chunks(self.s.tmax).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
             if stop() {
+                self.staged = None;
                 return Ok(false);
             }
-            self.plain(chunk, 1, None, None, None)?;
+            self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
+            let r = self.plain(chunk, 1, None, None, None);
+            self.prefetch = None;
+            if r.is_err() {
+                self.staged = None;
+            }
+            r?;
         }
         Ok(true)
     }
