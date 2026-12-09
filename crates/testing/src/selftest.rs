@@ -148,6 +148,38 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
         let nz = b.0.iter().filter(|v| **v != 0.0).count();
         let case = format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}: vs astral_q4_attn_sparse8, bit for bit");
         out.push(exact("astral_q4_attn_sparse8_g", case, same && nz > b.0.len() / 2, Some(format!("{nz} of {} outputs nonzero", b.0.len()))));
+        // Q4-21: the tensor-core path with ns splits per block (online softmax) against one split per block.
+        if nt > 16 {
+            let mut mma = |ns: u32| -> Result<(Vec<f32>, f64)> {
+                q4.set_attn_mma(true, ns);
+                let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(nt, heads, sparse_max_splits(k)))?;
+                let mut o = DeviceBuffer::<f32>::zeroed(ctx, qlen)?;
+                q4.attn_sparse8(&stream, &dq, &dk8, &dv8, &dks, &dvs, &mut work, &mut o, &dkept, &dn, k, &dpos, heads, kvh, c, cap, nt)?;
+                stream.synchronize()?;
+                let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+                e0.record(&stream)?;
+                for _ in 0..20 {
+                    q4.attn_sparse8(&stream, &dq, &dk8, &dv8, &dks, &dvs, &mut work, &mut o, &dkept, &dn, k, &dpos, heads, kvh, c, cap, nt)?;
+                }
+                e1.record(&stream)?;
+                stream.synchronize()?;
+                Ok((o.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 50.0))
+            };
+            let base = mma(1)?;
+            for ns in [4u32, 8] {
+                let r = mma(ns)?;
+                let error = compare(&r.0, &base.0);
+                out.push(CaseResult {
+                    kernel: "astral_q4_attn_sparse8_mma_g",
+                    case: format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}, {ns} splits per block: vs astral_q4_attn_sparse8_mma"),
+                    pass: error.max_scaled <= 5e-3,
+                    error,
+                    tolerance: 5e-3,
+                    info: Some(format!("{:.1} us vs {:.1} us", r.1, base.1)),
+                });
+            }
+            q4.set_attn_mma(false, 1);
+        }
     }
     q4.set_sparse_group(true);
     Ok(())

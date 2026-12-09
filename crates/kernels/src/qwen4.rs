@@ -104,6 +104,11 @@ pub struct Qwen4Ops {
     /// Q4-21: `astral_q4_attn_sparse8_mma` and whether launches of more than 16 tokens take it (`ASTRAL_Q4_ATTN_MMA=1`, opt-in).
     attn_sparse8_mma: Function,
     attn_mma: bool,
+    /// Q4-21: `astral_q4_attn_sparse8_mma_g`, `astral_q4_attn_sparse_merge_g` and the splits per block they take on
+    /// the tensor-core path (`ASTRAL_Q4_ATTN_NS`, 1 = off).
+    attn_sparse8_mma_g: Function,
+    attn_sparse_merge_g: Function,
+    attn_ns: u32,
     router: Function,
     rep_rows: Function,
     swiglu: Function,
@@ -178,6 +183,9 @@ impl Qwen4Ops {
             sparse_group: true,
             attn_sparse8_mma: f("astral_q4_attn_sparse8_mma")?,
             attn_mma: false,
+            attn_sparse8_mma_g: f("astral_q4_attn_sparse8_mma_g")?,
+            attn_sparse_merge_g: f("astral_q4_attn_sparse_merge_g")?,
+            attn_ns: 1,
             router: f("astral_q4_router")?,
             rep_rows: f("astral_q4_rep_rows")?,
             swiglu: f("astral_q4_swiglu")?,
@@ -238,6 +246,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.attn_mma = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_ATTN_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default 1 = off, P1): ASTRAL_Q4_ATTN_NS=n lets each tensor-core block take n consecutive splits.
+        if let Some(v) = std::env::var_os("ASTRAL_Q4_ATTN_NS") {
+            match v.to_str().and_then(|s| s.parse::<u32>().ok()) {
+                Some(n @ 1..=64) => q.attn_ns = n,
+                _ => return Err(invalid(format!("ASTRAL_Q4_ATTN_NS={}: want 1 to 64", v.to_string_lossy()))),
+            }
+        }
         // M4-D (default on): ASTRAL_Q4_SPARSE_G=0 keeps astral_q4_attn_sparse8 for every launch.
         match std::env::var_os("ASTRAL_Q4_SPARSE_G") {
             None => {}
@@ -246,6 +261,12 @@ impl Qwen4Ops {
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_SPARSE_G={}: want 0 or 1", v.to_string_lossy()))),
         }
         Ok(q)
+    }
+
+    /// Q4-21: the tensor-core sparse attention (`on`) and its splits per block (`ns`, 1 = one split per block).
+    pub fn set_attn_mma(&mut self, on: bool, ns: u32) {
+        self.attn_mma = on;
+        self.attn_ns = ns.clamp(1, 64);
     }
 
     /// M4-D: with `on` (the default; `ASTRAL_Q4_SPARSE_G=0` turns it off) [`Qwen4Ops::attn_sparse8`] runs launches of
@@ -1017,6 +1038,33 @@ impl Qwen4Ops {
             param(&mut ms),
         ];
         let hg = heads / kvh;
+        if self.attn_mma && self.attn_ns > 1 && ntok > 16 && hg <= SPARSE_HG && c <= 4 {
+            let groups = max_splits.div_ceil(self.attn_ns);
+            let (mut mg, mut ns) = (groups, self.attn_ns);
+            let mut p = [
+                param(&mut pq),
+                param(&mut pk),
+                param(&mut pv),
+                param(&mut pks),
+                param(&mut pvs),
+                param(&mut pw),
+                param(&mut pke),
+                param(&mut pn),
+                param(&mut kk),
+                param(&mut pp),
+                param(&mut h),
+                param(&mut kv),
+                param(&mut sc),
+                param(&mut cc),
+                param(&mut cap),
+                param(&mut mg),
+                param(&mut ns),
+            ];
+            Self::go(&self.attn_sparse8_mma_g, s, Self::cfg((kvh, groups, ntok), 128, 0), &mut p)?;
+            let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut mg, mut ns) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, groups, self.attn_ns);
+            let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut mg), param(&mut ns)];
+            return Self::go(&self.attn_sparse_merge_g, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p);
+        }
         if self.attn_mma && ntok > 16 && hg <= SPARSE_HG && c <= 4 {
             Self::go(&self.attn_sparse8_mma, s, Self::cfg((kvh, max_splits, ntok), 128, 0), &mut p)?;
         } else if self.sparse_group && ntok > SPARSE_G_MIN_T && hg <= SPARSE_HG && c <= 4 {
