@@ -239,6 +239,26 @@ impl BumpScope {
     pub fn finish(self) -> Result<(usize, usize)> {
         self.bump.usage()
     }
+
+    /// Q4-21: bytes carved so far (the offset the next allocation starts from, before alignment).
+    pub fn carved(&self) -> Result<usize> {
+        Ok(self.bump.usage()?.0)
+    }
+
+    /// Q4-21: moves the carve offset to `to` (at most the reservation). Allocations after a move back reuse the device
+    /// memory of the buffers carved past `to`.
+    ///
+    /// # Safety
+    /// The caller must never use two buffers that share memory this way while either still holds data the other's user
+    /// needs (Session's scratch groups: each is written before it is read within one phase of a layer).
+    pub unsafe fn set_carved(&self, to: usize) -> Result<()> {
+        let mut g = self.bump.inner.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?;
+        if to > g.0.reserved() {
+            return Err(AstralError::Invalid(format!("bump: offset {to} past the reservation {}", g.0.reserved())));
+        }
+        g.1 = to;
+        Ok(())
+    }
 }
 
 impl Drop for BumpScope {

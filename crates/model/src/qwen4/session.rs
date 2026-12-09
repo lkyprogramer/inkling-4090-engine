@@ -1547,6 +1547,79 @@ impl Session {
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
         let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
         let norep = p1_moe && std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
+        // Q4-21 (ASTRAL_Q4_SCRATCH_ALIAS=1): the GDN, QSA and routed-MoE scratch groups are carved from one VMM range at the
+        // same offset, so they share device memory (about 200 KB per token of tmax). Each group is written before it is read
+        // within its own phase of a layer (mixer, then MoE), and nothing reads one group's buffers in another phase.
+        let alias = flag("ASTRAL_Q4_SCRATCH_ALIAS")?;
+        let scope = if alias { Some(ctx.bump_scope(1 << 34)?) } else { None };
+        let mark = scope.as_ref().map(|s| s.carved()).transpose()?.unwrap_or(0);
+        let mut group_end = 0usize;
+        let next_group = |end: &mut usize| -> Result<()> {
+            if let Some(s) = &scope {
+                *end = (*end).max(s.carved()?);
+                // SAFETY: see above: the groups are used in disjoint phases of a layer.
+                unsafe { s.set_carved(mark)? };
+            }
+            Ok(())
+        };
+        let gdn_g = (
+            z(t * (qkvw + vh * dv))?,
+            z(t * 2 * vh)?,
+            z(t * qkvw)?,
+            z(t * vh)?,
+            z(t * vh)?,
+            z(t * vh * dv)?,
+            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
+            z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
+            z(t * vh * dv)?,
+        );
+        next_group(&mut group_end)?;
+        let qsa_g = (
+            z(t * qrow)?,
+            z(t * heads * hd)?,
+            z(t * heads * hd)?,
+            z(t * heads * hd)?,
+            z(t * ih * idim)?,
+            z(score_rows * nbmax)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t * kb)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t)?,
+            z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
+        );
+        next_group(&mut group_end)?;
+        let moe_g = (
+            z(t * ex)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t * k)?,
+            DeviceBuffer::<i32>::zeroed(ctx, t * k)?,
+            DeviceBuffer::<i32>::zeroed(ctx, ex + 1)?,
+            match ops.gemv.p1_prefill().1 {
+                true => Some(P1Moe {
+                    qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
+                    qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
+                    items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
+                    // Q4-21 (ASTRAL_Q4_IQ_T128): the same work list in items of up to 128 slots, for the IQ int8 kernels.
+                    items128: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(128)))?,
+                    idx: DeviceBuffer::zeroed(ctx, t * k)?,
+                    xtok: DeviceBuffer::zeroed(ctx, t * k)?,
+                    norep,
+                    swq8: flag("ASTRAL_Q4_SWQ8")?,
+                }),
+                false => None,
+            },
+            z(t * k)?,
+            z(if norep { t.min(8) * k * h } else { t * k * h })?,
+            z(t * k * 2 * inter)?,
+            z(t * k * inter)?,
+            z(t * k * h)?,
+            z(t * (2 * si + 1))?,
+            z(t * si)?,
+            z(t * h)?,
+        );
+        next_group(&mut group_end)?;
+        if let Some(s) = scope {
+            // SAFETY: moves past every group, so nothing carved later (there is nothing: the scope ends here) aliases them.
+            unsafe { s.set_carved(group_end)? };
+            s.finish()?;
+        }
         let sc = Scratch {
             tmax,
             lmax,
@@ -1564,54 +1637,40 @@ impl Session {
             inp: z(t * h)?,
             inj: z(t * st)?,
             o: z(t * h)?,
-            qkvz: z(t * (qkvw + vh * dv))?,
-            ab: z(t * 2 * vh)?,
-            qkvc: z(t * qkvw)?,
-            beta: z(t * vh)?,
-            g: z(t * vh)?,
-            core: z(t * vh * dv)?,
-            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
-            gdn_scratch: z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
-            gn: z(t * vh * dv)?,
-            qkvi: z(t * qrow)?,
-            q: z(t * heads * hd)?,
-            gate: z(t * heads * hd)?,
-            attn: z(t * heads * hd)?,
-            qi: z(t * ih * idim)?,
-            scores: z(score_rows * nbmax)?,
-            kept: DeviceBuffer::zeroed(ctx, t * kb)?,
-            nkept: DeviceBuffer::zeroed(ctx, t)?,
-            work: z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
+            qkvz: gdn_g.0,
+            ab: gdn_g.1,
+            qkvc: gdn_g.2,
+            beta: gdn_g.3,
+            g: gdn_g.4,
+            core: gdn_g.5,
+            gdn_scratch: gdn_g.6,
+            gn: gdn_g.7,
+            qkvi: qsa_g.0,
+            q: qsa_g.1,
+            gate: qsa_g.2,
+            attn: qsa_g.3,
+            qi: qsa_g.4,
+            scores: qsa_g.5,
+            kept: qsa_g.6,
+            nkept: qsa_g.7,
+            work: qsa_g.8,
             ple_rows: DeviceBuffer::zeroed(ctx, t * e)?,
             em: z(t * e)?,
             value: z(t * h)?,
             line: z(t * sh)?,
-            rl: z(t * ex)?,
-            ids: DeviceBuffer::zeroed(ctx, t * k)?,
-            sort_order: DeviceBuffer::zeroed(ctx, t * k)?,
-            sort_start: DeviceBuffer::zeroed(ctx, ex + 1)?,
-            p1: match ops.gemv.p1_prefill().1 {
-                true => Some(P1Moe {
-                    qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
-                    qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
-                    items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
-                    // Q4-21 (ASTRAL_Q4_IQ_T128): the same work list in items of up to 128 slots, for the IQ int8 kernels.
-                    items128: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(128)))?,
-                    idx: DeviceBuffer::zeroed(ctx, t * k)?,
-                    xtok: DeviceBuffer::zeroed(ctx, t * k)?,
-                    norep,
-                    swq8: flag("ASTRAL_Q4_SWQ8")?,
-                }),
-                false => None,
-            },
-            rw: z(t * k)?,
-            xr: z(if norep { t.min(8) * k * h } else { t * k * h })?,
-            gu: z(t * k * 2 * inter)?,
-            act: z(t * k * inter)?,
-            y: z(t * k * h)?,
-            sgu: z(t * (2 * si + 1))?,
-            sact: z(t * si)?,
-            sy: z(t * h)?,
+            rl: moe_g.0,
+            ids: moe_g.1,
+            sort_order: moe_g.2,
+            sort_start: moe_g.3,
+            p1: moe_g.4,
+            rw: moe_g.5,
+            xr: moe_g.6,
+            gu: moe_g.7,
+            act: moe_g.8,
+            y: moe_g.9,
+            sgu: moe_g.10,
+            sact: moe_g.11,
+            sy: moe_g.12,
             zero_ids: DeviceBuffer::zeroed(ctx, t)?,
             pos: DeviceBuffer::zeroed(ctx, t.div_ceil(SPARSE_ROWS))?,
             logits: z(lmax * s.vocab as usize)?,
