@@ -348,6 +348,23 @@ impl GpuDraft {
         st.synchronize()
     }
 
+    /// Q4-20: captures the proposal's kernels (nothing runs) when graphs are on and none is held yet.
+    pub fn warm_graph(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix) -> Result<()> {
+        if self.graph.0 && self.graph.1.is_none() {
+            st.begin_capture()?;
+            let body = self.propose_kernels(gemv, st, lm_head);
+            let end = st.end_capture();
+            match body.and(end) {
+                Ok(g) => self.graph.1 = Some(g),
+                Err(e) => {
+                    eprintln!("qwen4 draft: graph capture failed, launching eagerly from now on: {e}");
+                    self.graph.0 = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The kernels of [`Self::propose`] after its uploads, on `st` (captured by Q4-20).
     fn propose_kernels(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix) -> Result<()> {
         let s = &self.spec;
@@ -415,20 +432,9 @@ impl GpuDraft {
         let mut tok = vec![0i32; nb];
         tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
         self.token.copy_from_slice(&tok)?;
-        // Q4-20: with ASTRAL_Q4_GRAPH=2 the kernels below are captured once and replayed (the inputs above live in fixed
+        // Q4-20: with ASTRAL_Q4_GRAPH=2 the kernels below replay a graph captured once (the inputs above live in fixed
         // device buffers and every launch's shape is the block's).
-        if self.graph.0 && self.graph.1.is_none() {
-            st.begin_capture()?;
-            let body = self.propose_kernels(gemv, st, lm_head);
-            let end = st.end_capture();
-            match body.and(end) {
-                Ok(g) => self.graph.1 = Some(g),
-                Err(e) => {
-                    eprintln!("qwen4 draft: graph capture failed, launching eagerly from now on: {e}");
-                    self.graph.0 = false;
-                }
-            }
-        }
+        self.warm_graph(gemv, st, lm_head)?;
         match self.graph.1.as_ref().filter(|_| self.graph.0) {
             Some(g) => g.launch(st)?,
             None => self.propose_kernels(gemv, st, lm_head)?,

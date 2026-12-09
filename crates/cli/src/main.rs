@@ -1314,6 +1314,10 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         let tp = Instant::now();
         let mut t = sess.prefill_greedy(&ids)?;
         let prefill_ms = ms(tp);
+        // Q4-20: graph shapes captured outside the timed decode, as a server does at start.
+        let tw = Instant::now();
+        let graphs = sess.warm_graphs()?;
+        let warm_ms = ms(tw);
         let mut toks = Vec::with_capacity(n);
         let td = Instant::now();
         loop {
@@ -1323,7 +1327,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
             }
             t = sess.step_greedy(t)?;
         }
-        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1, "graph_replays": sess.graph_replays()});
+        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1, "graph_replays": sess.graph_replays(), "graphs": graphs, "graph_warm_ms": warm_ms});
         sess.reset()?;
         Some(r)
     } else {
@@ -1348,6 +1352,10 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     let tl = Instant::now();
     let draft_bytes = if mtp { sess.attach_mtp(hnorms[0], block - 1)? } else { sess.attach_draft(ddir)? };
     let draft_load_s = tl.elapsed().as_secs_f64();
+    // Q4-20: the attach dropped the graphs; every shape captured again outside the timed rounds.
+    let tw = Instant::now();
+    let graphs = sess.warm_graphs()?;
+    let graph_warm = json!({"graphs": graphs, "ms": ms(tw)});
     marks.push(("draft", ctx.mem_info()?));
     let fp_draft = format!("{:016x}", sess.plan().fingerprint());
     let (ring, dw, ds, ddense, darena) = if mtp {
@@ -1359,7 +1367,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     };
     let mut report = json!({"dir": dir, "draft": draft_dir, "ids": ids, "capacity": cap, "tmax": tmax, "lmax": block, "block": block,
                             "plan_fingerprint": fp_plain, "plan_fingerprint_draft": fp_draft, "load_seconds": load_s, "draft_load_seconds": draft_load_s,
-                            "draft_bytes": draft_bytes, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "draft_dense": ddense, "draft_arena": darena, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
+                            "draft_bytes": draft_bytes, "graph_warm": graph_warm, "draft_weight_bytes": dw, "draft_state_bytes": ds, "draft_ring": ring, "draft_dense": ddense, "draft_arena": darena, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()),
                             "greedy": if sess.gpu_greedy() { "gpu" } else { "host" }, "moe_group": sess.moe_group(), "moe_sort": sess.moe_sort(), "p1_prefill": sess.p1_prefill(), "hc_tile": sess.hc_tile(),
                             "dense": sess.w.dense, "experts": sess.w.experts, "kv": sess.kv_mode(), "weight_arena": sess.w.arena});
     if mtp {

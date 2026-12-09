@@ -74,6 +74,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         let bytes = s.attach_draft(d)?;
         eprintln!("astral: DFlash2 draft attached ({} MiB, block {block})", bytes >> 20);
     }
+    // Q4-20: every graph shape captured before the first request (none without ASTRAL_Q4_GRAPH).
+    let graphs = s.warm_graphs()?;
+    if graphs > 0 {
+        eprintln!("astral: {graphs} CUDA graphs captured");
+    }
     // Warm-up, so that the first request finds every buffer (the verify snapshot too) allocated.
     let warm = [248045u32, 872, 198, 13048];
     let mut t = s.prefill_greedy(&warm)?;

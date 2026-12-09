@@ -1992,6 +1992,8 @@ impl Session {
     /// on every launch copies the draft's taps and every committed token enters the draft's context.
     /// Returns the bytes the draft holds on the device (weights, context ring and buffers, taps).
     pub fn attach_draft(&mut self, dir: &Path) -> Result<u64> {
+        // Q4-20: graphs captured before hold no taps for the draft.
+        self.graph.execs.clear();
         if self.lw.is_some() || self.draft.is_some() {
             return Err(bad("a draft needs the trunk plan and attaches once".into()));
         }
@@ -2052,6 +2054,8 @@ impl Session {
     /// its buffers. `norm` picks the hidden norm, `depth` the most drafts a round may ask for (`lmax` must take
     /// anchor + drafts). Returns the device bytes (weights, state, buffers).
     pub fn attach_mtp(&mut self, norm: HNorm, depth: usize) -> Result<u64> {
+        // Q4-20: graphs captured before hold no taps for the draft.
+        self.graph.execs.clear();
         if self.lw.is_some() || self.draft.is_some() || self.mtp.is_some() {
             return Err(bad("the MTP draft needs the trunk plan, no other draft, and attaches once".into()));
         }
@@ -2405,17 +2409,8 @@ impl Session {
             && self.mtp.is_none()
             && self.lw.is_none();
         if graphable && !self.graph.execs.iter().any(|(k, _)| *k == key) {
-            self.stream.begin_capture()?;
-            let body = self.launch_kernels(t, nl, None, None, None);
-            let end = self.stream.end_capture();
-            match body.and(end) {
-                Ok(g) => self.graph.execs.push((key, g)),
-                Err(e) => {
-                    // Nothing ran during the capture: the eager launch below does the work.
-                    eprintln!("qwen4: graph capture of {t} tokens failed, launching eagerly from now on: {e}");
-                    self.graph.level = 0;
-                }
-            }
+            // Nothing runs during a capture: on failure the eager launch below does the work.
+            self.capture(key)?;
         }
         match self.graph.execs.iter().find(|(k, _)| graphable && self.graph.level > 0 && *k == key) {
             Some((_, g)) => {
@@ -2428,6 +2423,51 @@ impl Session {
         self.pos += t as u32;
         self.poisoned = false;
         Ok(())
+    }
+
+    /// Q4-20: captures the kernels of a launch of shape `key` (tokens, logits rows, state-only record) as a graph; nothing
+    /// runs. A failed capture turns graphs off for this session.
+    fn capture(&mut self, key: (usize, usize, bool)) -> Result<()> {
+        let recording = std::mem::replace(&mut self.recording, key.2);
+        self.stream.begin_capture()?;
+        let body = self.launch_kernels(key.0, key.1, None, None, None);
+        let end = self.stream.end_capture();
+        self.recording = recording;
+        match body.and(end) {
+            Ok(g) => self.graph.execs.push((key, g)),
+            Err(e) => {
+                eprintln!("qwen4: graph capture of {} tokens failed, launching eagerly from now on: {e}", key.0);
+                self.graph.level = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Q4-20: captures up front every shape this session replays (one token; with `ASTRAL_Q4_GRAPH=2` and a DFlash2 draft
+    /// also each verify of up to lmax tokens and the draft's proposal), so that no step pays for a capture. Nothing runs.
+    /// Call it after attaching the draft: its taps are part of the graphs. Returns the number of graphs held.
+    pub fn warm_graphs(&mut self) -> Result<usize> {
+        if self.graph.level == 0 || self.mtp.is_some() || self.lw.is_some() {
+            return Ok(0);
+        }
+        let spec = self.draft.is_some() && self.graph.level > 1;
+        let state_only = spec && self.commit_mode == CommitMode::StateOnly;
+        if state_only {
+            self.record_alloc()?;
+        }
+        let mut keys = vec![(1, 1, false)];
+        if spec {
+            keys.extend((1..=self.s.lmax).map(|t| (t, t, state_only)));
+        }
+        for k in keys {
+            if self.graph.level > 0 && !self.graph.execs.iter().any(|(e, _)| *e == k) {
+                self.capture(k)?;
+            }
+        }
+        if let Some(d) = self.draft.as_mut().filter(|_| spec) {
+            d.warm_graph(&self.ops.gemv, &self.stream, &self.w.lm_head)?;
+        }
+        Ok(self.graph.execs.len())
     }
 
     /// The kernels of [`Self::launch`] after its uploads, on `self.stream` (captured by Q4-20 for one-token launches).
