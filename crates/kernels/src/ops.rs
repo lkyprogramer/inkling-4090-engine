@@ -1140,7 +1140,17 @@ impl Gemv {
 
     /// [`Gemv::moe_mma_items`] with items of up to `tok` slots ([`Gemv::iq_s8_tok`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_mma_items_tok(&self, stream: &Stream, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32, n_mats: u32, items: &mut DeviceBuffer<u32>, idx: &mut DeviceBuffer<u32>, tok: u32) -> Result<u32> {
+    pub fn moe_mma_items_tok(
+        &self,
+        stream: &Stream,
+        order: &impl Dev<i32>,
+        start: &impl Dev<i32>,
+        slots: u32,
+        n_mats: u32,
+        items: &mut DeviceBuffer<u32>,
+        idx: &mut DeviceBuffer<u32>,
+        tok: u32,
+    ) -> Result<u32> {
         if tok != MMA_TOKENS as u32 && tok != 128 {
             return Err(invalid(format!("moe mma items: {tok} tokens per item")));
         }
