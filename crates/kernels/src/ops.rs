@@ -552,6 +552,8 @@ pub struct Gemv {
     /// ([`GemvMatrix::b128`]), and the blocks per int32 sum (`ASTRAL_Q4_S8_G`: 4, the default, or 2).
     s8_g_fn: [Function; 2],
     quant_b128: Function,
+    /// Q4-21 diagnostic: `astral_bench_mma` ([`Gemv::bench_mma`]).
+    bench_mma_fn: Function,
     s8_g: u32,
     s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
@@ -867,6 +869,7 @@ impl Gemv {
             s8_ks: 1,
             s8_g_fn: [f("astral_gemm_q8_0_s8_g2")?, f("astral_gemm_q8_0_s8_g4")?],
             quant_b128: f("astral_quantize_x_q8_b128")?,
+            bench_mma_fn: f("astral_bench_mma")?,
             s8_g: 4,
             s8_ws: std::sync::Mutex::new(None),
             mma_items: f("astral_moe_mma_items")?,
@@ -1163,6 +1166,19 @@ impl Gemv {
         // SAFETY: params match astral_quantize_x_q8_b128; x (16-byte aligned, stride % 4 == 0) and the output planes were
         // size-checked, k % 128 == 0.
         unsafe { self.quant_b128.launch(cfg, stream, &mut p) }
+    }
+
+    /// Q4-21 diagnostic: `blocks` blocks of 8 warps, each running 8 chains of `iters` mma.sync of `mode` (0 s8 m16n8k32, 1 f16
+    /// m16n8k16 f32 sums, 2 f16 sums, 3 e4m3 m16n8k32 f32 sums); `out` holds `blocks` x 256 floats.
+    pub fn bench_mma(&self, stream: &Stream, mode: u32, iters: u32, blocks: u32, out: &mut impl DevMut<f32>) -> Result<()> {
+        if mode > 3 || out.dlen() < blocks as usize * 256 {
+            return Err(invalid(format!("bench mma: mode {mode}, out {} for {blocks} blocks", out.dlen())));
+        }
+        let (mut md, mut it, mut po) = (mode, iters, out.dptr());
+        let mut p = [param(&mut md), param(&mut it), param(&mut po)];
+        let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_bench_mma; out holds one float per thread.
+        unsafe { self.bench_mma_fn.launch(cfg, stream, &mut p) }
     }
 
     /// Q4-21: Q8_0 blocks per pipeline stage of the int8 dense GEMM (1, 2 or 4; see `ASTRAL_Q4_S8_KS`).

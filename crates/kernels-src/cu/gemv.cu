@@ -4250,6 +4250,56 @@ __device__ __forceinline__ void gemm_q8_0_s8_g(const u8* __restrict__ qs, const 
 GEMM_S8_G_ENTRY(astral_gemm_q8_0_s8_g2, 2)
 GEMM_S8_G_ENTRY(astral_gemm_q8_0_s8_g4, 4)
 
+// Q4-21 diagnostic: tensor-core throughput of mma.sync alone (no memory): each warp runs 8 independent chains of `iters`
+// m16n8k32 s8 (mode 0), m16n8k16 f16 with f32 sums (1) or f16 sums (2), or m16n8k32 e4m3 with f32 sums (3). out gets one
+// float per thread (so nothing is optimised away). grid = any, 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_bench_mma(unsigned mode, unsigned iters, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const unsigned t = threadIdx.x + 1u;
+    const unsigned a0 = t * 0x01010101u, a1 = a0 ^ 0x02020202u, a2 = a0 ^ 0x04040404u, a3 = a0 ^ 0x08080808u, b0 = a0 ^ 0x10101010u, b1 = a0 ^ 0x20202020u;
+    float r = 0.0f;
+    if (mode == 0u) {
+        int c[8][4] = {};
+        for (unsigned it = 0; it < iters; ++it)
+#pragma unroll
+            for (unsigned u = 0; u < 8u; ++u) mma_k32_acc(c[u], a0, a1, a2, a3, b0, b1);
+#pragma unroll
+        for (unsigned u = 0; u < 8u; ++u) r += (float)(c[u][0] + c[u][1] + c[u][2] + c[u][3]);
+    } else if (mode == 1u) {
+        float c[8][4] = {};
+        for (unsigned it = 0; it < iters; ++it)
+#pragma unroll
+            for (unsigned u = 0; u < 8u; ++u)
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(c[u][0]), "+f"(c[u][1]), "+f"(c[u][2]), "+f"(c[u][3])
+                             : "r"(a0 & 0x3BFF3BFFu), "r"(a1 & 0x3BFF3BFFu), "r"(a2 & 0x3BFF3BFFu), "r"(a3 & 0x3BFF3BFFu), "r"(b0 & 0x3BFF3BFFu), "r"(b1 & 0x3BFF3BFFu));
+#pragma unroll
+        for (unsigned u = 0; u < 8u; ++u) r += c[u][0] + c[u][1] + c[u][2] + c[u][3];
+    } else if (mode == 2u) {
+        unsigned c[8][2] = {};
+        for (unsigned it = 0; it < iters; ++it)
+#pragma unroll
+            for (unsigned u = 0; u < 8u; ++u)
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                             : "+r"(c[u][0]), "+r"(c[u][1])
+                             : "r"(a0 & 0x1BFF1BFFu), "r"(a1 & 0x1BFF1BFFu), "r"(a2 & 0x1BFF1BFFu), "r"(a3 & 0x1BFF1BFFu), "r"(b0 & 0x1BFF1BFFu), "r"(b1 & 0x1BFF1BFFu));
+#pragma unroll
+        for (unsigned u = 0; u < 8u; ++u) r += __half2float(__ushort_as_half((unsigned short)c[u][0])) + __half2float(__ushort_as_half((unsigned short)c[u][1]));
+    } else {
+        float c[8][4] = {};
+        for (unsigned it = 0; it < iters; ++it)
+#pragma unroll
+            for (unsigned u = 0; u < 8u; ++u)
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(c[u][0]), "+f"(c[u][1]), "+f"(c[u][2]), "+f"(c[u][3])
+                             : "r"(a0 & 0x37373737u), "r"(a1 & 0x37373737u), "r"(a2 & 0x37373737u), "r"(a3 & 0x37373737u), "r"(b0 & 0x37373737u), "r"(b1 & 0x37373737u));
+#pragma unroll
+        for (unsigned u = 0; u < 8u; ++u) r += c[u][0] + c[u][1] + c[u][2] + c[u][3];
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = r;
+#endif
+}
+
 // Q4-21 (ASTRAL_Q4_DENSE=q8b): astral_quantize_x_q8 with one scale per 128 values (d = amax / 127 over the 128, stored in all
 // four of their per-32 slots, so per-32 readers see a valid Q8_0 activation). One warp per 128 values, 4 per lane; K % 128 == 0.
 extern "C" __global__ void __launch_bounds__(256) astral_quantize_x_q8_b128(const float* __restrict__ x, signed char* __restrict__ xq,

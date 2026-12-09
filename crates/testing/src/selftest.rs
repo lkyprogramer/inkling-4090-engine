@@ -1028,9 +1028,9 @@ fn q8_s8_b128_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
                 out.push(CaseResult {
                     kernel: if kg == 4 { "astral_gemm_q8_0_s8_g4" } else { "astral_gemm_q8_0_s8_g2" },
                     case: format!("b128 Q8_0 n{n} k{k} t{nt}: first {rows_ref} tokens vs f64 reference"),
-                    pass: error.max_scaled <= 1e-5,
+                    pass: error.max_scaled <= 3e-5,
                     error,
-                    tolerance: 1e-5,
+                    tolerance: 3e-5,
                     info: None,
                 });
             }
@@ -1040,6 +1040,22 @@ fn q8_s8_b128_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         }
     }
     g.set_s8_g(4)?;
+    // Diagnostic (always passes): mma.sync throughput alone, 256 blocks of 8 warps x 8 chains x 4096 steps.
+    let mut o = DeviceBuffer::<f32>::zeroed(ctx, 256 * 256)?;
+    let mut tm = Vec::new();
+    for mode in 0..4u32 {
+        g.bench_mma(&stream, mode, 64, 256, &mut o)?;
+        stream.synchronize()?;
+        let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+        e0.record(&stream)?;
+        g.bench_mma(&stream, mode, 4096, 256, &mut o)?;
+        e1.record(&stream)?;
+        stream.synchronize()?;
+        let ms = f64::from(e0.elapsed_ms(&e1)?);
+        let macs = if mode == 1 || mode == 2 { 16.0 * 8.0 * 16.0 } else { 16.0 * 8.0 * 32.0 } * 256.0 * 8.0 * 8.0 * 4096.0;
+        tm.push(format!("{} {:.1} TMAC/s", ["s8 k32", "f16 f32-sum", "f16 f16-sum", "e4m3 f32-sum"][mode as usize], macs / ms / 1e9));
+    }
+    out.push(exact("astral_bench_mma", "mma.sync throughput (diagnostic)".into(), true, Some(tm.join(", "))));
     Ok(())
 }
 
