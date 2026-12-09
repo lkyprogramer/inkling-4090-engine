@@ -53,6 +53,9 @@ pub struct QwenOps {
     gdn_prep: Function,
     gdn_recur: Function,
     gdn_chunk: Function,
+    /// Q4-21: `astral_qw_gdn_recur8` and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R8=1`, opt-in, P1).
+    gdn_recur8: Function,
+    gdn_r8: bool,
     gdn_prep2: Function,
     gdn_scan2: Function,
     /// (chunked, two-pass) delta rule launchable on this device; see [`QwenOps::gdn_paths`].
@@ -100,6 +103,8 @@ impl QwenOps {
             gdn_prep2: f("astral_qw_gdn_prep2")?,
             gdn_scan2: f("astral_qw_gdn_scan2")?,
             gdn_chunk: f("astral_qw_gdn_chunk")?,
+            gdn_recur8: f("astral_qw_gdn_recur8")?,
+            gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
             gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
@@ -240,6 +245,8 @@ impl QwenOps {
             Self::go(&self.gdn_scan2, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_SCAN2_SMEM }, &mut p)
         } else if chunk_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
+        } else if self.gdn_r8 && ntok > 16 {
+            Self::go(&self.gdn_recur8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
