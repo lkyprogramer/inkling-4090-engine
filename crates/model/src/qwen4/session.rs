@@ -720,6 +720,10 @@ struct P1Moe {
     qa: QAct,
     items: DeviceBuffer<u32>,
     idx: DeviceBuffer<u32>,
+    /// Q4-21 (`ASTRAL_Q4_MOE_NOREP=1`): each sorted slot's token (`idx / top_k`), so gate / up read `qx` quantised from the
+    /// tokens' own rows (the same bits as from their copies).
+    xtok: DeviceBuffer<u32>,
+    norep: bool,
 }
 
 /// M4-A2: rows per launch of the sparse attention reader. Its split workspace (heads x splits x 258 floats per row,
@@ -1514,6 +1518,8 @@ impl Session {
                     qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
                     items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
+                    xtok: DeviceBuffer::zeroed(ctx, t * k)?,
+                    norep: std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1"),
                 }),
                 false => None,
             },
@@ -2935,7 +2941,6 @@ fn layer_forward(
             ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
         }
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
-        ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         let ids = s.ids.view(0, tk)?;
         // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
         // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.
@@ -2945,12 +2950,22 @@ fn layer_forward(
         let nv = l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4;
         let p1 = t > 8 && ops.gemv.p1_prefill().1 && (nv || ops.gemv.iq_mma());
         let sorted = t > 8 && ops.gemv.moe_sort();
+        let norep = p1 && s.p1.as_ref().is_some_and(|q| q.norep);
+        if !norep {
+            ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
+        }
         if p1 {
             let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
             ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
             let ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
-            ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
-            ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
+            if norep {
+                ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
+                ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
+                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, t as u32, &mut s.gu, tk as u32, &q.items, ni, &q.xtok, &q.idx, tk as u32)?;
+            } else {
+                ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
+                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
+            }
             ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
             ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
             ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;

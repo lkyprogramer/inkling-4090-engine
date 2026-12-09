@@ -1528,3 +1528,10 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_comb(const float*
     }
     in[(u64)t * H + i] = acc * inv_s;
 }
+
+// Q4-21 (ASTRAL_Q4_MOE_NOREP=1): out[i] = in[i] / d (a routed slot's token), so the P1 MoE reads each token's activations
+// once instead of from k copies.
+extern "C" __global__ void astral_q4_div_u32(const unsigned* __restrict__ in, unsigned* __restrict__ out, unsigned d, unsigned n) { PDL_WAIT();
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = in[i] / d;
+}

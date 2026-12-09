@@ -71,6 +71,8 @@ pub struct Qwen4Ops {
     /// Q4-21: the P1 mix's first and last launches ([`Qwen4Ops::hc_prep`], [`Qwen4Ops::hc_comb`]).
     hc_prep: Function,
     hc_comb: Function,
+    /// Q4-21: [`Qwen4Ops::div_u32`].
+    div_u32: Function,
     hc_inject: Function,
     fp8_rows: Function,
     ple_gate: Function,
@@ -144,6 +146,7 @@ impl Qwen4Ops {
             hc_mix_tiled: f("astral_q4_hc_mix_tiled")?,
             hc_tile: true,
             hc_prep: f("astral_q4_hc_prep")?,
+            div_u32: f("astral_q4_div_u32")?,
             hc_comb: f("astral_q4_hc_comb")?,
             hc_inject: f("astral_q4_hc_inject")?,
             fp8_rows: f("astral_q4_fp8_rows")?,
@@ -495,6 +498,18 @@ impl Qwen4Ops {
         let (mut pn, mut pd, mut pi, mut st, mut h) = (n.dptr(), d.dptr(), input.dptr(), streams, hidden);
         let mut p = [param(&mut pn), param(&mut pd), param(&mut pi), param(&mut st), param(&mut h)];
         Self::go(&self.hc_comb, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
+    }
+
+    /// Q4-21: `out[i] = input[i] / d` for `i < n`.
+    pub fn div_u32(&self, s: &Stream, input: &impl Dev<u32>, out: &mut impl DevMut<u32>, d: u32, n: u32) -> Result<()> {
+        if n == 0 || d == 0 {
+            return Err(invalid(format!("qwen4 div_u32: n {n} d {d}")));
+        }
+        need("div_u32 in", input.dlen(), n as usize)?;
+        need("div_u32 out", out.dlen(), n as usize)?;
+        let (mut pi, mut po, mut dd, mut nn) = (input.dptr(), out.dptr(), d, n);
+        let mut p = [param(&mut pi), param(&mut po), param(&mut dd), param(&mut nn)];
+        Self::go(&self.div_u32, s, Self::cfg((n.div_ceil(256), 1, 1), 256, 0), &mut p)
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.
