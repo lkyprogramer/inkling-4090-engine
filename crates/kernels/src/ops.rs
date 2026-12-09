@@ -513,6 +513,12 @@ pub struct Gemv {
     /// P1: f16 mma instead of TF32).
     bf16_l_fn: Function,
     bf16_l: bool,
+    /// Q4-21: `astral_gemm_q8_0_s8_l` and whether Q8_0 launches of at least 256 rows and 1,024 outputs take it
+    /// (`ASTRAL_Q4_DENSE_S8=1`, opt-in, P1: int8 activations, P0's bits), with the activations' workspace
+    /// ([`Gemv::reserve_s8_workspace`]: the planes and the values they hold).
+    s8_l_fn: Function,
+    dense_s8: bool,
+    s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
     mma_items: Function,
@@ -814,6 +820,9 @@ impl Gemv {
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
+            s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
+            dense_s8: false,
+            s8_ws: std::sync::Mutex::new(None),
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -848,6 +857,13 @@ impl Gemv {
                 Some(v) if v == "1" => g.bf16_l = true,
                 Some(v) if v == "0" => g.bf16_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_BF16_L={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-21 (default off, P1): ASTRAL_Q4_DENSE_S8=1 runs large Q8_0 launch_tf32 launches on int8 mma (P0's bits).
+            match std::env::var_os("ASTRAL_Q4_DENSE_S8") {
+                None => {}
+                Some(v) if v == "1" => g.dense_s8 = true,
+                Some(v) if v == "0" => g.dense_s8 = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_S8={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -956,6 +972,16 @@ impl Gemv {
         let tile = if big { 64 } else { 32 };
         let mut cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
         if m.ty == GemvType::Q8_0 {
+            if self.dense_s8 && rows >= 256 && m.n >= 1024 {
+                let mut ws = self.s8_ws.lock().map_err(|_| invalid("gemm s8: workspace lock poisoned".into()))?;
+                if let Some((qa, cap)) = ws.as_mut()
+                    && (m.k as usize) * (rows as usize) <= *cap
+                {
+                    (qa.k, qa.max_slots) = (m.k, (*cap / m.k as usize) as u32);
+                    self.quantize(stream, x, x_stride, rows, qa)?;
+                    return self.launch_q8_s8_l(stream, m, qa, rows, y);
+                }
+            }
             let large = self.q8_f16 && self.q8_l && rows >= 256;
             if large {
                 cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
@@ -989,6 +1015,40 @@ impl Gemv {
         // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
         // rows past `rows` or n are zero-filled, not read.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// Q4-21: whether large Q8_0 launches of [`Gemv::launch_tf32`] run on int8 mma (`ASTRAL_Q4_DENSE_S8=1`).
+    pub fn dense_s8(&self) -> bool {
+        self.dense_s8
+    }
+
+    /// Q4-21: the activations' workspace of the int8 launches: `rows` vectors of up to `k` values (smaller ones fall back to
+    /// the f16 kernels).
+    pub fn reserve_s8_workspace(&self, ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, rows: u32) -> Result<()> {
+        let qa = QAct::new(ctx, k, rows)?;
+        *self.s8_ws.lock().map_err(|_| invalid("gemm s8: workspace lock poisoned".into()))? = Some((qa, k as usize * rows as usize));
+        Ok(())
+    }
+
+    /// Q4-21: `y[t] = W x[t]` for `t < rows` of a Q8_0 matrix on int8 mma (`astral_gemm_q8_0_s8_l`) from activations
+    /// quantised by [`Gemv::quantize`] (`x.k == m.k`); the outputs are bit for bit [`Gemv::launch_items`]'s.
+    pub fn launch_q8_s8_l(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, rows: u32, y: &mut impl DevMut<f32>) -> Result<()> {
+        if m.ty != GemvType::Q8_0 || m.n_mats != 1 || !m.k.is_multiple_of(32) || x.k != m.k || rows == 0 || rows > x.slots || (x.slots == 1 && rows > 1) {
+            return Err(invalid(format!("gemm s8: {:?} x{} n {} k {}, activations k {} slots {}, {rows} rows", m.ty, m.n_mats, m.n, m.k, x.k, x.slots)));
+        }
+        if y.dlen() < rows as usize * m.n as usize {
+            return Err(invalid(format!("gemm s8: y holds {}, need {} x {}", y.dlen(), rows, m.n)));
+        }
+        let (pq8, pd) = x.planes();
+        let (mut pq, mut pa, mut px, mut pxd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), pq8, pd, y.dptr());
+        let (mut n, mut k, mut t) = (m.n, m.k, rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut pxd), param(&mut py), param(&mut n), param(&mut k), param(&mut t), param(&mut psc)];
+        // SAFETY: params match astral_gemm_q8_0_s8_l; the planes were validated at upload (k bytes and k / 32 f16 scales per row), the
+        // activations hold `rows` quantised vectors of k (int8 and k / 32 scales) and y rows x n; k % 32 == 0 keeps every 16-byte
+        // cp.async inside a row, and rows past `rows` or n read clamped rows and are not stored.
+        unsafe { self.s8_l_fn.launch(cfg, stream, &mut params) }
     }
 
     /// Q4-21 (P1): the gated-residual mix of `rows` tokens in one launch: `out[t][h] = sum over k of sigm((up a[t])[k H + h])

@@ -51,6 +51,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
+    q8_s8_l_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -699,6 +700,44 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
         let got = d.to_vec()?;
         let want: Vec<i32> = (0..rows).map(|r| host(&x[r * st..r * st + n])).collect();
         out.push(exact("q4_argmax_rows", name, got == want, Some(format!("got {got:?}, want {want:?}"))));
+    }
+    Ok(())
+}
+
+/// Q4-21: `Gemv::launch_q8_s8_l` (int8 mma, 128 x 128 tiles) against `Gemv::launch_mma` on int8 activations (no f16 plane: the
+/// P0 int8 kernel) bit for bit: whole and partial 128-row and 128-token tiles (n 1088 = 8 x 128 + 64, 305 = 2 x 128 + 49 tokens),
+/// and one case with a matrix scale.
+fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{MmaWork, QAct};
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4218);
+    for &(n, k, nt, scaled) in &[(2048usize, 2048usize, 600usize, false), (1088, 4096, 305, true), (1024, 512, 256, false)] {
+        let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        let sc = [1.375f32];
+        let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, scaled.then_some(&sc[..]))?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let mut qa = QAct::new(ctx, k as u32, nt as u32)?;
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut qa)?;
+        let rows: Vec<(u32, u32)> = (0..nt as u32).map(|t| (t, t)).collect();
+        let mut w = MmaWork::default();
+        w.push(0, &rows);
+        let (items, xidx, yidx) = (DeviceBuffer::from_slice(ctx, &w.items)?, DeviceBuffer::from_slice(ctx, &w.xidx)?, DeviceBuffer::from_slice(ctx, &w.yidx)?);
+        let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        g.launch_mma(&stream, &m, &qa, nt as u32, &mut y0, nt as u32, &items, w.n_items(), &xidx, &yidx, w.xidx.len() as u32)?;
+        g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y1)?;
+        stream.synchronize()?;
+        let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+        let same = a.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+        let nz = b.iter().filter(|v| **v != 0.0).count();
+        out.push(exact(
+            "astral_gemm_q8_0_s8_l",
+            format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to the int8 mma (P0)"),
+            same == a.len() && nz > a.len() / 2,
+            Some(format!("{same} of {} equal, {nz} nonzero", a.len())),
+        ));
     }
     Ok(())
 }

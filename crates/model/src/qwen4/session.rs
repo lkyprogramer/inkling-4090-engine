@@ -1433,6 +1433,11 @@ impl Session {
         if std::env::var_os("ASTRAL_SHARED_ROWS").is_none() {
             gemv.set_shared_rows(8, 2048)?;
         }
+        // Q4-21 (ASTRAL_Q4_DENSE_S8=1): the int8 activations of the large dense launches, tmax rows of the widest dense input.
+        if gemv.dense_s8() {
+            let kmax = s.hidden.max(s.qsa.heads * s.qsa.head_dim).max(s.gdn.value_heads * s.gdn.value_dim);
+            gemv.reserve_s8_workspace(ctx, kmax, tmax as u32)?;
+        }
         let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
