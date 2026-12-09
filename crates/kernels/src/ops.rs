@@ -505,6 +505,10 @@ pub struct Gemv {
     f16q: Function,
     f16q_s: Function,
     q8_f16: bool,
+    /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
+    /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
+    f16q_l: Function,
+    q8_l: bool,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -799,6 +803,8 @@ impl Gemv {
             f16q: f("astral_gemm_q8_0_f16")?,
             f16q_s: f("astral_gemm_q8_0_f16_s")?,
             q8_f16: false,
+            f16q_l: f("astral_gemm_q8_0_f16_l")?,
+            q8_l: false,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -819,6 +825,13 @@ impl Gemv {
                 Some(v) if v == "tf32" => g.q8_f16 = false,
                 Some(v) if v == "f16" => g.q8_f16 = true,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_MMA={}: want tf32 or f16", v.to_string_lossy()))),
+            }
+            // Q4-21 (default off): ASTRAL_Q4_GEMM_L=1 runs f16 Q8_0 launches of at least 256 rows in 128 x 128 tiles (the same bits).
+            match std::env::var_os("ASTRAL_Q4_GEMM_L") {
+                None => {}
+                Some(v) if v == "1" => g.q8_l = true,
+                Some(v) if v == "0" => g.q8_l = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_GEMM_L={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -925,9 +938,14 @@ impl Gemv {
         // every output in the same order, so the choice does not change a bit.
         let big = m.n.div_ceil(64) * rows.div_ceil(64) >= 256;
         let tile = if big { 64 } else { 32 };
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut cfg = LaunchConfig { grid: (m.n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
         if m.ty == GemvType::Q8_0 {
+            let large = self.q8_f16 && self.q8_l && rows >= 256;
+            if large {
+                cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+            }
             let f = match (self.q8_f16, big) {
+                _ if large => &self.f16q_l,
                 (false, true) => &self.tf32q,
                 (false, false) => &self.tf32q_s,
                 (true, true) => &self.f16q,

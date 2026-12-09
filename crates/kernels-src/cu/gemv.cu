@@ -3594,3 +3594,109 @@ __device__ __forceinline__ void gemm_q8_f16(const u8* __restrict__ qs, const u8*
     }
 GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16, 2, 4)
 GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16_s, 1, 2)
+
+// Q4-21 (opt-in ASTRAL_Q4_GEMM_L=1, launches of at least 256 rows): gemm_q8_f16 in 128 x 128 tiles of 8 warps (64 x 32
+// each). A stage's activations are rounded to f16 and its int8 weights widened to f16 once, when they are stored to shared
+// memory (from registers loaded during the previous stage's mma), and the fragments come by ldmatrix. Every output is the
+// same sequence as in gemm_q8_f16 (per Q8_0 block a zeroed partial of two k16 mma steps on the same f16 operands, then one
+// fmaf by the block scale, in k order), so the outputs are bit for bit gemm_q8_f16's. grid = (ceil(N / 128), ceil(T / 128)).
+#define GL_BM 128
+#define GL_BN 128
+#define GL_LD 40   // f16 smem row: 32 + 8 pad (16-byte aligned rows; conflict-free ldmatrix)
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_f16_l(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                         const float* __restrict__ x, float* __restrict__ y,
+                                                                         unsigned N, unsigned K, unsigned x_stride, unsigned T,
+                                                                         const float* __restrict__ mat_scale) { PDL_WAIT();
+    __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
+    __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
+    __shared__ float wd[2][GL_BN];
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K / TF_BK;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * GL_BN;
+    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 32u;
+    float4 ra[4];
+    uint4 rb;
+    float rd;
+    auto load = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
+            ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        const unsigned r = tid >> 1, c = (tid & 1u) * 16u;
+        rb = n0 + r < N ? *reinterpret_cast<const uint4*>(qs + (u64)(n0 + r) * K + k0 + c) : make_uint4(0u, 0u, 0u, 0u);
+        rd = tid < GL_BN && n0 + tid < N ? __half2float(__ushort_as_half(__ldg(sc + (u64)(n0 + tid) * kb + k0 / TF_BK))) : 0.0f;
+    };
+    auto store = [&](unsigned buf) {
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
+            *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(ra[i].x, ra[i].y)), f16x2_rn(make_float2(ra[i].z, ra[i].w)));
+        }
+        const unsigned r = tid >> 1, c = (tid & 1u) * 16u;
+        *reinterpret_cast<uint4*>(&bs[buf][r][c]) = make_uint4(i8x2_f16x2(rb.x), i8x2_f16x2(rb.x >> 16), i8x2_f16x2(rb.y), i8x2_f16x2(rb.y >> 16));
+        *reinterpret_cast<uint4*>(&bs[buf][r][c + 8u]) = make_uint4(i8x2_f16x2(rb.z), i8x2_f16x2(rb.z >> 16), i8x2_f16x2(rb.w), i8x2_f16x2(rb.w >> 16));
+        if (tid < GL_BN) wd[buf][tid] = rd;
+    };
+    float acc[4][4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    load(0u);
+    store(0u);
+    __syncthreads();
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) load((kt + 1u) * TF_BK);
+        float part[4][4][4];
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) part[i][j][0] = part[i][j][1] = part[i][j][2] = part[i][j][3] = 0.0f;
+#pragma unroll
+        for (unsigned kk = 0; kk < TF_BK; kk += 16u) {
+            unsigned a[4][4], b[4][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
+#pragma unroll
+            for (unsigned jj = 0; jj < 2u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1], &bs[buf][wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][kk + ((lane >> 3) & 1u) * 8u]);
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) mma_f16(part[i][j], a[i], b[j][0], b[j][1]);
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+            const float d0 = wd[buf][c], d1 = wd[buf][c + 1u];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                acc[i][j][0] = __fmaf_rn(part[i][j][0], d0, acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn(part[i][j][1], d1, acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn(part[i][j][2], d0, acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn(part[i][j][3], d1, acc[i][j][3]);
+            }
+        }
+        if (kt + 1u < kb) store(buf ^ 1u);
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
