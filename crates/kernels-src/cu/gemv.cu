@@ -1281,6 +1281,9 @@ extern "C" __global__ void __launch_bounds__(192, 6) astral_gemm_nvfp4_items1(
 // grid = (ceil(N / 128), n_items), 256 threads. Mirrored by Gemv::launch_mma in ops.rs.
 #define MMA_TOK 64
 
+// (float)c for |c| < 2^22 without I2F (a quarter of the FMA rate on sm_89): c added to the bits of 1.5 * 2^23, whose ulp is 1,
+// then 1.5 * 2^23 subtracted, both exact, so the value is that of (float)c.
+__device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B400000 + c) - 12582912.0f; }
 __device__ __forceinline__ void mma_k32(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
                  : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
@@ -1887,28 +1890,33 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
     }
 }
 
-// Q4-21 (opt-in ASTRAL_Q4_IQ_S8=1): the routed IQ3_S experts of a prefill on int8 tensor cores, the work items of
-// gemm_iq_mma (64 rows x up to 64 tokens per block, split K as there). The weights are decoded to their signed grid
-// integers (odd, |v| <= 15: exact in int8) with one f32 scale d (1 + 2 s) per 32; the activations are the int8 values
-// of astral_quantize_x_q8 (per-32 scale). Each 32-wide group is one m16n8k32 step whose integer sum, times
-// (weight scale x activation scale), is added to the f32 sum in k order. Lossy against gemm_iq_mma by the activations'
-// int8 rounding (as ASTRAL_Q4_DENSE_S8 for the dense layers). Two stages in flight: the next stage's activations by
-// cp.async and its raw weight fields in registers while the current stage runs; the grid in shared memory.
+// Q4-21 (opt-in ASTRAL_Q4_IQ_S8=1): the routed IQ experts with one scale per 32 (IQ3_S, IQ3_XXS, IQ2_XXS) of a prefill on int8
+// tensor cores, the work items of gemm_iq_mma (64 rows x up to 64 tokens per block, split K as there). The weights are decoded to
+// their signed grid integers (|v| <= 62: exact in int8) with one f32 scale per 32 (the expression of iq_unit); the activations are
+// the int8 values of astral_quantize_x_q8 (per-32 scale). Each 32-wide group is one m16n8k32 step whose integer sum, times
+// (weight scale x activation scale), is added to the f32 sum in k order. Lossy against gemm_iq_mma by the activations' int8
+// rounding (as ASTRAL_Q4_DENSE_S8 for the dense layers). Two stages in flight: the next stage's activations by cp.async and its
+// raw weight fields in registers while the current stage runs; the grid and sign tables in shared memory.
 // grid = (N / 64, items, splits), 128 threads; N % 64 == 0, K % 256 == 0.
 #define IS8_LD 80   // int8 smem row: 64 + 16 pad (conflict-free 32-bit fragment loads)
-extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq,
-                                                                      const float* __restrict__ xd, float* __restrict__ y, unsigned N,
-                                                                      unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
-                                                                      const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,
-                                                                      unsigned idx_len, unsigned x_rows, unsigned y_rows,
-                                                                      const float* __restrict__ mat_scale, unsigned n_mats,
-                                                                      unsigned kt_per_split, unsigned partial) { PDL_WAIT();
+// Bytes j of v negated where bit j of the nibble s is set (two's complement per byte).
+__device__ __forceinline__ unsigned iq_s8_signs(unsigned v, unsigned s) {
+    const unsigned m = (((s & 0xfu) * 0x00204081u) & 0x01010101u) * 0xffu;
+    return __vsub4(v ^ m, m);
+}
+template <int F>
+__device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                           float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
+                                           const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
+                                           unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,
+                                           unsigned kt_per_split, unsigned partial) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
     __shared__ __align__(16) signed char sb[2][MMA_TOK][IS8_LD];
     __shared__ __align__(16) float ssc[2][G2_ROWS][2];
-    __shared__ __align__(16) float sxd[2][MMA_TOK][2];
-    __shared__ unsigned sgrid[512];
+    __shared__ __align__(16) float sxd[2][2][MMA_TOK];   // [stage][32-group][token]
+    __shared__ __align__(8) unsigned sgrid[512];   // IQ3_S: 512 entries; IQ3_XXS: 256; IQ2_XXS: 256 x 8 bytes
+    __shared__ unsigned char ssig[128];
     __shared__ unsigned xrow[MMA_TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
@@ -1922,7 +1930,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8*
     if (kt0 >= KT_ALL) return;
     const unsigned KT = min(kt_per_split, KT_ALL - kt0);
     if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    for (unsigned i = tid; i < 512u; i += blockDim.x) sgrid[i] = iq3s_grid[i];
+    for (unsigned i = tid; i < 512u; i += blockDim.x) {
+        if constexpr (F == 9) sgrid[i] = iq3s_grid[i];
+        else if constexpr (F == 8) { if (i < 256u) sgrid[i] = iq3xxs_grid[i]; }
+        else sgrid[i] = (unsigned)(iq2xxs_grid[i >> 1] >> (32u * (i & 1u)));
+    }
+    if (tid < 128u) ssig[tid] = ksigns_iq2xs[tid];
     __syncthreads();
     const unsigned ntiles = (count + 7u) / 8u, ntok = ntiles * 8u;
     const unsigned kb = K >> 5;
@@ -1930,33 +1943,58 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8*
     if (partial) y += (u64)blockIdx.z * y_rows * N;
     // Decode task of this thread: row r of the tile, 32-group gg of the 64-wide stage.
     const unsigned dr = tid >> 1, dg = tid & 1u;
-    const u8* drow = qs + e * mat_qs + (u64)(row0 + dr) * (K >> 8) * 110u;
-    struct Raw { unsigned d, q01, q23, q45, q67, qh, s01, s23, sb; };
+    const u8* drow = qs + e * mat_qs + (u64)(row0 + dr) * (K >> 8) * IqBlock<F>::B;
+    struct Raw { unsigned w0, w1, w2, w3, w4; };
     auto fetch = [&](unsigned kt) {
         const unsigned G = (kt0 + kt) * 2u + dg, gi = G & 7u;
-        const u8* b = drow + (u64)(G >> 3) * 110u;
+        const u8* b = drow + (u64)(G >> 3) * IqBlock<F>::B;
         Raw w;
-        w.d = iq_u16(b, 0);
-        w.q01 = iq_u16(b, 2u + 8u * gi); w.q23 = iq_u16(b, 4u + 8u * gi); w.q45 = iq_u16(b, 6u + 8u * gi); w.q67 = iq_u16(b, 8u + 8u * gi);
-        w.qh = __ldg(b + 66u + gi);
-        w.s01 = iq_u16(b, 74u + 4u * gi); w.s23 = iq_u16(b, 76u + 4u * gi);
-        w.sb = (__ldg(b + 106u + (gi >> 1)) >> (4u * (gi & 1u))) & 0xfu;
+        w.w0 = iq_u16(b, 0);
+        w.w1 = iq_u32(b, 2u + 8u * gi);
+        w.w2 = iq_u32(b, 6u + 8u * gi);
+        if constexpr (F == 9) {
+            w.w0 |= ((__ldg(b + 106u + (gi >> 1)) >> (4u * (gi & 1u))) & 0xfu) << 16;
+            w.w3 = __ldg(b + 66u + gi);
+            w.w4 = iq_u32(b, 74u + 4u * gi);
+        } else if constexpr (F == 8) {
+            w.w3 = iq_u32(b, 66u + 4u * gi);
+            w.w4 = 0u;
+        } else {
+            w.w3 = w.w4 = 0u;
+        }
         return w;
     };
     auto decode = [&](unsigned buf, const Raw& w) {
-        const unsigned q[4] = {w.q01, w.q23, w.q45, w.q67};
-        const unsigned signs = w.s01 | (w.s23 << 16);
         unsigned o[8];
+        float sc;
+        if constexpr (F == 9) {   // IQ3_S: 8 quads, 9-bit grid index (high bit from qh), sign nibbles
 #pragma unroll
-        for (unsigned p = 0; p < 8u; ++p) {
-            const unsigned idx = ((q[p >> 1] >> (8u * (p & 1u))) & 0xffu) | (((w.qh >> p) & 1u) << 8);
-            const unsigned v = sgrid[idx];
-            const unsigned m = ((((signs >> (4u * p)) & 0xfu) * 0x00204081u) & 0x01010101u) * 0xffu;
-            o[p] = __vsub4(v ^ m, m);   // bytes with a set sign bit negated (two's complement)
+            for (unsigned p = 0; p < 8u; ++p) {
+                const unsigned idx = (((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu) | (((w.w3 >> p) & 1u) << 8);
+                o[p] = iq_s8_signs(sgrid[idx], w.w4 >> (4u * p));
+            }
+            sc = iq_f16(w.w0 & 0xffffu) * (float)(1u + 2u * (w.w0 >> 16));
+        } else if constexpr (F == 8) {   // IQ3_XXS: 8 quads, 8-bit grid index, signs by 7-bit ksigns index per 8
+#pragma unroll
+            for (unsigned p = 0; p < 8u; ++p) {
+                const unsigned idx = ((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu;
+                const unsigned sg = ssig[(w.w3 >> (7u * (p >> 1))) & 127u];
+                o[p] = iq_s8_signs(sgrid[idx], sg >> (4u * (p & 1u)));
+            }
+            sc = iq_f16(w.w0) * (0.5f + (float)(w.w3 >> 28)) * 0.5f;
+        } else {   // IQ2_XXS: 4 octets, 8-bit index into 8-byte entries, signs by 7-bit ksigns index per 8
+#pragma unroll
+            for (unsigned l = 0; l < 4u; ++l) {
+                const unsigned idx = (w.w1 >> (8u * l)) & 0xffu;
+                const unsigned sg = ssig[(w.w2 >> (7u * l)) & 127u];
+                o[2u * l] = iq_s8_signs(sgrid[2u * idx], sg);
+                o[2u * l + 1u] = iq_s8_signs(sgrid[2u * idx + 1u], sg >> 4);
+            }
+            sc = iq_f16(w.w0) * (0.5f + (float)(w.w2 >> 28)) * 0.25f;
         }
         *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u]) = make_uint4(o[0], o[1], o[2], o[3]);
         *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[4], o[5], o[6], o[7]);
-        ssc[buf][dr][dg] = iq_f16(w.d) * (float)(1u + 2u * w.sb);
+        ssc[buf][dr][dg] = sc;
     };
     auto issue = [&](unsigned buf, unsigned kt) {
         const unsigned k0 = (kt0 + kt) * 64u;
@@ -1964,7 +2002,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8*
             const unsigned j = c >> 2, part = c & 3u;
             cp_async16(&sb[buf][j][part * 16u], xq + (u64)xrow[j] * K + k0 + part * 16u);
         }
-        if (tid < ntok) cp_async8(&sxd[buf][tid][0], xd + (u64)xrow[tid] * kb + (k0 >> 5));
+        if (tid < 2u * ntok) cp_async4(&sxd[buf][tid & 1u][tid >> 1], xd + (u64)xrow[tid >> 1] * kb + (k0 >> 5) + (tid & 1u));
         cp_async_commit();
     };
     float acc[8][4];
@@ -1997,13 +2035,13 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8*
                     const unsigned j = nt * 8u + g, j0 = nt * 8u + 2u * t;
                     const unsigned b0 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0]);
                     const unsigned b1 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0 + 16u]);
-                    const float x0 = sxd[buf][j0][kk], x1 = sxd[buf][j0 + 1u][kk];
+                    const float2 xx = *reinterpret_cast<const float2*>(&sxd[buf][kk][j0]);
                     int c[4];
                     mma_k32(c, a0, a1, a2, a3, b0, b1);
-                    acc[nt][0] = fmaf((float)c[0], sl * x0, acc[nt][0]);
-                    acc[nt][1] = fmaf((float)c[1], sl * x1, acc[nt][1]);
-                    acc[nt][2] = fmaf((float)c[2], sh * x0, acc[nt][2]);
-                    acc[nt][3] = fmaf((float)c[3], sh * x1, acc[nt][3]);
+                    acc[nt][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nt][0]);
+                    acc[nt][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nt][1]);
+                    acc[nt][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nt][2]);
+                    acc[nt][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nt][3]);
                 }
             }
         }
@@ -2031,6 +2069,19 @@ extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_s8(const u8*
     }
 #endif
 }
+
+#define GEMM_IQ_S8_ENTRY(NAME, F)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                          \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
+        unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,     \
+        const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                         \
+        const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();   \
+        gemm_iq_s8<F>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
+                      kt_per_split, partial);                                                                          \
+    }
+GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8, 5)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_xxs_s8, 8)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8, 9)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
@@ -3912,10 +3963,10 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
                 const float x0 = xs[buf][r], x1 = xs[buf][r + 8u];
                 int s[4];
                 mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                acc[i][j][0] = fmaf((float)s[0], w0 * x0, acc[i][j][0]);
-                acc[i][j][1] = fmaf((float)s[1], w1 * x0, acc[i][j][1]);
-                acc[i][j][2] = fmaf((float)s[2], w0 * x1, acc[i][j][2]);
-                acc[i][j][3] = fmaf((float)s[3], w1 * x1, acc[i][j][3]);
+                acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
+                acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
+                acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
+                acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
             }
         }
         if (kt + 1u < kb && tid >= 128u) ws[buf ^ 1u][sr] = __half2float(__ushort_as_half(nw));

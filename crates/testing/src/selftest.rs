@@ -1653,7 +1653,7 @@ fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
     Ok(())
 }
 
-/// Q4-21: `astral_gemm_iq3_s_s8` (`Gemv::set_iq_s8`) vs the CPU decoder on the int8 activations it reads (values times
+/// Q4-21: `astral_gemm_{iq2_xxs,iq3_xxs,iq3_s}_s8` (`Gemv::set_iq_s8`) vs the CPU decoders on the int8 activations it reads (values times
 /// per-32 scales from `QAct::to_host`), at both expert shapes with clamped ids and per-expert scales, and one shape whose
 /// grid splits K (few items), whose partial sums go through the deterministic split workspace.
 fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -1664,14 +1664,16 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A58);
     let mats = 8usize;
-    for (n, k, slots) in [(1024usize, 2048usize, 288usize), (2048, 512, 288), (1024, 2048, 9)] {
+    let shapes = [(GemvType::Iq3S, 1024usize, 2048usize, 288usize), (GemvType::Iq3S, 2048, 512, 288), (GemvType::Iq3S, 1024, 2048, 9)];
+    let more = [(GemvType::Iq3Xxs, 1024usize, 2048usize, 288usize), (GemvType::Iq3Xxs, 2048, 512, 288), (GemvType::Iq2Xxs, 1024, 2048, 288), (GemvType::Iq2Xxs, 2048, 512, 288)];
+    for (ty, n, k, slots) in shapes.into_iter().chain(more) {
         let mut ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
         ids[5] = -1;
         ids[slots - 1] = 999;
-        let raw = random_ggml(&mut rng, GemvType::Iq3S, mats, n, k);
-        let w = astral_quant::dequantize(astral_quant::GgmlType::Iq3S, &raw, mats * n * k)?;
+        let raw = random_ggml(&mut rng, ty, mats, n, k);
+        let w = astral_quant::dequantize(iq_ggml(ty), &raw, mats * n * k)?;
         let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
-        let m = GemvMatrix::upload(ctx, GemvType::Iq3S, n as u32, k as u32, mats as u32, &raw, &[], Some(scales.as_slice()))?;
+        let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(scales.as_slice()))?;
         let x = rng.vec_f32(slots * k, 1.0);
         let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &ids)?);
         let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
@@ -1704,8 +1706,8 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let nz = got.iter().filter(|v| **v != 0.0).count();
         let error = err_vs_l1(&got, &want, &l1);
         out.push(CaseResult {
-            kernel: "astral_gemm_iq3_s_s8",
-            case: format!("Iq3S n{n} k{k} {slots} slots: vs int8-activation reference"),
+            kernel: "astral_gemm_iq_s8",
+            case: format!("{ty:?} n{n} k{k} {slots} slots: vs int8-activation reference"),
             error,
             tolerance: 1e-5,
             pass: nz == got.len() && error.max_scaled <= 1e-5,
