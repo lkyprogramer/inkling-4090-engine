@@ -1736,6 +1736,18 @@ impl Session {
         }
     }
 
+    /// Q4-18 P1 check: the P1 prefill paths for later launches, `(dense, moe)`. A path can only come back on if it was on
+    /// when the session was made (the routed one needs its buffers). Captured graphs are dropped (verify shapes of more
+    /// than 8 tokens take the setting).
+    pub fn set_p1_prefill(&mut self, dense: bool, moe: bool) -> Result<()> {
+        if moe && self.s.p1.is_none() {
+            return Err(bad("P1 MoE prefill: the session was made without it".into()));
+        }
+        self.ops.gemv.set_p1_prefill(dense, moe);
+        self.graph.execs.clear();
+        Ok(())
+    }
+
     /// Q4-17b: how the trunk keeps its QSA K / V ("f16" or "fp8").
     pub fn kv_mode(&self) -> &'static str {
         if self.kv8 {

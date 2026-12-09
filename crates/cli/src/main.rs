@@ -1075,7 +1075,8 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// logits row against the reused one, and the generated tokens). Writes `<out>.json`: per turn the path, the skipped
 /// tokens, the replay check, prefill and decode ms of both passes, their first N tokens and how many of them agree.
 /// `--score` (Q4-18 P1): each reused turn's new text is also scored (NLL, argmax, sampled KL) after the reused prefix, a cold
-/// one and a cold one split elsewhere (the noise floor); the session then has lmax = tmax.
+/// one, a cold one split elsewhere and a cold one prefilled through the P0 kernels (the other accepted numerics); the
+/// session then has lmax = tmax.
 fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::draft_ref::DraftSpec;
     use astral_model::qwen4::session::{PrefixCache, Session, Weights};
@@ -1286,6 +1287,15 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
                 s.prefill(&prompt[..*start - SCORE_OFF])?;
                 s.prefill(&prompt[*start - SCORE_OFF..*start]).map(|_| ())
             })?;
+            // The other accepted numerics: the cold prefix through the P0 kernels (decode's arithmetic), the text still P1.
+            let p1 = sess.p1_prefill();
+            let (pd, pm) = (matches!(p1, "dense" | "all"), matches!(p1, "moe" | "all"));
+            let p0 = run(&mut sess, &|s: &mut Session| {
+                s.set_p1_prefill(false, false)?;
+                let r = s.prefill(&prompt[..*start]).map(|_| ());
+                s.set_p1_prefill(pd, pm)?;
+                r
+            })?;
             let cmp = |x: &(Vec<f64>, Vec<u32>, Vec<Vec<f32>>)| {
                 let n = x.0.len().min(b.0.len()) as f64;
                 let d: Vec<f64> = x.0.iter().zip(&b.0).map(|(p, q)| p - q).collect();
@@ -1295,9 +1305,9 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
                        "max_abs_delta": d.iter().fold(0f64, |m, v| m.max(v.abs())), "argmax_agree": x.1.iter().zip(&b.1).filter(|(p, q)| p == q).count() as f64 / n,
                        "kl_median": kls.get(kls.len() / 2).copied().unwrap_or(0.0), "kl_max": kls.last().copied().unwrap_or(0.0), "kl_rows": kls.len()})
             };
-            let (ja, jc) = (cmp(&a), cmp(&c));
-            eprintln!("qwen4-turns: score {} new tokens: reuse {ja} | split {jc}", tail.len() - 1);
-            row["score"] = json!({"positions": tail.len() - 1, "split_off": SCORE_OFF, "cold_mean_nll": b.0.iter().sum::<f64>() / b.0.len() as f64, "reuse": ja, "split": jc});
+            let (ja, jc, jp) = (cmp(&a), cmp(&c), cmp(&p0));
+            eprintln!("qwen4-turns: score {} new tokens: reuse {ja} | split {jc} | p0 prefix {jp}", tail.len() - 1);
+            row["score"] = json!({"positions": tail.len() - 1, "split_off": SCORE_OFF, "cold_mean_nll": b.0.iter().sum::<f64>() / b.0.len() as f64, "reuse": ja, "split": jc, "p0_prefix": jp});
         }
         rows.push(row);
     }
