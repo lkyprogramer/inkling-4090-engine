@@ -777,9 +777,7 @@ struct Scratch {
     work: DeviceBuffer<f32>,
     ple_rows: DeviceBuffer<u8>,
     em: DeviceBuffer<f32>,
-    key: DeviceBuffer<f32>,
     value: DeviceBuffer<f32>,
-    gated: DeviceBuffer<f32>,
     line: DeviceBuffer<f32>,
     rl: DeviceBuffer<f32>,
     ids: DeviceBuffer<i32>,
@@ -1513,9 +1511,7 @@ impl Session {
             work: z(sparse_workspace(t.min(SPARSE_ROWS) as u32, heads as u32, sparse_max_splits(kb as u32)))?,
             ple_rows: DeviceBuffer::zeroed(ctx, t * e)?,
             em: z(t * e)?,
-            key: z(t * sh)?,
             value: z(t * h)?,
-            gated: z(t * sh)?,
             line: z(t * sh)?,
             rl: z(t * ex)?,
             ids: DeviceBuffer::zeroed(ctx, t * k)?,
@@ -2880,11 +2876,13 @@ fn layer_forward(
         let p = l.ple.as_ref().ok_or_else(|| bad("a PLE visit on a layer without PLE weights".into()))?;
         let e = sp.ple.embed_dim as usize;
         ops.q4.fp8_rows(st, &s.ple_rows, &mut s.em, p.scale, t * e)?;
-        mm(ops, st, &p.key, &s.em, &mut s.key, t, &s.zero_ids)?;
+        // Q4-21: the key and the gated rows live in `n` and `y`, which hold nothing between layers (hc_step rewrites `n`
+        // before reading it, the MoE `y`), so the PLE keeps no buffers of its own besides `value` and `line`.
+        mm(ops, st, &p.key, &s.em, &mut s.n, t, &s.zero_ids)?;
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
-        ops.q4.ple_gate(st, &s.key, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.gated, &mut s.line, stn, h, eps, nt)?;
-        ops.q4.ple_conv(st, &mut s.gated, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
-        ops.q4.add(st, &mut s.x, &s.gated, t * shw)?;
+        ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?;
+        ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+        ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
     }
     hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
