@@ -27,6 +27,9 @@ const GDN_CHUNK_SMEM: u32 = 4 * (128 * 64 + 3 * 64 * 132 + 2 * 64 * 68 + 2 * 64 
 /// [64][65], 3 x 64; scan: S [128][32], K, Q, W [64][132], U [64][36], P [64][65], 64).
 const GDN_PREP2_SMEM: u32 = 4 * (2 * 64 * 132 + 64 * 68 + 64 * 65 + 3 * 64);
 const GDN_SCAN2_SMEM: u32 = 4 * (128 * 32 + 3 * 64 * 132 + 64 * 36 + 64 * 65 + 64);
+/// Dynamic shared memory of `astral_qw_gdn_chunk8`: two stages of q, k [32][160], v [32][32], g, beta [32] and the coefficients
+/// (4 sub-chunks x (2 x 8 x 8 + 3 x 8)).
+const GDN_C8_SMEM: u32 = 4 * (2 * (2 * 32 * 160 + 32 * 32 + 2 * 32) + 4 * (2 * 64 + 3 * 8));
 
 /// Floats of two-phase delta-rule scratch for `ntok` tokens and `vh` value heads (W, U: 64 x 128,
 /// P: 64 x 64, G: 64 per head and 64-token chunk).
@@ -56,6 +59,10 @@ pub struct QwenOps {
     /// Q4-21: `astral_qw_gdn_recur8` and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R8=1`, opt-in, P1).
     gdn_recur8: Function,
     gdn_r8: bool,
+    /// Q4-21: `astral_qw_gdn_chunk8` (8-token sub-chunks) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_C8=1`,
+    /// opt-in, P1; before R8).
+    gdn_chunk8: Function,
+    gdn_c8: bool,
     gdn_prep2: Function,
     gdn_scan2: Function,
     /// (chunked, two-pass) delta rule launchable on this device; see [`QwenOps::gdn_paths`].
@@ -105,6 +112,14 @@ impl QwenOps {
             gdn_chunk: f("astral_qw_gdn_chunk")?,
             gdn_recur8: f("astral_qw_gdn_recur8")?,
             gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
+            gdn_chunk8: {
+                let fc = f("astral_qw_gdn_chunk8")?;
+                if std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
+                    fc.set_max_dynamic_shared(GDN_C8_SMEM)?;
+                }
+                fc
+            },
+            gdn_c8: std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1"),
             gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
@@ -245,11 +260,23 @@ impl QwenOps {
             Self::go(&self.gdn_scan2, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_SCAN2_SMEM }, &mut p)
         } else if chunk_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
+        } else if self.gdn_c8 && ntok > 16 && sh.qkv_width().is_multiple_of(4) && qkv.dptr().is_multiple_of(16) {
+            Self::go(&self.gdn_chunk8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_C8_SMEM }, &mut p)
         } else if self.gdn_r8 && ntok > 16 {
             Self::go(&self.gdn_recur8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
+    }
+
+    /// Q4-21: launches of more than 16 tokens take `astral_qw_gdn_chunk8` (`ASTRAL_GDN_C8`) or `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`).
+    pub fn set_gdn_long(&mut self, c8: bool, r8: bool) -> Result<()> {
+        if c8 {
+            self.gdn_chunk8.set_max_dynamic_shared(GDN_C8_SMEM)?;
+        }
+        self.gdn_c8 = c8;
+        self.gdn_r8 = r8;
+        Ok(())
     }
 
     /// Which delta-rule kernels this device can launch: (chunked, two-pass). Their dynamic shared

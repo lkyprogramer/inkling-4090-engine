@@ -1117,3 +1117,167 @@ extern "C" __global__ void __launch_bounds__(256) astral_qw_gdn_scan2(const floa
     __syncthreads();
     for (unsigned x = tid; x < GDN_D * G2_CB; x += blockDim.x) st[(u64)(x / G2_CB) * GDN_D + c0 + x % G2_CB] = S[x];
 }
+
+// Q4-21 (opt-in ASTRAL_GDN_C8=1, launches of more than 16 tokens; P1): the gated delta rule of astral_qw_gdn_recur8 (same grid,
+// a column per 8 lanes, 16 state rows per lane) in sub-chunks of 8 tokens. With S0 the state at a sub-chunk's start, G_t the
+// cumulative log decay inside it and Gam_t = e^{G_t}:
+//   x_t = S0^T k_t, y_t = S0^T q_t                                   (16 independent dot products, one shuffle reduction)
+//   d_t = beta_t (v_t - Gam_t x_t - sum_{s<t} e^{G_t-G_s} (k_t.k_s) d_s)  (8-step solve per column)
+//   o_t = Gam_t y_t + sum_{s<=t} e^{G_t-G_s} (q_t.k_s) d_s
+//   S   = Gam_7 S0 + sum_s e^{G_7-G_s} k_s d_s^T
+// The decay-weighted Gram terms depend only on the head: the block computes them once per sub-chunk. Same maths as the per-token
+// recurrence in another order (f32 throughout), so the outputs differ in the last bits. Tokens past ntok get beta = g = 0 (no
+// change). q / k rows staged by cp.async (double buffered) with 8 quarters of 16 floats skewed to 20 (conflict-free float4 reads).
+// grid = (vh, 128 / 32), 256 threads; dynamic shared memory GC8_SMEM; qkv_stride % 4 == 0 and 16-byte aligned rows.
+#define GC8_ST 32
+#define GC8_LD 160
+struct __align__(16) Gc8Buf {
+    float q[GC8_ST][GC8_LD];
+    float k[GC8_ST][GC8_LD];
+    float v[GC8_ST][32];
+    float g[GC8_ST];
+    float b[GC8_ST];
+};
+struct __align__(16) Gc8Coef {
+    float mk[4][8][8];   // [sub-chunk][t][s]: e^{G_t-G_s} k_t.k_s for s < t, else 0
+    float mq[4][8][8];   // e^{G_t-G_s} q_t.k_s for s <= t, else 0
+    float gam[4][8], r[4][8], bt[4][8];
+};
+extern "C" __global__ void __launch_bounds__(256) astral_qw_gdn_chunk8(const float* __restrict__ qkv, unsigned qkv_stride,
+                                                                      const float* __restrict__ beta, const float* __restrict__ g,
+                                                                      float* __restrict__ state, float* __restrict__ out,
+                                                                      unsigned ntok, unsigned kh, unsigned vh) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned char gc8_sm[];
+    Gc8Buf* bufs = reinterpret_cast<Gc8Buf*>(gc8_sm);
+    Gc8Coef* cf = reinterpret_cast<Gc8Coef*>(gc8_sm + 2u * sizeof(Gc8Buf));
+    const unsigned h = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, q = lane & 7u;
+    const unsigned jl = (tid >> 5) * 4u + (lane >> 3), j = blockIdx.y * 32u + jl;
+    const unsigned hk = h / (vh / kh);
+    auto issue = [&](unsigned b, unsigned t0) {
+        Gc8Buf& B = bufs[b];
+        for (unsigned x = tid; x < GC8_ST * 72u; x += 256u) {   // per token: 32 q, 32 k and 8 v chunks of 16 bytes
+            const unsigned tt = x / 72u, c = x % 72u;
+            const float* row = qkv + (u64)min(t0 + tt, ntok - 1u) * qkv_stride;
+            if (c < 32u) cp_async16(&B.q[tt][(c >> 2) * 20u + (c & 3u) * 4u], row + (u64)hk * GDN_D + c * 4u);
+            else if (c < 64u) cp_async16(&B.k[tt][((c - 32u) >> 2) * 20u + (c & 3u) * 4u], row + (u64)(kh + hk) * GDN_D + (c - 32u) * 4u);
+            else cp_async16(&B.v[tt][(c - 64u) * 4u], row + 2u * (u64)kh * GDN_D + (u64)h * GDN_D + blockIdx.y * 32u + (c - 64u) * 4u);
+        }
+        cp_async_commit();
+        if (tid < GC8_ST) {   // ordinary stores, seen after the next barrier
+            const bool ok = t0 + tid < ntok;
+            B.g[tid] = ok ? g[(u64)(t0 + tid) * vh + h] : 0.0f;
+            B.b[tid] = ok ? beta[(u64)(t0 + tid) * vh + h] : 0.0f;
+        }
+    };
+    float s[16];
+    float* st = state + (u64)h * GDN_D * GDN_D + (u64)(q * 16u) * GDN_D + j;
+#pragma unroll
+    for (unsigned i = 0; i < 16u; ++i) s[i] = st[(u64)i * GDN_D];
+    const unsigned nst = (ntok + GC8_ST - 1u) / GC8_ST;
+    issue(0u, 0u);
+    for (unsigned si = 0; si < nst; ++si) {
+        const unsigned t0 = si * GC8_ST, tc = min((unsigned)GC8_ST, ntok - t0);
+        const Gc8Buf& B = bufs[si & 1u];
+        cp_async_wait<0>();
+        __syncthreads();   // stage si is in for every thread; stage si - 1's buffer and the coefficients are free
+        if (si + 1u < nst) issue((si + 1u) & 1u, t0 + GC8_ST);
+        {   // coefficients of the 4 sub-chunks
+            if (tid < 32u) {
+                const unsigned c = tid >> 3, t = tid & 7u;
+                float G = 0.0f, G7 = 0.0f;
+#pragma unroll
+                for (unsigned u = 0; u < 8u; ++u) {
+                    const float gv = B.g[c * 8u + u];
+                    if (u <= t) G += gv;
+                    G7 += gv;
+                }
+                cf->gam[c][t] = expf(G);
+                cf->r[c][t] = expf(G7 - G);
+                cf->bt[c][t] = B.b[c * 8u + t];
+            }
+            const unsigned c = tid >> 6, p = tid & 63u, t = p >> 3, sidx = p & 7u;
+            float mk = 0.0f, mq = 0.0f;
+            if (sidx <= t) {
+                float dg = 0.0f;
+                for (unsigned u = sidx + 1u; u <= t; ++u) dg += B.g[c * 8u + u];
+                const float e = expf(dg);
+                const float* kt = B.k[c * 8u + t];
+                const float* ks = B.k[c * 8u + sidx];
+                const float* qt = B.q[c * 8u + t];
+                float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll 8
+                for (unsigned m = 0; m < 32u; ++m) {
+                    const unsigned mm = (m + p) & 31u, o = (mm >> 2) * 20u + (mm & 3u) * 4u;
+                    const float4 k4 = *reinterpret_cast<const float4*>(ks + o);
+                    const float4 x4 = *reinterpret_cast<const float4*>(kt + o);
+                    const float4 y4 = *reinterpret_cast<const float4*>(qt + o);
+                    a0 = fmaf(x4.x, k4.x, fmaf(x4.y, k4.y, fmaf(x4.z, k4.z, fmaf(x4.w, k4.w, a0))));
+                    a1 = fmaf(y4.x, k4.x, fmaf(y4.y, k4.y, fmaf(y4.z, k4.z, fmaf(y4.w, k4.w, a1))));
+                }
+                if (sidx < t) mk = e * a0;
+                mq = e * a1;
+            }
+            cf->mk[c][t][sidx] = mk;
+            cf->mq[c][t][sidx] = mq;
+        }
+        __syncthreads();
+        for (unsigned c = 0; c < 4u; ++c) {
+            const unsigned base = c * 8u;
+            if (base >= tc) break;
+            float x[8], y[8];
+#pragma unroll
+            for (unsigned t = 0; t < 8u; ++t) {
+                x[t] = 0.0f;
+                y[t] = 0.0f;
+#pragma unroll
+                for (unsigned m = 0; m < 4u; ++m) {
+                    const float4 k4 = *reinterpret_cast<const float4*>(&B.k[base + t][q * 20u + m * 4u]);
+                    const float4 q4 = *reinterpret_cast<const float4*>(&B.q[base + t][q * 20u + m * 4u]);
+                    x[t] = fmaf(s[4u * m], k4.x, fmaf(s[4u * m + 1u], k4.y, fmaf(s[4u * m + 2u], k4.z, fmaf(s[4u * m + 3u], k4.w, x[t]))));
+                    y[t] = fmaf(s[4u * m], q4.x, fmaf(s[4u * m + 1u], q4.y, fmaf(s[4u * m + 2u], q4.z, fmaf(s[4u * m + 3u], q4.w, y[t]))));
+                }
+            }
+#pragma unroll
+            for (unsigned off = 1u; off < 8u; off <<= 1) {
+#pragma unroll
+                for (unsigned t = 0; t < 8u; ++t) {
+                    x[t] += __shfl_xor_sync(0xffffffffu, x[t], off);
+                    y[t] += __shfl_xor_sync(0xffffffffu, y[t], off);
+                }
+            }
+            float d[8];
+#pragma unroll
+            for (unsigned t = 0; t < 8u; ++t) {
+                float a = fmaf(-cf->gam[c][t], x[t], B.v[base + t][jl]);
+#pragma unroll
+                for (unsigned u = 0; u < t; ++u) a = fmaf(-cf->mk[c][t][u], d[u], a);
+                d[t] = cf->bt[c][t] * a;
+                float o = cf->gam[c][t] * y[t];
+#pragma unroll
+                for (unsigned u = 0; u <= t; ++u) o = fmaf(cf->mq[c][t][u], d[u], o);
+                if (q == t && base + t < tc) out[(u64)(t0 + base + t) * vh * GDN_D + (u64)h * GDN_D + j] = o;
+            }
+            const float g7 = cf->gam[c][7];
+#pragma unroll
+            for (unsigned t = 0; t < 8u; ++t) d[t] *= cf->r[c][t];
+#pragma unroll
+            for (unsigned m = 0; m < 4u; ++m) {
+                float4 a = make_float4(g7 * s[4u * m], g7 * s[4u * m + 1u], g7 * s[4u * m + 2u], g7 * s[4u * m + 3u]);
+#pragma unroll
+                for (unsigned t = 0; t < 8u; ++t) {
+                    const float4 k4 = *reinterpret_cast<const float4*>(&B.k[base + t][q * 20u + m * 4u]);
+                    a.x = fmaf(d[t], k4.x, a.x);
+                    a.y = fmaf(d[t], k4.y, a.y);
+                    a.z = fmaf(d[t], k4.z, a.z);
+                    a.w = fmaf(d[t], k4.w, a.w);
+                }
+                s[4u * m] = a.x;
+                s[4u * m + 1u] = a.y;
+                s[4u * m + 2u] = a.z;
+                s[4u * m + 3u] = a.w;
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 16u; ++i) st[(u64)i * GDN_D] = s[i];
+}

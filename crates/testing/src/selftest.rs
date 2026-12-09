@@ -53,6 +53,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q8_mma4_cases(ctx, &mut out)?;
     q8_s8_l_cases(ctx, &mut out)?;
     bf16_m_cases(ctx, &mut out)?;
+    gdn_c8_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -751,6 +752,50 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
 /// Q4-21: `Gemv::launch_q8_s8_l` (int8 mma, 128 x 128 tiles) against `Gemv::launch_mma` on int8 activations (no f16 plane: the
 /// P0 int8 kernel) bit for bit: whole and partial 128-row and 128-token tiles (n 1088 = 8 x 128 + 64, 305 = 2 x 128 + 49 tokens),
 /// and one case with a matrix scale.
+/// Q4-21 ASTRAL_GDN_C8: `astral_qw_gdn_chunk8` (8-token sub-chunks) against `astral_qw_gdn_recur8` (one token at a time) on
+/// Qwen4's GDN shape: outputs and the final state, from a nonzero state, with token counts that leave partial stages and sub-chunks.
+fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen::{GdnShape, QwenOps};
+    let reg = KernelRegistry::load(ctx)?;
+    let (mut r8, mut c8) = (QwenOps::new(&reg)?, QwenOps::new(&reg)?);
+    r8.set_gdn_long(false, true)?;
+    c8.set_gdn_long(true, false)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x6DC8);
+    let sh = GdnShape { k_heads: 16, v_heads: 32, head_dim: 128 };
+    let (vh, d, w) = (32usize, 128usize, sh.qkv_width() as usize);
+    for &nt in &[37usize, 300, 2048] {
+        let qkv = rng.vec_f32(nt * w, 1.0);
+        let b = rng.vec_f32(nt * vh, 2.0);
+        let a = rng.vec_f32(nt * vh, 2.0);
+        let neg_a: Vec<f32> = rng.vec_f32(vh, 1.0).iter().map(|v| -(0.05 + v.abs())).collect();
+        let dt = rng.vec_f32(vh, 0.5);
+        let st0 = rng.vec_f32(vh * d * d, 0.05);
+        let (db, da, dn, ddt) = (DeviceBuffer::from_slice(ctx, &b)?, DeviceBuffer::from_slice(ctx, &a)?, DeviceBuffer::from_slice(ctx, &neg_a)?, DeviceBuffer::from_slice(ctx, &dt)?);
+        let mut res = Vec::new();
+        for ops in [&r8, &c8] {
+            let mut q = DeviceBuffer::from_slice(ctx, &qkv)?;
+            let mut st = DeviceBuffer::from_slice(ctx, &st0)?;
+            let (mut be, mut g) = (DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?, DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?);
+            let mut o = DeviceBuffer::<f32>::zeroed(ctx, nt * vh * d)?;
+            ops.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut o, nt as u32, None)?;
+            stream.synchronize()?;
+            res.push((o.to_vec()?, st.to_vec()?));
+        }
+        let (eo, es) = (compare(&res[1].0, &res[0].0), compare(&res[1].1, &res[0].1));
+        let error = if eo.max_scaled >= es.max_scaled { eo } else { es };
+        out.push(CaseResult {
+            kernel: "astral_qw_gdn_chunk8",
+            case: format!("GDN 16/32 heads, {nt} tokens: outputs and final state vs astral_qw_gdn_recur8"),
+            pass: error.max_scaled <= 2e-4,
+            error,
+            tolerance: 2e-4,
+            info: Some(format!("outputs max_abs {:.3e}, state max_abs {:.3e}", eo.max_abs, es.max_abs)),
+        });
+    }
+    Ok(())
+}
+
 /// Q4-21 ASTRAL_Q4_BF16_M: `astral_gemm_bf16_f16_m` (64 x 64 tiles) bit for bit against `astral_gemm_bf16_f16_l` (128 x 128) through
 /// [`Gemv::launch_tf32`], on small grids (where _m is taken) with partial tiles in both dimensions.
 fn bf16_m_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
