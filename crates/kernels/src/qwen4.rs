@@ -68,6 +68,9 @@ pub struct Qwen4Ops {
     /// Q4-14e: `astral_q4_hc_mix_tiled` and whether prefill launches use it ([`Qwen4Ops::set_hc_tile`]).
     hc_mix_tiled: Function,
     hc_tile: bool,
+    /// Q4-21: the P1 mix's first and last launches ([`Qwen4Ops::hc_prep`], [`Qwen4Ops::hc_comb`]).
+    hc_prep: Function,
+    hc_comb: Function,
     hc_inject: Function,
     fp8_rows: Function,
     ple_gate: Function,
@@ -134,6 +137,8 @@ impl Qwen4Ops {
             hc_mix: f("astral_q4_hc_mix")?,
             hc_mix_tiled: f("astral_q4_hc_mix_tiled")?,
             hc_tile: true,
+            hc_prep: f("astral_q4_hc_prep")?,
+            hc_comb: f("astral_q4_hc_comb")?,
             hc_inject: f("astral_q4_hc_inject")?,
             fp8_rows: f("astral_q4_fp8_rows")?,
             ple_gate: f("astral_q4_ple_gate")?,
@@ -427,6 +432,45 @@ impl Qwen4Ops {
         }
         let f = if self.fast_small && streams == 4 && lowrank == 256 { &self.hc_mix_s4r256 } else { &self.hc_mix };
         Self::go(f, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
+    }
+
+    /// Q4-21: `a[t][r] = silu(dz[t][r] / S)` for `r < lowrank` and, with `inj`, `inj[t][k] = 2 sigm(dz[t][lowrank + k] / S)`
+    /// (the first part of [`Qwen4Ops::hc_mix`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_prep(&self, s: &Stream, dz: &impl Dev<f32>, dz_stride: usize, a: &mut impl DevMut<f32>, inj: Option<&mut dyn DevMut<f32>>, lowrank: u32, streams: u32, ntok: u32) -> Result<()> {
+        let nt = ntok as usize;
+        let dzw = (lowrank + if inj.is_some() { streams } else { 0 }) as usize;
+        if ntok == 0 || lowrank == 0 || streams == 0 || streams > 256 || dz_stride < dzw {
+            return Err(invalid(format!("qwen4 hc_prep: lowrank {lowrank} streams {streams} dz_stride {dz_stride}")));
+        }
+        need("hc_prep dz", dz.dlen(), (nt - 1) * dz_stride + dzw)?;
+        need("hc_prep a", a.dlen(), nt * lowrank as usize)?;
+        let pinj = match inj {
+            Some(b) => {
+                need("hc_prep inject", b.dlen(), nt * streams as usize)?;
+                b.dptr()
+            }
+            None => 0,
+        };
+        let (mut pd, mut ds, mut pa, mut pj, mut r, mut st) = (dz.dptr(), dz_stride as u32, a.dptr(), pinj, lowrank, streams);
+        let mut p = [param(&mut pd), param(&mut ds), param(&mut pa), param(&mut pj), param(&mut r), param(&mut st)];
+        Self::go(&self.hc_prep, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)
+    }
+
+    /// Q4-21: `in[t][i] = sum over k of sigm(d[t][k H + i]) n[t][k][i] / S` (the last part of [`Qwen4Ops::hc_mix`], `d` the
+    /// dot products).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_comb(&self, s: &Stream, n: &impl Dev<f32>, d: &impl Dev<f32>, input: &mut impl DevMut<f32>, streams: u32, hidden: u32, ntok: u32) -> Result<()> {
+        let (c, nt) = ((streams * hidden) as usize, ntok as usize);
+        if ntok == 0 || streams == 0 || hidden == 0 {
+            return Err(invalid(format!("qwen4 hc_comb: streams {streams} hidden {hidden}")));
+        }
+        need("hc_comb n", n.dlen(), nt * c)?;
+        need("hc_comb d", d.dlen(), nt * c)?;
+        need("hc_comb input", input.dlen(), nt * hidden as usize)?;
+        let (mut pn, mut pd, mut pi, mut st, mut h) = (n.dptr(), d.dptr(), input.dptr(), streams, hidden);
+        let mut p = [param(&mut pn), param(&mut pd), param(&mut pi), param(&mut st), param(&mut h)];
+        Self::go(&self.hc_comb, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.

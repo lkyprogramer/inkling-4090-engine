@@ -948,6 +948,27 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
+    /// Q4-21: [`Gemv::launch_tf32`] of a BF16 plane held outside a [`GemvMatrix`] (`w`: `n` rows of `k`), the same kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_tf32_bf16(&self, stream: &Stream, w: &impl Dev<u16>, n: u32, k: u32, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
+        if n == 0 || rows == 0 || !k.is_multiple_of(32) || !x_stride.is_multiple_of(4) || x_stride < k || x.dptr() % 16 != 0 || w.dptr() % 16 != 0 {
+            return Err(invalid(format!("gemm tf32 bf16 plane: n {n} k {k}, x stride {x_stride}, {rows} rows")));
+        }
+        if w.dlen() < n as usize * k as usize || x.dlen() < (rows as usize - 1) * x_stride as usize + k as usize || y.dlen() < rows as usize * n as usize {
+            return Err(invalid(format!("gemm tf32 bf16 plane: buffers w {} x {} y {} for n {n} k {k} rows {rows}", w.dlen(), x.dlen(), y.dlen())));
+        }
+        let (mut pq, mut px, mut py, mut nn, mut kk, mut xs, mut t, mut psc) = (w.dptr(), x.dptr(), y.dptr(), n, k, x_stride, rows, 0u64);
+        let big = n.div_ceil(64) * rows.div_ceil(64) >= 256;
+        let tile = if big { 64 } else { 32 };
+        let cfg = LaunchConfig { grid: (n.div_ceil(tile), rows.div_ceil(tile), 1), block: (128, 1, 1), shared_mem_bytes: 0 };
+        let f = if big { &self.tf32 } else { &self.tf32_s };
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut nn), param(&mut kk), param(&mut xs), param(&mut t), param(&mut psc)];
+        // SAFETY: params match both GEMM_TF32_ENTRY kernels in gemv.cu (no matrix scale); w holds n rows of k BF16 values and x / y
+        // were checked above; k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x and w keep every cp.async in bounds
+        // and aligned, and rows past `rows` or n are zero-filled, not read.
+        unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
     /// Q4-14d: [`Gemv::launch_mma`] work items for the routed slots that [`Gemv::sort_slots`] sorted: items of up to
     /// [`MMA_TOKENS`] slots of one expert, padded with empty ones, and `idx` (the sorted slots, its `xidx` and `yidx`).
     /// Returns the item count to launch with.

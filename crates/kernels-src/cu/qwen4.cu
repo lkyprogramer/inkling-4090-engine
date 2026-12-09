@@ -1244,3 +1244,30 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_read_ahead(Q4AheadSp
     }
     if (acc == 0x9E3779B9u) *sink = acc;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Q4-21 (ASTRAL_Q4_HC_MMA=1, P1, launches of more than 8 tokens): the gated-residual mix as astral_q4_hc_prep (a = silu(dz / S)
+// and the inject scales, one block per token), a TF32 GEMM d = up a on the [S H][R] BF16 plane (astral_gemm_bf16_tf32) and
+// astral_q4_hc_comb (in = sum over k of sigm(d) n, in astral_q4_hc_mix's order of k, times 1 / S). Only the dot products differ
+// (TF32 activations, the GEMM's order of sums).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_prep(const float* __restrict__ dz, unsigned dz_stride, float* __restrict__ a,
+                                                                    float* __restrict__ inj, unsigned R, unsigned S) { PDL_WAIT();
+    const unsigned t = blockIdx.x;
+    const float inv_s = 1.0f / (float)S;
+    const float* d = dz + (u64)t * dz_stride;
+    for (unsigned r = threadIdx.x; r < R; r += blockDim.x) a[(u64)t * R + r] = silu(d[r] * inv_s);
+    if (inj && threadIdx.x < S) inj[(u64)t * S + threadIdx.x] = 2.0f * sigm(d[R + threadIdx.x] * inv_s);
+}
+
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_comb(const float* __restrict__ n, const float* __restrict__ d, float* __restrict__ in,
+                                                                    unsigned S, unsigned H) { PDL_WAIT();
+    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    const float inv_s = 1.0f / (float)S;
+    float acc = 0.0f;
+    for (unsigned k = 0; k < S; ++k) {
+        const u64 o = ((u64)t * S + k) * H + i;
+        acc = fmaf(sigm(d[o]), n[o], acc);
+    }
+    in[(u64)t * H + i] = acc * inv_s;
+}

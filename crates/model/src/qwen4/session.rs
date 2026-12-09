@@ -738,6 +738,12 @@ fn row_positions(pos: u32, t: usize) -> Vec<i32> {
 struct Scratch {
     tmax: usize,
     lmax: usize,
+    /// Q4-21 (P1, opt-in, launches of more than 8 tokens): `ASTRAL_Q4_HC_MMA=1` runs the gated-residual mix through a TF32 GEMM
+    /// into `hcd` (`[tmax][S H]`) from `hca` (`[tmax][lowrank]`), empty when off; `ASTRAL_Q4_P1_ROUTER=1` the router through
+    /// [`mm`].
+    hca: DeviceBuffer<f32>,
+    hcd: DeviceBuffer<f32>,
+    p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
     n: DeviceBuffer<f32>,
@@ -1451,9 +1457,20 @@ impl Session {
         // check() guarantees every slot has exactly one owner.
         let (gdn, qsa): (Vec<MixState>, Vec<MixState>) = (gdn.into_iter().flatten().collect(), qsa.into_iter().flatten().collect());
         let t = tmax;
+        let flag = |name: &str| -> Result<bool> {
+            match std::env::var(name).as_deref() {
+                Err(_) | Ok("0") => Ok(false),
+                Ok("1") => Ok(true),
+                Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
+            }
+        };
+        let hc_mma = flag("ASTRAL_Q4_HC_MMA")?;
         let sc = Scratch {
             tmax,
             lmax,
+            hca: z(if hc_mma { t * r } else { 0 })?,
+            hcd: z(if hc_mma { t * sh } else { 0 })?,
+            p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
             n: z(t * sh)?,
@@ -2796,7 +2813,15 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let shw = (h * stn) as usize;
     ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
-    ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
+    if nt > 8 && !s.hcd.is_empty() {
+        // Q4-21 (P1): the dot products of the mix on tensor cores.
+        let r = sp.hc.lowrank;
+        ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
+        ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
+        ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
+    } else {
+        ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
+    }
     match tap {
         TapDst::None => {}
         TapDst::Host(a) => {
@@ -2900,8 +2925,13 @@ fn layer_forward(
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
-        // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input.
-        ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
+        // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input; Q4-21
+        // (ASTRAL_Q4_P1_ROUTER=1) moves a prefill's router onto the tensor cores too.
+        if s.p1_router && t > 8 {
+            mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
+        } else {
+            ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
+        }
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         let ids = s.ids.view(0, tk)?;
