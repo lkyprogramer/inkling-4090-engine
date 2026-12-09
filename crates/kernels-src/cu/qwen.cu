@@ -294,6 +294,100 @@ extern "C" __global__ void __launch_bounds__(256) astral_qw_gdn_recur8(const flo
     for (unsigned i = 0; i < 16u; ++i) st[(u64)i * GDN_D] = s[i];
 }
 
+// Q4-21 (opt-in ASTRAL_GDN_R16=1, launches of more than 16 tokens; P1): astral_qw_gdn_recur8 with each column split over 16 lanes
+// (8 rows each, four shuffle levels) and 16 columns per block: twice the blocks (two per SM) to hide the per-token latency. The
+// sums are in another order than recur8's. q / k rows skewed by 9 floats per 8-row group. grid = (vh, 128 / 16), 256 threads.
+#define GDN16_LD (16 * 9)
+extern "C" __global__ void __launch_bounds__(256, 2) astral_qw_gdn_recur16(const float* __restrict__ qkv, unsigned qkv_stride,
+                                                                          const float* __restrict__ beta, const float* __restrict__ g,
+                                                                          float* __restrict__ state, float* __restrict__ out,
+                                                                          unsigned ntok, unsigned kh, unsigned vh) { PDL_WAIT();
+    const unsigned h = blockIdx.x, lane = threadIdx.x & 31u, q = lane & 15u;
+    const unsigned jl = (threadIdx.x >> 5) * 2u + (lane >> 4);   // column within the block
+    const unsigned j = blockIdx.y * 16u + jl;
+    const unsigned hk = h / (vh / kh);
+    __shared__ float qs[GDN8_TC][GDN16_LD], ks[GDN8_TC][GDN16_LD], vs[GDN8_TC][16], gs[GDN8_TC], bs[GDN8_TC];
+    float s[8];
+    float* st = state + (u64)h * GDN_D * GDN_D + (u64)(q * 8u) * GDN_D + j;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) s[i] = st[(u64)i * GDN_D];
+    for (unsigned t0 = 0; t0 < ntok; t0 += GDN8_TC) {
+        const unsigned tc = min((unsigned)GDN8_TC, ntok - t0);
+        __syncthreads();
+        {
+            float qv[16], kv[16], vv[2];
+#pragma unroll
+            for (unsigned r = 0; r < 16u; ++r) {
+                const unsigned x = threadIdx.x + 256u * r, tt = x >> 7, i = x & 127u;
+                const float* row = qkv + (u64)(t0 + tt) * qkv_stride;
+                qv[r] = tt < tc ? row[(u64)hk * GDN_D + i] : 0.0f;
+                kv[r] = tt < tc ? row[(u64)kh * GDN_D + (u64)hk * GDN_D + i] : 0.0f;
+            }
+#pragma unroll
+            for (unsigned r = 0; r < 2u; ++r) {
+                const unsigned x = threadIdx.x + 256u * r, tt = x >> 4, c = x & 15u;
+                vv[r] = tt < tc ? qkv[(u64)(t0 + tt) * qkv_stride + 2u * (u64)kh * GDN_D + (u64)h * GDN_D + blockIdx.y * 16u + c] : 0.0f;
+            }
+            float gv = 0.0f, bv = 0.0f;
+            if (threadIdx.x < tc) {
+                gv = expf(g[(u64)(t0 + threadIdx.x) * vh + h]);
+                bv = beta[(u64)(t0 + threadIdx.x) * vh + h];
+            }
+#pragma unroll
+            for (unsigned r = 0; r < 16u; ++r) {
+                const unsigned x = threadIdx.x + 256u * r, tt = x >> 7, i = x & 127u;
+                qs[tt][(i >> 3) * 9u + (i & 7u)] = qv[r];
+                ks[tt][(i >> 3) * 9u + (i & 7u)] = kv[r];
+            }
+#pragma unroll
+            for (unsigned r = 0; r < 2u; ++r) {
+                const unsigned x = threadIdx.x + 256u * r;
+                vs[x >> 4][x & 15u] = vv[r];
+            }
+            if (threadIdx.x < GDN8_TC) {
+                gs[threadIdx.x] = gv;
+                bs[threadIdx.x] = bv;
+            }
+        }
+        __syncthreads();
+        for (unsigned tt = 0; tt < tc; ++tt) {
+            const float decay = gs[tt], bt = bs[tt];
+            const float* kq = ks[tt] + q * 9u;
+            const float* qq = qs[tt] + q * 9u;
+            float k0 = 0.0f, k1 = 0.0f;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; i += 2u) {
+                s[i] *= decay;
+                s[i + 1u] *= decay;
+                k0 = fmaf(s[i], kq[i], k0);
+                k1 = fmaf(s[i + 1u], kq[i + 1u], k1);
+            }
+            float kd = k0 + k1;
+            kd += __shfl_xor_sync(0xffffffffu, kd, 1);
+            kd += __shfl_xor_sync(0xffffffffu, kd, 2);
+            kd += __shfl_xor_sync(0xffffffffu, kd, 4);
+            kd += __shfl_xor_sync(0xffffffffu, kd, 8);
+            const float delta = (vs[tt][jl] - kd) * bt;
+            float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; i += 2u) {
+                s[i] = fmaf(kq[i], delta, s[i]);
+                s[i + 1u] = fmaf(kq[i + 1u], delta, s[i + 1u]);
+                o0 = fmaf(s[i], qq[i], o0);
+                o1 = fmaf(s[i + 1u], qq[i + 1u], o1);
+            }
+            float o = o0 + o1;
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            o += __shfl_xor_sync(0xffffffffu, o, 8);
+            if (q == 0) out[(u64)(t0 + tt) * vh * GDN_D + (u64)h * GDN_D + j] = o;
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) st[(u64)i * GDN_D] = s[i];
+}
+
 // Chunked gated delta rule (prefill): the same recurrence as astral_qw_gdn_recur, exactly
 // rearranged per chunk of C = 64 tokens (WY form). With cumulative log decay G (A = exp G),
 // state S0 at the chunk start and per-token corrections D:

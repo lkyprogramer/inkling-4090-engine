@@ -757,9 +757,12 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
 fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen::{GdnShape, QwenOps};
     let reg = KernelRegistry::load(ctx)?;
-    let (mut r8, mut c8) = (QwenOps::new(&reg)?, QwenOps::new(&reg)?);
-    r8.set_gdn_long(false, true)?;
-    c8.set_gdn_long(true, false)?;
+    // recur8 (the reference here), chunk8, recur16
+    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
+    ops[0].set_gdn_long(false, false, true)?;
+    ops[1].set_gdn_long(true, false, false)?;
+    ops[2].set_gdn_long(false, true, false)?;
+    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16"];
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x6DC8);
     let sh = GdnShape { k_heads: 16, v_heads: 32, head_dim: 128 };
@@ -773,25 +776,37 @@ fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let st0 = rng.vec_f32(vh * d * d, 0.05);
         let (db, da, dn, ddt) = (DeviceBuffer::from_slice(ctx, &b)?, DeviceBuffer::from_slice(ctx, &a)?, DeviceBuffer::from_slice(ctx, &neg_a)?, DeviceBuffer::from_slice(ctx, &dt)?);
         let mut res = Vec::new();
-        for ops in [&r8, &c8] {
+        let mut times = Vec::new();
+        for o in &ops {
             let mut q = DeviceBuffer::from_slice(ctx, &qkv)?;
             let mut st = DeviceBuffer::from_slice(ctx, &st0)?;
             let (mut be, mut g) = (DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?, DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?);
-            let mut o = DeviceBuffer::<f32>::zeroed(ctx, nt * vh * d)?;
-            ops.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut o, nt as u32, None)?;
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * vh * d)?;
+            o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32, None)?;
             stream.synchronize()?;
-            res.push((o.to_vec()?, st.to_vec()?));
+            res.push((y.to_vec()?, st.to_vec()?));
+            // Timing (prep + recurrence, in place again: the values no longer matter).
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..10 {
+                o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32, None)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
         }
-        let (eo, es) = (compare(&res[1].0, &res[0].0), compare(&res[1].1, &res[0].1));
-        let error = if eo.max_scaled >= es.max_scaled { eo } else { es };
-        out.push(CaseResult {
-            kernel: "astral_qw_gdn_chunk8",
-            case: format!("GDN 16/32 heads, {nt} tokens: outputs and final state vs astral_qw_gdn_recur8"),
-            pass: error.max_scaled <= 2e-4,
-            error,
-            tolerance: 2e-4,
-            info: Some(format!("outputs max_abs {:.3e}, state max_abs {:.3e}", eo.max_abs, es.max_abs)),
-        });
+        for i in 1..3 {
+            let (eo, es) = (compare(&res[i].0, &res[0].0), compare(&res[i].1, &res[0].1));
+            let error = if eo.max_scaled >= es.max_scaled { eo } else { es };
+            out.push(CaseResult {
+                kernel: names[i],
+                case: format!("GDN 16/32 heads, {nt} tokens: outputs and final state vs astral_qw_gdn_recur8"),
+                pass: error.max_scaled <= 2e-4,
+                error,
+                tolerance: 2e-4,
+                info: Some(format!("outputs max_abs {:.3e}, state max_abs {:.3e}; prep + recurrence {:.1} us vs recur8 {:.1} us", eo.max_abs, es.max_abs, times[i], times[0])),
+            });
+        }
     }
     Ok(())
 }

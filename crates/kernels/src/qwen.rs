@@ -63,6 +63,9 @@ pub struct QwenOps {
     /// opt-in, P1; before R8).
     gdn_chunk8: Function,
     gdn_c8: bool,
+    /// Q4-21: `astral_qw_gdn_recur16` (16 lanes per column) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R16=1`).
+    gdn_recur16: Function,
+    gdn_r16: bool,
     gdn_prep2: Function,
     gdn_scan2: Function,
     /// (chunked, two-pass) delta rule launchable on this device; see [`QwenOps::gdn_paths`].
@@ -120,6 +123,8 @@ impl QwenOps {
                 fc
             },
             gdn_c8: std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1"),
+            gdn_recur16: f("astral_qw_gdn_recur16")?,
+            gdn_r16: std::env::var_os("ASTRAL_GDN_R16").is_some_and(|v| v == "1"),
             gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
@@ -262,6 +267,8 @@ impl QwenOps {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
         } else if self.gdn_c8 && ntok > 16 && sh.qkv_width().is_multiple_of(4) && qkv.dptr().is_multiple_of(16) {
             Self::go(&self.gdn_chunk8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_C8_SMEM }, &mut p)
+        } else if self.gdn_r16 && ntok > 16 {
+            Self::go(&self.gdn_recur16, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 16, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else if self.gdn_r8 && ntok > 16 {
             Self::go(&self.gdn_recur8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
@@ -269,12 +276,14 @@ impl QwenOps {
         }
     }
 
-    /// Q4-21: launches of more than 16 tokens take `astral_qw_gdn_chunk8` (`ASTRAL_GDN_C8`) or `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`).
-    pub fn set_gdn_long(&mut self, c8: bool, r8: bool) -> Result<()> {
+    /// Q4-21: launches of more than 16 tokens take `astral_qw_gdn_chunk8` (`ASTRAL_GDN_C8`), `astral_qw_gdn_recur16` (`ASTRAL_GDN_R16`) or
+    /// `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`), in that order.
+    pub fn set_gdn_long(&mut self, c8: bool, r16: bool, r8: bool) -> Result<()> {
         if c8 {
             self.gdn_chunk8.set_max_dynamic_shared(GDN_C8_SMEM)?;
         }
         self.gdn_c8 = c8;
+        self.gdn_r16 = r16;
         self.gdn_r8 = r8;
         Ok(())
     }
