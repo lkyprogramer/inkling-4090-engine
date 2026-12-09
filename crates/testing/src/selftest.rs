@@ -322,14 +322,8 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x42B2);
     // (K, nbmax, tokens, position, score rows, distinct block keys (0: all))
-    let cases: [(u32, u32, u32, i32, u32, usize); 6] = [
-        (64, 517, 200, 1500, 200, 0),
-        (64, 517, 200, 1500, 64, 3),
-        (512, 6000, 40, 23000, 40, 0),
-        (512, 6000, 40, 23000, 40, 3),
-        (512, 51200, 6, 204000, 3, 0),
-        (16, 300, 37, 40, 37, 0),
-    ];
+    let cases: [(u32, u32, u32, i32, u32, usize); 6] =
+        [(64, 517, 200, 1500, 200, 0), (64, 517, 200, 1500, 64, 3), (512, 6000, 40, 23000, 40, 0), (512, 6000, 40, 23000, 40, 3), (512, 51200, 6, 204000, 3, 0), (16, 300, 37, 40, 37, 0)];
     let (ih, d, c) = (4u32, 128u32, 4u32);
     for (k, nbmax, t, pos, srows, distinct) in cases {
         let (tu, nu, du) = (t as usize, nbmax as usize, d as usize);
