@@ -509,6 +509,10 @@ pub struct Gemv {
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
     f16q_l: Function,
     q8_l: bool,
+    /// Q4-21: `astral_gemm_iq3_s_mma_p` (software-pipelined, the same bits as `astral_gemm_iq3_s_mma`) and whether IQ3_S
+    /// tensor-core launches take it (`ASTRAL_Q4_IQ_PIPE=1`, opt-in).
+    mma_iq3s_p: Function,
+    iq_pipe: bool,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
     mma_items: Function,
@@ -808,6 +812,8 @@ impl Gemv {
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
             q8_l: false,
+            mma_iq3s_p: f("astral_gemm_iq3_s_mma_p")?,
+            iq_pipe: false,
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -835,6 +841,13 @@ impl Gemv {
                 Some(v) if v == "1" => g.q8_l = true,
                 Some(v) if v == "0" => g.q8_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_GEMM_L={}: want 0 or 1", v.to_string_lossy()))),
+            }
+            // Q4-21 (default off): ASTRAL_Q4_IQ_PIPE=1 runs IQ3_S tensor-core launches software-pipelined (the same bits).
+            match std::env::var_os("ASTRAL_Q4_IQ_PIPE") {
+                None => {}
+                Some(v) if v == "1" => g.iq_pipe = true,
+                Some(v) if v == "0" => g.iq_pipe = false,
+                Some(v) => return Err(invalid(format!("ASTRAL_Q4_IQ_PIPE={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
             match std::env::var_os("ASTRAL_MOE_GROUP") {
@@ -1278,7 +1291,13 @@ impl Gemv {
                 param(&mut partial),
             ];
             let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
+            let f3 = if fi >= 2 && self.iq_pipe && m.ty == GemvType::Iq3S {
+                &self.mma_iq3s_p
+            } else if fi >= 2 {
+                &self.mma_iq[fi - 2]
+            } else {
+                &self.mma3[fi]
+            };
             // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
             // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
             // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.

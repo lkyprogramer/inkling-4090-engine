@@ -1904,6 +1904,165 @@ GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_s_mma, 7)
 GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_xxs_mma, 8)
 GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_s_mma, 9)
 
+// Q4-21 (opt-in ASTRAL_Q4_IQ_PIPE=1): astral_gemm_iq3_s_mma software-pipelined, with the same bits. The raw bytes of the next
+// 64-wide K stage (scale, high bits, signs, grid indices: six loads per unit) are fetched into registers and its activations
+// staged by cp.async before the current stage's mma, and decoded into the other shared buffer after it, so the global loads
+// overlap the tensor-core work. Every value (unit scale, f16 code, mma, accumulation order) is that of gemm_iq_mma<9>.
+struct Iq3sRaw { unsigned d, sb, qh, s2, q2a, q2b; };
+__device__ __forceinline__ Iq3sRaw iq3s_raw(const u8* b, unsigned g, unsigned h) {
+    Iq3sRaw r;
+    r.d = iq_u16(b, 0);
+    r.sb = __ldg(b + 106u + (g >> 1));
+    r.qh = __ldg(b + 66u + g);
+    r.s2 = iq_u16(b, 74u + 4u * g + 2u * h);
+    r.q2a = iq_u16(b, 2u + 8u * g + 4u * h);
+    r.q2b = iq_u16(b, 2u + 8u * g + 4u * h + 2u);
+    return r;
+}
+// iq_unit<9> on fetched bytes.
+__device__ __forceinline__ float iq3s_dec(const Iq3sRaw& r, unsigned g, unsigned h, float* w) {
+    const float scale = iq_f16(r.d) * (float)(1u + 2u * ((g & 1u) ? r.sb >> 4 : r.sb & 0xfu));
+#pragma unroll
+    for (unsigned l = 2u * h, i = 0; i < 2; ++l, ++i) {
+        const unsigned q2 = i ? r.q2b : r.q2a;
+        const unsigned i1 = (q2 & 0xffu) | ((r.qh << (8u - 2u * l)) & 256u);
+        const unsigned i2 = (q2 >> 8) | ((r.qh << (7u - 2u * l)) & 256u);
+        const u64 g1 = __ldg(iq3s_grid + i1), g2 = __ldg(iq3s_grid + i2);
+        const unsigned signs = (r.s2 >> (8u * i)) & 0xffu;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            w[8u * i + j] = iq_gs(g1, j, signs, j);
+            w[8u * i + j + 4u] = iq_gs(g2, j, signs, j + 4u);
+        }
+    }
+    return scale;
+}
+extern "C" __global__ void __launch_bounds__(128) astral_gemm_iq3_s_mma_p(
+    const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh, float* __restrict__ y, unsigned N,
+    unsigned K, u64 mat_qs, u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+    const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale,
+    unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();
+    (void)aux; (void)mat_aux;
+    __shared__ __align__(16) __half sa[2][G2_ROWS * G3_BROWH];
+    __shared__ float ssc[2][G2_ROWS * 4];
+    __shared__ __align__(16) __half sb[2][MMA_TOK * G3_BROWH];
+    __shared__ unsigned xrow[MMA_TOK];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G2_ROWS;
+    const unsigned* it = items + 3u * blockIdx.y;
+    const unsigned e = min(it[0], n_mats - 1u);
+    const unsigned start = min(it[1], idx_len);
+    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
+    if (count == 0 || row0 >= N) return;
+    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    __syncthreads();
+    const unsigned ntiles = (count + 7u) / 8u;
+    const unsigned bpr = K >> 8;
+    const u8* wbase = qs + e * mat_qs;
+    const unsigned KT_ALL = K / 64u;
+    const unsigned kt0 = blockIdx.z * kt_per_split;
+    if (kt0 >= KT_ALL) return;
+    const unsigned KT = min(kt_per_split, KT_ALL - kt0);
+    const bool split = gridDim.z > 1 && !partial;
+    if (partial) y += (u64)blockIdx.z * y_rows * N;
+    float acc[8][4];
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    // This thread's units of every stage: rows (tid / 4) and (tid / 4) + 32, unit tid % 4 of the stage (c = tid + 128 i of
+    // gemm_iq_mma's loop).
+    const unsigned uu = tid & 3u, r0 = tid >> 2;
+    const u8* rowp[2];
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i) rowp[i] = wbase + (u64)(row0 + r0 + 32u * i) * bpr * IqBlock<9>::B;
+    Iq3sRaw raw[2];
+    auto fetch = [&](unsigned k0) {
+        const unsigned u = (k0 >> 4) + uu;
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) raw[i] = iq3s_raw(rowp[i] + (u >> 4) * IqBlock<9>::B, (u >> 1) & 7u, u & 1u);
+    };
+    auto stage_x = [&](unsigned k0, unsigned buf) {
+        for (unsigned c = tid; c < ntiles * 64u; c += 128u) {
+            const unsigned j = c >> 3, part = c & 7u;
+            cp_async16(&sb[buf][j * G3_BROWH + part * 8u], xh + (u64)xrow[j] * K + k0 + part * 8u);
+        }
+        cp_async_commit();
+    };
+    auto decode = [&](unsigned k0, unsigned buf) {
+        const unsigned u = (k0 >> 4) + uu;
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) {
+            float w[16];
+            const unsigned r = r0 + 32u * i;
+            ssc[buf][r * 4u + uu] = iq3s_dec(raw[i], (u >> 1) & 7u, u & 1u, w);
+            __half2* dst = reinterpret_cast<__half2*>(&sa[buf][r * G3_BROWH + uu * 16u]);
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) dst[j] = __floats2half2_rn(w[2u * j], w[2u * j + 1u]);
+        }
+    };
+    fetch(kt0 * 64u);
+    stage_x(kt0 * 64u, 0u);
+    decode(kt0 * 64u, 0u);
+    cp_async_wait<0>();
+    __syncthreads();
+    for (unsigned ktl = 0; ktl < KT; ++ktl) {
+        const unsigned buf = ktl & 1u;
+        const bool more = ktl + 1u < KT;
+        const unsigned kn = (kt0 + ktl + 1u) * 64u;
+        if (more) {
+            fetch(kn);
+            stage_x(kn, buf ^ 1u);
+        }
+        const __half* A = sa[buf];
+        const __half* B = sb[buf];
+        const float* SC = ssc[buf];
+#pragma unroll
+        for (unsigned ks = 0; ks < 4; ++ks) {
+            unsigned a[4];
+            a[0] = *reinterpret_cast<const unsigned*>(A + rl * G3_BROWH + ks * 16u + 2u * t);
+            a[1] = *reinterpret_cast<const unsigned*>(A + rh * G3_BROWH + ks * 16u + 2u * t);
+            a[2] = *reinterpret_cast<const unsigned*>(A + rl * G3_BROWH + ks * 16u + 2u * t + 8u);
+            a[3] = *reinterpret_cast<const unsigned*>(A + rh * G3_BROWH + ks * 16u + 2u * t + 8u);
+            const float sl = SC[rl * 4u + ks], sh = SC[rh * 4u + ks];
+#pragma unroll
+            for (unsigned nt = 0; nt < 8; ++nt) {
+                if (nt < ntiles) {
+                    const __half* br = B + (nt * 8u + g) * G3_BROWH + ks * 16u + 2u * t;
+                    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    mma_f16(d, a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
+                    acc[nt][0] = fmaf(sl, d[0], acc[nt][0]);
+                    acc[nt][1] = fmaf(sl, d[1], acc[nt][1]);
+                    acc[nt][2] = fmaf(sh, d[2], acc[nt][2]);
+                    acc[nt][3] = fmaf(sh, d[3], acc[nt][3]);
+                }
+            }
+        }
+        if (more) {
+            decode(kn, buf ^ 1u);
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) {
+        if (nt < ntiles) {
+            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+            if (j0 < count) {
+                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
+                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
+            }
+            if (j1 < count) {
+                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
+                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
+            }
+        }
+    }
+}
+
 // =============================================================================================
 // NVFP4 decode GEMV v2: the block's int8 activations (K bytes + K/32 scales) are staged in
 // shared memory once; weights stream with ld.global.nc.L1::no_allocate (no L1 pollution).
