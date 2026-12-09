@@ -1557,8 +1557,8 @@ impl Session {
         let next_group = |end: &mut usize| -> Result<()> {
             if let Some(s) = &scope {
                 *end = (*end).max(s.carved()?);
-                // SAFETY: see above: the groups are used in disjoint phases of a layer.
-                unsafe { s.set_carved(mark)? };
+                // The groups are used in disjoint phases of a layer (see above).
+                s.set_carved(mark)?;
             }
             Ok(())
         };
@@ -1616,8 +1616,8 @@ impl Session {
         );
         next_group(&mut group_end)?;
         if let Some(s) = scope {
-            // SAFETY: moves past every group, so nothing carved later (there is nothing: the scope ends here) aliases them.
-            unsafe { s.set_carved(group_end)? };
+            // Past every group, so nothing carved later aliases them (and the scope ends here).
+            s.set_carved(group_end)?;
             s.finish()?;
         }
         let sc = Scratch {
