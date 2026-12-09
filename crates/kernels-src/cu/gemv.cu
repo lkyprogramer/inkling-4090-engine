@@ -4008,27 +4008,29 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
 // Q4-21 (opt-in ASTRAL_Q4_BF16_L=1, P1, launches of more than 16 rows): BF16 matrices of launch_tf32 on f16 mma in the tiles of
 // astral_gemm_q8_0_f16_l. Activations are rounded to f16 and the BF16 weights converted to f16 (exact unless below f16's normal
 // range) when stored to shared memory; f32 sums in k order. TF32 mma (gemm_bf16_tf32) runs at half the f16 rate on sm_89.
-extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u8* __restrict__ qs, const float* __restrict__ x,
-                                                                        float* __restrict__ y, unsigned N, unsigned K,
-                                                                        unsigned x_stride, unsigned T,
-                                                                        const float* __restrict__ mat_scale) { PDL_WAIT();
-    __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
-    __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
+// BM tokens x BN outputs per block of 256 threads: warps of WTM x 32 (WTM = BM / (8 / (BN / 32))).
+template <unsigned BM, unsigned BN>
+__device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) {
+    constexpr unsigned WNW = BN / 32u, WMW = 8u / WNW, WTM = BM / WMW, MI = WTM / 16u, AL = BM / 32u, BL = BN / 64u;
+    static_assert(WNW * WMW == 8u && MI >= 1u && AL >= 1u && BL >= 1u, "tile");
+    __shared__ __align__(16) __half as[2][BM][GL_LD];
+    __shared__ __align__(16) __half bs[2][BN][GL_LD];
     const u16* w = reinterpret_cast<const u16*>(qs);
     const unsigned kb = K / 32u;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
-    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * GL_BN;
-    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 32u;
-    float4 ra[4];
-    uint4 rb[2];
+    const unsigned m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const unsigned wm = (warp / WNW) * WTM, wn = (warp % WNW) * 32u;
+    float4 ra[AL];
+    uint4 rb[BL];
     auto load = [&](unsigned k0) {
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i) {
+        for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
-        for (unsigned i = 0; i < 2u; ++i) {   // 128 rows x 4 chunks of 8 BF16
+        for (unsigned i = 0; i < BL; ++i) {   // BN rows x 4 chunks of 8 BF16
             const unsigned idx = tid + 256u * i, r = idx >> 2, part = idx & 3u;
             rb[i] = n0 + r < N ? *reinterpret_cast<const uint4*>(w + (u64)(n0 + r) * K + k0 + part * 8u) : make_uint4(0u, 0u, 0u, 0u);
         }
@@ -4038,19 +4040,19 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u
     };
     auto store = [&](unsigned buf) {
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i) {
+        for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(ra[i].x, ra[i].y)), f16x2_rn(make_float2(ra[i].z, ra[i].w)));
         }
 #pragma unroll
-        for (unsigned i = 0; i < 2u; ++i) {
+        for (unsigned i = 0; i < BL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 2, part = idx & 3u;
             *reinterpret_cast<uint4*>(&bs[buf][r][part * 8u]) = make_uint4(bf2h(rb[i].x), bf2h(rb[i].y), bf2h(rb[i].z), bf2h(rb[i].w));
         }
     };
-    float acc[4][4][4];
+    float acc[MI][4][4];
 #pragma unroll
-    for (unsigned i = 0; i < 4u; ++i)
+    for (unsigned i = 0; i < MI; ++i)
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
     load(0u);
@@ -4061,14 +4063,14 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u
         if (kt + 1u < kb) load((kt + 1u) * 32u);
 #pragma unroll
         for (unsigned kk = 0; kk < 32u; kk += 16u) {
-            unsigned a[4][4], b[4][2];
+            unsigned a[MI][4], b[4][2];
 #pragma unroll
-            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
+            for (unsigned i = 0; i < MI; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
 #pragma unroll
             for (unsigned jj = 0; jj < 2u; ++jj)
                 ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1], &bs[buf][wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][kk + ((lane >> 3) & 1u) * 8u]);
 #pragma unroll
-            for (unsigned i = 0; i < 4u; ++i)
+            for (unsigned i = 0; i < MI; ++i)
 #pragma unroll
                 for (unsigned j = 0; j < 4u; ++j) mma_f16(acc[i][j], a[i], b[j][0], b[j][1]);
         }
@@ -4076,7 +4078,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u
         __syncthreads();
     }
 #pragma unroll
-    for (unsigned i = 0; i < 4u; ++i) {
+    for (unsigned i = 0; i < MI; ++i) {
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) {
             const unsigned n = n0 + wn + j * 8u + 2u * t4;
@@ -4091,6 +4093,22 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_l(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                        float* __restrict__ y, unsigned N, unsigned K,
+                                                                        unsigned x_stride, unsigned T,
+                                                                        const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_bf16_f16_t<GL_BM, GL_BN>(qs, x, y, N, K, x_stride, T, mat_scale);
+}
+
+// Q4-21 (opt-in ASTRAL_Q4_BF16_M=1): the same in 64 x 64 tiles, for launches whose 128 x 128 grid has fewer than 128 blocks (the
+// HC / router / GDN a-b matrices: 16 - 48 blocks on 128 SMs). Every output is the same sequence of mma steps: the same bits.
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_m(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                        float* __restrict__ y, unsigned N, unsigned K,
+                                                                        unsigned x_stride, unsigned T,
+                                                                        const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_bf16_f16_t<64u, 64u>(qs, x, y, N, K, x_stride, T, mat_scale);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_HC_FUSE=1, P1, with ASTRAL_Q4_HC_MMA): the gated-residual mix's dot products d = up a and its combine in one

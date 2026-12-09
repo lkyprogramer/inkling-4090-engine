@@ -520,6 +520,10 @@ pub struct Gemv {
     /// P1: f16 mma instead of TF32).
     bf16_l_fn: Function,
     bf16_l: bool,
+    /// Q4-21: `astral_gemm_bf16_f16_m` (64 x 64 tiles, the same bits) and whether those BF16_L launches whose 128 x 128 grid has
+    /// fewer than 128 blocks take it (`ASTRAL_Q4_BF16_M=1`, opt-in).
+    bf16_m_fn: Function,
+    bf16_m: bool,
     /// Q4-21: `astral_gemm_q8_0_s8_l` and whether Q8_0 launches of at least 256 rows and 1,024 outputs take it
     /// (`ASTRAL_Q4_DENSE_S8=1`, opt-in, P1: int8 activations, P0's bits), with the activations' workspace
     /// ([`Gemv::reserve_s8_workspace`]: the planes and the values they hold).
@@ -831,6 +835,8 @@ impl Gemv {
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
+            bf16_m_fn: f("astral_gemm_bf16_f16_m")?,
+            bf16_m: matches!(std::env::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             dense_s8: false,
             s8_ws: std::sync::Mutex::new(None),
@@ -944,6 +950,13 @@ impl Gemv {
 
     /// Q4-17Q H2b step 2: whether P1 prefill takes the tensor-core kernel for IQ experts (`ASTRAL_Q4_IQ_MMA`).
     /// Q4-21: with `on` [`Gemv::launch_mma`] runs IQ2_XXS / IQ3_XXS / IQ3_S matrices on the int8 kernels (`ASTRAL_Q4_IQ_S8=1`).
+    /// Q4-21: [`Gemv::launch_tf32`] runs BF16 launches of more than 16 rows on f16 mma (`ASTRAL_Q4_BF16_L`), small grids in
+    /// 64 x 64 tiles with `medium` (`ASTRAL_Q4_BF16_M`, the same bits).
+    pub fn set_bf16_l(&mut self, on: bool, medium: bool) {
+        self.bf16_l = on;
+        self.bf16_m = medium;
+    }
+
     pub fn set_iq_t128(&mut self, on: bool) {
         self.iq_t128 = on;
     }
@@ -1041,16 +1054,20 @@ impl Gemv {
         }
         // P1 launches only (more than 16 rows, as the other Q4-21 options), so a row's bits depend on its launch exactly as before.
         let large = self.bf16_l && m.ty == GemvType::Bf16 && rows > 16;
-        if large {
+        let medium = large && self.bf16_m && m.n.div_ceil(128) * rows.div_ceil(128) < 128;
+        if medium {
+            cfg = LaunchConfig { grid: (m.n.div_ceil(64), rows.div_ceil(64), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        } else if large {
             cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
         }
         let f = match big {
+            _ if medium => &self.bf16_m_fn,
             _ if large => &self.bf16_l_fn,
             true => &self.tf32,
             false => &self.tf32_s,
         };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-        // SAFETY: params match both GEMM_TF32_ENTRY kernels in gemv.cu; the plane was validated at upload and x / y by `check`;
+        // SAFETY: params match both GEMM_TF32_ENTRY kernels and astral_gemm_bf16_f16_l / _m in gemv.cu (the same signature); the plane was validated at upload and x / y by `check`;
         // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
         // rows past `rows` or n are zero-filled, not read.
         unsafe { f.launch(cfg, stream, &mut params) }

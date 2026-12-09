@@ -52,6 +52,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
     q8_s8_l_cases(ctx, &mut out)?;
+    bf16_m_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -750,6 +751,37 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
 /// Q4-21: `Gemv::launch_q8_s8_l` (int8 mma, 128 x 128 tiles) against `Gemv::launch_mma` on int8 activations (no f16 plane: the
 /// P0 int8 kernel) bit for bit: whole and partial 128-row and 128-token tiles (n 1088 = 8 x 128 + 64, 305 = 2 x 128 + 49 tokens),
 /// and one case with a matrix scale.
+/// Q4-21 ASTRAL_Q4_BF16_M: `astral_gemm_bf16_f16_m` (64 x 64 tiles) bit for bit against `astral_gemm_bf16_f16_l` (128 x 128) through
+/// [`Gemv::launch_tf32`], on small grids (where _m is taken) with partial tiles in both dimensions.
+fn bf16_m_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let (mut gl, mut gm) = (Gemv::new(&reg)?, Gemv::new(&reg)?);
+    gl.set_bf16_l(true, false);
+    gm.set_bf16_l(true, true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4B16);
+    for &(n, k, nt, scaled) in &[(320usize, 2048usize, 600usize, false), (256, 4096, 305, true), (32, 2048, 2048, false), (100, 512, 77, false)] {
+        let raw: Vec<u8> = rng.vec_f32(n * k, 0.25).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let sc = [1.375f32];
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], scaled.then_some(&sc[..]))?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        gl.launch_tf32(&stream, &m, &dx, k as u32, &mut y0, nt as u32)?;
+        gm.launch_tf32(&stream, &m, &dx, k as u32, &mut y1, nt as u32)?;
+        stream.synchronize()?;
+        let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+        let same = a.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+        let nz = b.iter().filter(|v| **v != 0.0).count();
+        out.push(exact(
+            "astral_gemm_bf16_f16_m",
+            format!("BF16 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_bf16_f16_l"),
+            same == a.len() && nz > a.len() / 2,
+            Some(format!("{same} of {} equal, {nz} nonzero", a.len())),
+        ));
+    }
+    Ok(())
+}
+
 fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::{MmaWork, QAct};
     let reg = KernelRegistry::load(ctx)?;
