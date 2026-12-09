@@ -750,8 +750,8 @@ struct Scratch {
     hc_mma: bool,
     /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
     hc_fuse: bool,
-    /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): a layer's attention inject also normalises the streams for its MLP step
-    /// ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
+    /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): an inject also normalises the streams for the next step (a layer's MLP step, or the next
+    /// visit's attention step) ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
     hc_irms: bool,
     n_ready: bool,
     p1_router: bool,
@@ -2239,7 +2239,8 @@ impl Session {
         ops.q4.rms_groups(stream, &m.hin, shw, &m.w.hnorm, &mut s.n, shw, group, groups, eps, nt)?;
         mm(ops, stream, &m.w.fc_h, &s.n, &mut s.x, t * stn as usize, &m.zids)?;
         ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
-        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None)?;
+        s.n_ready = false;
+        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None)?;
         m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
         if head {
             let hc = &m.w.head;
@@ -2529,6 +2530,7 @@ impl Session {
         let nt = t as u32;
         let shw = (h * stn) as usize;
         ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?;
+        s.n_ready = false;
         let mut ple_slot = 0;
         // LQ-PW05: the record's row widths and its next GDN visit.
         let (qkvz_row, vh2) = (((2 * sp.gdn.key_heads + sp.gdn.value_heads) * sp.gdn.key_dim + sp.gdn.value_heads * sp.gdn.value_dim) as usize, 2 * sp.gdn.value_heads as usize);
@@ -2599,7 +2601,14 @@ impl Session {
                 (None, Some(t), Some(tp)) => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
                 _ => TapDst::None,
             };
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap)?;
+            // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the MLP inject also normalises the next visit's attention streams, unless that visit
+            // starts with a PLE inject or the loop / teacher machinery may rewrite the streams in between.
+            let next_attn = plan
+                .visits
+                .get(vi + 1)
+                .filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none())
+                .map(|n| &w.layers[n.weight_layer as usize].attn_hc);
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn)?;
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates.
             if *recording && let Some(r) = rec.as_mut() {
                 if v.ple_inject {
@@ -2893,6 +2902,7 @@ fn layer_forward(
     capacity: u32,
     nt: u32,
     attn_in: TapDst<'_>,
+    next_attn: Option<&Hc>,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -2909,7 +2919,6 @@ fn layer_forward(
         ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
     }
-    s.n_ready = false;
     hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
@@ -2966,7 +2975,7 @@ fn layer_forward(
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
-    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, None, |s| {
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, next_attn, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
