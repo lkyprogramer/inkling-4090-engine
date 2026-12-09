@@ -750,6 +750,10 @@ struct Scratch {
     hc_mma: bool,
     /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
     hc_fuse: bool,
+    /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): a layer's attention inject also normalises the streams for its MLP step
+    /// ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
+    hc_irms: bool,
+    n_ready: bool,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
@@ -1482,6 +1486,8 @@ impl Session {
             hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
             hc_fuse,
+            hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
+            n_ready: false,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
@@ -2820,10 +2826,24 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
 /// given: dumps only, it synchronises the stream), run `sub` (which leaves its output in `s.o`),
 /// inject it back.
 #[allow(clippy::too_many_arguments)]
-fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: TapDst<'_>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn hc_step(
+    ops: &Ops,
+    st: &Stream,
+    sp: &Qwen4Spec,
+    hc: &Hc,
+    s: &mut Scratch,
+    nt: u32,
+    tap: TapDst<'_>,
+    next: Option<&Hc>,
+    sub: impl FnOnce(&mut Scratch) -> Result<()>,
+) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
-    ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+    // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the previous step's inject already left this step's normalised streams in `n`.
+    if !std::mem::take(&mut s.n_ready) {
+        ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+    }
     mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     if nt > 16 && s.hc_mma {
         // Q4-21 (P1): the dot products of the mix on tensor cores.
@@ -2851,6 +2871,12 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     }
     debug_assert!(hc.inject);
     sub(s)?;
+    if let Some(nx) = next.filter(|_| s.hc_irms)
+        && ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)?
+    {
+        s.n_ready = true;
+        return Ok(());
+    }
     ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
 }
 
@@ -2883,7 +2909,8 @@ fn layer_forward(
         ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
     }
-    hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, |s| match (&l.mixer, mix) {
+    s.n_ready = false;
+    hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
             let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };
@@ -2939,7 +2966,7 @@ fn layer_forward(
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
-    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, |s| {
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, None, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;

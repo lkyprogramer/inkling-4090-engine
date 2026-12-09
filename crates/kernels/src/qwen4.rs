@@ -114,6 +114,8 @@ pub struct Qwen4Ops {
     /// Q4-19: `astral_q4_rms_groups_2048`, `astral_q4_hc_mix_s4r256`, `astral_q4_router_r{4,8,16}` and whether
     /// decode launches use them (`ASTRAL_Q4_FAST_SMALL=1`; the same bits).
     rms_groups_2048: Function,
+    /// Q4-21: `astral_q4_hc_inject_rms_2048` ([`Qwen4Ops::hc_inject_rms`]).
+    hc_inject_rms_2048: Function,
     hc_mix_s4r256: Function,
     router_r: [Function; 3],
     fast_small: bool,
@@ -182,6 +184,7 @@ impl Qwen4Ops {
             argmax_rows: f("astral_q4_argmax_rows")?,
             read_ahead: f("astral_q4_read_ahead")?,
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
+            hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
@@ -510,6 +513,40 @@ impl Qwen4Ops {
         let (mut pi, mut po, mut dd, mut nn) = (input.dptr(), out.dptr(), d, n);
         let mut p = [param(&mut pi), param(&mut po), param(&mut dd), param(&mut nn)];
         Self::go(&self.div_u32, s, Self::cfg((n.div_ceil(256), 1, 1), 256, 0), &mut p)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): [`Qwen4Ops::hc_inject`] followed by [`Qwen4Ops::rms_groups`] of the updated rows into
+    /// `n` (group `hidden`, `streams` groups, both strides `streams * hidden`) in one pass, the same bits as the two launches.
+    /// Only the 2048-wide RMS kernel of `fast_small` has a fused form: returns false, launching nothing, otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_inject_rms(
+        &self,
+        s: &Stream,
+        x: &mut impl DevMut<f32>,
+        y: &impl Dev<f32>,
+        inj: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        n: &mut impl DevMut<f32>,
+        streams: u32,
+        hidden: u32,
+        eps: f32,
+        ntok: u32,
+    ) -> Result<bool> {
+        if !self.fast_small || hidden != 2048 || streams == 0 {
+            return Ok(false);
+        }
+        let (nt, width) = (ntok as usize, (streams * hidden) as usize);
+        if ntok == 0 || w.dlen() == 0 || !width.is_multiple_of(w.dlen()) {
+            return Err(invalid(format!("qwen4 hc_inject_rms: {streams} x {hidden}, weight {}", w.dlen())));
+        }
+        need("inject x", x.dlen(), nt * width)?;
+        need("inject y", y.dlen(), nt * hidden as usize)?;
+        need("inject scales", inj.dlen(), nt * streams as usize)?;
+        need("rms y", n.dlen(), nt * width)?;
+        let (mut px, mut py, mut pj, mut pw, mut wp, mut pn, mut st, mut e) = (x.dptr(), y.dptr(), inj.dptr(), w.dptr(), w.dlen() as u32, n.dptr(), streams, eps);
+        let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pw), param(&mut wp), param(&mut pn), param(&mut st), param(&mut e)];
+        Self::go(&self.hc_inject_rms_2048, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
+        Ok(true)
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.

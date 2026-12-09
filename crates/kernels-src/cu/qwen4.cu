@@ -1213,6 +1213,34 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048(cons
     for (unsigned j = 0; j < 8u; ++j) yr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
 }
 
+// Q4-21 (ASTRAL_Q4_HC_IRMS=1): astral_q4_hc_inject of row t (x[t][g][i] += y[t][i] inj[t][g]) and astral_q4_rms_groups_2048 of
+// the updated stream g into n in one pass: the same fmaf per value, the same sum order, so the same bits as the two launches.
+// x and n are [T][S][2048]; w period w_period. grid = (S, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_rms_2048(float* __restrict__ x, const float* __restrict__ y,
+                                                                               const float* __restrict__ inj, const float* __restrict__ w,
+                                                                               unsigned w_period, float* __restrict__ n, unsigned S,
+                                                                               float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    float* xr = x + ((u64)t * S + g) * 2048u;
+    const float* yr = y + (u64)t * 2048u;
+    const float sj = inj[(u64)t * S + g];
+    float v[8], wv[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        v[j] = fmaf(yr[threadIdx.x + 256u * j], sj, xr[threadIdx.x + 256u * j]);
+        xr[threadIdx.x + 256u * j] = v[j];
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) wv[j] = w[((u64)g * 2048u + threadIdx.x + 256u * j) % w_period];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+    const float inv = rsqrtf(block_sum(ss) / 2048.0f + eps);
+    float* nr = n + ((u64)t * S + g) * 2048u;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) nr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
+}
+
 // astral_q4_hc_mix for S == 4 and R == 256: a warp's 32 up values (4 streams x 8 per lane) and 4 stream inputs are
 // loaded before the SiLU table is built; the dot products, sums and the mix are those of astral_q4_hc_mix.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
