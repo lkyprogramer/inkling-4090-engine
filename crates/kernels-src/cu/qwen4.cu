@@ -874,7 +874,7 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_attn_sparse8_g(cons
 // dims [64 w, 64 w + 64) of sum over slots of p V (V bytes times the V scale in f32, then rounded to f16). The partials
 // {M, L, acc} go where astral_q4_attn_sparse8_g puts them (heads per KV head at most 8, c at most 4).
 #define SPARSE_KST 272
-#define SPARSE_VST 80
+#define SPARSE_VST 72
 __device__ __forceinline__ unsigned q4_h2u(__half2 h) { return *reinterpret_cast<unsigned*>(&h); }
 __device__ __forceinline__ unsigned q4_e4m3x2_h(unsigned short v) {
     return q4_h2u(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v, __NV_E4M3)));
@@ -899,6 +899,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_attn_sparse8_mma(con
     __shared__ __align__(16) u8 vt[Q4_HD * SPARSE_VST];
     __shared__ __align__(16) __half pt[SPARSE_HG][SPARSE_SB * 4 + 8];
     __shared__ float kss[SPARSE_SB * 4], vss[SPARSE_SB * 4], wred[4][SPARSE_HG], mh[SPARSE_HG];
+    __shared__ u64 rows[SPARSE_SB * 4];
     const unsigned g = blockIdx.x, sp = blockIdx.y, z = blockIdx.z, hg = heads / kvh;
     const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
     const unsigned nb = (pos + 1u) / c, nk = (unsigned)nkept[z];
@@ -907,24 +908,43 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_attn_sparse8_mma(con
     const int* kbl = kept + (u64)z * K;
     const bool tail = sp == bsplits;
     const unsigned nslot = tail ? pos + 1u - nb * c : min(SPARSE_SB, nk - sp * SPARSE_SB) * c;
-    for (unsigned i = threadIdx.x; i < SPARSE_SB * 4u * 64u; i += blockDim.x) {   // per slot: 32 8-byte words of K, then 32 of V
-        const unsigned s = i >> 6, isv = (i >> 5) & 1u, wd = i & 31u;
-        uint2 w = make_uint2(0u, 0u);
-        float sc = 0.0f;
+    // The slots' KV rows first (~0 past the split), then every thread issues all its 16-byte loads before it stores any:
+    // the split's 32 KB arrive in about one memory latency instead of one per loop trip.
+    if (threadIdx.x < SPARSE_SB * 4u) {
+        const unsigned s = threadIdx.x;
+        u64 row = ~0ull;
+        float a = 0.0f, b = 0.0f;
         if (s < nslot) {
             const unsigned j = tail ? nb * c + s : (unsigned)kbl[sp * SPARSE_SB + s / c] * c + s % c;
-            const u64 row = (u64)j * kvh + g;
-            w = *reinterpret_cast<const uint2*>((isv ? vc : kc) + row * Q4_HD + wd * 8u);
-            if (wd == 0u) sc = (isv ? vs : ks)[row];
+            row = (u64)j * kvh + g;
+            a = ks[row];
+            b = vs[row];
         }
-        if (isv) {
-            const u8* b = reinterpret_cast<const u8*>(&w);
+        rows[s] = row;
+        kss[s] = a;
+        vss[s] = b;
+    }
+    __syncthreads();
+    {
+        const unsigned w = threadIdx.x >> 5, l = threadIdx.x & 31u;
+        uint4 kr[8], vr[8];
 #pragma unroll
-            for (unsigned e = 0; e < 8u; ++e) vt[(wd * 8u + e) * SPARSE_VST + s] = b[e];
-        } else {
-            *reinterpret_cast<uint2*>(kb + s * SPARSE_KST + wd * 8u) = w;
+        for (unsigned i = 0; i < 8u; ++i) {
+            // K: task w 8 + i is slots 2 (w 8 + i) and + 1, a lane one 16-byte word of one; V: word (w 8 + i) % 16 of 32 slots.
+            const unsigned tk = w * 8u + i;
+            const u64 rk = rows[2u * tk + (l >> 4)], rv = rows[(tk >> 4) * 32u + l];
+            kr[i] = rk != ~0ull ? *reinterpret_cast<const uint4*>(kc + rk * Q4_HD + (l & 15u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
+            vr[i] = rv != ~0ull ? *reinterpret_cast<const uint4*>(vc + rv * Q4_HD + (tk & 15u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
         }
-        if (wd == 0u) (isv ? vss : kss)[s] = sc;
+#pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) {
+            const unsigned tk = w * 8u + i;
+            *reinterpret_cast<uint4*>(kb + (2u * tk + (l >> 4)) * SPARSE_KST + (l & 15u) * 16u) = kr[i];
+            const u8* b = reinterpret_cast<const u8*>(&vr[i]);
+            const unsigned sv = (tk >> 4) * 32u + l, d0 = (tk & 15u) * 16u;
+#pragma unroll
+            for (unsigned e = 0; e < 16u; ++e) vt[(d0 + e) * SPARSE_VST + sv] = b[e];
+        }
     }
     __syncthreads();
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
