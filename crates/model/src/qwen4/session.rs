@@ -719,6 +719,7 @@ struct P1Moe {
     qx: QAct,
     qa: QAct,
     items: DeviceBuffer<u32>,
+    items128: DeviceBuffer<u32>,
     idx: DeviceBuffer<u32>,
     /// Q4-21 (`ASTRAL_Q4_MOE_NOREP=1`): each sorted slot's token (`idx / top_k`), so gate / up read `qx` quantised from the
     /// tokens' own rows (the same bits as from their copies).
@@ -1550,6 +1551,8 @@ impl Session {
                     qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
                     qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
                     items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
+                    // Q4-21 (ASTRAL_Q4_IQ_T128): the same work list in items of up to 128 slots, for the IQ int8 kernels.
+                    items128: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(128)))?,
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
                     xtok: DeviceBuffer::zeroed(ctx, t * k)?,
                     norep,
@@ -3077,18 +3080,30 @@ fn layer_forward(
         if p1 {
             let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
             ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
-            let ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
+            // Each launch takes the work list in the item size its kernel expects (Q4-21: 128 slots for the IQ int8 kernels
+            // under ASTRAL_Q4_IQ_T128); both lists come from the same sort, so idx is the same.
+            let (tg, td) = (ops.gemv.iq_s8_tok(&l.moe.gate_up), ops.gemv.iq_s8_tok(&l.moe.down));
+            let mut ni = 0;
+            if tg == astral_kernels::ops::MMA_TOKENS as u32 || td == astral_kernels::ops::MMA_TOKENS as u32 {
+                ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
+            }
+            let mut ni128 = 0;
+            if tg == 128 || td == 128 {
+                ni128 = ops.gemv.moe_mma_items_tok(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items128, &mut q.idx, 128)?;
+            }
+            let (ig, ng) = if tg == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
+            let (id, nd) = if td == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
             if norep {
                 ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
                 ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
-                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, t as u32, &mut s.gu, tk as u32, &q.items, ni, &q.xtok, &q.idx, tk as u32)?;
+                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, t as u32, &mut s.gu, tk as u32, ig, ng, &q.xtok, &q.idx, tk as u32)?;
             } else {
                 ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
-                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
+                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, ig, ng, &q.idx, &q.idx, tk as u32)?;
             }
             ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
             ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
-            ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, &q.items, ni, &q.idx, &q.idx, tk as u32)?;
+            ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
         } else {
             if sorted {
                 ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;

@@ -1666,7 +1666,11 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let mats = 8usize;
     let shapes = [(GemvType::Iq3S, 1024usize, 2048usize, 288usize), (GemvType::Iq3S, 2048, 512, 288), (GemvType::Iq3S, 1024, 2048, 9)];
     let more = [(GemvType::Iq3Xxs, 1024usize, 2048usize, 288usize), (GemvType::Iq3Xxs, 2048, 512, 288), (GemvType::Iq2Xxs, 1024, 2048, 288), (GemvType::Iq2Xxs, 2048, 512, 288)];
-    for (ty, n, k, slots) in shapes.into_iter().chain(more) {
+    // Q4-21 ASTRAL_Q4_IQ_T128: items of up to 128 slots (1,100 slots over 8 experts: most items hold more than 64).
+    let t128 = [(GemvType::Iq3S, 1024usize, 512usize, 1100usize), (GemvType::Iq3S, 1024, 2048, 288), (GemvType::Iq3Xxs, 1024, 512, 1100), (GemvType::Iq2Xxs, 1024, 512, 1100)];
+    let cases = shapes.into_iter().chain(more).map(|c| (c, false)).chain(t128.into_iter().map(|c| (c, true)));
+    for ((ty, n, k, slots), wide) in cases {
+        g.set_iq_t128(wide);
         let mut ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
         ids[5] = -1;
         ids[slots - 1] = 999;
@@ -1677,12 +1681,13 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let x = rng.vec_f32(slots * k, 1.0);
         let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &ids)?);
         let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
-        let max_items = mats + slots.div_ceil(astral_kernels::ops::MMA_TOKENS);
+        let tok = g.iq_s8_tok(&m);
+        let max_items = mats + slots.div_ceil(tok as usize);
         let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
         let mut qa = QAct::with_f16(ctx, k as u32, slots as u32)?;
         let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
         g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
-        let ni = g.moe_mma_items(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx)?;
+        let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
         g.quantize(&stream, &dx, k as u32, slots as u32, &mut qa)?;
         g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
         stream.synchronize()?;
@@ -1707,7 +1712,7 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let error = err_vs_l1(&got, &want, &l1);
         out.push(CaseResult {
             kernel: "astral_gemm_iq_s8",
-            case: format!("{ty:?} n{n} k{k} {slots} slots: vs int8-activation reference"),
+            case: format!("{ty:?} n{n} k{k} {slots} slots, items of {tok}: vs int8-activation reference"),
             error,
             tolerance: 1e-5,
             pass: nz == got.len() && error.max_scaled <= 1e-5,

@@ -443,6 +443,9 @@ pub struct Gemv {
     /// (`ASTRAL_Q4_IQ_S8=1`, opt-in: int8 activations).
     iq_s8_fn: [Function; 3],
     iq_s8: bool,
+    /// Q4-21 (ASTRAL_Q4_IQ_T128=1): the IQ int8 kernels over work items of up to 128 tokens ([`Gemv::iq_s8_tok`]).
+    iq_s8_t128_fn: [Function; 3],
+    iq_t128: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -734,6 +737,8 @@ impl Gemv {
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
             iq_s8_fn: [f("astral_gemm_iq2_xxs_s8")?, f("astral_gemm_iq3_xxs_s8")?, f("astral_gemm_iq3_s_s8")?],
             iq_s8: matches!(std::env::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
+            iq_s8_t128_fn: [f("astral_gemm_iq2_xxs_s8_t128")?, f("astral_gemm_iq3_xxs_s8_t128")?, f("astral_gemm_iq3_s_s8_t128")?],
+            iq_t128: matches!(std::env::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -939,6 +944,29 @@ impl Gemv {
 
     /// Q4-17Q H2b step 2: whether P1 prefill takes the tensor-core kernel for IQ experts (`ASTRAL_Q4_IQ_MMA`).
     /// Q4-21: with `on` [`Gemv::launch_mma`] runs IQ2_XXS / IQ3_XXS / IQ3_S matrices on the int8 kernels (`ASTRAL_Q4_IQ_S8=1`).
+    pub fn set_iq_t128(&mut self, on: bool) {
+        self.iq_t128 = on;
+    }
+
+    /// Q4-21: the work-item size [`Gemv::launch_mma`] expects for `m` (its items from [`Gemv::moe_mma_items_tok`]): 128 when
+    /// `m` takes the IQ int8 kernel and ASTRAL_Q4_IQ_T128 is on, else [`MMA_TOKENS`]. Activations must carry an f16 copy.
+    pub fn iq_s8_tok(&self, m: &GemvMatrix) -> u32 {
+        match self.iq_s8_index(m) {
+            Some(_) if self.iq_t128 => 128,
+            _ => MMA_TOKENS as u32,
+        }
+    }
+
+    fn iq_s8_index(&self, m: &GemvMatrix) -> Option<usize> {
+        let si = match m.ty {
+            GemvType::Iq2Xxs => 0,
+            GemvType::Iq3Xxs => 1,
+            GemvType::Iq3S => 2,
+            _ => return None,
+        };
+        (self.iq_s8 && m.k.is_multiple_of(256) && m.n.is_multiple_of(64)).then_some(si)
+    }
+
     pub fn set_iq_s8(&mut self, on: bool) {
         self.iq_s8 = on;
     }
@@ -1107,12 +1135,21 @@ impl Gemv {
     /// Returns the item count to launch with.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_mma_items(&self, stream: &Stream, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32, n_mats: u32, items: &mut DeviceBuffer<u32>, idx: &mut DeviceBuffer<u32>) -> Result<u32> {
-        let max_items = n_mats + slots.div_ceil(MMA_TOKENS as u32);
+        self.moe_mma_items_tok(stream, order, start, slots, n_mats, items, idx, MMA_TOKENS as u32)
+    }
+
+    /// [`Gemv::moe_mma_items`] with items of up to `tok` slots ([`Gemv::iq_s8_tok`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mma_items_tok(&self, stream: &Stream, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32, n_mats: u32, items: &mut DeviceBuffer<u32>, idx: &mut DeviceBuffer<u32>, tok: u32) -> Result<u32> {
+        if tok != MMA_TOKENS as u32 && tok != 128 {
+            return Err(invalid(format!("moe mma items: {tok} tokens per item")));
+        }
+        let max_items = n_mats + slots.div_ceil(tok);
         if slots == 0 || n_mats == 0 || n_mats > 1024 || order.dlen() < slots as usize || start.dlen() <= n_mats as usize || items.len() < 3 * max_items as usize || idx.len() < slots as usize {
             return Err(invalid(format!("moe mma items: {slots} slots, {n_mats} experts, items {}, idx {}", items.len(), idx.len())));
         }
-        let (mut po, mut ps, mut sl, mut nm, mut mi, mut pi, mut px) = (order.dptr(), start.dptr(), slots, n_mats, max_items, items.device_ptr(), idx.device_ptr());
-        let mut params = [param(&mut po), param(&mut ps), param(&mut sl), param(&mut nm), param(&mut mi), param(&mut pi), param(&mut px)];
+        let (mut po, mut ps, mut sl, mut nm, mut mi, mut pi, mut px, mut tk) = (order.dptr(), start.dptr(), slots, n_mats, max_items, items.device_ptr(), idx.device_ptr(), tok);
+        let mut params = [param(&mut po), param(&mut ps), param(&mut sl), param(&mut nm), param(&mut mi), param(&mut pi), param(&mut px), param(&mut tk)];
         let cfg = LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: params match astral_moe_mma_items in gemv.cu; start holds n_mats + 1 entries, order and idx `slots`,
         // items 3 * max_items words (checked above); the kernel clamps the slots and writes at most max_items items.
@@ -1351,13 +1388,7 @@ impl Gemv {
                 unsafe { self.zero.launch(zc, stream, &mut zp) }?;
             }
             let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            let s8 = match m.ty {
-                GemvType::Iq2Xxs => Some(0),
-                GemvType::Iq3Xxs => Some(1),
-                GemvType::Iq3S => Some(2),
-                _ => None,
-            };
-            if let Some(si) = s8.filter(|_| self.iq_s8 && m.k.is_multiple_of(256)) {
+            if let Some(si) = self.iq_s8_index(m) {
                 let mut params = [
                     param(&mut pq),
                     param(&mut px),
@@ -1377,10 +1408,11 @@ impl Gemv {
                     param(&mut ktps),
                     param(&mut partial),
                 ];
+                let f = if self.iq_t128 { &self.iq_s8_t128_fn[si] } else { &self.iq_s8_fn[si] };
                 // SAFETY: params match GEMM_IQ_S8_ENTRY; the IQ plane was validated at upload (k / 256 blocks per row), the int8 / scale planes hold max_slots >= x_rows rows of k, the work lists cover n_items /
-                // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index; n % 64 and
-                // k % 256 checked.
-                unsafe { self.iq_s8_fn[si].launch(cfg, stream, &mut params) }?;
+                // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index (an item's count
+                // to the kernel's token tile, which matches iq_s8_tok); n % 64 and k % 256 checked.
+                unsafe { f.launch(cfg, stream, &mut params) }?;
             } else {
                 let mut params = [
                     param(&mut pq),

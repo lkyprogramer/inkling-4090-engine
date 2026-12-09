@@ -1900,7 +1900,7 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
 // grid = (N / 64, items, splits), 128 threads; N % 64 == 0, K % 256 == 0.
 #define IS8_LD 80   // int8 smem row: 64 + 16 pad (conflict-free 32-bit fragment loads)
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p);   // below
-template <int F>
+template <int F, unsigned TOK>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                            float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
@@ -1908,25 +1908,25 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                                            unsigned kt_per_split, unsigned partial) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
-    __shared__ __align__(16) signed char sb[2][MMA_TOK][IS8_LD];
+    __shared__ __align__(16) signed char sb[2][TOK][IS8_LD];
     __shared__ __align__(16) float ssc[2][G2_ROWS][2];
-    __shared__ __align__(16) float sxd[2][2][MMA_TOK];   // [stage][32-group][token]
+    __shared__ __align__(16) float sxd[2][2][TOK];   // [stage][32-group][token]
     __shared__ __align__(8) unsigned sgrid[512];   // IQ3_S: 512 entries; IQ3_XXS: 256; IQ2_XXS: 256 x 8 bytes
     __shared__ unsigned char ssig[128];
     __shared__ unsigned smask[16];   // 0xff in byte j where bit j of the index is set
-    __shared__ unsigned xrow[MMA_TOK];
+    __shared__ unsigned xrow[TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
     const unsigned* it = items + 3u * blockIdx.y;
     const unsigned e = min(it[0], n_mats - 1u);
     const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
+    const unsigned count = min(min(it[2], TOK), idx_len - start);
     if (count == 0 || row0 >= N) return;
     const unsigned KT_ALL = K / 64u;
     const unsigned kt0 = blockIdx.z * kt_per_split;
     if (kt0 >= KT_ALL) return;
     const unsigned KT = min(kt_per_split, KT_ALL - kt0);
-    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
+    for (unsigned i = tid; i < TOK; i += blockDim.x) xrow[i] = min(xidx[start + min(i, count - 1u)], x_rows - 1u);
     for (unsigned i = tid; i < 512u; i += blockDim.x) {
         if constexpr (F == 9) sgrid[i] = iq3s_grid[i];
         else if constexpr (F == 8) { if (i < 256u) sgrid[i] = iq3xxs_grid[i]; }
@@ -2005,12 +2005,13 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             const unsigned j = c >> 2, part = c & 3u;
             cp_async16(&sb[buf][j][part * 16u], xq + (u64)xrow[j] * K + k0 + part * 16u);
         }
-        if (tid < 2u * ntok) cp_async4(&sxd[buf][tid & 1u][tid >> 1], xd + (u64)xrow[tid >> 1] * kb + (k0 >> 5) + (tid & 1u));
+        for (unsigned c = tid; c < 2u * ntok; c += blockDim.x) cp_async4(&sxd[buf][c & 1u][c >> 1], xd + (u64)xrow[c >> 1] * kb + (k0 >> 5) + (c & 1u));
         cp_async_commit();
     };
-    float acc[8][4];
+    constexpr unsigned NT = TOK / 8u;
+    float acc[NT][4];
 #pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    for (unsigned nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
     issue(0u, 0u);
     decode(0u, fetch(0u));
@@ -2033,7 +2034,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             ldsm_x4(a0, a1, a2, a3, &sa[buf][warp * 16u + (lane & 15u)][kk * 32u + (lane >> 4) * 16u]);
             const float sl = ssc[buf][rl][kk], sh = ssc[buf][rh][kk];
 #pragma unroll
-            for (unsigned np = 0; np < 4u; ++np) {
+            for (unsigned np = 0; np < NT / 2u; ++np) {
                 if (2u * np < ntiles) {
                     unsigned bb[2][2];
                     ldsm_x4(bb[0][0], bb[0][1], bb[1][0], bb[1][1], &sb[buf][np * 16u + ((lane >> 4) << 3) + (lane & 7u)][kk * 32u + ((lane >> 3) & 1u) * 16u]);
@@ -2061,7 +2062,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
     const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
 #pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) {
+    for (unsigned nt = 0; nt < NT; ++nt) {
         if (nt < ntiles) {
             const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
             if (j0 < count) {
@@ -2079,18 +2080,22 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
 #endif
 }
 
-#define GEMM_IQ_S8_ENTRY(NAME, F)                                                                                    \
+#define GEMM_IQ_S8_ENTRY(NAME, F, TOK)                                                                                    \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                          \
         const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
         unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,     \
         const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                         \
         const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();   \
-        gemm_iq_s8<F>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
+        gemm_iq_s8<F, TOK>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
                       kt_per_split, partial);                                                                          \
     }
-GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8, 5)
-GEMM_IQ_S8_ENTRY(astral_gemm_iq3_xxs_s8, 8)
-GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8, 9)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8, 5, 64u)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_xxs_s8, 8, 64u)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8, 9, 64u)
+// Q4-21 (ASTRAL_Q4_IQ_T128=1): the same with work items of up to 128 tokens (each block decodes its rows once per 128 tokens).
+GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8_t128, 5, 128u)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_xxs_s8_t128, 8, 128u)
+GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8_t128, 9, 128u)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
@@ -3404,24 +3409,24 @@ GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w4, 4)
 // idx receives the sorted slots, clamped to the launch, as launch_mma's xidx and yidx. One block.
 extern "C" __global__ void __launch_bounds__(1024) astral_moe_mma_items(const int* __restrict__ order, const int* __restrict__ start,
                                                                      unsigned slots, unsigned n_mats, unsigned max_items,
-                                                                     unsigned* __restrict__ items, unsigned* __restrict__ idx) { PDL_WAIT();
+                                                                     unsigned* __restrict__ items, unsigned* __restrict__ idx, unsigned tok) { PDL_WAIT();
     __shared__ unsigned first[1025];
     if (threadIdx.x == 0) {
         unsigned a = 0u;
         for (unsigned e = 0; e < n_mats; ++e) {
             first[e] = a;
             const unsigned b = min((unsigned)start[e], slots), c = max(min((unsigned)start[e + 1], slots), b);
-            a += (c - b + MMA_TOK - 1u) / MMA_TOK;
+            a += (c - b + tok - 1u) / tok;
         }
         first[n_mats] = min(a, max_items);
     }
     __syncthreads();
     for (unsigned e = threadIdx.x; e < n_mats; e += blockDim.x) {
         const unsigned b = min((unsigned)start[e], slots), c = max(min((unsigned)start[e + 1], slots), b);
-        for (unsigned j = first[e], s = b; s < c && j < max_items; ++j, s += MMA_TOK) {
+        for (unsigned j = first[e], s = b; s < c && j < max_items; ++j, s += tok) {
             items[3u * j] = e;
             items[3u * j + 1u] = s;
-            items[3u * j + 2u] = min((unsigned)MMA_TOK, c - s);
+            items[3u * j + 2u] = min(tok, c - s);
         }
     }
     for (unsigned j = first[n_mats] + threadIdx.x; j < max_items; j += blockDim.x) {
