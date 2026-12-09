@@ -52,6 +52,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     split_k_cases(ctx, &mut out)?;
     q8_mma4_cases(ctx, &mut out)?;
     q8_s8_l_cases(ctx, &mut out)?;
+    q8_s8_b128_cases(ctx, &mut out)?;
     bf16_m_cases(ctx, &mut out)?;
     gdn_c8_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
@@ -781,9 +782,6 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
     Ok(())
 }
 
-/// Q4-21: `Gemv::launch_q8_s8_l` (int8 mma, 128 x 128 tiles) against `Gemv::launch_mma` on int8 activations (no f16 plane: the
-/// P0 int8 kernel) bit for bit: whole and partial 128-row and 128-token tiles (n 1088 = 8 x 128 + 64, 305 = 2 x 128 + 49 tokens),
-/// and one case with a matrix scale.
 /// Q4-21 ASTRAL_GDN_C8: `astral_qw_gdn_chunk8` (8-token sub-chunks) against `astral_qw_gdn_recur8` (one token at a time) on
 /// Qwen4's GDN shape: outputs and the final state, from a nonzero state, with token counts that leave partial stages and sub-chunks.
 fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -874,6 +872,9 @@ fn bf16_m_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
+/// Q4-21: `Gemv::launch_q8_s8_l` (int8 mma, 128 x 128 tiles) against `Gemv::launch_mma` on int8 activations (no f16 plane: the
+/// P0 int8 kernel) bit for bit: whole and partial 128-row and 128-token tiles (n 1088 = 8 x 128 + 64, 305 = 2 x 128 + 49 tokens),
+/// and one case with a matrix scale.
 fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::{MmaWork, QAct};
     let reg = KernelRegistry::load(ctx)?;
@@ -934,6 +935,111 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         }
         g.set_s8_ks(1)?;
     }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_DENSE=q8b: `Gemv::quantize_b128` against a host reference (one scale per 128 values, round to nearest even),
+/// and `Gemv::launch_q8_s8_l` on a b128 matrix (`astral_gemm_q8_0_s8_g4` / `_g2`) against an f64 reference from the same int8
+/// values and scales (P1: int32 sums of 4 / 2 blocks); GPU times against `astral_gemm_q8_0_s8_l` on the same planes.
+fn q8_s8_b128_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0xB128);
+    for &(n, k, nt) in &[(1088usize, 2048usize, 305usize), (4096, 2048, 2048)] {
+        let mut raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+        // one scale per 128 values: every block takes its group's first scale
+        for row in raw.chunks_exact_mut(k / 32 * 34) {
+            for grp in row.chunks_exact_mut(4 * 34) {
+                let d = [grp[0], grp[1]];
+                for b in 1..4 {
+                    grp[b * 34..b * 34 + 2].copy_from_slice(&d);
+                }
+            }
+        }
+        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+        let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
+        let x = rng.vec_f32(nt * k, 1.0);
+        let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let mut qa = QAct::new(ctx, k as u32, nt as u32)?;
+        g.quantize_b128(&stream, &dx, k as u32, nt as u32, &mut qa)?;
+        stream.synchronize()?;
+        let (xq, xd) = qa.to_host()?;
+        let mut qbad = 0usize;
+        for t in 0..nt {
+            for grp in 0..k / 128 {
+                let v = &x[t * k + grp * 128..t * k + grp * 128 + 128];
+                let a = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+                let d = a * (1.0 / 127.0);
+                for b in 0..4 {
+                    if xd[t * (k / 32) + grp * 4 + b].to_bits() != d.to_bits() {
+                        qbad += 1;
+                    }
+                }
+                for (i, &f) in v.iter().enumerate() {
+                    let q = if a == 0.0 { 0 } else { (f / d).round_ties_even() as i32 };
+                    if i32::from(xq[t * k + grp * 128 + i]) != q {
+                        qbad += 1;
+                    }
+                }
+            }
+        }
+        out.push(exact("astral_quantize_x_q8_b128", format!("k{k} t{nt}: values and scales vs host"), qbad == 0, Some(format!("{qbad} mismatches"))));
+        // f64 reference for the first 64 tokens
+        let rows_ref = nt.min(64);
+        let per = k / 32;
+        let mut want = vec![0f32; rows_ref * n];
+        for t in 0..rows_ref {
+            for c in 0..n {
+                let blk = &raw[c * per * 34..(c + 1) * per * 34];
+                let mut s = 0f64;
+                for b in 0..per {
+                    let dw = f64::from(astral_quant::f16_to_f32(u16::from_le_bytes([blk[b * 34], blk[b * 34 + 1]])));
+                    let mut dot = 0i64;
+                    for i in 0..32 {
+                        dot += i64::from(blk[b * 34 + 2 + i] as i8) * i64::from(xq[t * k + b * 32 + i]);
+                    }
+                    s += dot as f64 * dw * f64::from(xd[t * per + b]);
+                }
+                want[t * n + c] = s as f32;
+            }
+        }
+        let mut times = Vec::new();
+        for kg in [4u32, 2, 0] {
+            m.b128 = kg != 0;
+            if kg != 0 {
+                g.set_s8_g(kg)?;
+            }
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+            g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y)?;
+            stream.synchronize()?;
+            let got = y.to_vec()?;
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..10 {
+                g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
+            if kg != 0 {
+                let error = compare(&got[..rows_ref * n], &want);
+                out.push(CaseResult {
+                    kernel: if kg == 4 { "astral_gemm_q8_0_s8_g4" } else { "astral_gemm_q8_0_s8_g2" },
+                    case: format!("b128 Q8_0 n{n} k{k} t{nt}: first {rows_ref} tokens vs f64 reference"),
+                    pass: error.max_scaled <= 1e-5,
+                    error,
+                    tolerance: 1e-5,
+                    info: None,
+                });
+            }
+        }
+        if let Some(last) = out.last_mut() {
+            last.info = Some(format!("GPU us: g4 {:.1}, g2 {:.1}, s8_l {:.1}", times[0], times[1], times[2]));
+        }
+    }
+    g.set_s8_g(4)?;
     Ok(())
 }
 

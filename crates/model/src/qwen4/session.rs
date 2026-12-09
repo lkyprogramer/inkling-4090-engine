@@ -98,6 +98,8 @@ struct Load<'a> {
     bytes: usize,
     /// Q4-17a: [`Load::dense`] converts to Q8_0 (`ASTRAL_Q4_DENSE=q8`), except the groups in `dense_keep`.
     dense_q8: bool,
+    /// Q4-21 (`ASTRAL_Q4_DENSE=q8b`, P1): with `dense_q8`, one Q8_0 scale per 128 values of k ([`bf16_rows_q8_0_b128`]).
+    dense_b128: bool,
     dense_keep: Vec<String>,
     /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
     experts_gguf: Option<Gguf>,
@@ -121,6 +123,39 @@ pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result
         row.extend(src.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)));
         let o = start + r * per_row;
         astral_quant::quantize_q8_0_into(&row, &mut blocks[o..o + per_row])?;
+    }
+    Ok(())
+}
+
+/// Q4-21 (`ASTRAL_Q4_DENSE=q8b`): [`bf16_rows_q8_0`] with one scale per 128 values (`k % 128 == 0`): `d = amax / 127` over the
+/// 128, values rounded to nearest as in `astral_quant::quantize_q8_0_into`, and `d` (as f16) stored in all four of their blocks.
+pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result<()> {
+    if k == 0 || !k.is_multiple_of(128) || !b.len().is_multiple_of(2 * k) {
+        return Err(bad(format!("Q8_0 b128 rows: {} bytes are not BF16 rows of {k} values (a multiple of 128)", b.len())));
+    }
+    let start = blocks.len();
+    blocks.resize(start + b.len() / (2 * k) * (k / 32 * 34), 0u8);
+    let mut g = [0f32; 128];
+    for (gi, (out, src)) in blocks[start..].chunks_exact_mut(4 * 34).zip(b.chunks_exact(2 * 128)).enumerate() {
+        for (v, c) in g.iter_mut().zip(src.as_chunks::<2>().0) {
+            *v = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
+        }
+        let mut amax = 0f32;
+        for &v in &g {
+            if !v.is_finite() {
+                return Err(bad(format!("Q8_0 b128: non-finite input in group {gi}")));
+            }
+            amax = amax.max(v.abs());
+        }
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let dh = astral_quant::f32_to_f16(d);
+        for (blk, vs) in out.chunks_exact_mut(34).zip(g.chunks_exact(32)) {
+            blk[..2].copy_from_slice(&dh.to_le_bytes());
+            for (byte, &v) in blk[2..].iter_mut().zip(vs) {
+                *byte = ((v * id).round() as i8) as u8;
+            }
+        }
     }
     Ok(())
 }
@@ -207,10 +242,15 @@ impl Load<'_> {
             }
             k = *cols;
             n += rows;
-            bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
+            if self.dense_b128 && k.is_multiple_of(128) {
+                bf16_rows_q8_0_b128(&b, k as usize, &mut blocks)?;
+            } else {
+                bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
+            }
         }
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
+        let mut m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
+        m.b128 = self.dense_b128 && k.is_multiple_of(128);
         self.bytes += m.bytes();
         Ok(m)
     }
@@ -502,10 +542,12 @@ impl Weights {
             return Err(bad(format!("unsupported shapes: QSA head {} GDN {}x{} conv {} indexer kv heads {}", s.qsa.head_dim, s.gdn.key_dim, s.gdn.value_dim, s.gdn.conv_kernel, s.qsa.index_kv_heads)));
         }
         // Q4-17a (default bf16): ASTRAL_Q4_DENSE=q8 loads the dense trunk matrices in Q8_0 (see Weights::dense).
-        let dense_q8 = match std::env::var("ASTRAL_Q4_DENSE").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
-            Ok("q8") => true,
-            v => return Err(bad(format!("ASTRAL_Q4_DENSE={v:?}: want bf16 or q8"))),
+        // Q4-21 (P1): ASTRAL_Q4_DENSE=q8b is q8 with one scale per 128 values of k (see bf16_rows_q8_0_b128).
+        let (dense_q8, dense_b128) = match std::env::var("ASTRAL_Q4_DENSE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
+            Ok("q8") => (true, false),
+            Ok("q8b") => (true, true),
+            v => return Err(bad(format!("ASTRAL_Q4_DENSE={v:?}: want bf16, q8 or q8b"))),
         };
         // ASTRAL_Q4_DENSE_KEEP=g1,g2 (with q8): those groups stay BF16.
         const GROUPS: [&str; 5] = ["lm_head", "gdn", "qsa", "shared", "ple"];
@@ -522,7 +564,7 @@ impl Weights {
         let dense = if !dense_q8 {
             "bf16".to_string()
         } else if dense_keep.is_empty() {
-            "q8".to_string()
+            if dense_b128 { "q8b" } else { "q8" }.to_string()
         } else {
             format!("q8 keep {}", dense_keep.join(","))
         };
@@ -547,7 +589,7 @@ impl Weights {
             v => return Err(bad(format!("ASTRAL_Q4_HC_Q8={v:?}: want 0 or 1"))),
         };
         let dense = if hc_q8 { format!("{dense} + hc q8") } else { dense };
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, experts_gguf, hc_q8 };
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, experts_gguf, hc_q8 };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -2181,7 +2223,7 @@ impl Session {
             return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
         }
         let sp = self.w.spec.clone();
-        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_keep: Vec::new(), experts_gguf: None, hc_q8: false };
+        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_b128: false, dense_keep: Vec::new(), experts_gguf: None, hc_q8: false };
         let w = MtpWeights::load(&mut l, &sp)?;
         let q = &sp.qsa;
         let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);
@@ -3170,6 +3212,25 @@ mod tests {
         let p = row_positions(1000, 1024);
         assert_eq!(p.len(), 8);
         assert_eq!(p[7], 1000 + 7 * SPARSE_ROWS as i32);
+    }
+
+    #[test]
+    fn bf16_rows_q8_0_b128_shares_one_scale_per_128() {
+        let row: Vec<f32> = (0..256).map(|i| ((i * 37) % 101) as f32 * 0.125 - 6.0).collect();
+        let raw = bf16(&row);
+        let mut got = Vec::new();
+        super::bf16_rows_q8_0_b128(&raw, 256, &mut got).unwrap();
+        assert_eq!(got.len(), 8 * 34);
+        for g in 0..2 {
+            let d0 = &got[g * 136..g * 136 + 2];
+            for b in 1..4 {
+                assert_eq!(&got[g * 136 + b * 34..g * 136 + b * 34 + 2], d0);
+            }
+            let amax = row[g * 128..g * 128 + 128].iter().fold(0f32, |a, v| a.max(v.abs()));
+            assert!(got[g * 136 + 2..g * 136 + 136].chunks(34).flat_map(|c| c.iter().take(32)).any(|&q| q as i8 == 127 || q as i8 == -127));
+            assert!(amax > 0.0);
+        }
+        assert!(super::bf16_rows_q8_0_b128(&raw, 64, &mut got).is_err());
     }
 
     #[test]
