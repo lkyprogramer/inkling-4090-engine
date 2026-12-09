@@ -1899,11 +1899,7 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
 // raw weight fields in registers while the current stage runs; the grid and sign tables in shared memory.
 // grid = (N / 64, items, splits), 128 threads; N % 64 == 0, K % 256 == 0.
 #define IS8_LD 80   // int8 smem row: 64 + 16 pad (conflict-free 32-bit fragment loads)
-// Bytes j of v negated where bit j of the nibble s is set (two's complement per byte).
-__device__ __forceinline__ unsigned iq_s8_signs(unsigned v, unsigned s) {
-    const unsigned m = (((s & 0xfu) * 0x00204081u) & 0x01010101u) * 0xffu;
-    return __vsub4(v ^ m, m);
-}
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p);   // below
 template <int F>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                            float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
@@ -1917,6 +1913,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     __shared__ __align__(16) float sxd[2][2][MMA_TOK];   // [stage][32-group][token]
     __shared__ __align__(8) unsigned sgrid[512];   // IQ3_S: 512 entries; IQ3_XXS: 256; IQ2_XXS: 256 x 8 bytes
     __shared__ unsigned char ssig[128];
+    __shared__ unsigned smask[16];   // 0xff in byte j where bit j of the index is set
     __shared__ unsigned xrow[MMA_TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
@@ -1936,6 +1933,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         else sgrid[i] = (unsigned)(iq2xxs_grid[i >> 1] >> (32u * (i & 1u)));
     }
     if (tid < 128u) ssig[tid] = ksigns_iq2xs[tid];
+    if (tid < 16u) smask[tid] = ((tid * 0x00204081u) & 0x01010101u) * 0xffu;
     __syncthreads();
     const unsigned ntiles = (count + 7u) / 8u, ntok = ntiles * 8u;
     const unsigned kb = K >> 5;
@@ -1964,6 +1962,11 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         }
         return w;
     };
+    // Bytes of v negated where the nibble's bits are set: (v ^ 0xff) + 1 per byte, no carry since every grid byte is >= 1.
+    auto sgn = [&](unsigned v, unsigned nib) {
+        const unsigned m = smask[nib & 0xfu];
+        return (v ^ m) + (m & 0x01010101u);
+    };
     auto decode = [&](unsigned buf, const Raw& w) {
         unsigned o[8];
         float sc;
@@ -1971,7 +1974,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
 #pragma unroll
             for (unsigned p = 0; p < 8u; ++p) {
                 const unsigned idx = (((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu) | (((w.w3 >> p) & 1u) << 8);
-                o[p] = iq_s8_signs(sgrid[idx], w.w4 >> (4u * p));
+                o[p] = sgn(sgrid[idx], w.w4 >> (4u * p));
             }
             sc = iq_f16(w.w0 & 0xffffu) * (float)(1u + 2u * (w.w0 >> 16));
         } else if constexpr (F == 8) {   // IQ3_XXS: 8 quads, 8-bit grid index, signs by 7-bit ksigns index per 8
@@ -1979,7 +1982,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             for (unsigned p = 0; p < 8u; ++p) {
                 const unsigned idx = ((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu;
                 const unsigned sg = ssig[(w.w3 >> (7u * (p >> 1))) & 127u];
-                o[p] = iq_s8_signs(sgrid[idx], sg >> (4u * (p & 1u)));
+                o[p] = sgn(sgrid[idx], sg >> (4u * (p & 1u)));
             }
             sc = iq_f16(w.w0) * (0.5f + (float)(w.w3 >> 28)) * 0.5f;
         } else {   // IQ2_XXS: 4 octets, 8-bit index into 8-byte entries, signs by 7-bit ksigns index per 8
@@ -1987,8 +1990,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             for (unsigned l = 0; l < 4u; ++l) {
                 const unsigned idx = (w.w1 >> (8u * l)) & 0xffu;
                 const unsigned sg = ssig[(w.w2 >> (7u * l)) & 127u];
-                o[2u * l] = iq_s8_signs(sgrid[2u * idx], sg);
-                o[2u * l + 1u] = iq_s8_signs(sgrid[2u * idx + 1u], sg >> 4);
+                o[2u * l] = sgn(sgrid[2u * idx], sg);
+                o[2u * l + 1u] = sgn(sgrid[2u * idx + 1u], sg >> 4);
             }
             sc = iq_f16(w.w0) * (0.5f + (float)(w.w2 >> 28)) * 0.25f;
         }
@@ -2023,25 +2026,29 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         }
 #pragma unroll
         for (unsigned kk = 0; kk < 2u; ++kk) {
-            const unsigned c0 = kk * 32u + 4u * t;
-            const unsigned a0 = *reinterpret_cast<const unsigned*>(&sa[buf][rl][c0]);
-            const unsigned a1 = *reinterpret_cast<const unsigned*>(&sa[buf][rh][c0]);
-            const unsigned a2 = *reinterpret_cast<const unsigned*>(&sa[buf][rl][c0 + 16u]);
-            const unsigned a3 = *reinterpret_cast<const unsigned*>(&sa[buf][rh][c0 + 16u]);
+            // ldmatrix.x4 roles (int8 pairs as b16): A matrices (rows 0-7 / 8-15) x (bytes 0-15 / 16-31) = a0, a1, a2, a3;
+            // B matrices (token tile 2p / 2p + 1) x (bytes 0-15 / 16-31) = b0, b1 of each tile.
+            unsigned a0, a1, a2, a3;
+            ldsm_x4(a0, a1, a2, a3, &sa[buf][warp * 16u + (lane & 15u)][kk * 32u + (lane >> 4) * 16u]);
             const float sl = ssc[buf][rl][kk], sh = ssc[buf][rh][kk];
 #pragma unroll
-            for (unsigned nt = 0; nt < 8; ++nt) {
-                if (nt < ntiles) {
-                    const unsigned j = nt * 8u + g, j0 = nt * 8u + 2u * t;
-                    const unsigned b0 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0]);
-                    const unsigned b1 = *reinterpret_cast<const unsigned*>(&sb[buf][j][c0 + 16u]);
-                    const float2 xx = *reinterpret_cast<const float2*>(&sxd[buf][kk][j0]);
-                    int c[4];
-                    mma_k32(c, a0, a1, a2, a3, b0, b1);
-                    acc[nt][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nt][0]);
-                    acc[nt][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nt][1]);
-                    acc[nt][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nt][2]);
-                    acc[nt][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nt][3]);
+            for (unsigned np = 0; np < 4u; ++np) {
+                if (2u * np < ntiles) {
+                    unsigned bb[2][2];
+                    ldsm_x4(bb[0][0], bb[0][1], bb[1][0], bb[1][1], &sb[buf][np * 16u + ((lane >> 4) << 3) + (lane & 7u)][kk * 32u + ((lane >> 3) & 1u) * 16u]);
+#pragma unroll
+                    for (unsigned hh = 0; hh < 2u; ++hh) {
+                        const unsigned nt = 2u * np + hh;
+                        if (nt < ntiles) {
+                            const float2 xx = *reinterpret_cast<const float2*>(&sxd[buf][kk][nt * 8u + 2u * t]);
+                            int c[4];
+                            mma_k32(c, a0, a1, a2, a3, bb[hh][0], bb[hh][1]);
+                            acc[nt][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nt][0]);
+                            acc[nt][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nt][1]);
+                            acc[nt][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nt][2]);
+                            acc[nt][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nt][3]);
+                        }
+                    }
                 }
             }
         }
