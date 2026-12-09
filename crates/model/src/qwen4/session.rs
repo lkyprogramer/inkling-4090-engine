@@ -787,6 +787,9 @@ fn row_positions(pos: u32, t: usize) -> Vec<i32> {
 struct Scratch {
     tmax: usize,
     lmax: usize,
+    /// Q4-21 (`ASTRAL_Q4_SCRATCH_ALIAS=1`): the GDN, QSA and routed-MoE groups share memory, so nothing may read one after
+    /// its phase of a layer (traces of the kept blocks are refused).
+    alias: bool,
     /// Q4-21 (P1, opt-in, launches of more than 16 tokens: never a verify): `ASTRAL_Q4_HC_MMA=1` runs the gated-residual mix through a TF32 GEMM
     /// into `hcd` (`[tmax][S H]`) from `hca` (`[tmax][lowrank]`), empty when off; `ASTRAL_Q4_P1_ROUTER=1` the router through
     /// [`mm`].
@@ -1623,6 +1626,7 @@ impl Session {
         let sc = Scratch {
             tmax,
             lmax,
+            alias,
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
@@ -2405,7 +2409,7 @@ impl Session {
         mm(ops, stream, &m.w.fc_h, &s.n, &mut s.x, t * stn as usize, &m.zids)?;
         ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
         s.n_ready = false;
-        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None)?;
+        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None)?;
         m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
         if head {
             let hc = &m.w.head;
@@ -2721,7 +2725,6 @@ impl Session {
         s.n_ready = false;
         let mut ple_slot = 0;
         // LQ-PW05: the record's row widths and its next GDN visit.
-        let (qkvz_row, vh2) = (((2 * sp.gdn.key_heads + sp.gdn.value_heads) * sp.gdn.key_dim + sp.gdn.value_heads * sp.gdn.value_dim) as usize, 2 * sp.gdn.value_heads as usize);
         let mut gdn_rec = 0usize;
         // Q4-17R: decode and verify launches only (prefill reads its weights once per chunk at full width).
         let mut ahead = ahead.as_mut().filter(|_| t <= 8);
@@ -2792,18 +2795,22 @@ impl Session {
             // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the MLP inject also normalises the next visit's attention streams, unless that visit
             // starts with a PLE inject or the loop / teacher machinery may rewrite the streams in between.
             let next_attn = plan.visits.get(vi + 1).filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none()).map(|n| &w.layers[n.weight_layer as usize].attn_hc);
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn)?;
-            // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates.
-            if *recording && let Some(r) = rec.as_mut() {
-                if v.ple_inject {
-                    r.ple[ple_slot - 1].copy_range_from_async(0, &s.line, 0, t * shw, stream)?;
-                }
-                if v.kind == LayerKind::Gdn {
+            // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates (the GDN ones are
+            // copied inside layer_forward, before the MoE phase).
+            let gdn_dst = match (*recording, v.kind == LayerKind::Gdn, rec.as_mut()) {
+                (true, true, Some(r)) => {
                     let (q, ab) = &mut r.gdn[gdn_rec];
-                    q.copy_range_from_async(0, &s.qkvz, 0, t * qkvz_row, stream)?;
-                    ab.copy_range_from_async(0, &s.ab, 0, t * vh2, stream)?;
                     gdn_rec += 1;
+                    Some((q, ab))
                 }
+                _ => None,
+            };
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst)?;
+            if *recording
+                && let Some(r) = rec.as_mut()
+                && v.ple_inject
+            {
+                r.ple[ple_slot - 1].copy_range_from_async(0, &s.line, 0, t * shw, stream)?;
             }
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
@@ -2997,6 +3004,9 @@ impl Session {
 
 /// The kept blocks of the last QSA launch, per token, ascending.
 fn kept_blocks(s: &Scratch, sp: &Qwen4Spec, t: usize) -> Result<Vec<Vec<u32>>> {
+    if s.alias {
+        return Err(bad("kept-block traces need ASTRAL_Q4_SCRATCH_ALIAS=0 (the MoE phase reuses the indexer's memory)".into()));
+    }
     let kb = sp.qsa.block_topk() as usize;
     let (kept, nk) = (s.kept.to_vec_range(0, t * kb)?, s.nkept.to_vec_range(0, t)?);
     (0..t)
@@ -3084,6 +3094,7 @@ fn layer_forward(
     nt: u32,
     attn_in: TapDst<'_>,
     next_attn: Option<&Hc>,
+    gdn_rec: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -3109,6 +3120,12 @@ fn layer_forward(
             let row = qkvw + zw;
             mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?;
             mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
+            // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates. Copied here, in the
+            // GDN phase: under ASTRAL_Q4_SCRATCH_ALIAS=1 the MoE phase reuses this memory.
+            if let Some((q, ab)) = gdn_rec {
+                q.copy_range_from_async(0, &s.qkvz, 0, t * row, st)?;
+                ab.copy_range_from_async(0, &s.ab, 0, t * 2 * vh, st)?;
+            }
             ops.qw.conv_silu(st, &s.qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
             let (a, b) = (s.ab.view(0, s.ab.len())?, s.ab.view(vh, s.ab.len() - vh)?);
             ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
