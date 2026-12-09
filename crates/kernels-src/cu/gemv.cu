@@ -3700,3 +3700,95 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_f16_l(const u
         }
     }
 }
+
+// Q4-21 (opt-in ASTRAL_Q4_HC_FUSE=1, P1, with ASTRAL_Q4_HC_MMA): the gated-residual mix's dot products d = up a and its combine in one
+// kernel. A block makes 128 rows (tokens) x 32 hidden units x the S = 4 streams: its B tile row c is weight row (c / 32) H + h0 +
+// c % 32, and warp w's n8 tile j covers stream j, units h0 + 8 (w % 4) .. + 7, so a thread holds every stream's dot product of its
+// two units and rows: in[t][h] = (sum over k of sigm(d_k) n[t][k][h]) / S, k in order. Weights (BF16) and activations go to f16 when
+// staged (f16 mma, f32 sums), as astral_gemm_q8_0_f16_l. K % 32 == 0, H % 32 == 0, 4 streams. grid = (H / 32, ceil(T / 128)).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                       const float* __restrict__ n, float* __restrict__ out,
+                                                                       unsigned H, unsigned K, unsigned T) { PDL_WAIT();
+    __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
+    __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, h0 = blockIdx.x * 32u;
+    const unsigned wm = (warp >> 2) * 64u, wq = warp & 3u;
+    float4 ra[4];
+    uint4 rb[2];
+    auto load = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
+            ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(a + (u64)(m0 + r) * K + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) {   // 128 rows x 4 chunks of 8 BF16
+            const unsigned idx = tid + 256u * i, c = idx >> 2, part = idx & 3u;
+            const unsigned row = (c >> 5) * H + h0 + (c & 31u);
+            rb[i] = *reinterpret_cast<const uint4*>(up + (u64)row * K + k0 + part * 8u);
+        }
+    };
+    auto bf2h = [](unsigned v) -> unsigned {   // two BF16 (lo, hi) to two f16
+        return f16x2_rn(make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)));
+    };
+    auto store = [&](unsigned buf) {
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
+            *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(ra[i].x, ra[i].y)), f16x2_rn(make_float2(ra[i].z, ra[i].w)));
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) {
+            const unsigned idx = tid + 256u * i, c = idx >> 2, part = idx & 3u;
+            *reinterpret_cast<uint4*>(&bs[buf][c][part * 8u]) = make_uint4(bf2h(rb[i].x), bf2h(rb[i].y), bf2h(rb[i].z), bf2h(rb[i].w));
+        }
+    };
+    float acc[4][4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    const unsigned kb = K / 32u;
+    load(0u);
+    store(0u);
+    __syncthreads();
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) load((kt + 1u) * 32u);
+#pragma unroll
+        for (unsigned kk = 0; kk < 32u; kk += 16u) {
+            unsigned af[4][4], b[4][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(af[i][0], af[i][1], af[i][2], af[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
+#pragma unroll
+            for (unsigned jj = 0; jj < 2u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                        &bs[buf][(2u * jj + (lane >> 4)) * 32u + wq * 8u + (lane & 7u)][kk + ((lane >> 3) & 1u) * 8u]);
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) mma_f16(acc[i][j], af[i], b[j][0], b[j][1]);
+        }
+        if (kt + 1u < kb) store(buf ^ 1u);
+        __syncthreads();
+    }
+    // acc[i][j][2 h + e]: row m0 + wm + 16 i + g + 8 h, stream j, unit h0 + 8 wq + 2 t4 + e.
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+            if (r >= T) continue;
+            const unsigned u = h0 + wq * 8u + 2u * t4;
+            const float* nr = n + (u64)r * 4u * H + u;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                s0 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h])), nv.x, s0);
+                s1 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h + 1u])), nv.y, s1);
+            }
+            *reinterpret_cast<float2*>(out + (u64)r * H + u) = make_float2(s0 * 0.25f, s1 * 0.25f);
+        }
+}

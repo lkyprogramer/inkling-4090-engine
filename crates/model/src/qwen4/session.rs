@@ -748,6 +748,8 @@ struct Scratch {
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
     hc_mma: bool,
+    /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
+    hc_fuse: bool,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
@@ -1476,6 +1478,7 @@ impl Session {
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma { t * sh } else { 0 })?,
             hc_mma,
+            hc_fuse: hc_mma && flag("ASTRAL_Q4_HC_FUSE")?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
@@ -2825,8 +2828,12 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
         // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
-        ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
-        ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
+        if s.hc_fuse && stn == 4 {
+            ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?;
+        } else {
+            ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
+            ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
+        }
     } else {
         ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
     }
