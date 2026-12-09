@@ -1096,7 +1096,7 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--n" => n = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("n {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=1024).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=1024)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
             "--turns" => turns = v.split(',').map(|x| x.parse::<usize>().ok().filter(|&t| t > 0)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(format!("turns {v}")))?,
             o => return Err(bad(format!("unknown option {o}"))),
         }
@@ -1333,7 +1333,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--n" => n = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("n {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=1024).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=1024)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
             "--sweep" => sweep = Some(v.parse().map_err(|_| bad(format!("sweep {v}")))?),
             "--depth" => depths = list(v).filter(|l| !l.contains(&0)).ok_or_else(|| bad(format!("depth {v}")))?,
             "--hnorm" => hnorms = v.split(',').map(HNorm::parse).collect::<Option<Vec<_>>>().ok_or_else(|| bad(format!("hnorm {v} (global or stream)")))?,
@@ -1385,7 +1385,14 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     // Plain greedy decoding first, without the draft.
     let plain = if sweep.is_none() {
         let tp = Instant::now();
-        let mut t = sess.prefill_greedy(&ids)?;
+        // Q4-21 (ASTRAL_SPEC_HASH=1): the prompt's last logits row read back, its bits hashed (FNV-1a), to compare launch sizes.
+        let (mut t, hash) = if std::env::var_os("ASTRAL_SPEC_HASH").is_some_and(|v| v == "1") {
+            let l = sess.prefill(&ids)?;
+            let h = l.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| x.to_bits().to_le_bytes().iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)));
+            (argmax(&l), Some(format!("{h:016x}")))
+        } else {
+            (sess.prefill_greedy(&ids)?, None)
+        };
         let prefill_ms = ms(tp);
         // Q4-20: graph shapes captured outside the timed decode, as a server does at start.
         let tw = Instant::now();
@@ -1400,7 +1407,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
             }
             t = sess.step_greedy(t)?;
         }
-        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1, "graph_replays": sess.graph_replays(), "graphs": graphs, "graph_warm_ms": warm_ms});
+        let r = json!({"tokens": toks, "prefill_ms": prefill_ms, "decode_ms": ms(td), "steps": n - 1, "graph_replays": sess.graph_replays(), "graphs": graphs, "graph_warm_ms": warm_ms, "prefill_hash": hash});
         sess.reset()?;
         Some(r)
     } else {
@@ -2244,7 +2251,7 @@ impl Q4Xm {
             return Err(astral_core::AstralError::Invalid(format!("xm-score: ASTRAL_Q4_PROFILE {profile:?}: only P0 exists")));
         }
         let tmax = match std::env::var("ASTRAL_Q4_TMAX") {
-            Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=1024).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
+            Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=4096).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
             Err(_) => 128,
         };
         let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
@@ -2767,7 +2774,7 @@ fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
         match a[i].as_str() {
             "--draft" => draft = Some(v.clone()),
             "--ctx" => ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=1024).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=1024)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
             "--host" => host = v.clone(),
             "--port" => port = v.parse().map_err(|_| bad(format!("port {v}")))?,
             "--name" => name = v.clone(),
