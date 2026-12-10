@@ -678,19 +678,7 @@ impl Qwen4Ops {
         need("inject inv", inv.dlen(), nt * streams as usize)?;
         let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
         let (mut pj, mut pi, mut st, mut e) = (inj.dptr(), inv.dptr(), streams, eps);
-        let mut p = [
-            param(&mut px),
-            param(&mut py),
-            param(&mut pw),
-            param(&mut kk),
-            param(&mut ps),
-            param(&mut pg),
-            param(&mut gs),
-            param(&mut pj),
-            param(&mut pi),
-            param(&mut st),
-            param(&mut e),
-        ];
+        let mut p = [param(&mut px), param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
         Self::go(&self.moe_combine_inject_inv_2048, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
     }
