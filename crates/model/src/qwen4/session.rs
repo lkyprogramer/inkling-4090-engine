@@ -815,6 +815,9 @@ struct Scratch {
     iq_swq: bool,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
     comb_inj: bool,
+    /// Q4-21 (`ASTRAL_Q4_QX_SHARE=1`): the shared expert's gate_up int8 GEMM reads the routed experts' activations (`quantize(inp)`
+    /// under MOE_NOREP) instead of quantising `inp` again.
+    qx_share: bool,
     /// The deferred combine (top-k, offset of the shared gate in `sgu`, its stride): set by the MoE, taken by hc_step.
     comb_defer: Option<(u32, usize, usize)>,
     hinv: DeviceBuffer<f32>,
@@ -1663,6 +1666,7 @@ impl Session {
             preq: flag("ASTRAL_Q4_PREQ")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
+            qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
             comb_defer: None,
             n_lazy: false,
             hinv: z(t * st)?,
@@ -3339,7 +3343,15 @@ fn layer_forward(
                 ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
             }
         }
-        mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+        // Q4-21 (ASTRAL_Q4_QX_SHARE=1): where mm would take the per-32 int8 GEMM (it quantises inp with Gemv::quantize first), the
+        // routed experts' activations already hold those int8 rows and scales (norep: quantize(inp), t rows): the same bits.
+        let qx_share = s.qx_share && norep && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(&l.moe.shared_gu, nt);
+        if qx_share {
+            let q = s.p1.as_ref().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
+            ops.gemv.launch_q8_s8_l(st, &l.moe.shared_gu, &q.qx, nt, &mut s.sgu)?;
+        } else {
+            mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+        }
         let sgw = (2 * si + 1) as usize;
         ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
         mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;

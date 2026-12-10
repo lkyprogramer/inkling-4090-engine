@@ -60,6 +60,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     preq_cases(ctx, &mut out)?;
     iq_swq_cases(ctx, &mut out)?;
     comb_inj_cases(ctx, &mut out)?;
+    qx_share_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -1028,6 +1029,42 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (a, b) = (ya.to_vec()?, yb.to_vec()?);
         let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
         out.push(exact("astral_q4_mul_sigmoid_q8", format!("{nt} rows of {k} -> 2048: bit for bit mul_sigmoid + launch_tf32"), fits && nz && bits(&a, &b), None));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_QX_SHARE: `Gemv::launch_tf32` of a dense Q8_0 matrix (the int8 path quantises x itself) bit for bit
+/// `Gemv::quantize` into activations with an f16 copy (the routed experts' `qx`) then `Gemv::launch_q8_s8_l` on them.
+fn qx_share_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_dense_s8(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x5EA);
+    let (n, k) = (1025usize, 2048usize);
+    let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+    let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+    let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
+    for &nt in &[300usize, 4096] {
+        g.reserve_s8_workspace(ctx, k as u32, nt as u32)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        let mut qx = QAct::with_f16(ctx, k as u32, nt as u32)?;
+        let fits = g.s8_per32(&m, nt as u32);
+        g.launch_tf32(&stream, &m, &dx, k as u32, &mut ya, nt as u32)?;
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut qx)?;
+        g.launch_q8_s8_l(&stream, &m, &qx, nt as u32, &mut yb)?;
+        stream.synchronize()?;
+        let (a, b) = (ya.to_vec()?, yb.to_vec()?);
+        let same = a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
+        out.push(exact(
+            "astral_gemm_q8_0_s8_l",
+            format!("Q8_0 n{n} k{k} t{nt}: the experts' activations (quantize with an f16 copy) bit for bit launch_tf32's own"),
+            fits && same && nz,
+            Some(format!("int8 path {fits}, equal {same}")),
+        ));
     }
     Ok(())
 }
