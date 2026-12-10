@@ -151,7 +151,8 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
         out.push(exact("astral_q4_attn_sparse8_g", case, same && nz > b.0.len() / 2, Some(format!("{nz} of {} outputs nonzero", b.0.len()))));
         // Q4-21: the tensor-core path with ns splits per block (online softmax) against one split per block.
         if nt > 16 {
-            let mut mma = |ns: u32| -> Result<(Vec<f32>, f64)> {
+            let mut mma = |ns: u32, kv1: bool| -> Result<(Vec<f32>, f64)> {
+                q4.set_attn_kv1(kv1);
                 q4.set_attn_mma(true, ns);
                 let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(nt, heads, sparse_max_splits(k)))?;
                 let mut o = DeviceBuffer::<f32>::zeroed(ctx, qlen)?;
@@ -166,9 +167,18 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
                 stream.synchronize()?;
                 Ok((o.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 50.0))
             };
-            let base = mma(1)?;
+            let base = mma(1, false)?;
             for ns in [4u32, 8] {
-                let r = mma(ns)?;
+                let r = mma(ns, false)?;
+                // Q4-21 ASTRAL_Q4_ATTN_KV1: one shared K / V buffer, bit for bit _g.
+                let r1 = mma(ns, true)?;
+                let same1 = r1.0.len() == r.0.len() && r1.0.iter().zip(&r.0).all(|(x, y)| x.to_bits() == y.to_bits());
+                out.push(exact(
+                    "astral_q4_attn_sparse8_mma_g1",
+                    format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}, {ns} splits per block: bit for bit astral_q4_attn_sparse8_mma_g"),
+                    same1,
+                    Some(format!("{:.1} us vs _g {:.1} us", r1.1, r.1)),
+                ));
                 let error = compare(&r.0, &base.0);
                 out.push(CaseResult {
                     kernel: "astral_q4_attn_sparse8_mma_g",
@@ -180,6 +190,7 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
                 });
             }
             q4.set_attn_mma(false, 1);
+            q4.set_attn_kv1(false);
         }
     }
     q4.set_sparse_group(true);

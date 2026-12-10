@@ -107,6 +107,9 @@ pub struct Qwen4Ops {
     /// Q4-21: `astral_q4_attn_sparse8_mma_g`, `astral_q4_attn_sparse_merge_g` and the splits per block they take on
     /// the tensor-core path (`ASTRAL_Q4_ATTN_NS`, 1 = off).
     attn_sparse8_mma_g: Function,
+    /// Q4-21 (`ASTRAL_Q4_ATTN_KV1=1`): `astral_q4_attn_sparse8_mma_g1`, _g with one shared K / V buffer (four blocks per SM; same bits).
+    attn_sparse8_mma_g1: Function,
+    attn_kv1: bool,
     attn_sparse_merge_g: Function,
     attn_ns: u32,
     router: Function,
@@ -184,6 +187,8 @@ impl Qwen4Ops {
             attn_sparse8_mma: f("astral_q4_attn_sparse8_mma")?,
             attn_mma: false,
             attn_sparse8_mma_g: f("astral_q4_attn_sparse8_mma_g")?,
+            attn_sparse8_mma_g1: f("astral_q4_attn_sparse8_mma_g1")?,
+            attn_kv1: matches!(std::env::var("ASTRAL_Q4_ATTN_KV1").as_deref(), Ok("1")),
             attn_sparse_merge_g: f("astral_q4_attn_sparse_merge_g")?,
             attn_ns: 1,
             router: f("astral_q4_router")?,
@@ -264,6 +269,10 @@ impl Qwen4Ops {
     }
 
     /// Q4-21: the tensor-core sparse attention (`on`) and its splits per block (`ns`, 1 = one split per block).
+    pub fn set_attn_kv1(&mut self, on: bool) {
+        self.attn_kv1 = on;
+    }
+
     pub fn set_attn_mma(&mut self, on: bool, ns: u32) {
         self.attn_mma = on;
         self.attn_ns = ns.clamp(1, 64);
@@ -1060,7 +1069,8 @@ impl Qwen4Ops {
                 param(&mut mg),
                 param(&mut ns),
             ];
-            Self::go(&self.attn_sparse8_mma_g, s, Self::cfg((kvh, groups, ntok), 128, 0), &mut p)?;
+            let fg = if self.attn_kv1 { &self.attn_sparse8_mma_g1 } else { &self.attn_sparse8_mma_g };
+            Self::go(fg, s, Self::cfg((kvh, groups, ntok), 128, 0), &mut p)?;
             let (mut pw, mut po, mut pn, mut pp, mut cc, mut cap, mut mg, mut ns) = (work.dptr(), out.dptr(), nkept.dptr(), pos.dptr(), c, capacity, groups, self.attn_ns);
             let mut p = [param(&mut pw), param(&mut po), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut cap), param(&mut mg), param(&mut ns)];
             return Self::go(&self.attn_sparse_merge_g, s, Self::cfg((heads, ntok, 1), 256, 0), &mut p);
