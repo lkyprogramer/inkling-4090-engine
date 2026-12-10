@@ -4508,17 +4508,16 @@ __device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const
     const unsigned wm = (warp / WNW) * WTM, wn = (warp % WNW) * 32u;
     float4 ra[AL];
     uint4 rb[BL];
+    float niv[NRM ? AL : 1];
+    float4 nwv[NRM ? AL : 1];
     auto load = [&](unsigned k0) {
 #pragma unroll
         for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
-            if constexpr (NRM) {
-                if (m0 + r < T) {
-                    const float iv = ninv[(u64)(m0 + r) * (K >> 11) + ((k0 + c) >> 11)];
-                    const float4 wv = *reinterpret_cast<const float4*>(nw + (k0 + c) % nwp);
-                    ra[i] = make_float4(ra[i].x * iv * wv.x, ra[i].y * iv * wv.y, ra[i].z * iv * wv.z, ra[i].w * iv * wv.w);
-                }
+            if constexpr (NRM) {   // applied in store, so the loads stay in flight across the mma steps
+                niv[i] = m0 + r < T ? ninv[(u64)(m0 + r) * (K >> 11) + ((k0 + c) >> 11)] : 0.0f;
+                nwv[i] = *reinterpret_cast<const float4*>(nw + (k0 + c) % nwp);
             }
         }
 #pragma unroll
@@ -4534,7 +4533,13 @@ __device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const
 #pragma unroll
         for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
-            *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(ra[i].x, ra[i].y)), f16x2_rn(make_float2(ra[i].z, ra[i].w)));
+            float4 v = ra[i];
+            if constexpr (NRM) {
+                const float iv = niv[i];
+                const float4 wv = nwv[i];
+                v = make_float4(v.x * iv * wv.x, v.y * iv * wv.y, v.z * iv * wv.z, v.w * iv * wv.w);
+            }
+            *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(v.x, v.y)), f16x2_rn(make_float2(v.z, v.w)));
         }
 #pragma unroll
         for (unsigned i = 0; i < BL; ++i) {

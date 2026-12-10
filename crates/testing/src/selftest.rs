@@ -935,21 +935,34 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (mut xb, mut inv) = (DeviceBuffer::from_slice(ctx, &x0)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?);
         let lz = q4.hc_inject_inv(&stream, &mut xb, &dy, &dinj, &mut inv, s as u32, h as u32, 1e-6, nt as u32)?;
         let (mut dzb, mut inb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
-        let (e0, e1, e2) = (Event::new(ctx)?, Event::new(ctx)?, Event::new(ctx)?);
-        e0.record(&stream)?;
         g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzb, nt as u32)?;
-        e1.record(&stream)?;
         g.hc_mix_mma_norm(&stream, &du, &da, &xb, &inv, &dw, &mut inb, r as u32, nt as u32)?;
-        e2.record(&stream)?;
+        // Timing, 10 launches each (the outputs are rewritten with the same values): mn and mix_n, then _m / _l on the stored n.
+        let ev: Vec<Event> = (0..4).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzb, nt as u32)?;
+        }
+        ev[1].record(&stream)?;
+        for _ in 0..10 {
+            g.hc_mix_mma_norm(&stream, &du, &da, &xb, &inv, &dw, &mut inb, r as u32, nt as u32)?;
+        }
+        ev[2].record(&stream)?;
+        let mut dzc = DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?;
+        for _ in 0..10 {
+            g.launch_tf32(&stream, &dzm, &n, (s * h) as u32, &mut dzc, nt as u32)?;
+        }
+        ev[3].record(&stream)?;
         stream.synchronize()?;
-        let (t_dz, t_mix) = (f64::from(e0.elapsed_ms(&e1)?) * 1e3, f64::from(e1.elapsed_ms(&e2)?) * 1e3);
+        let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
+        let (t_dz, t_mix, t_ref) = (us(0)?, us(1)?, us(2)?);
         let (xa, xb, dza, dzb, ina, inb) = (xa.to_vec()?, xb.to_vec()?, dza.to_vec()?, dzb.to_vec()?, ina.to_vec()?, inb.to_vec()?);
         let nz = dzb.iter().filter(|v| **v != 0.0).count() > dzb.len() / 2 && inb.iter().filter(|v| **v != 0.0).count() > inb.len() / 2;
         out.push(exact(
             "astral_q4_hc_inject_inv_2048",
             format!("{nt} rows, norm weight {wl}, mix2 {mix2}: x, dz GEMM and mix bit for bit the stored normalised streams"),
             fused && lz && nz && bits(&xa, &xb) && bits(&dza, &dzb) && bits(&ina, &inb),
-            Some(format!("x {}, dz {}, mix {}; dz (mn) {t_dz:.1} us, mix {t_mix:.1} us (one launch each)", bits(&xa, &xb), bits(&dza, &dzb), bits(&ina, &inb))),
+            Some(format!("x {}, dz {}, mix {}; dz (mn) {t_dz:.1} us vs stored n {t_ref:.1} us, mix {t_mix:.1} us", bits(&xa, &xb), bits(&dza, &dzb), bits(&ina, &inb))),
         ));
     }
     Ok(())
