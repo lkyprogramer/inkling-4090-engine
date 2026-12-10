@@ -4405,6 +4405,110 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_s8_lw2(con
     gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_S8_LW=4, K % 256 == 0): astral_gemm_q8_0_s8_lw with four Q8_0 blocks (128 bytes, one whole L2 line of every
+// row) per stage, eight threads to a row: a warp-wide cp.async reads 4 rows x 128 bytes (4 requests of 4 sectors). Each stage carries
+// its own scales (one 16-byte run per token, one 8-byte run per row). Dynamic shared memory (S8W4_SMEM bytes): one block per SM.
+// The same products in the same order: the same bits.
+#define S8W4_LD 144   // int8 smem row: 128 + 16 pad (16-byte aligned; 8 rows of an ldmatrix phase hit distinct banks)
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw4(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                         const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                         float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                         const float* __restrict__ mat_scale) { PDL_WAIT();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char s8w4_smem[];
+    auto as = reinterpret_cast<signed char (*)[GL_BM][S8W4_LD]>(s8w4_smem);                                  // [2][GL_BM][LD]
+    auto bs = reinterpret_cast<u8 (*)[GL_BN][S8W4_LD]>(s8w4_smem + 2u * GL_BM * S8W4_LD);                     // [2][GL_BN][LD]
+    auto xs = reinterpret_cast<float (*)[GL_BM][4]>(s8w4_smem + 2u * (GL_BM + GL_BN) * S8W4_LD);              // [2][GL_BM][4]
+    auto ws = reinterpret_cast<unsigned short (*)[GL_BN][4]>(s8w4_smem + 2u * (GL_BM + GL_BN) * S8W4_LD + 2u * GL_BM * 16u);
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K >> 5, ns = kb >> 2;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * GL_BN;
+    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 32u;
+    const unsigned lr = tid >> 3, lc = (tid & 7u) * 16u, sr = tid & 127u;   // rows lr + 32 p (p < 4), bytes lc .. lc + 15 of the stage
+    const signed char* ga = xq + (u64)min(m0 + lr, T - 1u) * K + lc;
+    const u8* gb = qs + (u64)min(n0 + lr, N - 1u) * K + lc;
+    u64 da[4], db[4];   // row offsets of rows lr + 32 p from row lr (clamped)
+#pragma unroll
+    for (unsigned p = 0; p < 4u; ++p) {
+        da[p] = ((u64)min(m0 + lr + 32u * p, T - 1u) - min(m0 + lr, T - 1u)) * K;
+        db[p] = ((u64)min(n0 + lr + 32u * p, N - 1u) - min(n0 + lr, N - 1u)) * K;
+    }
+    const float* gx = xd + (u64)min(m0 + sr, T - 1u) * kb;
+    const u16* gw = sc + (u64)min(n0 + sr, N - 1u) * kb;
+    auto issue = [&](unsigned buf, unsigned s) {
+        const u64 o = (u64)s * 128u;
+#pragma unroll
+        for (unsigned p = 0; p < 4u; ++p) {
+            cp_async16(&as[buf][lr + 32u * p][lc], ga + da[p] + o);
+            cp_async16(&bs[buf][lr + 32u * p][lc], gb + db[p] + o);
+        }
+        if (tid < 128u) cp_async16(&xs[buf][sr][0], gx + 4u * s);
+        else cp_async8(&ws[buf][sr][0], gw + 4u * s);
+        cp_async_commit();
+    };
+    float acc[4][4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    issue(0u, 0u);
+    for (unsigned st = 0; st < ns; ++st) {
+        const unsigned buf = st & 1u;
+        if (st + 1u < ns) {
+            issue(buf ^ 1u, st + 1u);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned q = 0; q < 4u; ++q) {   // block 4 st + q
+            unsigned a[4][4], b[4][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][q * 32u + (lane >> 4) * 16u]);
+#pragma unroll
+            for (unsigned jj = 0; jj < 2u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                        &bs[buf][wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][q * 32u + ((lane >> 3) & 1u) * 16u]);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+                const float w0 = __half2float(__ushort_as_half(ws[buf][c][q])), w1 = __half2float(__ushort_as_half(ws[buf][c + 1u][q]));
+#pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
+                    const float x0 = xs[buf][r][q], x1 = xs[buf][r + 8u][q];
+                    int s[4];
+                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[0] : 1.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                if (n < N) yr[n] = acc[i][j][2u * h] * ms;
+                if (n + 1u < N) yr[n + 1u] = acc[i][j][2u * h + 1u] * ms;
+            }
+        }
+    }
+#endif
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_S8_KS=2 or 4, with ASTRAL_Q4_DENSE_S8): astral_gemm_q8_0_s8_l with KS Q8_0 blocks (32 KS values of k) per
 // pipeline stage instead of one, so a stage's two barriers and its cp.async wait cover KS times the mma work. Each output is still
 // the same per-block sequence in k order: bit for bit astral_gemm_q8_0_s8_l's. K % (32 KS) == 0. Dynamic shared memory
