@@ -477,6 +477,8 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_IQ_W8=1`, with IQ_RAW): `astral_gemm_*_s8_t128w`, the t128r kernels on 8 warps (256 threads; the same bits).
     iq_s8_t128w_fn: [Function; 3],
     iq_w8: bool,
+    /// Q4-21 (`ASTRAL_Q4_IQ_SWQ`): `astral_gemm_*_s8_t128s`, t128w on a gate_up matrix with SwiGLU + quantise in the epilogue.
+    iq_s8_t128s_fn: [Function; 3],
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -797,6 +799,7 @@ impl Gemv {
             iq_s8_t128r_fn: [f("astral_gemm_iq2_xxs_s8_t128r")?, f("astral_gemm_iq3_xxs_s8_t128r")?, f("astral_gemm_iq3_s_s8_t128r")?],
             iq_raw: matches!(std::env::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
             iq_s8_t128w_fn: [f("astral_gemm_iq2_xxs_s8_t128w")?, f("astral_gemm_iq3_xxs_s8_t128w")?, f("astral_gemm_iq3_s_s8_t128w")?],
+            iq_s8_t128s_fn: [f("astral_gemm_iq2_xxs_s8_t128s")?, f("astral_gemm_iq3_xxs_s8_t128s")?, f("astral_gemm_iq3_s_s8_t128s")?],
             iq_w8: matches!(std::env::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
@@ -1628,6 +1631,73 @@ impl Gemv {
         // validated at upload, the item words cover n_items, y covers y_rows, and the kernel
         // clamps every index.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`): [`Gemv::launch_mma`] of an IQ gate_up matrix (`[gate I | up I]` rows) followed by SwiGLU and
+    /// the per-32 quantisation of `astral_qw_swiglu_q8` into `out` (`y_rows` vectors of I), in one kernel without the f32 rows: the
+    /// same bits. Only where `launch_mma` takes the 8-warp raw-block int8 kernel without split K; returns false, launching
+    /// nothing, otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mma_swq(
+        &self,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        out: &mut QAct,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+    ) -> Result<bool> {
+        let Some(si) = self.iq_s8_index(m) else { return Ok(false) };
+        let units = m.n / 2;
+        let blocks = (m.n / 64) * n_items;
+        let one_split = blocks >= 256 || std::env::var_os("ASTRAL_NO_SPLITK").is_some();
+        if !(self.iq_t128 && self.iq_raw && self.iq_w8) || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) || !units.is_multiple_of(32) || out.k != units {
+            return Ok(false);
+        }
+        if n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots || !m.k.is_multiple_of(256) {
+            return Err(invalid(format!("launch_mma_swq: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k)));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize {
+            return Err(invalid("launch_mma_swq: work lists too small".into()));
+        }
+        let (rq, _) = m.ty.row_bytes(m.k);
+        let (oq, od, oh) = out.planes_for(y_rows)?;
+        let (mut pq, mut px, mut pd, mut n, mut k) = (m.qs.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), m.n, m.k);
+        let mut mq = (rq * m.n as usize) as u64;
+        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut nm = m.n_mats;
+        let (mut pq8, mut pd8, mut ph8) = (oq, od, oh);
+        let mut params = [
+            param(&mut pq),
+            param(&mut px),
+            param(&mut pd),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut pi),
+            param(&mut pxi),
+            param(&mut pyi),
+            param(&mut il),
+            param(&mut xr),
+            param(&mut yr),
+            param(&mut psc),
+            param(&mut nm),
+            param(&mut pq8),
+            param(&mut pd8),
+            param(&mut ph8),
+        ];
+        let cfg = LaunchConfig { grid: (m.n / 64, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match GEMM_IQ_S8_ENTRY_S; the IQ plane was validated at upload (k / 256 blocks per row, padded for the raw
+        // copies), the activations hold max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, `out` holds y_rows
+        // vectors of n / 2 (planes_for), and the kernel clamps every index; n % 64, (n / 2) % 32 and k % 256 checked.
+        unsafe { self.iq_s8_t128s_fn[si].launch(cfg, stream, &mut params) }?;
+        Ok(true)
     }
 
     /// Tensor-core grouped GEMM (prefill): `y[yidx[j]] = W_e x[xidx[j]]` for the tokens `j` of

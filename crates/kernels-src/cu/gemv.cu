@@ -1909,12 +1909,18 @@ template <int F> struct IqRawLd { static constexpr unsigned W = ((IqBlock<F>::B 
 // NW (Q4-21 ASTRAL_Q4_IQ_W8=1, RAW only): 8 warps instead of 4, warps w and w + 4 sharing rows 16 (w % 4) .. + 15 and taking the
 // first / second half of the token tiles: twice the warps per SM on the same shared memory (ncu2: 2 warps per scheduler, issue
 // every 2.6 cycles). Every output is the same sequence of steps: the same bits. The decode stays with the first 128 threads.
-template <int F, unsigned TOK, bool RAW = false, unsigned NW = 4u>
+// SWQ (Q4-21 ASTRAL_Q4_IQ_SWQ=1, RAW and 8 warps, no split K): a gate_up matrix ([gate I | up I] rows, N = 2 I); block x takes
+// gate rows 32 x .. + 31 as its tile rows 0 - 31 and the matching up rows as 32 - 63, and instead of storing y it stores
+// silu(gate) up quantised per 32 (int8, scale, f16 copy: astral_qw_swiglu_q8's values) into oq / od / oh, rows yidx: the same bits as
+// the GEMM, then SwiGLU + quantise, without the f32 gate_up rows.
+__device__ __forceinline__ float iq_silu(float x) { return x / (1.0f + expf(-x)); }   // qwen.cu's silu (same flags: the same bits)
+template <int F, unsigned TOK, bool RAW = false, unsigned NW = 4u, bool SWQ = false>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                            float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
                                            unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,
-                                           unsigned kt_per_split, unsigned partial) {
+                                           unsigned kt_per_split, unsigned partial, signed char* __restrict__ oq = nullptr,
+                                           float* __restrict__ od = nullptr, __half* __restrict__ oh = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
     __shared__ __align__(16) signed char sb[2][TOK][IS8_LD];
@@ -1952,7 +1958,14 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     if (partial) y += (u64)blockIdx.z * y_rows * N;
     // Decode task of this thread: row r of the tile, 32-group gg of the 64-wide stage.
     const unsigned dr = tid >> 1, dg = tid & 1u;
-    const u8* drow = qs + e * mat_qs + (u64)(row0 + dr) * (K >> 8) * IqBlock<F>::B;
+    // Tile row r's matrix row (SWQ: gate rows, then the matching up rows).
+    const unsigned units = N >> 1;
+    auto prow = [&](unsigned r) -> unsigned {
+        if constexpr (SWQ) return r < 32u ? blockIdx.x * 32u + r : units + blockIdx.x * 32u + (r - 32u);
+        else return row0 + r;
+    };
+    (void)units;
+    const u8* drow = qs + e * mat_qs + (u64)prow(min(dr, G2_ROWS - 1u)) * (K >> 8) * IqBlock<F>::B;
     struct Raw { unsigned w0, w1, w2, w3, w4; };
     auto fetch = [&](unsigned kt) {
         const unsigned G = (kt0 + kt) * 2u + dg, gi = G & 7u;
@@ -1994,12 +2007,12 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         return w;
     };
     // RAW: the 64 rows' block of stage kt (whole 4-byte words from the one holding its first byte), coalesced along each row.
-    const u8* wtile = qs + e * mat_qs + (u64)row0 * (K >> 8) * IqBlock<F>::B;
+    const u8* wmat = qs + e * mat_qs;
     auto issue_raw = [&](unsigned kt) {
         const unsigned blk = (kt0 + kt) >> 2;
         for (unsigned c = tid; c < G2_ROWS * RW; c += blockDim.x) {
             const unsigned r = c / RW, wd = c - r * RW;
-            const u8* src = wtile + ((u64)r * (K >> 8) + blk) * IqBlock<F>::B;
+            const u8* src = wmat + ((u64)prow(r) * (K >> 8) + blk) * IqBlock<F>::B;
             cp_async4(&sraw[c], reinterpret_cast<const u8*>((size_t)src & ~(size_t)3) + 4u * wd);
         }
     };
@@ -2050,6 +2063,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         cp_async_commit();
     };
     static_assert(NW == 4u || (NW == 8u && RAW), "8 warps: RAW only");
+    static_assert(!SWQ || (RAW && NW == 8u && TOK == 128u), "SWQ: RAW, 8 warps, 128 tokens");
     constexpr unsigned NT = TOK / 8u, NTW = NT * 4u / NW;   // token tiles in all / per warp
     const unsigned wr = warp & 3u, nt0 = (warp >> 2) * NTW;
     const bool decoder = NW == 4u || tid < 128u;
@@ -2127,6 +2141,76 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         __syncthreads();
     }
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
+    if constexpr (SWQ) {
+        // The loop ended on a barrier: sa and sb are free. ub[unit][token]: the up values; am[gate warp][token]: partial maxima.
+        float* ub = reinterpret_cast<float*>(&sb[0][0][0]);   // 32 x 128 floats (16 KB of sb's 20)
+        float* am = reinterpret_cast<float*>(&sa[0][0][0]);   // 2 x 128 floats
+        const bool upw = wr >= 2u;
+        const unsigned ul = (wr & 1u) * 16u + g, uh = ul + 8u;
+        if (upw) {
+#pragma unroll
+            for (unsigned nl = 0; nl < NTW; ++nl) {
+                const unsigned nt = nt0 + nl, j0 = nt * 8u + 2u * t;
+                if (nt < ntiles) {
+                    ub[ul * TOK + j0] = acc[nl][0] * ms;
+                    ub[ul * TOK + j0 + 1u] = acc[nl][1] * ms;
+                    ub[uh * TOK + j0] = acc[nl][2] * ms;
+                    ub[uh * TOK + j0 + 1u] = acc[nl][3] * ms;
+                }
+            }
+        }
+        __syncthreads();
+        float hv[NTW][4];
+        if (!upw) {
+#pragma unroll
+            for (unsigned nl = 0; nl < NTW; ++nl) {
+                const unsigned nt = nt0 + nl, j0 = nt * 8u + 2u * t;
+                hv[nl][0] = hv[nl][1] = hv[nl][2] = hv[nl][3] = 0.0f;
+                if (nt < ntiles) {
+                    hv[nl][0] = iq_silu(acc[nl][0] * ms) * ub[ul * TOK + j0];
+                    hv[nl][1] = iq_silu(acc[nl][1] * ms) * ub[ul * TOK + j0 + 1u];
+                    hv[nl][2] = iq_silu(acc[nl][2] * ms) * ub[uh * TOK + j0];
+                    hv[nl][3] = iq_silu(acc[nl][3] * ms) * ub[uh * TOK + j0 + 1u];
+                }
+                // This warp's 16 units of tokens j0 and j0 + 1 (lanes of one t differ in g).
+                float a0 = fmaxf(fabsf(hv[nl][0]), fabsf(hv[nl][2])), a1 = fmaxf(fabsf(hv[nl][1]), fabsf(hv[nl][3]));
+#pragma unroll
+                for (int o = 4; o < 32; o <<= 1) {
+                    a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
+                    a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+                }
+                if (g == 0u) {
+                    am[(wr & 1u) * TOK + j0] = a0;
+                    am[(wr & 1u) * TOK + j0 + 1u] = a1;
+                }
+            }
+        }
+        __syncthreads();
+        if (!upw) {
+#pragma unroll
+            for (unsigned nl = 0; nl < NTW; ++nl) {
+                const unsigned nt = nt0 + nl;
+                if (nt >= ntiles) continue;
+#pragma unroll
+                for (unsigned c = 0; c < 2u; ++c) {
+                    const unsigned j = nt * 8u + 2u * t + c;
+                    if (j >= count) continue;
+                    const float a = fmaxf(am[j], am[TOK + j]);   // the 32 units' |max|, as astral_qw_swiglu_q8's warp
+                    const float d = a * (1.0f / 127.0f);
+                    const u64 o = (u64)min(yidx[start + j], y_rows - 1u) * units + blockIdx.x * 32u;
+                    const float vl = hv[nl][c], vh = hv[nl][2u + c];
+                    oq[o + ul] = (signed char)(a == 0.0f ? 0 : __float2int_rn(vl / d));
+                    oq[o + uh] = (signed char)(a == 0.0f ? 0 : __float2int_rn(vh / d));
+                    if (oh) {
+                        oh[o + ul] = __float2half_rn(vl);
+                        oh[o + uh] = __float2half_rn(vh);
+                    }
+                    if (wr == 0u && g == 0u) od[o >> 5] = d;
+                }
+            }
+        }
+        return;
+    }
     const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
 #pragma unroll
     for (unsigned nl = 0; nl < NTW; ++nl) {
@@ -2181,6 +2265,20 @@ GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xxs_s8_t128w, 5, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_xxs_s8_t128w, 8, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
+// Q4-21 (ASTRAL_Q4_IQ_SWQ=1, with IQ_W8): the t128w kernels on a gate_up matrix with SwiGLU + per-32 quantisation in the epilogue
+// (see gemm_iq_s8's SWQ): oq / od / oh are the down GEMM's activations (rows y_rows of N / 2); no split K.
+#define GEMM_IQ_S8_ENTRY_S(NAME, F)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                                    \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, unsigned N, unsigned K,    \
+        u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,     \
+        unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,              \
+        signed char* __restrict__ oq, float* __restrict__ od, __half* __restrict__ oh) { PDL_WAIT();                          \
+        gemm_iq_s8<F, 128u, true, 8u, true>(qs, xq, xd, nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,      \
+                                            mat_scale, n_mats, K / 64u, 0u, oq, od, oh);                                      \
+    }
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xxs_s8_t128s, 5)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_xxs_s8_t128s, 8)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_s_s8_t128s, 9)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \

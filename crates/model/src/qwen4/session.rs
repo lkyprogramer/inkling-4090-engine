@@ -811,6 +811,8 @@ struct Scratch {
     /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
     /// and one f32 round trip fewer.
     preq: bool,
+    /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`, with SWQ8, IQ_RAW and IQ_W8): the IQ gate_up kernel applies SwiGLU and quantises in its epilogue.
+    iq_swq: bool,
     hinv: DeviceBuffer<f32>,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
@@ -1655,6 +1657,7 @@ impl Session {
             n_ready: false,
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
             preq: flag("ASTRAL_Q4_PREQ")?,
+            iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             n_lazy: false,
             hinv: z(t * st)?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
@@ -3279,17 +3282,23 @@ fn layer_forward(
             }
             let (ig, ng) = if tg == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
             let (id, nd) = if td == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
-            if norep {
+            let xrows = if norep {
                 ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
                 ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
-                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, t as u32, &mut s.gu, tk as u32, ig, ng, &q.xtok, &q.idx, tk as u32)?;
+                t as u32
             } else {
                 ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;
-                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, tk as u32, &mut s.gu, tk as u32, ig, ng, &q.idx, &q.idx, tk as u32)?;
+                tk as u32
+            };
+            let xi = if norep { &q.xtok } else { &q.idx };
+            // Q4-21 (ASTRAL_Q4_IQ_SWQ=1): SwiGLU and its quantisation in the gate_up kernel's epilogue (the same bits).
+            let fused = q.swq8 && s.iq_swq && ops.gemv.launch_mma_swq(st, &l.moe.gate_up, &q.qx, xrows, &mut q.qa, tk as u32, ig, ng, xi, &q.idx, tk as u32)?;
+            if !fused {
+                ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, xrows, &mut s.gu, tk as u32, ig, ng, xi, &q.idx, tk as u32)?;
             }
-            if q.swq8 {
+            if !fused && q.swq8 {
                 ops.qw.swiglu_q8(st, &s.gu, 2 * inter as usize, &mut q.qa, tk as u32)?;
-            } else {
+            } else if !fused {
                 ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
                 ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
             }

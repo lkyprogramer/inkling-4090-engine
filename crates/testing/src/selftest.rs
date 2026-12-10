@@ -58,6 +58,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     hc_mix2_cases(ctx, &mut out)?;
     hc_lazy_cases(ctx, &mut out)?;
     preq_cases(ctx, &mut out)?;
+    iq_swq_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -1026,6 +1027,66 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (a, b) = (ya.to_vec()?, yb.to_vec()?);
         let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
         out.push(exact("astral_q4_mul_sigmoid_q8", format!("{nt} rows of {k} -> 2048: bit for bit mul_sigmoid + launch_tf32"), fits && nz && bits(&a, &b), None));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_IQ_SWQ: `astral_gemm_*_s8_t128s` (gate_up GEMM with SwiGLU + per-32 quantisation in its epilogue) bit for bit
+/// `launch_mma` (t128w) then `astral_qw_swiglu_q8`: int8 values and scales of the down GEMM's activations, 2,200 slots over 8
+/// experts (no split K), IQ3_S / IQ3_XXS / IQ2_XXS gate_up of 2 x 512 rows over 2048, with timing.
+fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    use astral_kernels::qwen::QwenOps;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(true);
+    g.set_iq_t128(true);
+    g.set_iq_raw(true);
+    g.set_iq_w8(true);
+    let qw = QwenOps::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x5A9);
+    let (mats, inter, k, slots) = (8usize, 512usize, 2048usize, 2200usize);
+    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs] {
+        let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+        let raw = random_ggml(&mut rng, ty, mats, 2 * inter, k);
+        let m = GemvMatrix::upload(ctx, ty, (2 * inter) as u32, k as u32, mats as u32, &raw, &[], None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+        let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+        let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+        let max_items = mats + slots.div_ceil(128);
+        let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+        let mut qx = QAct::with_f16(ctx, k as u32, slots as u32)?;
+        g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+        let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, 128)?;
+        g.quantize(&stream, &dx, k as u32, slots as u32, &mut qx)?;
+        let mut gu = DeviceBuffer::<f32>::zeroed(ctx, slots * 2 * inter)?;
+        let (mut qa, mut qb) = (QAct::with_f16(ctx, inter as u32, slots as u32)?, QAct::with_f16(ctx, inter as u32, slots as u32)?);
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            g.launch_mma(&stream, &m, &qx, slots as u32, &mut gu, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+            qw.swiglu_q8(&stream, &gu, 2 * inter, &mut qa, slots as u32)?;
+        }
+        ev[1].record(&stream)?;
+        let mut fused = true;
+        for _ in 0..10 {
+            fused &= g.launch_mma_swq(&stream, &m, &qx, slots as u32, &mut qb, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+        }
+        ev[2].record(&stream)?;
+        stream.synchronize()?;
+        let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 100.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 100.0);
+        let ((aq, ad), (bq, bd)) = (qa.to_host()?, qb.to_host()?);
+        let n = slots * inter;
+        let same_q = aq[..n] == bq[..n];
+        let same_d = ad[..n / 32].iter().zip(&bd[..n / 32]).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nz = bq[..n].iter().filter(|v| **v != 0).count() > n / 2;
+        out.push(exact(
+            "astral_gemm_iq_s8_t128s",
+            format!("{ty:?} gate_up 2 x {inter} x {k}, {slots} slots: SwiGLU-quantised epilogue bit for bit launch_mma + swiglu_q8"),
+            fused && same_q && same_d && nz,
+            Some(format!("fused {fused}, int8 {same_q}, scales {same_d}; {t1:.1} us vs {t0:.1} us")),
+        ));
     }
     Ok(())
 }
