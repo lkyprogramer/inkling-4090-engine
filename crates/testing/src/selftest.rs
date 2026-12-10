@@ -59,6 +59,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     hc_lazy_cases(ctx, &mut out)?;
     preq_cases(ctx, &mut out)?;
     iq_swq_cases(ctx, &mut out)?;
+    comb_inj_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -1027,6 +1028,48 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (a, b) = (ya.to_vec()?, yb.to_vec()?);
         let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
         out.push(exact("astral_q4_mul_sigmoid_q8", format!("{nt} rows of {k} -> 2048: bit for bit mul_sigmoid + launch_tf32"), fits && nz && bits(&a, &b), None));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_COMB_INJ: `astral_q4_moe_combine_inject_inv_2048` bit for bit `moe_combine` then `hc_inject_inv` (streams x
+/// and 1 / rms), top-8 routed rows + gated shared row, 4 streams, with timing.
+fn comb_inj_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0xC0B1);
+    let (s, h, k, sgw) = (4usize, 2048usize, 8usize, 1025usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for &nt in &[37usize, 4096] {
+        let x0 = rng.vec_f32(nt * s * h, 1.0);
+        let dy = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k * h, 1.0))?;
+        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 0.3))?;
+        let dsy = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?;
+        let dsg = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * sgw, 2.0))?;
+        let dinj = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5))?;
+        let (mut xa, mut ia, mut o) = (DeviceBuffer::from_slice(ctx, &x0)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
+        let (mut xb, mut ib) = (DeviceBuffer::from_slice(ctx, &x0)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?);
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        q4.moe_combine(&stream, &dy, &dw, k as u32, &dsy, &dsg, sgw, &mut o, h as u32, nt as u32)?;
+        let lz = q4.hc_inject_inv(&stream, &mut xa, &o, &dinj, &mut ia, s as u32, h as u32, 1e-6, nt as u32)?;
+        ev[1].record(&stream)?;
+        let fused = q4.moe_combine_inject_inv(&stream, &mut xb, &dy, &dw, k as u32, &dsy, &dsg, sgw, &dinj, &mut ib, s as u32, h as u32, 1e-6, nt as u32)?;
+        ev[2].record(&stream)?;
+        stream.synchronize()?;
+        let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 1000.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 1000.0);
+        let (xa, xb, ia, ib) = (xa.to_vec()?, xb.to_vec()?, ia.to_vec()?, ib.to_vec()?);
+        let (sx, si) = (bits(&xa, &xb), bits(&ia, &ib));
+        let moved = xa.iter().zip(&x0).any(|(a, b)| a != b) && ia.iter().all(|v| v.is_finite() && *v > 0.0);
+        out.push(exact(
+            "astral_q4_moe_combine_inject_inv_2048",
+            format!("{nt} tokens, top-{k} + shared, {s} streams: bit for bit moe_combine + hc_inject_inv"),
+            lz && fused && sx && si && moved,
+            Some(format!("x {sx}, inv {si}; {t1:.1} us vs {t0:.1} us (one launch each)")),
+        ));
     }
     Ok(())
 }

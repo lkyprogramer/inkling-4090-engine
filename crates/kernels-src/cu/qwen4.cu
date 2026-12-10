@@ -1802,6 +1802,43 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048(f
     if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_COMB_INJ=1, with HC_LAZY): astral_q4_moe_combine of row t (k routed rows in route order, then the gated
+// shared row) kept in registers, then astral_q4_hc_inject_inv_2048 of each of the S streams: the same fmaf chains and sums, so the
+// same bits, without the combined row in memory. grid = T, 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048(
+    float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x;
+    float o[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) o[j] = 0.0f;
+    for (unsigned e = 0; e < k; ++e) {
+        const float we = w[(u64)t * k + e];
+        const float* yr = y + ((u64)t * k + e) * 2048u;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yr[threadIdx.x + 256u * j], o[j]);
+    }
+    const float gs = sigm(sg[(u64)t * sg_stride]);
+    const float* sr = sy + (u64)t * 2048u;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(gs, sr[threadIdx.x + 256u * j], o[j]);
+    for (unsigned g = 0; g < S; ++g) {
+        float* xr = x + ((u64)t * S + g) * 2048u;
+        const float sj = inj[(u64)t * S + g];
+        float v[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            v[j] = fmaf(o[j], sj, xr[threadIdx.x + 256u * j]);
+            xr[threadIdx.x + 256u * j] = v[j];
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+        const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
+        if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
+    }
+}
+
 // astral_q4_hc_mix for S == 4 and R == 256: a warp's 32 up values (4 streams x 8 per lane) and 4 stream inputs are
 // loaded before the SiLU table is built; the dot products, sums and the mix are those of astral_q4_hc_mix.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,

@@ -131,6 +131,8 @@ pub struct Qwen4Ops {
     hc_inject_rms_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): `astral_q4_hc_inject_inv_2048` ([`Qwen4Ops::hc_inject_inv`]).
     hc_inject_inv_2048: Function,
+    /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): `astral_q4_moe_combine_inject_inv_2048` ([`Qwen4Ops::moe_combine_inject_inv`]).
+    moe_combine_inject_inv_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_PREQ`): `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8`, quantising into the next GEMM's activations.
     gated_norm_q8: Function,
     mul_sigmoid_q8: Function,
@@ -211,6 +213,7 @@ impl Qwen4Ops {
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
+            moe_combine_inject_inv_2048: f("astral_q4_moe_combine_inject_inv_2048")?,
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
@@ -636,6 +639,59 @@ impl Qwen4Ops {
         let (mut px, mut py, mut pj, mut pi, mut st, mut e) = (x.dptr(), y.dptr(), inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
         Self::go(&self.hc_inject_inv_2048, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
+        Ok(true)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): [`Qwen4Ops::moe_combine`] into a row that is never stored, then [`Qwen4Ops::hc_inject_inv`] of it,
+    /// in one kernel (one block per token): the same bits. Returns false, launching nothing, where `hc_inject_inv` would.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_inject_inv(
+        &self,
+        s: &Stream,
+        x: &mut impl DevMut<f32>,
+        y: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        k: u32,
+        sy: &impl Dev<f32>,
+        sg: &impl Dev<f32>,
+        sg_stride: usize,
+        inj: &impl Dev<f32>,
+        inv: &mut impl DevMut<f32>,
+        streams: u32,
+        hidden: u32,
+        eps: f32,
+        ntok: u32,
+    ) -> Result<bool> {
+        if !self.fast_small || hidden != 2048 || streams == 0 {
+            return Ok(false);
+        }
+        let nt = ntok as usize;
+        if ntok == 0 || sg_stride == 0 {
+            return Err(invalid("qwen4 moe_combine_inject_inv: need tokens and a shared-gate stride".into()));
+        }
+        need("combine y", y.dlen(), nt * (k * hidden) as usize)?;
+        need("combine w", w.dlen(), nt * k as usize)?;
+        need("combine shared", sy.dlen(), nt * hidden as usize)?;
+        need("combine shared gate", sg.dlen(), (nt - 1) * sg_stride + 1)?;
+        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject scales", inj.dlen(), nt * streams as usize)?;
+        need("inject inv", inv.dlen(), nt * streams as usize)?;
+        let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
+        let (mut pj, mut pi, mut st, mut e) = (inj.dptr(), inv.dptr(), streams, eps);
+        let mut p = [
+            param(&mut px),
+            param(&mut py),
+            param(&mut pw),
+            param(&mut kk),
+            param(&mut ps),
+            param(&mut pg),
+            param(&mut gs),
+            param(&mut pj),
+            param(&mut pi),
+            param(&mut st),
+            param(&mut e),
+        ];
+        Self::go(&self.moe_combine_inject_inv_2048, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
     }
 

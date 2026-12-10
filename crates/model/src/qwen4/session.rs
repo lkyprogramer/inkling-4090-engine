@@ -813,6 +813,10 @@ struct Scratch {
     preq: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`, with SWQ8, IQ_RAW and IQ_W8): the IQ gate_up kernel applies SwiGLU and quantises in its epilogue.
     iq_swq: bool,
+    /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
+    comb_inj: bool,
+    /// The deferred combine (top-k, offset of the shared gate in `sgu`, its stride): set by the MoE, taken by hc_step.
+    comb_defer: Option<(u32, usize, usize)>,
     hinv: DeviceBuffer<f32>,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
@@ -1658,6 +1662,8 @@ impl Session {
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
             preq: flag("ASTRAL_Q4_PREQ")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
+            comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
+            comb_defer: None,
             n_lazy: false,
             hinv: z(t * st)?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
@@ -3110,9 +3116,10 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
         return Err(bad("qwen4 hc_step: lazy normalised streams without the fused mix".to_string()));
     }
     sub(s)?;
-    if let Some(nx) = next.filter(|_| s.hc_irms) {
-        // Q4-21 (ASTRAL_Q4_HC_LAZY=1): only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
-        let lazy_ok = s.hc_lazy
+    let nx = next.filter(|_| s.hc_irms);
+    // Q4-21 (ASTRAL_Q4_HC_LAZY=1): only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
+    let lazy_ok = nx.is_some_and(|nx| {
+        s.hc_lazy
             && nt > 16
             && s.hc_mma
             && s.hc_fuse
@@ -3122,7 +3129,18 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
             && ops.gemv.bf16_f16()
             && nx.dz.ty == GemvType::Bf16
             && nx.dz.k == stn * h
-            && Gemv::tf32_fits(&nx.dz, nx.dz.k);
+            && Gemv::tf32_fits(&nx.dz, nx.dz.k)
+    });
+    // Q4-21 (ASTRAL_Q4_COMB_INJ=1): the MoE's deferred combine, fused into the lazy inject or run here into `o`.
+    if let Some((k, off, sgw)) = s.comb_defer.take() {
+        let sg = s.sgu.view(off, s.sgu.len() - off)?;
+        if lazy_ok && ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, sp.rms_eps as f32, nt)? {
+            (s.n_ready, s.n_lazy) = (true, true);
+            return Ok(());
+        }
+        ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
+    }
+    if let Some(nx) = nx {
         if lazy_ok && ops.q4.hc_inject_inv(st, &mut s.x, &s.o, &s.inj, &mut s.hinv, stn, h, sp.rms_eps as f32, nt)? {
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
@@ -3325,6 +3343,11 @@ fn layer_forward(
         let sgw = (2 * si + 1) as usize;
         ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
         mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
+        // Q4-21 (ASTRAL_Q4_COMB_INJ=1): hc_step combines (in its lazy inject where that runs, else before injecting).
+        if s.comb_inj && nt > 16 {
+            s.comb_defer = Some((k, 2 * si as usize, sgw));
+            return Ok(());
+        }
         let sg = s.sgu.view(2 * si as usize, s.sgu.len() - 2 * si as usize)?;
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)
     })
