@@ -62,6 +62,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     comb_inj_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
+    pinned_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -1036,6 +1037,26 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 
 /// Q4-21 ASTRAL_Q4_QX_SHARE: `Gemv::launch_tf32` of a dense Q8_0 matrix (the int8 path quantises x itself) bit for bit
 /// `Gemv::quantize` into activations with an f16 copy (the routed experts' `qx`) then `Gemv::launch_q8_s8_l` on them.
+/// Q4-21 ASTRAL_Q4_PF_PIN: an asynchronous copy from page-locked memory leaves the same bytes as the synchronous pageable copy,
+/// and only the prefix (the rest of the buffer untouched).
+fn pinned_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_gpu::PinnedBuffer;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x919);
+    let (cap, n) = (1usize << 22, 3_000_001usize);
+    let src: Vec<u8> = rng.vec_f32(n, 1.0).iter().map(|v| v.to_bits() as u8).collect();
+    let mut pin = PinnedBuffer::<u8>::zeroed(ctx, cap)?;
+    pin.as_mut_slice()[..n].copy_from_slice(&src);
+    let (mut a, mut b) = (DeviceBuffer::from_slice(ctx, &vec![7u8; cap])?, DeviceBuffer::from_slice(ctx, &vec![7u8; cap])?);
+    a.copy_prefix_from_slice(&src)?;
+    b.copy_prefix_from_pinned_async(&pin, n, &stream)?;
+    stream.synchronize()?;
+    let (a, b) = (a.to_vec()?, b.to_vec()?);
+    let ok = a == b && b[..n] == src[..] && b[n..].iter().all(|&v| v == 7) && pin.len() == cap;
+    out.push(exact("pinned_h2d_async", format!("{n} of {cap} bytes: the pinned async prefix copy equals the pageable one"), ok, None));
+    Ok(())
+}
+
 /// Q4-21 ASTRAL_Q4_MIX_Q: `hc_mix_mma{,_norm}_into` bit for bit the mix then `quantize` (mix output, int8 values, scales and f16
 /// copy), and the int8 GEMM on its workspace fill (`s8_fill` + `launch_s8_filled`) bit for bit `launch_tf32` on the mix output.
 fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {

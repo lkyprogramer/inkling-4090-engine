@@ -67,7 +67,7 @@ use super::ple_hash::PleHash;
 use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, Event, Stream};
+use astral_gpu::{Context, Dev, DeviceBuffer, Event, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
@@ -783,7 +783,6 @@ fn row_positions(pos: u32, t: usize) -> Vec<i32> {
     (0..t.div_ceil(SPARSE_ROWS)).map(|j| (pos as usize + j * SPARSE_ROWS) as i32).collect()
 }
 
-/// Device scratch for up to `tmax` tokens per launch.
 /// Q4-21 (`ASTRAL_Q4_MIX_Q`): the int8 activations the fused mix writes: the dense int8 GEMM's workspace (the mixer's input
 /// projection) or the P1 MoE's `qx` (MOE_NOREP: one row per token).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -792,6 +791,7 @@ enum MixQ {
     Qx,
 }
 
+/// Device scratch for up to `tmax` tokens per launch.
 struct Scratch {
     tmax: usize,
     lmax: usize,
@@ -1079,6 +1079,8 @@ struct Staged {
     hist_out: Vec<i64>,
     emb: Vec<u16>,
     ple: Option<Vec<u8>>,
+    /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`): `emb` and `ple` were already copied to the device (queued after the previous launch).
+    preloaded: bool,
 }
 
 /// Where [`hc_step`] puts the attention input it mixes.
@@ -1440,6 +1442,8 @@ pub struct Session {
     pf_overlap: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
+    /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`, with PF_OVERLAP): page-locked copies of the staged embedding and PLE rows (`tmax` rows each).
+    pf_pin: Option<(PinnedBuffer<u16>, PinnedBuffer<u8>)>,
     s: Scratch,
     pub capacity: u32,
     pub pos: u32,
@@ -1737,6 +1741,11 @@ impl Session {
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
+        let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
+        let pf_pin = match pf_overlap && std::env::var_os("ASTRAL_Q4_PF_PIN").is_some_and(|v| v == "1") {
+            true => Some((PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?, PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?)),
+            false => None,
+        };
         // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
         let commit_mode = match std::env::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
             None | Some("1") => CommitMode::StateOnly,
@@ -1758,9 +1767,10 @@ impl Session {
             qsa,
             ple_conv,
             ple_history,
-            pf_overlap: std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1"),
+            pf_overlap,
             prefetch: None,
             staged: None,
+            pf_pin,
             s: sc,
             capacity,
             pos: 0,
@@ -2621,9 +2631,13 @@ impl Session {
             Some(s) if s.tokens == tokens && s.hist_in == self.ple_history => s,
             _ => self.prepare(tokens, &self.ple_history)?,
         };
-        self.s.emb.copy_prefix_from_slice(&st.emb)?;
-        if let Some(b) = &st.ple {
-            self.s.ple_rows.copy_prefix_from_slice(b)?;
+        // Q4-21 (ASTRAL_Q4_PF_PIN=1): rows staged for these tokens were copied after the previous launch, on its stream (nothing
+        // writes emb or ple_rows but this function and that copy, and a launch that took the staged rows for other tokens drops them).
+        if !st.preloaded {
+            self.s.emb.copy_prefix_from_slice(&st.emb)?;
+            if let Some(b) = &st.ple {
+                self.s.ple_rows.copy_prefix_from_slice(b)?;
+            }
         }
         self.ple_history = st.hist_out;
         self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
@@ -2677,7 +2691,7 @@ impl Session {
             }
             ple = Some(bytes);
         }
-        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple })
+        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple, preloaded: false })
     }
 
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
@@ -2718,6 +2732,20 @@ impl Session {
         // its own upload to report).
         if let Some(next) = self.prefetch.take() {
             self.staged = self.prepare(&next, &self.ple_history).ok();
+            // Q4-21 (ASTRAL_Q4_PF_PIN=1): and queued for the device behind this launch's kernels, from page-locked memory (written
+            // only here, after the previous launch's synchronize, so no queued copy still reads it).
+            if let (Some(st), Some((pe, pp))) = (self.staged.as_mut(), self.pf_pin.as_mut()) {
+                let pl = st.ple.as_ref().map_or(0, |b| b.len());
+                if st.emb.len() <= pe.len() && pl <= pp.len() {
+                    pe.as_mut_slice()[..st.emb.len()].copy_from_slice(&st.emb);
+                    self.s.emb.copy_prefix_from_pinned_async(pe, st.emb.len(), &self.stream)?;
+                    if let Some(b) = &st.ple {
+                        pp.as_mut_slice()[..pl].copy_from_slice(b);
+                        self.s.ple_rows.copy_prefix_from_pinned_async(pp, pl, &self.stream)?;
+                    }
+                    st.preloaded = true;
+                }
+            }
         }
         self.stream.synchronize()?;
         self.pos += t as u32;

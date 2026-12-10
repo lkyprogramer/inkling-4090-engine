@@ -533,6 +533,83 @@ impl<T: DeviceCopy> Drop for DeviceBuffer<T> {
     }
 }
 
+/// Q4-21: page-locked host memory of `len` elements (zero-filled), the source of [`DeviceBuffer::copy_prefix_from_pinned_async`].
+pub struct PinnedBuffer<T: DeviceCopy> {
+    ptr: *mut T,
+    len: usize,
+    ctx: Arc<Context>,
+}
+
+// SAFETY: the buffer owns its host allocation; access goes through &self / &mut self.
+unsafe impl<T: DeviceCopy> Send for PinnedBuffer<T> {}
+
+impl<T: DeviceCopy> PinnedBuffer<T> {
+    pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))?;
+        if bytes == 0 {
+            return Ok(Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, ctx: ctx.clone() });
+        }
+        ctx.bind()?;
+        let d = drv()?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: out-pointer to a local; freed in Drop.
+        check("cuMemAllocHost_v2", unsafe { (d.fns.cuMemAllocHost_v2)(&mut p, bytes) })?;
+        // SAFETY: `p` holds `bytes` writable bytes (page aligned), and all-zero bytes are a valid T (DeviceCopy: plain numbers).
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
+        Ok(Self { ptr: p as *mut T, len, ctx: ctx.clone() })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `ptr` holds `len` initialised elements owned by self (dangling but aligned when len == 0).
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: as in as_mut_slice.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
+    fn drop(&mut self) {
+        if self.len > 0
+            && let Ok(d) = sys::driver()
+        {
+            let _ = self.ctx.bind();
+            // SAFETY: `ptr` came from cuMemAllocHost and is freed exactly once.
+            unsafe {
+                (d.fns.cuMemFreeHost)(self.ptr as *mut c_void);
+            }
+        }
+    }
+}
+
+impl<T: DeviceCopy> DeviceBuffer<T> {
+    /// Q4-21: asynchronous host-to-device copy of the first `len` elements of `src` into this buffer's first `len`, ordered on
+    /// `stream`. The caller keeps `src` unchanged (and alive) until the stream has passed the copy.
+    pub fn copy_prefix_from_pinned_async(&mut self, src: &PinnedBuffer<T>, len: usize, stream: &Stream) -> Result<()> {
+        let dst = self.range(0, len)?;
+        if len > src.len {
+            return Err(AstralError::Invalid(format!("pinned copy of {len} from {}", src.len)));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the device range was bounds-checked and the pinned source holds at least `len` elements; ordering is on `stream`.
+        check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(dst, src.ptr as *const c_void, len * size_of::<T>(), stream.raw) })
+    }
+}
+
 /// Read access to a typed device range (a whole buffer or a view of one).
 pub trait Dev<T: DeviceCopy> {
     fn dptr(&self) -> DevicePtr;
