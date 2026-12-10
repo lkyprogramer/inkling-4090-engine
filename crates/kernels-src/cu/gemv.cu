@@ -4170,7 +4170,8 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lc(const u
 // Q4-21 (opt-in ASTRAL_Q4_S8_SC=3, K % 256 == 0): astral_gemm_q8_0_s8_lc with a three-stage ring, so each 32-wide step needs one
 // barrier instead of two (ncu1: barrier stalls 3.27 cycles per issued instruction). The same products in the same order, so the
 // same bits. Dynamic shared memory S8L3_SMEM.
-#define S8L3_SMEM (3u * 256u * S8_LD + 2u * 128u * S8C_XLD * 4u + 2u * 128u * 8u * 2u)
+#define S8L3_XLD 8   // f32 per token row, unpadded (a 2-way conflict on the scale reads; keeps two blocks per SM)
+#define S8L3_SMEM (3u * 256u * S8_LD + 2u * 128u * S8L3_XLD * 4u + 2u * 128u * 8u * 2u)
 extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l3(const u8* __restrict__ qs, const u8* __restrict__ aux,
                                                                         const signed char* __restrict__ xq, const float* __restrict__ xd,
                                                                         float* __restrict__ y, unsigned N, unsigned K, unsigned T,
@@ -4179,8 +4180,8 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l3(const u
     extern __shared__ __align__(16) unsigned char s8l3[];
     auto as = reinterpret_cast<signed char (*)[GL_BM][S8_LD]>(s8l3);
     auto bs = reinterpret_cast<u8 (*)[GL_BN][S8_LD]>(s8l3 + 3u * GL_BM * S8_LD);
-    auto xs = reinterpret_cast<float (*)[GL_BM][S8C_XLD]>(s8l3 + 3u * (GL_BM + GL_BN) * S8_LD);
-    auto ws = reinterpret_cast<unsigned short (*)[GL_BN][8]>(s8l3 + 3u * (GL_BM + GL_BN) * S8_LD + 2u * GL_BM * S8C_XLD * 4u);
+    auto xs = reinterpret_cast<float (*)[GL_BM][S8L3_XLD]>(s8l3 + 3u * (GL_BM + GL_BN) * S8_LD);
+    auto ws = reinterpret_cast<unsigned short (*)[GL_BN][8]>(s8l3 + 3u * (GL_BM + GL_BN) * S8_LD + 2u * GL_BM * S8L3_XLD * 4u);
     const u16* sc = reinterpret_cast<const u16*>(aux);
     const unsigned kb = K >> 5;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;

@@ -424,8 +424,8 @@ impl GemvMatrix {
 }
 
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_l3` (S8L3_SMEM): three stages of 128 + 128 rows of 48 bytes, two chunks of
-/// 128 x 12 activation scales (f32) and 128 x 8 weight scales (f16).
-const S8L3_SMEM: u32 = 3 * 256 * 48 + 2 * 128 * 12 * 4 + 2 * 128 * 8 * 2;
+/// 128 x 8 activation scales (f32) and 128 x 8 weight scales (f16): 48 KiB, two blocks per SM.
+const S8L3_SMEM: u32 = 3 * 256 * 48 + 2 * 128 * 8 * 4 + 2 * 128 * 8 * 2;
 
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_k{ks}`: two stages of 128 activation and 128 weight rows of 32 ks + 16
 /// bytes, and their 2 x ks x 128 activation and weight scales.
