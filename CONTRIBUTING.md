@@ -25,6 +25,23 @@ cargo test                         # CPU tests (no GPU needed)
 ./target/release/astral selftest   # GPU kernels against their CPU references
 ```
 
+### Catch formatting regressions before committing
+
+CI runs `cargo fmt --all --check` with the pinned toolchain. To run the same
+check locally on the staged snapshot whenever a Rust or TOML file changes, opt
+in to the repository's Git hook:
+
+```bash
+git config --get core.hooksPath
+# Only if the command above prints nothing and you do not already have hooks:
+git config --local core.hooksPath .githooks
+```
+
+If you already use hooks, leave your configuration intact and invoke
+`.githooks/pre-commit` from your existing pre-commit hook, or run
+`cargo fmt --all --check` manually. The repository hook does not modify staged
+or unstaged files. The existing Rust and Python CI checks are unchanged.
+
 ## Pull requests
 
 1. **One change per pull request.** Explain why the change is made, and include measurements when it affects speed.
