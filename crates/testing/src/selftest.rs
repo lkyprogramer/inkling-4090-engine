@@ -61,6 +61,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     iq_swq_cases(ctx, &mut out)?;
     comb_inj_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
+    mix_q_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -1035,6 +1036,80 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 
 /// Q4-21 ASTRAL_Q4_QX_SHARE: `Gemv::launch_tf32` of a dense Q8_0 matrix (the int8 path quantises x itself) bit for bit
 /// `Gemv::quantize` into activations with an f16 copy (the routed experts' `qx`) then `Gemv::launch_q8_s8_l` on them.
+/// Q4-21 ASTRAL_Q4_MIX_Q: `hc_mix_mma{,_norm}_into` bit for bit the mix then `quantize` (mix output, int8 values, scales and f16
+/// copy), and the int8 GEMM on its workspace fill (`s8_fill` + `launch_s8_filled`) bit for bit `launch_tf32` on the mix output.
+fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x31A9);
+    let (s, h, r, n) = (4usize, 2048usize, 256usize, 1025usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let up: Vec<u16> = rng.vec_f32(s * h * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let du = DeviceBuffer::from_slice(ctx, &up)?;
+    let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, h);
+    let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+    let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, h as u32, 1, &qs, &aux, None)?;
+    for &(nt, lazy, mix2) in &[(300usize, false, true), (4096, true, true), (37, true, false), (1000, false, false)] {
+        let mut g = Gemv::new(&reg)?;
+        g.set_hc_mix2(mix2);
+        g.set_dense_s8(true);
+        g.reserve_s8_workspace(ctx, h as u32, nt as u32)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s * h, 1.0))?;
+        let dinv = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<f32>>())?;
+        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(s * h, 1.0).iter().map(|v| 1.0 + 0.5 * v).collect::<Vec<f32>>())?;
+        let da = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * r, 1.0))?;
+        let (mut ia, mut ib) = (DeviceBuffer::<f32>::zeroed(ctx, nt * h)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
+        let (mut qa, mut qb) = (QAct::with_f16(ctx, h as u32, nt as u32)?, QAct::with_f16(ctx, h as u32, nt as u32)?);
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            match lazy {
+                true => g.hc_mix_mma_norm(&stream, &du, &da, &dx, &dinv, &dw, &mut ia, r as u32, nt as u32)?,
+                false => g.hc_mix_mma(&stream, &du, &da, &dx, &mut ia, h as u32, r as u32, nt as u32)?,
+            }
+            g.quantize(&stream, &ia, h as u32, nt as u32, &mut qa)?;
+        }
+        ev[1].record(&stream)?;
+        for _ in 0..10 {
+            match lazy {
+                true => g.hc_mix_mma_norm_into(&stream, &du, &da, &dx, &dinv, &dw, &mut ib, r as u32, nt as u32, &mut qb)?,
+                false => g.hc_mix_mma_into(&stream, &du, &da, &dx, &mut ib, h as u32, r as u32, nt as u32, &mut qb)?,
+            }
+        }
+        ev[2].record(&stream)?;
+        // The int8 GEMM on the workspace the mix filled vs launch_tf32 (quantising the stored mix output itself).
+        let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        let fits = g.s8_per32(&m, nt as u32);
+        if fits {
+            g.launch_tf32(&stream, &m, &ia, h as u32, &mut ya, nt as u32)?;
+            let mut ic = DeviceBuffer::<f32>::zeroed(ctx, nt * h)?;
+            let f = g.s8_fill(h as u32, nt as u32, |q| match lazy {
+                true => g.hc_mix_mma_norm_into(&stream, &du, &da, &dx, &dinv, &dw, &mut ic, r as u32, nt as u32, q),
+                false => g.hc_mix_mma_into(&stream, &du, &da, &dx, &mut ic, h as u32, r as u32, nt as u32, q),
+            })?;
+            g.launch_s8_filled(&stream, &m, nt as u32, &mut yb, f)?;
+        }
+        stream.synchronize()?;
+        let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
+        let (t_ref, t_q) = (us(0)?, us(1)?);
+        let (ia, ib) = (ia.to_vec()?, ib.to_vec()?);
+        let ((aq, ad), (bq, bd)) = (qa.to_host()?, qb.to_host()?);
+        let (ah, bh) = (qa.f16_to_host()?, qb.f16_to_host()?);
+        let same_q = aq == bq && bits(&ad, &bd) && ah == bh;
+        let nz = ib.iter().filter(|v| **v != 0.0).count() > ib.len() / 2 && bd.iter().filter(|v| **v != 0.0).count() > bd.len() / 2;
+        let (ya, yb) = (ya.to_vec()?, yb.to_vec()?);
+        let gemm = !fits || (bits(&ya, &yb) && yb.iter().filter(|v| **v != 0.0).count() > yb.len() / 2);
+        out.push(exact(
+            "astral_q4_hc_mix_mma_q",
+            format!("{nt} rows, lazy {lazy}, mix2 {mix2}: mix + per-32 int8 (values, scales, f16) bit for bit mix then quantize"),
+            nz && bits(&ia, &ib) && same_q && gemm,
+            Some(format!("mix {}, q {same_q}, int8 GEMM ({fits}) {gemm}; mix+quantize {t_ref:.1} us vs fused {t_q:.1} us", bits(&ia, &ib))),
+        ));
+    }
+    Ok(())
+}
+
 fn qx_share_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::QAct;
     let reg = KernelRegistry::load(ctx)?;

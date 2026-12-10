@@ -784,6 +784,14 @@ fn row_positions(pos: u32, t: usize) -> Vec<i32> {
 }
 
 /// Device scratch for up to `tmax` tokens per launch.
+/// Q4-21 (`ASTRAL_Q4_MIX_Q`): the int8 activations the fused mix writes: the dense int8 GEMM's workspace (the mixer's input
+/// projection) or the P1 MoE's `qx` (MOE_NOREP: one row per token).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MixQ {
+    Ws,
+    Qx,
+}
+
 struct Scratch {
     tmax: usize,
     lmax: usize,
@@ -820,6 +828,13 @@ struct Scratch {
     qx_share: bool,
     /// The deferred combine (top-k, offset of the shared gate in `sgu`, its stride): set by the MoE, taken by hc_step.
     comb_defer: Option<(u32, usize, usize)>,
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q=1`): the fused mix also quantises `inp` per 32 for the step's first int8 GEMM.
+    mix_q: bool,
+    /// Where the next hc_step's mix quantises (set by layer_forward before the step, taken by hc_step).
+    mixq_want: Option<MixQ>,
+    /// What the last mix left: the int8 workspace fill (`Gemv::s8_fill`), or true in `mixq_qx` for the MoE's `qx`.
+    mixq_fill: Option<u64>,
+    mixq_qx: bool,
     hinv: DeviceBuffer<f32>,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
@@ -1668,6 +1683,10 @@ impl Session {
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
             qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
             comb_defer: None,
+            mix_q: flag("ASTRAL_Q4_MIX_Q")?,
+            mixq_want: None,
+            mixq_fill: None,
+            mixq_qx: false,
             n_lazy: false,
             hinv: z(t * st)?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
@@ -3079,6 +3098,8 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let ready = std::mem::take(&mut s.n_ready);
     // Q4-21 (ASTRAL_Q4_HC_LAZY=1): the previous inject left x and its rows' 1 / rms (hinv), and n holds nothing.
     let lazy = std::mem::take(&mut s.n_lazy) && ready;
+    let want = std::mem::take(&mut s.mixq_want);
+    (s.mixq_fill, s.mixq_qx) = (None, false);
     if !ready {
         ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     }
@@ -3092,10 +3113,25 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
         if s.hc_fuse && stn == 4 {
-            if lazy {
-                ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?;
-            } else {
-                ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?;
+            // Q4-21 (ASTRAL_Q4_MIX_Q=1): quantise inp in the same kernel where layer_forward asked for it.
+            match want {
+                Some(MixQ::Ws) => {
+                    let (up, hca, x, hinv, nw, n, inp) = (&hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &s.n, &mut s.inp);
+                    s.mixq_fill = Some(ops.gemv.s8_fill(h, nt, |q| match lazy {
+                        true => ops.gemv.hc_mix_mma_norm_into(st, up, hca, x, hinv, nw, inp, r, nt, q),
+                        false => ops.gemv.hc_mix_mma_into(st, up, hca, n, inp, h, r, nt, q),
+                    })?);
+                }
+                Some(MixQ::Qx) => {
+                    let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
+                    match lazy {
+                        true => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
+                        false => ops.gemv.hc_mix_mma_into(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt, &mut q.qx)?,
+                    }
+                    s.mixq_qx = true;
+                }
+                None if lazy => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                None => ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?,
             }
         } else {
             ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
@@ -3193,6 +3229,14 @@ fn layer_forward(
         }
         ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
     }
+    // Q4-21 (ASTRAL_Q4_MIX_Q=1): the attention step's mix quantises for the mixer's input projection where mm takes the per-32
+    // int8 GEMM (and the step takes the fused mix: hc_step quantises only there).
+    let fused_mix = s.mix_q && nt > 16 && s.hc_mma && s.hc_fuse && stn == 4 && ops.gemv.p1_prefill().0;
+    let first = match &l.mixer {
+        Mixer::Gdn { wqkvz, .. } => wqkvz,
+        Mixer::Qsa { wqkvi, .. } => wqkvi,
+    };
+    s.mixq_want = (fused_mix && first.k == h && ops.gemv.s8_per32(first, nt)).then_some(MixQ::Ws);
     hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
@@ -3200,7 +3244,10 @@ fn layer_forward(
             let qkvw = shape.qkv_width() as usize;
             let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
             let row = qkvw + zw;
-            mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?;
+            match s.mixq_fill.take() {
+                Some(f) => ops.gemv.launch_s8_filled(st, wqkvz, nt, &mut s.qkvz, f)?,
+                None => mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?,
+            }
             mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates. Copied here, in the
             // GDN phase: under ASTRAL_Q4_SCRATCH_ALIAS=1 the MoE phase reuses this memory.
@@ -3230,7 +3277,10 @@ fn layer_forward(
             let off = ((2 * heads + 2 * kvh) * hd) as usize;
             let theta = q.rope_theta as f32;
             let kb = q.block_topk();
-            mm(ops, st, wqkvi, &s.inp, &mut s.qkvi, t, &s.zero_ids)?;
+            match s.mixq_fill.take() {
+                Some(f) => ops.gemv.launch_s8_filled(st, wqkvi, nt, &mut s.qkvi, f)?,
+                None => mm(ops, st, wqkvi, &s.inp, &mut s.qkvi, t, &s.zero_ids)?,
+            }
             match kv {
                 QsaKv::F16 { kc, vc } => ops.qw.attn_prep(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?,
                 QsaKv::Fp8 { kc, vc, ks, vs } => {
@@ -3263,6 +3313,9 @@ fn layer_forward(
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
+    // Q4-21 (ASTRAL_Q4_MIX_Q=1): the MLP step's mix quantises into the P1 MoE's qx where the MoE would quantize(inp) (MOE_NOREP).
+    let moe_p1 = nt > 8 && ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || (l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
+    s.mixq_want = (fused_mix && moe_p1 && s.p1.as_ref().is_some_and(|q| q.norep && q.qx.k == h)).then_some(MixQ::Qx);
     hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, next_attn, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
@@ -3306,7 +3359,10 @@ fn layer_forward(
             let (id, nd) = if td == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
             let xrows = if norep {
                 ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
-                ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
+                // Q4-21 (ASTRAL_Q4_MIX_Q=1): hc_step's mix already wrote quantize(inp) into qx.
+                if !std::mem::take(&mut s.mixq_qx) {
+                    ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
+                }
                 t as u32
             } else {
                 ops.gemv.quantize(st, &s.xr, h, tk as u32, &mut q.qx)?;

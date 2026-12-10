@@ -577,6 +577,10 @@ pub struct Gemv {
     bench_mma_fn: Function,
     s8_g: u32,
     s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): counts the fills of `s8_ws`, so that [`Gemv::launch_s8_filled`] can tell its fill was not replaced.
+    s8_fills: std::sync::atomic::AtomicU64,
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): `astral_q4_hc_mix_mma{,2}{,n}q`, indexed `2 * norm + mix2`.
+    hc_mix_mma_q: [Function; 4],
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
     /// Q4-21 (`ASTRAL_Q4_HC_MIX2=1`): `astral_q4_hc_mix_mma2`, the same kernel at two blocks per SM (the same bits).
@@ -734,6 +738,11 @@ impl QAct {
     /// Device pointers of the int8 values and the per-32 scales.
     pub fn planes(&self) -> (DevicePtr, DevicePtr) {
         (self.q.device_ptr(), self.d.device_ptr())
+    }
+
+    /// Host copy of the f16 plane, when kept (tests).
+    pub fn f16_to_host(&self) -> Result<Option<Vec<u16>>> {
+        self.h.as_ref().map(|h| h.to_vec()).transpose()
     }
 
     /// Host copies of the int8 values and the per-32 scales (tests and kernel benchmarks).
@@ -910,6 +919,8 @@ impl Gemv {
             bench_mma_fn: f("astral_bench_mma")?,
             s8_g: 4,
             s8_ws: std::sync::Mutex::new(None),
+            s8_fills: std::sync::atomic::AtomicU64::new(0),
+            hc_mix_mma_q: [f("astral_q4_hc_mix_mma_q")?, f("astral_q4_hc_mix_mma2q")?, f("astral_q4_hc_mix_mma_nq")?, f("astral_q4_hc_mix_mma2nq")?],
             mma_items: f("astral_moe_mma_items")?,
             p1_dense: false,
             p1_moe: false,
@@ -1169,6 +1180,7 @@ impl Gemv {
                     } else {
                         self.quantize(stream, x, x_stride, rows, qa)?;
                     }
+                    self.s8_fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return self.launch_q8_s8_l(stream, m, qa, rows, y);
                 }
             }
@@ -1244,8 +1256,41 @@ impl Gemv {
         let (qa, cap) = ws.as_mut().ok_or_else(|| invalid("gemm s8 with: no workspace".into()))?;
         (qa.k, qa.max_slots) = (m.k, (*cap / m.k as usize) as u32);
         fill(qa)?;
+        self.s8_fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if qa.slots != rows || qa.k != m.k {
             return Err(invalid(format!("gemm s8 with: activations hold {} x {}, want {rows} x {}", qa.slots, qa.k, m.k)));
+        }
+        self.launch_q8_s8_l(stream, m, qa, rows, y)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): `fill` writes `rows` vectors of `k` into the int8 workspace (quantised per 32 as [`Gemv::quantize`]
+    /// would); returns the fill's number for [`Gemv::launch_s8_filled`].
+    pub fn s8_fill(&self, k: u32, rows: u32, fill: impl FnOnce(&mut QAct) -> Result<()>) -> Result<u64> {
+        let mut ws = self.s8_ws.lock().map_err(|_| invalid("gemm s8: workspace lock poisoned".into()))?;
+        let (qa, cap) = ws.as_mut().ok_or_else(|| invalid("gemm s8 fill: no workspace".into()))?;
+        if k == 0 || (k as usize) * (rows as usize) > *cap {
+            return Err(invalid(format!("gemm s8 fill: {rows} x {k} past the workspace ({cap})")));
+        }
+        (qa.k, qa.max_slots) = (k, (*cap / k as usize) as u32);
+        fill(qa)?;
+        if qa.slots != rows || qa.k != k {
+            return Err(invalid(format!("gemm s8 fill: activations hold {} x {}, want {rows} x {k}", qa.slots, qa.k)));
+        }
+        Ok(self.s8_fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): the int8 GEMM of [`Gemv::launch_tf32`] (where [`Gemv::s8_per32`]) on the workspace as fill `fill`
+    /// of [`Gemv::s8_fill`] left it: the same bits as `launch_tf32` on the values that fill quantised. An error if anything filled
+    /// the workspace since.
+    pub fn launch_s8_filled(&self, stream: &Stream, m: &GemvMatrix, rows: u32, y: &mut impl DevMut<f32>, fill: u64) -> Result<()> {
+        if !self.s8_per32(m, rows) {
+            return Err(invalid(format!("gemm s8 filled: {:?} n {} k {}, {rows} rows", m.ty, m.n, m.k)));
+        }
+        let ws = self.s8_ws.lock().map_err(|_| invalid("gemm s8: workspace lock poisoned".into()))?;
+        let (qa, _) = ws.as_ref().ok_or_else(|| invalid("gemm s8 filled: no workspace".into()))?;
+        let now = self.s8_fills.load(std::sync::atomic::Ordering::Relaxed);
+        if now != fill || qa.slots != rows || qa.k != m.k {
+            return Err(invalid(format!("gemm s8 filled: fill {fill}, workspace at fill {now} with {} x {} (want {rows} x {})", qa.slots, qa.k, m.k)));
         }
         self.launch_q8_s8_l(stream, m, qa, rows, y)
     }
@@ -1375,6 +1420,87 @@ impl Gemv {
             return Err(invalid(format!("hc_mix_mma_norm: weight {wl}, inv {} for {rows} rows", inv.dlen())));
         }
         self.hc_mix_mma_any(stream, up, a, x, Some((inv.dptr(), w.dptr(), wl as u32)), out, 2048, k, rows)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): [`Gemv::hc_mix_mma`] that also quantises `out` per 32 into `q` (`rows` vectors of `h`, with the f16
+    /// copy when `q` keeps one) as [`Gemv::quantize`] would: the same bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_mma_into(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32, q: &mut QAct) -> Result<()> {
+        if q.k != h {
+            return Err(invalid(format!("hc_mix_mma_into: activations of {} values, h {h}", q.k)));
+        }
+        let planes = q.planes_for(rows)?;
+        self.hc_mix_mma_q(stream, up, a, n, None, out, h, k, rows, planes)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_MIX_Q`): [`Gemv::hc_mix_mma_norm`] that also quantises `out` into `q` (see [`Gemv::hc_mix_mma_into`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_mma_norm_into(
+        &self,
+        stream: &Stream,
+        up: &impl Dev<u16>,
+        a: &impl Dev<f32>,
+        x: &impl Dev<f32>,
+        inv: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        out: &mut impl DevMut<f32>,
+        k: u32,
+        rows: u32,
+        q: &mut QAct,
+    ) -> Result<()> {
+        let wl = w.dlen();
+        if wl == 0 || wl % 4 != 0 || (4 * 2048) % wl != 0 || w.dptr() % 16 != 0 || inv.dlen() < rows as usize * 4 || q.k != 2048 {
+            return Err(invalid(format!("hc_mix_mma_norm_into: weight {wl}, inv {} for {rows} rows, activations of {}", inv.dlen(), q.k)));
+        }
+        let planes = q.planes_for(rows)?;
+        self.hc_mix_mma_q(stream, up, a, x, Some((inv.dptr(), w.dptr(), wl as u32)), out, 2048, k, rows, planes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_mma_q(
+        &self,
+        stream: &Stream,
+        up: &impl Dev<u16>,
+        a: &impl Dev<f32>,
+        n: &impl Dev<f32>,
+        norm: Option<(u64, u64, u32)>,
+        out: &mut impl DevMut<f32>,
+        h: u32,
+        k: u32,
+        rows: u32,
+        planes: (DevicePtr, DevicePtr, DevicePtr),
+    ) -> Result<()> {
+        if rows == 0 || !h.is_multiple_of(32) || !k.is_multiple_of(32) || a.dptr() % 16 != 0 || up.dptr() % 16 != 0 || n.dptr() % 8 != 0 || out.dptr() % 8 != 0 {
+            return Err(invalid(format!("hc_mix_mma_q: h {h} k {k} rows {rows}")));
+        }
+        let (r, hh, kk) = (rows as usize, h as usize, k as usize);
+        if up.dlen() < 4 * hh * kk || a.dlen() < r * kk || n.dlen() < r * 4 * hh || out.dlen() < r * hh {
+            return Err(invalid(format!("hc_mix_mma_q: buffers up {} a {} n {} out {} for h {h} k {k} rows {rows}", up.dlen(), a.dlen(), n.dlen(), out.dlen())));
+        }
+        let (mut pu, mut pa, mut pn, mut po, mut h_, mut k_, mut t) = (up.dptr(), a.dptr(), n.dptr(), out.dptr(), h, k, rows);
+        let (mut pi, mut pw, mut wp) = norm.unwrap_or((0, 0, 0));
+        let (mut pq, mut pd, mut ph) = planes;
+        let mut params = [
+            param(&mut pu),
+            param(&mut pa),
+            param(&mut pn),
+            param(&mut po),
+            param(&mut h_),
+            param(&mut k_),
+            param(&mut t),
+            param(&mut pi),
+            param(&mut pw),
+            param(&mut wp),
+            param(&mut pq),
+            param(&mut pd),
+            param(&mut ph),
+        ];
+        let cfg = LaunchConfig { grid: (h / 32, rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let fi = 2 * usize::from(norm.is_some()) + usize::from(self.hc_mix2);
+        // SAFETY: params match HC_MIX_Q_ENTRY; the buffers were size-checked as for hc_mix_mma (and the norm's inputs as for
+        // hc_mix_mma_norm), the planes come from QAct::planes_for (rows <= max_slots vectors of h values, the f16 plane null when
+        // absent), and rows past `rows` are neither read nor written.
+        unsafe { self.hc_mix_mma_q[fi].launch(cfg, stream, &mut params) }
     }
 
     #[allow(clippy::too_many_arguments)]

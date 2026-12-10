@@ -4743,10 +4743,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mn(const 
 // two units and rows: in[t][h] = (sum over k of sigm(d_k) n[t][k][h]) / S, k in order. Weights (BF16) and activations go to f16 when
 // staged (f16 mma, f32 sums), as astral_gemm_q8_0_f16_l. K % 32 == 0, H % 32 == 0, 4 streams. grid = (H / 32, ceil(T / 128)).
 // NRM (Q4-21 ASTRAL_Q4_HC_LAZY, H == 2048): n holds the un-normalised streams and each value is taken as (n ninv[t][k]) nw[(k H + h) % nwp].
-template <bool NRM>
+// Q (Q4-21 ASTRAL_Q4_MIX_Q): also each output row's per-32 int8 quantisation into xq / xd (and the f16 copy into xh when non-null), as
+// astral_quantize_x_q8 makes it from the stored values (a block's 32 units are one group): the same bits, without reading out again.
+template <bool NRM, bool Q = false>
 __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,
                                              float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
-                                             const float* __restrict__ nw, unsigned nwp) {
+                                             const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq = nullptr,
+                                             float* __restrict__ xd = nullptr, __half* __restrict__ xh = nullptr) {
     __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
     __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
@@ -4812,6 +4815,57 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
         __syncthreads();
     }
     // acc[i][j][2 h + e]: row m0 + wm + 16 i + g + 8 h, stream j, unit h0 + 8 wq + 2 t4 + e.
+    if constexpr (Q) {
+        // The loop ended on a barrier: as is free. am[wq][row of the block]: |max| of the row over warp wq's 8 units.
+        float* am = reinterpret_cast<float*>(&as[0][0][0]);
+        float vq[4][2][2];
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                const unsigned rl = wm + i * 16u + g + 8u * h, r = m0 + rl;
+                const unsigned u = h0 + wq * 8u + 2u * t4;
+                float s0 = 0.0f, s1 = 0.0f;
+                if (r < T) {
+                    const float* nr = n + (u64)r * 4u * H + u;
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                        if constexpr (NRM) {
+                            const float iv = ninv[(u64)r * 4u + j];
+                            const float2 wv = *reinterpret_cast<const float2*>(nw + (j * H + u) % nwp);
+                            nv = make_float2(nv.x * iv * wv.x, nv.y * iv * wv.y);
+                        }
+                        s0 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h])), nv.x, s0);
+                        s1 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h + 1u])), nv.y, s1);
+                    }
+                    *reinterpret_cast<float2*>(out + (u64)r * H + u) = make_float2(s0 * 0.25f, s1 * 0.25f);
+                }
+                vq[i][h][0] = s0 * 0.25f;
+                vq[i][h][1] = s1 * 0.25f;
+                float m = fmaxf(fabsf(vq[i][h][0]), fabsf(vq[i][h][1]));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                if (t4 == 0u) am[wq * GL_BM + rl] = m;
+            }
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                const unsigned rl = wm + i * 16u + g + 8u * h, r = m0 + rl;
+                if (r >= T) continue;
+                const unsigned u = h0 + wq * 8u + 2u * t4;
+                const float m = fmaxf(fmaxf(am[rl], am[GL_BM + rl]), fmaxf(am[2u * GL_BM + rl], am[3u * GL_BM + rl]));
+                const float d = m * (1.0f / 127.0f);
+                const float v0 = vq[i][h][0], v1 = vq[i][h][1];
+                const int q0 = m == 0.0f ? 0 : __float2int_rn(v0 / d), q1 = m == 0.0f ? 0 : __float2int_rn(v1 / d);
+                *reinterpret_cast<char2*>(xq + (u64)r * H + u) = make_char2((signed char)q0, (signed char)q1);
+                if (xh) *reinterpret_cast<__half2*>(xh + (u64)r * H + u) = __halves2half2(__float2half_rn(v0), __float2half_rn(v1));
+                if (wq == 0u && t4 == 0u) xd[(u64)r * (H >> 5) + blockIdx.x] = d;
+            }
+        return;
+    }
 #pragma unroll
     for (unsigned i = 0; i < 4u; ++i)
 #pragma unroll
@@ -4863,3 +4917,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2n(cons
                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
     hc_mix_mma_t<true>(up, a, x, out, H, K, T, ninv, nw, nwp);
 }
+
+// Q4-21 (opt-in ASTRAL_Q4_MIX_Q=1): _mma / _mma2 / _mma_n / _mma2n that also quantise each output row per 32 (hc_mix_mma_t's Q).
+#define HC_MIX_Q_ENTRY(NAME, LB, NRM)                                                                                            \
+    extern "C" __global__ void LB NAME(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,      \
+                                       float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,\
+                                       const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq,                  \
+                                       float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                             \
+        hc_mix_mma_t<NRM, true>(up, a, n, out, H, K, T, ninv, nw, nwp, xq, xd, xh);                                             \
+    }
+#define HC_MIX_LB1 __launch_bounds__(256)
+#define HC_MIX_LB2 __launch_bounds__(256, 2)
+HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma_q, HC_MIX_LB1, false)
+HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma2q, HC_MIX_LB2, false)
+HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma_nq, HC_MIX_LB1, true)
+HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma2nq, HC_MIX_LB2, true)
