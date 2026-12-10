@@ -787,12 +787,14 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
 fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen::{GdnShape, QwenOps};
     let reg = KernelRegistry::load(ctx)?;
-    // recur8 (the reference here), chunk8, recur16
-    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
+    // recur8 (the reference here), chunk8, recur16, recur8v (bit for bit recur8)
+    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
     ops[0].set_gdn_long(false, false, true)?;
     ops[1].set_gdn_long(true, false, false)?;
     ops[2].set_gdn_long(false, true, false)?;
-    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16"];
+    ops[3].set_gdn_long(false, false, true)?;
+    ops[3].set_gdn_r8v(true);
+    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16", "astral_qw_gdn_recur8v"];
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x6DC8);
     let sh = GdnShape { k_heads: 16, v_heads: 32, head_dim: 128 };
@@ -825,6 +827,13 @@ fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             stream.synchronize()?;
             times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
         }
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        out.push(exact(
+            names[3],
+            format!("GDN 16/32 heads, {nt} tokens: outputs and final state bit for bit astral_qw_gdn_recur8"),
+            bits(&res[3].0, &res[0].0) && bits(&res[3].1, &res[0].1),
+            Some(format!("prep + recurrence {:.1} us vs recur8 {:.1} us", times[3], times[0])),
+        ));
         for i in 1..3 {
             let (eo, es) = (compare(&res[i].0, &res[0].0), compare(&res[i].1, &res[0].1));
             let error = if eo.max_scaled >= es.max_scaled { eo } else { es };

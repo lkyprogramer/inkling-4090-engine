@@ -59,6 +59,9 @@ pub struct QwenOps {
     /// Q4-21: `astral_qw_gdn_recur8` and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R8=1`, opt-in, P1).
     gdn_recur8: Function,
     gdn_r8: bool,
+    /// Q4-21: `astral_qw_gdn_recur8v` (recur8 with 16-byte q / k reads, the same bits) in place of recur8 (`ASTRAL_GDN_R8V=1`).
+    gdn_recur8v: Function,
+    gdn_r8v: bool,
     /// Q4-21: `astral_qw_gdn_chunk8` (8-token sub-chunks) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_C8=1`,
     /// opt-in, P1; before R8).
     gdn_chunk8: Function,
@@ -115,6 +118,8 @@ impl QwenOps {
             gdn_chunk: f("astral_qw_gdn_chunk")?,
             gdn_recur8: f("astral_qw_gdn_recur8")?,
             gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
+            gdn_recur8v: f("astral_qw_gdn_recur8v")?,
+            gdn_r8v: std::env::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
             gdn_chunk8: {
                 let fc = f("astral_qw_gdn_chunk8")?;
                 if std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
@@ -270,7 +275,7 @@ impl QwenOps {
         } else if self.gdn_r16 && ntok > 16 {
             Self::go(&self.gdn_recur16, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 16, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else if self.gdn_r8 && ntok > 16 {
-            Self::go(&self.gdn_recur8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
+            Self::go(if self.gdn_r8v { &self.gdn_recur8v } else { &self.gdn_recur8 }, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
@@ -278,6 +283,10 @@ impl QwenOps {
 
     /// Q4-21: launches of more than 16 tokens take `astral_qw_gdn_chunk8` (`ASTRAL_GDN_C8`), `astral_qw_gdn_recur16` (`ASTRAL_GDN_R16`) or
     /// `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`), in that order.
+    pub fn set_gdn_r8v(&mut self, on: bool) {
+        self.gdn_r8v = on;
+    }
+
     pub fn set_gdn_long(&mut self, c8: bool, r16: bool, r8: bool) -> Result<()> {
         if c8 {
             self.gdn_chunk8.set_max_dynamic_shared(GDN_C8_SMEM)?;
