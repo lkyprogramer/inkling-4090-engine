@@ -4405,6 +4405,122 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_s8_lw2(con
     gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_S8_LWS=3 / 4 with ASTRAL_Q4_S8_LW=1, K % 256 == 0): astral_gemm_q8_0_s8_lw with an NS-stage cp.async
+// pipeline instead of two (ncu7 at 204,800: one block of 8 warps per SM by registers, issue every 2.4 cycles, long-scoreboard and
+// barrier stalls). Each stage carries its own two blocks' scales (8 bytes per token, 4 per row). Stages s + 1 .. s + NS - 1 are in
+// flight while stage s is multiplied; the buffer of stage s + NS - 1 is the one stage s - 1 used, free once every thread passed
+// this iteration's barrier. The same products in the same order: the same bits. Dynamic shared memory: NS x 22,016 bytes.
+#define S8WS_STAGE (2u * GL_BM * S8W_LD + GL_BM * 8u + GL_BN * 4u)
+template <unsigned NS>
+__device__ __forceinline__ void gemm_q8_0_s8_lws(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+                                                 const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                 const float* __restrict__ mat_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char s8ws_smem[];
+    auto as = [&](unsigned b) { return reinterpret_cast<signed char (*)[S8W_LD]>(s8ws_smem + b * S8WS_STAGE); };
+    auto bs = [&](unsigned b) { return reinterpret_cast<u8 (*)[S8W_LD]>(s8ws_smem + b * S8WS_STAGE + GL_BM * S8W_LD); };
+    auto xs = [&](unsigned b) { return reinterpret_cast<float (*)[2]>(s8ws_smem + b * S8WS_STAGE + 2u * GL_BM * S8W_LD); };
+    auto ws = [&](unsigned b) { return reinterpret_cast<unsigned short (*)[2]>(s8ws_smem + b * S8WS_STAGE + 2u * GL_BM * S8W_LD + GL_BM * 8u); };
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K >> 5, ns = kb >> 1;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * GL_BN;
+    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 32u;
+    const unsigned lr = tid >> 2, lc = (tid & 3u) * 16u, sr = tid & 127u;
+    const signed char* ga0 = xq + (u64)min(m0 + lr, T - 1u) * K + lc;
+    const signed char* ga1 = xq + (u64)min(m0 + lr + 64u, T - 1u) * K + lc;
+    const u8* gb0 = qs + (u64)min(n0 + lr, N - 1u) * K + lc;
+    const u8* gb1 = qs + (u64)min(n0 + lr + 64u, N - 1u) * K + lc;
+    const float* gx = xd + (u64)min(m0 + sr, T - 1u) * kb;
+    const u16* gw = sc + (u64)min(n0 + sr, N - 1u) * kb;
+    auto issue = [&](unsigned s) {   // stage s into buffer s % NS; always one commit group
+        if (s < ns) {
+            const unsigned b = s % NS;
+            const u64 o = (u64)s * 64u;
+            cp_async16(&as(b)[lr][lc], ga0 + o);
+            cp_async16(&as(b)[lr + 64u][lc], ga1 + o);
+            cp_async16(&bs(b)[lr][lc], gb0 + o);
+            cp_async16(&bs(b)[lr + 64u][lc], gb1 + o);
+            if (tid < 128u) cp_async8(&xs(b)[sr][0], gx + 2u * s);
+            else cp_async4(&ws(b)[sr][0], gw + 2u * s);
+        }
+        cp_async_commit();
+    };
+    float acc[4][4][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+#pragma unroll
+    for (unsigned s = 0; s + 1u < NS; ++s) issue(s);
+    for (unsigned st = 0; st < ns; ++st) {
+        const unsigned buf = st % NS;
+        cp_async_wait<NS - 2>();   // stage st has landed (this thread's part)
+        __syncthreads();           // ... every thread's, and stage st - 1's buffer is free
+        issue(st + NS - 1u);
+        auto A = as(buf);
+        auto B = bs(buf);
+        auto X = xs(buf);
+        auto W = ws(buf);
+#pragma unroll
+        for (unsigned q = 0; q < 2u; ++q) {   // block 2 st + q
+            unsigned a[4][4], b[4][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &A[wm + i * 16u + (lane & 15u)][q * 32u + (lane >> 4) * 16u]);
+#pragma unroll
+            for (unsigned jj = 0; jj < 2u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                        &B[wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][q * 32u + ((lane >> 3) & 1u) * 16u]);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned c = wn + j * 8u + 2u * t4;
+                const float w0 = __half2float(__ushort_as_half(W[c][q])), w1 = __half2float(__ushort_as_half(W[c + 1u][q]));
+#pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned r = wm + i * 16u + g;
+                    const float x0 = X[r][q], x1 = X[r + 8u][q];
+                    int s[4];
+                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                }
+            }
+        }
+    }
+    cp_async_wait<0>();
+    const float ms = mat_scale ? mat_scale[0] : 1.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                if (n < N) yr[n] = acc[i][j][2u * h] * ms;
+                if (n + 1u < N) yr[n + 1u] = acc[i][j][2u * h + 1u] * ms;
+            }
+        }
+    }
+#endif
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lws3(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                          const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                          float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                          const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lws<3>(qs, aux, xq, xd, y, N, K, T, mat_scale);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lws4(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                          const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                          float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                          const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lws<4>(qs, aux, xq, xd, y, N, K, T, mat_scale);
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_S8_LW=4, K % 256 == 0): astral_gemm_q8_0_s8_lw with four Q8_0 blocks (128 bytes, one whole L2 line of every
 // row) per stage, eight threads to a row: a warp-wide cp.async reads 4 rows x 128 bytes (4 requests of 4 sectors). Each stage carries
 // its own scales (one 16-byte run per token, one 8-byte run per row). Dynamic shared memory (S8W4_SMEM bytes): one block per SM.

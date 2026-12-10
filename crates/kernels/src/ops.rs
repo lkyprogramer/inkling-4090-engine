@@ -428,6 +428,8 @@ impl GemvMatrix {
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lw4`: two stages of 128 + 128 rows of 144 bytes, 128 x 4 f32 and 128 x 4 f16
 /// scales per stage.
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
+/// Q4-21: one stage of `astral_gemm_q8_0_s8_lws{3,4}`: 128 + 128 rows of 80 bytes, 128 x 2 f32 and 128 x 2 f16 scales.
+const S8WS_STAGE: u32 = 2 * 128 * 80 + 128 * 8 + 128 * 4;
 
 fn s8_ks_smem(ks: u32) -> u32 {
     2 * 256 * (32 * ks + 16) + 2 * ks * 256 * 4
@@ -572,6 +574,10 @@ pub struct Gemv {
     /// dynamic shared memory), s8_lc with 64- or 128-byte row runs per stage (same bits; K % 256); 0 = off.
     s8_lw_fn: [Function; 3],
     s8_lw: u8,
+    /// Q4-21 (`ASTRAL_Q4_S8_LWS=3` / `4`, with `S8_LW=1`): `astral_gemm_q8_0_s8_lws3` / `_lws4`, s8_lw with a 3- / 4-stage cp.async
+    /// pipeline (dynamic shared memory; same bits; K % 256); 0 = off.
+    s8_lws_fn: [Function; 2],
+    s8_lws: u8,
     dense_s8: bool,
     /// Q4-21: `astral_gemm_q8_0_s8_k2` / `_k4` and the Q8_0 blocks per pipeline stage [`Gemv::launch_q8_s8_l`] uses
     /// (`ASTRAL_Q4_S8_KS`: 1, the default, keeps `astral_gemm_q8_0_s8_l`; the same bits).
@@ -931,6 +937,18 @@ impl Gemv {
                 Ok("4") => 4,
                 _ => 0,
             },
+            s8_lws_fn: {
+                let a = [f("astral_gemm_q8_0_s8_lws3")?, f("astral_gemm_q8_0_s8_lws4")?];
+                a.iter().try_for_each(|x| x.set_carveout(100))?;
+                a[0].set_max_dynamic_shared(3 * S8WS_STAGE)?;
+                a[1].set_max_dynamic_shared(4 * S8WS_STAGE)?;
+                a
+            },
+            s8_lws: match std::env::var("ASTRAL_Q4_S8_LWS").as_deref() {
+                Ok("3") => 3,
+                Ok("4") => 4,
+                _ => 0,
+            },
             s8_sc: matches!(std::env::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
             dense_s8: false,
             s8_k_fn: [f("astral_gemm_q8_0_s8_k2")?, f("astral_gemm_q8_0_s8_k4")?],
@@ -1113,6 +1131,11 @@ impl Gemv {
 
     pub fn set_iq_t128(&mut self, on: bool) {
         self.iq_t128 = on;
+    }
+
+    /// Q4-21: pipeline stages of s8_lw (with `set_s8_lw(1)`): 3 = `astral_gemm_q8_0_s8_lws3`, 4 = `_lws4`, anything else: off.
+    pub fn set_s8_lws(&mut self, v: u8) {
+        self.s8_lws = if matches!(v, 3 | 4) { v } else { 0 };
     }
 
     /// 0 = off, 1 = `astral_gemm_q8_0_s8_lw`, 2 = `_lw2`, 4 = `_lw4` (anything else: off).
@@ -1402,6 +1425,8 @@ impl Gemv {
             (&self.s8_g_fn[(self.s8_g / 2 - 1) as usize], s8_g_smem(self.s8_g))
         } else if ks > 1 && (m.k / 32).is_multiple_of(ks) {
             (&self.s8_k_fn[(ks / 2 - 1) as usize], s8_ks_smem(ks))
+        } else if self.s8_lw == 1 && self.s8_lws >= 3 && m.k.is_multiple_of(256) {
+            (&self.s8_lws_fn[usize::from(self.s8_lws - 3)], u32::from(self.s8_lws) * S8WS_STAGE)
         } else if self.s8_lw == 4 && m.k.is_multiple_of(256) {
             (&self.s8_lw_fn[2], S8W4_SMEM)
         } else if self.s8_lw > 0 && m.k.is_multiple_of(256) {
