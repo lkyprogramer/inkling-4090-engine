@@ -1900,7 +1900,13 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
 // grid = (N / 64, items, splits), 128 threads; N % 64 == 0, K % 256 == 0.
 #define IS8_LD 80   // int8 smem row: 64 + 16 pad (conflict-free 32-bit fragment loads)
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p);   // below
-template <int F, unsigned TOK>
+// Q4-21 (ASTRAL_Q4_IQ_RAW=1, RAW = true): the raw blocks reach shared memory whole, by coalesced 4-byte cp.async of each row's
+// 256-value block (one copy per four 64-wide stages), and every thread decodes its row / group from there; without RAW each
+// thread reads its fields straight from global memory (16 rows per warp request, 68% excess sectors in ncu1). The decoded values
+// are the same, so the outputs are bit for bit those of RAW = false. The planes are padded by GemvMatrix::upload (16 bytes) so
+// the last row's rounded-up copy stays in the allocation; IQ block bytes and every matrix offset are even (2-byte loads).
+template <int F> struct IqRawLd { static constexpr unsigned W = ((IqBlock<F>::B + 6u) / 4u) | 1u; };   // odd: conflict-free rows
+template <int F, unsigned TOK, bool RAW = false>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                            float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
@@ -1915,6 +1921,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     __shared__ unsigned char ssig[128];
     __shared__ unsigned smask[16];   // 0xff in byte j where bit j of the index is set
     __shared__ unsigned xrow[TOK];
+    constexpr unsigned RW = RAW ? IqRawLd<F>::W : 1u;
+    __shared__ __align__(16) unsigned sraw[RAW ? G2_ROWS * RW : 1u];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
     const unsigned* it = items + 3u * blockIdx.y;
@@ -1947,6 +1955,26 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         const unsigned G = (kt0 + kt) * 2u + dg, gi = G & 7u;
         const u8* b = drow + (u64)(G >> 3) * IqBlock<F>::B;
         Raw w;
+        if constexpr (RAW) {
+            // This row's block in shared memory: the copy starts at the 4-byte word holding the block's first byte.
+            const u8* s = reinterpret_cast<const u8*>(&sraw[dr * RW]) + ((unsigned)(size_t)b & 3u);
+            auto s16 = [&](unsigned i) { return (unsigned)*reinterpret_cast<const unsigned short*>(s + i); };
+            auto s32 = [&](unsigned i) { return s16(i) | (s16(i + 2u) << 16); };
+            w.w0 = s16(0);
+            w.w1 = s32(2u + 8u * gi);
+            w.w2 = s32(6u + 8u * gi);
+            if constexpr (F == 9) {
+                w.w0 |= ((s[106u + (gi >> 1)] >> (4u * (gi & 1u))) & 0xfu) << 16;
+                w.w3 = s[66u + gi];
+                w.w4 = s32(74u + 4u * gi);
+            } else if constexpr (F == 8) {
+                w.w3 = s32(66u + 4u * gi);
+                w.w4 = 0u;
+            } else {
+                w.w3 = w.w4 = 0u;
+            }
+            return w;
+        }
         w.w0 = iq_u16(b, 0);
         w.w1 = iq_u32(b, 2u + 8u * gi);
         w.w2 = iq_u32(b, 6u + 8u * gi);
@@ -1961,6 +1989,16 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             w.w3 = w.w4 = 0u;
         }
         return w;
+    };
+    // RAW: the 64 rows' block of stage kt (whole 4-byte words from the one holding its first byte), coalesced along each row.
+    const u8* wtile = qs + e * mat_qs + (u64)row0 * (K >> 8) * IqBlock<F>::B;
+    auto issue_raw = [&](unsigned kt) {
+        const unsigned blk = (kt0 + kt) >> 2;
+        for (unsigned c = tid; c < G2_ROWS * RW; c += blockDim.x) {
+            const unsigned r = c / RW, wd = c - r * RW;
+            const u8* src = wtile + ((u64)r * (K >> 8) + blk) * IqBlock<F>::B;
+            cp_async4(&sraw[c], reinterpret_cast<const u8*>((size_t)src & ~(size_t)3) + 4u * wd);
+        }
     };
     // Bytes of v negated where the nibble's bits are set: (v ^ 0xff) + 1 per byte, no carry since every grid byte is >= 1.
     auto sgn = [&](unsigned v, unsigned nib) {
@@ -2013,19 +2051,33 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
 #pragma unroll
     for (unsigned nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
-    issue(0u, 0u);
-    decode(0u, fetch(0u));
-    // Raw weight fields two stages ahead: nw (stage kt + 1, fetched one iteration earlier) is decoded after stage kt's mma
-    // while the loads of stage kt + 2 are in flight.
-    Raw nw = fetch(KT > 1u ? 1u : 0u);
+    Raw nw{};
+    if constexpr (RAW) {
+        issue_raw(0u);
+        issue(0u, 0u);
+        cp_async_wait<0>();
+        __syncthreads();
+        decode(0u, fetch(0u));
+    } else {
+        issue(0u, 0u);
+        decode(0u, fetch(0u));
+        // Raw weight fields two stages ahead: nw (stage kt + 1, fetched one iteration earlier) is decoded after stage kt's mma
+        // while the loads of stage kt + 2 are in flight.
+        nw = fetch(KT > 1u ? 1u : 0u);
+    }
     cp_async_wait<0>();
     __syncthreads();
     for (unsigned kt = 0; kt < KT; ++kt) {
         const unsigned buf = kt & 1u;
         const bool more = kt + 1u < KT;
+        // RAW: stage kt + 1 starts a new block (the copy of the current one was decoded before the last barrier).
+        const bool need_raw = RAW && more && ((kt0 + kt + 1u) & 3u) == 0u;
         Raw nw2 = nw;
-        if (more) issue(buf ^ 1u, kt + 1u);
-        if (kt + 2u < KT) nw2 = fetch(kt + 2u);
+        if (more) {
+            if (need_raw) issue_raw(kt + 1u);
+            issue(buf ^ 1u, kt + 1u);
+        }
+        if (!RAW && kt + 2u < KT) nw2 = fetch(kt + 2u);
 #pragma unroll
         for (unsigned kk = 0; kk < 2u; ++kk) {
             // ldmatrix.x4 roles (int8 pairs as b16): A matrices (rows 0-7 / 8-15) x (bytes 0-15 / 16-31) = a0, a1, a2, a3;
@@ -2054,8 +2106,16 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                 }
             }
         }
-        if (more) decode(buf ^ 1u, nw);
-        nw = nw2;
+        if constexpr (RAW) {
+            if (need_raw) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+            if (more) decode(buf ^ 1u, fetch(kt + 1u));
+        } else {
+            if (more) decode(buf ^ 1u, nw);
+            nw = nw2;
+        }
         cp_async_wait<0>();
         __syncthreads();
     }
@@ -2080,13 +2140,14 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
 #endif
 }
 
-#define GEMM_IQ_S8_ENTRY(NAME, F, TOK)                                                                                    \
+#define GEMM_IQ_S8_ENTRY(NAME, F, TOK) GEMM_IQ_S8_ENTRY_R(NAME, F, TOK, false)
+#define GEMM_IQ_S8_ENTRY_R(NAME, F, TOK, RAW)                                                                                    \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                          \
         const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
         unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,     \
         const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                         \
         const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();   \
-        gemm_iq_s8<F, TOK>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
+        gemm_iq_s8<F, TOK, RAW>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale, n_mats,      \
                       kt_per_split, partial);                                                                          \
     }
 GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8, 5, 64u)
@@ -2096,6 +2157,9 @@ GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8, 9, 64u)
 GEMM_IQ_S8_ENTRY(astral_gemm_iq2_xxs_s8_t128, 5, 128u)
 GEMM_IQ_S8_ENTRY(astral_gemm_iq3_xxs_s8_t128, 8, 128u)
 GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8_t128, 9, 128u)
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_xxs_s8_t128r, 5, 128u, true)
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_xxs_s8_t128r, 8, 128u, true)
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \

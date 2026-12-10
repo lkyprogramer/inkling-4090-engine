@@ -384,12 +384,21 @@ impl GemvMatrix {
         if qs.len() != mats * rows * rq || aux.len() != mats * rows * ra || mat_scale.is_some_and(|m| m.len() != mats) {
             return Err(invalid(format!("gemv matrix {ty:?} n{n} k{k} x{n_mats}: plane sizes qs {} aux {} do not match", qs.len(), aux.len())));
         }
+        // Q4-21: IQ planes carry 16 zero bytes past the last block: astral_gemm_*_s8_t128r copies whole 4-byte words from the
+        // one holding a block's first byte, so the last row's copy runs up to 6 bytes past it.
+        let qs = if ty.iq_block_bytes().is_some() {
+            let mut b = DeviceBuffer::zeroed(ctx, qs.len() + 16)?;
+            b.copy_prefix_from_slice(qs)?;
+            b
+        } else {
+            DeviceBuffer::from_slice(ctx, qs)?
+        };
         Ok(Self {
             ty,
             n,
             k,
             n_mats,
-            qs: DeviceBuffer::from_slice(ctx, qs)?,
+            qs,
             aux: DeviceBuffer::from_slice(ctx, aux)?,
             mat_scale: mat_scale.map(|m| DeviceBuffer::from_slice(ctx, m)).transpose()?,
             frag: None,
@@ -461,6 +470,10 @@ pub struct Gemv {
     /// Q4-21 (ASTRAL_Q4_IQ_T128=1): the IQ int8 kernels over work items of up to 128 tokens ([`Gemv::iq_s8_tok`]).
     iq_s8_t128_fn: [Function; 3],
     iq_t128: bool,
+    /// Q4-21 (ASTRAL_Q4_IQ_RAW=1, with ASTRAL_Q4_IQ_T128): `astral_gemm_*_s8_t128r`, the raw blocks copied to shared memory by
+    /// coalesced cp.async before decoding (the same bits).
+    iq_s8_t128r_fn: [Function; 3],
+    iq_raw: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -769,6 +782,8 @@ impl Gemv {
             iq_s8: matches!(std::env::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
             iq_s8_t128_fn: [f("astral_gemm_iq2_xxs_s8_t128")?, f("astral_gemm_iq3_xxs_s8_t128")?, f("astral_gemm_iq3_s_s8_t128")?],
             iq_t128: matches!(std::env::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
+            iq_s8_t128r_fn: [f("astral_gemm_iq2_xxs_s8_t128r")?, f("astral_gemm_iq3_xxs_s8_t128r")?, f("astral_gemm_iq3_s_s8_t128r")?],
+            iq_raw: matches!(std::env::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -1007,6 +1022,10 @@ impl Gemv {
 
     pub fn set_iq_t128(&mut self, on: bool) {
         self.iq_t128 = on;
+    }
+
+    pub fn set_iq_raw(&mut self, on: bool) {
+        self.iq_raw = on;
     }
 
     /// Q4-21: the work-item size [`Gemv::launch_mma`] expects for `m` (its items from [`Gemv::moe_mma_items_tok`]): 128 when
@@ -1550,7 +1569,11 @@ impl Gemv {
                     param(&mut ktps),
                     param(&mut partial),
                 ];
-                let f = if self.iq_t128 { &self.iq_s8_t128_fn[si] } else { &self.iq_s8_fn[si] };
+                let f = match (self.iq_t128, self.iq_raw) {
+                    (true, true) => &self.iq_s8_t128r_fn[si],
+                    (true, false) => &self.iq_s8_t128_fn[si],
+                    _ => &self.iq_s8_fn[si],
+                };
                 // SAFETY: params match GEMM_IQ_S8_ENTRY; the IQ plane was validated at upload (k / 256 blocks per row), the int8 / scale planes hold max_slots >= x_rows rows of k, the work lists cover n_items /
                 // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index (an item's count
                 // to the kernel's token tile, which matches iq_s8_tok); n % 64 and k % 256 checked.

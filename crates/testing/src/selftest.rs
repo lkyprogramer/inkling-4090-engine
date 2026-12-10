@@ -1966,6 +1966,36 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
         stream.synchronize()?;
         let got = y.to_vec()?;
+        // Q4-21 ASTRAL_Q4_IQ_RAW: the coalesced raw-block kernels must give the same bits; timed against the direct reads.
+        if wide {
+            let mut time = |g: &Gemv, y: &mut DeviceBuffer<f32>| -> Result<f64> {
+                let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+                e0.record(&stream)?;
+                for _ in 0..20 {
+                    g.launch_mma(&stream, &m, &qa, slots as u32, y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+                }
+                e1.record(&stream)?;
+                stream.synchronize()?;
+                Ok(f64::from(e0.elapsed_ms(&e1)?) * 50.0)
+            };
+            let t0 = time(&g, &mut y)?;
+            g.set_iq_raw(true);
+            let mut yr = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            g.launch_mma(&stream, &m, &qa, slots as u32, &mut yr, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+            stream.synchronize()?;
+            let gr = yr.to_vec()?;
+            let t1 = time(&g, &mut yr)?;
+            g.set_iq_raw(false);
+            let same = gr.iter().zip(&got).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            out.push(CaseResult {
+                kernel: "astral_gemm_iq_s8_t128r",
+                case: format!("{ty:?} n{n} k{k} {slots} slots: raw blocks via shared memory vs direct reads"),
+                error: err_vs_l1(&gr, &got, &vec![1.0f64; got.len()]),
+                tolerance: 0.0,
+                pass: same == got.len(),
+                info: Some(format!("{same} of {} equal; {t1:.1} us vs {t0:.1} us", got.len())),
+            });
+        }
         let (xq, xd) = qa.to_host()?;
         let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
         for (s, &id) in ids.iter().enumerate() {
