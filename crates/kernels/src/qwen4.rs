@@ -42,6 +42,9 @@ pub const SPARSE_G_MIN_T: u32 = 8;
 /// queries may take.
 pub const IDX_RT: u32 = 16;
 pub const IDX_RT_SMEM: u32 = 48 << 10;
+/// Q4-21: [`Qwen4Ops::idx_select`]'s group multiple under `ASTRAL_Q4_IDX_G=1`: two 64-row score tiles, and one top-k block per
+/// SM of a 128-SM part (RTX 4090).
+pub const IDX_G: u32 = 128;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +97,11 @@ pub struct Qwen4Ops {
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
     idx_topk2: Function,
     topk2: bool,
+    /// Q4-21 (`ASTRAL_Q4_IDX_G=1`, opt-in; [`Qwen4Ops::set_idx_g`]): `idx_select` scores and selects in groups of a multiple of
+    /// [`IDX_G`] queries (the score buffer's rows rounded down, when it holds at least that many): whole 64-row score tiles and
+    /// whole waves of the one-block-per-SM top-k (162 rows at 204,800: two waves, the second of 34 blocks). Every query's
+    /// scores and kept blocks are those of one pass, so the output is the same.
+    idx_g: bool,
     attn_sparse: Function,
     attn_sparse_merge: Function,
     /// Q4-17b: FP8 QSA K / V (`astral_q4_attn_prep8`, `astral_q4_attn_sparse8`).
@@ -186,6 +194,7 @@ impl Qwen4Ops {
             idx_topk: f("astral_q4_idx_topk")?,
             idx_topk2: f("astral_q4_idx_topk2")?,
             topk2: false,
+            idx_g: false,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
             attn_prep8: f("astral_q4_attn_prep8")?,
@@ -256,6 +265,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_IDX_G=1 scores and selects in groups of a multiple of IDX_G queries (the same output).
+        match std::env::var_os("ASTRAL_Q4_IDX_G") {
+            None => {}
+            Some(v) if v == "1" => q.idx_g = true,
+            Some(v) if v == "0" => q.idx_g = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_G={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off, P1): ASTRAL_Q4_ATTN_MMA=1 runs prefill launches of the sparse attention on tensor cores.
         match std::env::var_os("ASTRAL_Q4_ATTN_MMA") {
             None => {}
@@ -306,6 +322,16 @@ impl Qwen4Ops {
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk2` (the same kept blocks and counts).
     pub fn set_topk2(&mut self, on: bool) {
         self.topk2 = on;
+    }
+
+    /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
+    pub fn set_idx_mma(&mut self, on: bool) {
+        self.idx_mma = on;
+    }
+
+    /// Q4-21: with `on` [`Qwen4Ops::idx_select`] runs groups of a multiple of [`IDX_G`] queries (the same output).
+    pub fn set_idx_g(&mut self, on: bool) {
+        self.idx_g = on;
     }
 
     /// Q4-14e: with `on` (the default; `ASTRAL_HC_TILE=0` turns it off) [`Qwen4Ops::hc_mix`] runs launches of more
@@ -967,6 +993,7 @@ impl Qwen4Ops {
         if rows == 0 {
             return Err(invalid(format!("qwen4 idx_select: score buffer of {} values, under one row of {nbmax}", scores.dlen())));
         }
+        let rows = if self.idx_g && rows > IDX_G { rows - rows % IDX_G } else { rows };
         // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
         let row_bytes = 4 * ih * idim;
         let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
