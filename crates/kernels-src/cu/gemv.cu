@@ -1906,7 +1906,10 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
 // are the same, so the outputs are bit for bit those of RAW = false. The planes are padded by GemvMatrix::upload (16 bytes) so
 // the last row's rounded-up copy stays in the allocation; IQ block bytes and every matrix offset are even (2-byte loads).
 template <int F> struct IqRawLd { static constexpr unsigned W = ((IqBlock<F>::B + 6u) / 4u) | 1u; };   // odd: conflict-free rows
-template <int F, unsigned TOK, bool RAW = false>
+// NW (Q4-21 ASTRAL_Q4_IQ_W8=1, RAW only): 8 warps instead of 4, warps w and w + 4 sharing rows 16 (w % 4) .. + 15 and taking the
+// first / second half of the token tiles: twice the warps per SM on the same shared memory (ncu2: 2 warps per scheduler, issue
+// every 2.6 cycles). Every output is the same sequence of steps: the same bits. The decode stays with the first 128 threads.
+template <int F, unsigned TOK, bool RAW = false, unsigned NW = 4u>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                            float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
@@ -2046,18 +2049,22 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         for (unsigned c = tid; c < 2u * ntok; c += blockDim.x) cp_async4(&sxd[buf][c & 1u][c >> 1], xd + (u64)xrow[c >> 1] * kb + (k0 >> 5) + (c & 1u));
         cp_async_commit();
     };
-    constexpr unsigned NT = TOK / 8u;
-    float acc[NT][4];
+    static_assert(NW == 4u || (NW == 8u && RAW), "8 warps: RAW only");
+    constexpr unsigned NT = TOK / 8u, NTW = NT * 4u / NW;   // token tiles in all / per warp
+    const unsigned wr = warp & 3u, nt0 = (warp >> 2) * NTW;
+    const bool decoder = NW == 4u || tid < 128u;
+    (void)decoder;
+    float acc[NTW][4];
 #pragma unroll
-    for (unsigned nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    for (unsigned nt = 0; nt < NTW; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    const unsigned rl = wr * 16u + g, rh = rl + 8u;
     Raw nw{};
     if constexpr (RAW) {
         issue_raw(0u);
         issue(0u, 0u);
         cp_async_wait<0>();
         __syncthreads();
-        decode(0u, fetch(0u));
+        if (decoder) decode(0u, fetch(0u));
     } else {
         issue(0u, 0u);
         decode(0u, fetch(0u));
@@ -2083,24 +2090,24 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             // ldmatrix.x4 roles (int8 pairs as b16): A matrices (rows 0-7 / 8-15) x (bytes 0-15 / 16-31) = a0, a1, a2, a3;
             // B matrices (token tile 2p / 2p + 1) x (bytes 0-15 / 16-31) = b0, b1 of each tile.
             unsigned a0, a1, a2, a3;
-            ldsm_x4(a0, a1, a2, a3, &sa[buf][warp * 16u + (lane & 15u)][kk * 32u + (lane >> 4) * 16u]);
+            ldsm_x4(a0, a1, a2, a3, &sa[buf][wr * 16u + (lane & 15u)][kk * 32u + (lane >> 4) * 16u]);
             const float sl = ssc[buf][rl][kk], sh = ssc[buf][rh][kk];
 #pragma unroll
-            for (unsigned np = 0; np < NT / 2u; ++np) {
-                if (2u * np < ntiles) {
+            for (unsigned np = 0; np < NTW / 2u; ++np) {
+                if (nt0 + 2u * np < ntiles) {
                     unsigned bb[2][2];
-                    ldsm_x4(bb[0][0], bb[0][1], bb[1][0], bb[1][1], &sb[buf][np * 16u + ((lane >> 4) << 3) + (lane & 7u)][kk * 32u + ((lane >> 3) & 1u) * 16u]);
+                    ldsm_x4(bb[0][0], bb[0][1], bb[1][0], bb[1][1], &sb[buf][(nt0 + 2u * np) * 8u + ((lane >> 4) << 3) + (lane & 7u)][kk * 32u + ((lane >> 3) & 1u) * 16u]);
 #pragma unroll
                     for (unsigned hh = 0; hh < 2u; ++hh) {
-                        const unsigned nt = 2u * np + hh;
+                        const unsigned nl = 2u * np + hh, nt = nt0 + nl;
                         if (nt < ntiles) {
                             const float2 xx = *reinterpret_cast<const float2*>(&sxd[buf][kk][nt * 8u + 2u * t]);
                             int c[4];
                             mma_k32(c, a0, a1, a2, a3, bb[hh][0], bb[hh][1]);
-                            acc[nt][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nt][0]);
-                            acc[nt][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nt][1]);
-                            acc[nt][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nt][2]);
-                            acc[nt][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nt][3]);
+                            acc[nl][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nl][0]);
+                            acc[nl][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nl][1]);
+                            acc[nl][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nl][2]);
+                            acc[nl][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nl][3]);
                         }
                     }
                 }
@@ -2111,7 +2118,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                 cp_async_wait<0>();
                 __syncthreads();
             }
-            if (more) decode(buf ^ 1u, fetch(kt + 1u));
+            if (more && decoder) decode(buf ^ 1u, fetch(kt + 1u));
         } else {
             if (more) decode(buf ^ 1u, nw);
             nw = nw2;
@@ -2122,18 +2129,19 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
     const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
 #pragma unroll
-    for (unsigned nt = 0; nt < NT; ++nt) {
+    for (unsigned nl = 0; nl < NTW; ++nl) {
+        const unsigned nt = nt0 + nl;
         if (nt < ntiles) {
             const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
             if (j0 < count) {
                 float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
-                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
+                if (split) { atomicAdd(yr + r_lo, acc[nl][0] * ms); atomicAdd(yr + r_hi, acc[nl][2] * ms); }
+                else { yr[r_lo] = acc[nl][0] * ms; yr[r_hi] = acc[nl][2] * ms; }
             }
             if (j1 < count) {
                 float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
-                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
+                if (split) { atomicAdd(yr + r_lo, acc[nl][1] * ms); atomicAdd(yr + r_hi, acc[nl][3] * ms); }
+                else { yr[r_lo] = acc[nl][1] * ms; yr[r_hi] = acc[nl][3] * ms; }
             }
         }
     }
@@ -2160,6 +2168,19 @@ GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8_t128, 9, 128u)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_xxs_s8_t128r, 5, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_xxs_s8_t128r, 8, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
+// Q4-21 (ASTRAL_Q4_IQ_W8=1, with IQ_RAW): the t128r kernels on 8 warps (see gemm_iq_s8's NW); 256 threads.
+#define GEMM_IQ_S8_ENTRY_W(NAME, F, TOK)                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                                    \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y,      \
+        unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,          \
+        const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                              \
+        const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();        \
+        gemm_iq_s8<F, TOK, true, 8u>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale,      \
+                                     n_mats, kt_per_split, partial);                                                         \
+    }
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xxs_s8_t128w, 5, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_xxs_s8_t128w, 8, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \

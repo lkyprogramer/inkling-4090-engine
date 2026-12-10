@@ -474,6 +474,9 @@ pub struct Gemv {
     /// coalesced cp.async before decoding (the same bits).
     iq_s8_t128r_fn: [Function; 3],
     iq_raw: bool,
+    /// Q4-21 (`ASTRAL_Q4_IQ_W8=1`, with IQ_RAW): `astral_gemm_*_s8_t128w`, the t128r kernels on 8 warps (256 threads; the same bits).
+    iq_s8_t128w_fn: [Function; 3],
+    iq_w8: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -793,6 +796,8 @@ impl Gemv {
             iq_t128: matches!(std::env::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
             iq_s8_t128r_fn: [f("astral_gemm_iq2_xxs_s8_t128r")?, f("astral_gemm_iq3_xxs_s8_t128r")?, f("astral_gemm_iq3_s_s8_t128r")?],
             iq_raw: matches!(std::env::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
+            iq_s8_t128w_fn: [f("astral_gemm_iq2_xxs_s8_t128w")?, f("astral_gemm_iq3_xxs_s8_t128w")?, f("astral_gemm_iq3_s_s8_t128w")?],
+            iq_w8: matches!(std::env::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -1077,6 +1082,10 @@ impl Gemv {
 
     pub fn set_s8_sc(&mut self, on: bool) {
         self.s8_sc = on;
+    }
+
+    pub fn set_iq_w8(&mut self, on: bool) {
+        self.iq_w8 = on;
     }
 
     pub fn set_iq_raw(&mut self, on: bool) {
@@ -1656,8 +1665,12 @@ impl Gemv {
                 // SAFETY: y holds at least y_rows * n floats (checked above).
                 unsafe { self.zero.launch(zc, stream, &mut zp) }?;
             }
-            let cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
             if let Some(si) = self.iq_s8_index(m) {
+                let w8 = self.iq_t128 && self.iq_raw && self.iq_w8;
+                if w8 {
+                    cfg.block = (256, 1, 1);
+                }
                 let mut params = [
                     param(&mut pq),
                     param(&mut px),
@@ -1678,6 +1691,7 @@ impl Gemv {
                     param(&mut partial),
                 ];
                 let f = match (self.iq_t128, self.iq_raw) {
+                    _ if w8 => &self.iq_s8_t128w_fn[si],
                     (true, true) => &self.iq_s8_t128r_fn[si],
                     (true, false) => &self.iq_s8_t128_fn[si],
                     _ => &self.iq_s8_fn[si],

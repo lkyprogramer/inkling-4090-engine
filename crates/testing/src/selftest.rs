@@ -2127,6 +2127,21 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             stream.synchronize()?;
             let gr = yr.to_vec()?;
             let t1 = time(&g, &mut yr)?;
+            // Q4-21 ASTRAL_Q4_IQ_W8: the raw-block kernels on 8 warps, the same bits again.
+            g.set_iq_w8(true);
+            let mut yw = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            g.launch_mma(&stream, &m, &qa, slots as u32, &mut yw, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+            stream.synchronize()?;
+            let gw = yw.to_vec()?;
+            let t2 = time(&g, &mut yw)?;
+            g.set_iq_w8(false);
+            let same_w = gw.iter().zip(&got).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            out.push(exact(
+                "astral_gemm_iq_s8_t128w",
+                format!("{ty:?} n{n} k{k} {slots} slots: 8 warps vs direct reads, bit for bit"),
+                same_w == got.len(),
+                Some(format!("{same_w} of {} equal; {t2:.1} us vs t128r {t1:.1} us", got.len())),
+            ));
             g.set_iq_raw(false);
             let same = gr.iter().zip(&got).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
             out.push(CaseResult {
