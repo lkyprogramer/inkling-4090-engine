@@ -1377,17 +1377,17 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             Some(format!("{same3} of {} equal; {tc:.1} us vs {t1:.1} us", b.len())),
         ));
         // Q4-21 ASTRAL_Q4_S8_LW: 64-byte row runs per stage (K % 256), bit for bit astral_gemm_q8_0_s8_l.
-        if k % 256 == 0 {
-            g.set_s8_lw(true);
+        for lw in [1u8, 2].into_iter().filter(|_| k % 256 == 0) {
+            g.set_s8_lw(lw);
             let mut y4 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
             g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y4)?;
             stream.synchronize()?;
             let c4 = y4.to_vec()?;
             let same4 = c4.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
             let tw = time(&g, &mut y4)?;
-            g.set_s8_lw(false);
+            g.set_s8_lw(0);
             out.push(exact(
-                "astral_gemm_q8_0_s8_lw",
+                if lw == 1 { "astral_gemm_q8_0_s8_lw" } else { "astral_gemm_q8_0_s8_lw2" },
                 format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_q8_0_s8_l"),
                 same4 == b.len(),
                 Some(format!("{same4} of {} equal; {tw:.1} us vs lc {tc:.1} us vs {t1:.1} us", b.len())),

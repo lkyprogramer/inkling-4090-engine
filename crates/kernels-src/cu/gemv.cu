@@ -4293,10 +4293,9 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lc(const u
 // A chunk's buffer is rewritten by the issue of stage 2c + 4 (at iteration 2c + 3) after every thread passed the barrier ending
 // iteration 2c + 1, its last reader. 47 KB of static shared memory: two blocks per SM.
 #define S8W_LD 80   // int8 smem row: 64 + 16 pad (16-byte aligned; 8 rows of an ldmatrix phase hit distinct banks)
-extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw(const u8* __restrict__ qs, const u8* __restrict__ aux,
-                                                                        const signed char* __restrict__ xq, const float* __restrict__ xd,
-                                                                        float* __restrict__ y, unsigned N, unsigned K, unsigned T,
-                                                                        const float* __restrict__ mat_scale) { PDL_WAIT();
+__device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+                                                const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                const float* __restrict__ mat_scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char as[2][GL_BM][S8W_LD];
     __shared__ __align__(16) u8 bs[2][GL_BN][S8W_LD];
@@ -4388,6 +4387,22 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw(const u
         }
     }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                        const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                        float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                        const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
+}
+
+// Q4-21 (ASTRAL_Q4_S8_LW=2): the same kernel held to 128 registers so two blocks fit an SM (ncu4: s8_lw ran one block per SM,
+// 16.6% occupancy). The same code: the same bits.
+extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_s8_lw2(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                           const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                           float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                           const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_S8_KS=2 or 4, with ASTRAL_Q4_DENSE_S8): astral_gemm_q8_0_s8_l with KS Q8_0 blocks (32 KS values of k) per
