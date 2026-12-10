@@ -564,6 +564,9 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_S8_SC=1`): `astral_gemm_q8_0_s8_lc`, s8_l with the scales of eight stages read at once (same bits; K % 256).
     s8_lc_fn: Function,
     s8_sc: bool,
+    /// Q4-21 (`ASTRAL_Q4_S8_LW=1`): `astral_gemm_q8_0_s8_lw`, s8_lc with 64-byte row runs per stage (same bits; K % 256).
+    s8_lw_fn: Function,
+    s8_lw: bool,
     dense_s8: bool,
     /// Q4-21: `astral_gemm_q8_0_s8_k2` / `_k4` and the Q8_0 blocks per pipeline stage [`Gemv::launch_q8_s8_l`] uses
     /// (`ASTRAL_Q4_S8_KS`: 1, the default, keeps `astral_gemm_q8_0_s8_l`; the same bits).
@@ -910,6 +913,8 @@ impl Gemv {
             bf16_m: matches!(std::env::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             s8_lc_fn: f("astral_gemm_q8_0_s8_lc")?,
+            s8_lw_fn: f("astral_gemm_q8_0_s8_lw")?,
+            s8_lw: matches!(std::env::var("ASTRAL_Q4_S8_LW").as_deref(), Ok("1")),
             s8_sc: matches!(std::env::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
             dense_s8: false,
             s8_k_fn: [f("astral_gemm_q8_0_s8_k2")?, f("astral_gemm_q8_0_s8_k4")?],
@@ -1092,6 +1097,10 @@ impl Gemv {
 
     pub fn set_iq_t128(&mut self, on: bool) {
         self.iq_t128 = on;
+    }
+
+    pub fn set_s8_lw(&mut self, on: bool) {
+        self.s8_lw = on;
     }
 
     pub fn set_s8_sc(&mut self, on: bool) {
@@ -1376,6 +1385,8 @@ impl Gemv {
             (&self.s8_g_fn[(self.s8_g / 2 - 1) as usize], s8_g_smem(self.s8_g))
         } else if ks > 1 && (m.k / 32).is_multiple_of(ks) {
             (&self.s8_k_fn[(ks / 2 - 1) as usize], s8_ks_smem(ks))
+        } else if self.s8_lw && m.k.is_multiple_of(256) {
+            (&self.s8_lw_fn, 0)
         } else if self.s8_sc && m.k.is_multiple_of(256) {
             (&self.s8_lc_fn, 0)
         } else {
