@@ -62,6 +62,9 @@ pub struct QwenOps {
     /// Q4-21: `astral_qw_gdn_recur8v` (recur8 with 16-byte q / k reads, the same bits) in place of recur8 (`ASTRAL_GDN_R8V=1`).
     gdn_recur8v: Function,
     gdn_r8v: bool,
+    /// Q4-21 (`ASTRAL_GDN_R8U=2` / `4`, with R8V): `astral_qw_gdn_recur8u2` / `u4`, recur8v with the token loop unrolled (same bits).
+    gdn_recur8u: [Function; 2],
+    gdn_r8u: u8,
     /// Q4-21: `astral_qw_gdn_chunk8` (8-token sub-chunks) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_C8=1`,
     /// opt-in, P1; before R8).
     gdn_chunk8: Function,
@@ -120,6 +123,12 @@ impl QwenOps {
             gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
             gdn_recur8v: f("astral_qw_gdn_recur8v")?,
             gdn_r8v: std::env::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
+            gdn_recur8u: [f("astral_qw_gdn_recur8u2")?, f("astral_qw_gdn_recur8u4")?],
+            gdn_r8u: match std::env::var("ASTRAL_GDN_R8U").as_deref() {
+                Ok("2") => 2,
+                Ok("4") => 4,
+                _ => 0,
+            },
             gdn_chunk8: {
                 let fc = f("astral_qw_gdn_chunk8")?;
                 if std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
@@ -275,7 +284,13 @@ impl QwenOps {
         } else if self.gdn_r16 && ntok > 16 {
             Self::go(&self.gdn_recur16, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 16, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else if self.gdn_r8 && ntok > 16 {
-            Self::go(if self.gdn_r8v { &self.gdn_recur8v } else { &self.gdn_recur8 }, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
+            let fr = match (self.gdn_r8v, self.gdn_r8u) {
+                (true, 2) => &self.gdn_recur8u[0],
+                (true, 4) => &self.gdn_recur8u[1],
+                (true, _) => &self.gdn_recur8v,
+                _ => &self.gdn_recur8,
+            };
+            Self::go(fr, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
@@ -285,6 +300,11 @@ impl QwenOps {
     /// `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`), in that order.
     pub fn set_gdn_r8v(&mut self, on: bool) {
         self.gdn_r8v = on;
+    }
+
+    /// Q4-21: with R8V, `u` 2 / 4 takes `astral_qw_gdn_recur8u2` / `u4` (0: recur8v).
+    pub fn set_gdn_r8u(&mut self, u: u8) {
+        self.gdn_r8u = u;
     }
 
     pub fn set_gdn_long(&mut self, c8: bool, r16: bool, r8: bool) -> Result<()> {
