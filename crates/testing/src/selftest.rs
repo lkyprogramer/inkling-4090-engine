@@ -55,6 +55,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q8_s8_b128_cases(ctx, &mut out)?;
     bf16_m_cases(ctx, &mut out)?;
     gdn_c8_cases(ctx, &mut out)?;
+    hc_mix2_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -857,6 +858,44 @@ fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
                 info: Some(format!("outputs max_abs {:.3e}, state max_abs {:.3e}; prep + recurrence {:.1} us vs recur8 {:.1} us", eo.max_abs, es.max_abs, times[i], times[0])),
             });
         }
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_HC_MIX2: `astral_q4_hc_mix_mma2` (two blocks per SM) bit for bit `astral_q4_hc_mix_mma` on Qwen4's shape
+/// (H 2048, rank 256) and on partial row tiles, with timing.
+fn hc_mix2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let (mut g1, mut g2) = (Gemv::new(&reg)?, Gemv::new(&reg)?);
+    g1.set_hc_mix2(false);
+    g2.set_hc_mix2(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4C2);
+    for &(h, k, rows) in &[(2048usize, 256usize, 4096usize), (2048, 256, 300), (64, 64, 77)] {
+        let up: Vec<u16> = rng.vec_f32(4 * h * k, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let (du, da, dn) = (DeviceBuffer::from_slice(ctx, &up)?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(rows * k, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(rows * 4 * h, 1.0))?);
+        let mut res = Vec::new();
+        for g in [&g1, &g2] {
+            let mut o = DeviceBuffer::<f32>::zeroed(ctx, rows * h)?;
+            g.hc_mix_mma(&stream, &du, &da, &dn, &mut o, h as u32, k as u32, rows as u32)?;
+            stream.synchronize()?;
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..20 {
+                g.hc_mix_mma(&stream, &du, &da, &dn, &mut o, h as u32, k as u32, rows as u32)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            res.push((o.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 50.0));
+        }
+        let same = res[0].0.iter().zip(&res[1].0).all(|(x, y)| x.to_bits() == y.to_bits());
+        let nz = res[1].0.iter().filter(|v| **v != 0.0).count();
+        out.push(exact(
+            "astral_q4_hc_mix_mma2",
+            format!("H {h}, rank {k}, {rows} rows: bit for bit astral_q4_hc_mix_mma"),
+            same && nz > res[1].0.len() / 2,
+            Some(format!("{:.1} us vs {:.1} us", res[1].1, res[0].1)),
+        ));
     }
     Ok(())
 }

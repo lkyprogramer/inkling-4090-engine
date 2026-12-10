@@ -4597,9 +4597,8 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_m(const u
 // c % 32, and warp w's n8 tile j covers stream j, units h0 + 8 (w % 4) .. + 7, so a thread holds every stream's dot product of its
 // two units and rows: in[t][h] = (sum over k of sigm(d_k) n[t][k][h]) / S, k in order. Weights (BF16) and activations go to f16 when
 // staged (f16 mma, f32 sums), as astral_gemm_q8_0_f16_l. K % 32 == 0, H % 32 == 0, 4 streams. grid = (H / 32, ceil(T / 128)).
-extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16* __restrict__ up, const float* __restrict__ a,
-                                                                       const float* __restrict__ n, float* __restrict__ out,
-                                                                       unsigned H, unsigned K, unsigned T) { PDL_WAIT();
+__device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,
+                                             float* __restrict__ out, unsigned H, unsigned K, unsigned T) {
     __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
     __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
@@ -4682,4 +4681,18 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16
             }
             *reinterpret_cast<float2*>(out + (u64)r * H + u) = make_float2(s0 * 0.25f, s1 * 0.25f);
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                       const float* __restrict__ n, float* __restrict__ out,
+                                                                       unsigned H, unsigned K, unsigned T) { PDL_WAIT();
+    hc_mix_mma_t(up, a, n, out, H, K, T);
+}
+
+// Q4-21 (opt-in ASTRAL_Q4_HC_MIX2=1): the same kernel held to 128 registers, two blocks per SM (ncu1: 157 registers, one block per
+// SM, long scoreboard 7.85 per issue). The same code: the same bits.
+extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                          const float* __restrict__ n, float* __restrict__ out,
+                                                                          unsigned H, unsigned K, unsigned T) { PDL_WAIT();
+    hc_mix_mma_t(up, a, n, out, H, K, T);
 }

@@ -574,6 +574,9 @@ pub struct Gemv {
     s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
     /// Q4-21: `astral_q4_hc_mix_mma` ([`Gemv::hc_mix_mma`]).
     hc_mix_mma: Function,
+    /// Q4-21 (`ASTRAL_Q4_HC_MIX2=1`): `astral_q4_hc_mix_mma2`, the same kernel at two blocks per SM (the same bits).
+    hc_mix_mma2: Function,
+    hc_mix2: bool,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -876,6 +879,8 @@ impl Gemv {
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
+            hc_mix_mma2: f("astral_q4_hc_mix_mma2")?,
+            hc_mix2: matches!(std::env::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
@@ -1255,6 +1260,10 @@ impl Gemv {
     /// Q4-21 (P1): the gated-residual mix of `rows` tokens in one launch: `out[t][h] = sum over k of sigm((up a[t])[k H + h])
     /// n[t][k][h] / 4` (`up`: `4 h` BF16 rows of `k`; `a`: `[rows][k]`; `n`: `[rows][4][h]`), f16 mma with f32 sums.
     #[allow(clippy::too_many_arguments)]
+    pub fn set_hc_mix2(&mut self, on: bool) {
+        self.hc_mix2 = on;
+    }
+
     pub fn hc_mix_mma(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32) -> Result<()> {
         if rows == 0 || !h.is_multiple_of(32) || !k.is_multiple_of(32) || a.dptr() % 16 != 0 || up.dptr() % 16 != 0 || n.dptr() % 8 != 0 || out.dptr() % 8 != 0 {
             return Err(invalid(format!("hc_mix_mma: h {h} k {k} rows {rows}")));
@@ -1266,9 +1275,11 @@ impl Gemv {
         let (mut pu, mut pa, mut pn, mut po, mut h_, mut k_, mut t) = (up.dptr(), a.dptr(), n.dptr(), out.dptr(), h, k, rows);
         let mut params = [param(&mut pu), param(&mut pa), param(&mut pn), param(&mut po), param(&mut h_), param(&mut k_), param(&mut t)];
         let cfg = LaunchConfig { grid: (h / 32, rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match astral_q4_hc_mix_mma; every buffer was size-checked above for 4 streams, h % 32 == 0 and k % 32 == 0
-        // keep the 16-byte loads of up and a inside their rows, and rows past `rows` are neither read nor written.
-        unsafe { self.hc_mix_mma.launch(cfg, stream, &mut params) }
+        let f = if self.hc_mix2 { &self.hc_mix_mma2 } else { &self.hc_mix_mma };
+        // SAFETY: params match astral_q4_hc_mix_mma (and _mma2, the same kernel); every buffer was size-checked above for 4 streams,
+        // h % 32 == 0 and k % 32 == 0 keep the 16-byte loads of up and a inside their rows, and rows past `rows` are neither read nor
+        // written.
+        unsafe { f.launch(cfg, stream, &mut params) }
     }
 
     /// Q4-21: [`Gemv::launch_tf32`] of a BF16 plane held outside a [`GemvMatrix`] (`w`: `n` rows of `k`), the same kernels.
