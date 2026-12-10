@@ -162,8 +162,9 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
         out.push(exact("astral_q4_attn_sparse8_g", case, same && nz > b.0.len() / 2, Some(format!("{nz} of {} outputs nonzero", b.0.len()))));
         // Q4-21: the tensor-core path with ns splits per block (online softmax) against one split per block.
         if nt > 16 {
-            let mut mma = |ns: u32, kv1: bool| -> Result<(Vec<f32>, f64)> {
+            let mut mma = |ns: u32, kv1: bool, vt: bool| -> Result<(Vec<f32>, f64)> {
                 q4.set_attn_kv1(kv1);
+                q4.set_attn_vt(vt);
                 q4.set_attn_mma(true, ns);
                 let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(nt, heads, sparse_max_splits(k)))?;
                 let mut o = DeviceBuffer::<f32>::zeroed(ctx, qlen)?;
@@ -178,11 +179,20 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
                 stream.synchronize()?;
                 Ok((o.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 50.0))
             };
-            let base = mma(1, false)?;
+            let base = mma(1, false, false)?;
             for ns in [4u32, 8] {
-                let r = mma(ns, false)?;
+                let r = mma(ns, false, false)?;
                 // Q4-21 ASTRAL_Q4_ATTN_KV1: one shared K / V buffer, bit for bit _g.
-                let r1 = mma(ns, true)?;
+                let r1 = mma(ns, true, false)?;
+                // Q4-21 ASTRAL_Q4_ATTN_VT: query fragments and the V transpose in registers, bit for bit _g1.
+                let rt = mma(ns, true, true)?;
+                let same_t = rt.0.len() == r1.0.len() && rt.0.iter().zip(&r1.0).all(|(x, y)| x.to_bits() == y.to_bits());
+                out.push(exact(
+                    "astral_q4_attn_sparse8_mma_g1t",
+                    format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}, {ns} splits per block: bit for bit astral_q4_attn_sparse8_mma_g1"),
+                    same_t,
+                    Some(format!("{:.1} us vs _g1 {:.1} us", rt.1, r1.1)),
+                ));
                 let same1 = r1.0.len() == r.0.len() && r1.0.iter().zip(&r.0).all(|(x, y)| x.to_bits() == y.to_bits());
                 out.push(exact(
                     "astral_q4_attn_sparse8_mma_g1",
@@ -202,6 +212,7 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
             }
             q4.set_attn_mma(false, 1);
             q4.set_attn_kv1(false);
+            q4.set_attn_vt(false);
         }
     }
     q4.set_sparse_group(true);
