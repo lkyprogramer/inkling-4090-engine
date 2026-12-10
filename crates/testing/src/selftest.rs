@@ -185,8 +185,8 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
                 // Q4-21 ASTRAL_Q4_ATTN_KV1: one shared K / V buffer, bit for bit _g.
                 let r1 = mma(ns, true, 0)?;
                 // Q4-21 ASTRAL_Q4_ATTN_VT: query fragments and the V transpose in registers, bit for bit _g1.
-                // ASTRAL_Q4_ATTN_VT=2: and the V loads issued before QK.
-                for (vt, name) in [(1u8, "astral_q4_attn_sparse8_mma_g1t"), (2, "astral_q4_attn_sparse8_mma_g1p")] {
+                // ASTRAL_Q4_ATTN_VT=2: and the V loads issued before QK; =3: permuted K dims / V slots, 32-bit fragment loads.
+                for (vt, name) in [(1u8, "astral_q4_attn_sparse8_mma_g1t"), (2, "astral_q4_attn_sparse8_mma_g1p"), (3, "astral_q4_attn_sparse8_mma_g1u")] {
                     let rt = mma(ns, true, vt)?;
                     let same_t = rt.0.len() == r1.0.len() && rt.0.iter().zip(&r1.0).all(|(x, y)| x.to_bits() == y.to_bits());
                     out.push(exact(

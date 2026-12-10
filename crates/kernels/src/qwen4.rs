@@ -138,6 +138,9 @@ pub struct Qwen4Ops {
     attn_sparse8_mma_g1t: Function,
     /// `ASTRAL_Q4_ATTN_VT=2`: `astral_q4_attn_sparse8_mma_g1p`, _g1t with the V loads issued before QK (same bits).
     attn_sparse8_mma_g1p: Function,
+    /// `ASTRAL_Q4_ATTN_VT=3`: `astral_q4_attn_sparse8_mma_g1u`, _g1t with K dims / V slots permuted in shared memory for 32-bit
+    /// fragment loads (same bits).
+    attn_sparse8_mma_g1u: Function,
     attn_vt: u8,
     attn_sparse_merge_g: Function,
     attn_ns: u32,
@@ -238,9 +241,11 @@ impl Qwen4Ops {
             attn_kv1: matches!(std::env::var("ASTRAL_Q4_ATTN_KV1").as_deref(), Ok("1")),
             attn_sparse8_mma_g1t: f("astral_q4_attn_sparse8_mma_g1t")?,
             attn_sparse8_mma_g1p: f("astral_q4_attn_sparse8_mma_g1p")?,
+            attn_sparse8_mma_g1u: f("astral_q4_attn_sparse8_mma_g1u")?,
             attn_vt: match std::env::var("ASTRAL_Q4_ATTN_VT").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
+                Ok("3") => 3,
                 _ => 0,
             },
             attn_sparse_merge_g: f("astral_q4_attn_sparse_merge_g")?,
@@ -359,7 +364,7 @@ impl Qwen4Ops {
         self.attn_kv1 = on;
     }
 
-    /// Q4-21: with ATTN_KV1, `vt` 1 takes `astral_q4_attn_sparse8_mma_g1t` and 2 `astral_q4_attn_sparse8_mma_g1p` (0: _g1).
+    /// Q4-21: with ATTN_KV1, `vt` 1 takes `astral_q4_attn_sparse8_mma_g1t`, 2 `_g1p` and 3 `_g1u` (0: _g1).
     pub fn set_attn_vt(&mut self, vt: u8) {
         self.attn_vt = vt;
     }
@@ -1327,6 +1332,7 @@ impl Qwen4Ops {
             let fg = match (self.attn_kv1, self.attn_vt) {
                 (true, 1) => &self.attn_sparse8_mma_g1t,
                 (true, 2) => &self.attn_sparse8_mma_g1p,
+                (true, 3) => &self.attn_sparse8_mma_g1u,
                 (true, _) => &self.attn_sparse8_mma_g1,
                 _ => &self.attn_sparse8_mma_g,
             };
