@@ -1924,7 +1924,11 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
     __shared__ __align__(16) signed char sb[2][TOK][IS8_LD];
-    __shared__ __align__(16) float ssc[2][G2_ROWS][2];
+    // H16 (Q4-21 ASTRAL_Q4_IQ_LB=1: IQ1_M, IQ2_XS, IQ2_S, raw blocks only): a scale per 16 weights, so each 32-group's product is two
+    // k16 int8 mma (bytes 0 - 15 / 16 - 31 of the same ldmatrix fragments), each with its own scale.
+    constexpr bool H16 = F == 4 || F == 6 || F == 7;
+    static_assert(!H16 || RAW, "IQ1_M / IQ2_XS / IQ2_S int8: raw blocks only");
+    __shared__ __align__(16) float ssc[2][G2_ROWS][H16 ? 4 : 2];
     __shared__ __align__(16) float sxd[2][2][TOK];   // [stage][32-group][token]
     __shared__ __align__(8) unsigned sgrid[512];   // IQ3_S: 512 entries; IQ3_XXS: 256; IQ2_XXS: 256 x 8 bytes
     __shared__ unsigned char ssig[128];
@@ -1944,6 +1948,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     if (kt0 >= KT_ALL) return;
     const unsigned KT = min(kt_per_split, KT_ALL - kt0);
     for (unsigned i = tid; i < TOK; i += blockDim.x) xrow[i] = min(xidx[start + min(i, count - 1u)], x_rows - 1u);
+    if constexpr (!H16)
     for (unsigned i = tid; i < 512u; i += blockDim.x) {
         if constexpr (F == 9) sgrid[i] = iq3s_grid[i];
         else if constexpr (F == 8) { if (i < 256u) sgrid[i] = iq3xxs_grid[i]; }
@@ -2062,6 +2067,66 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         for (unsigned c = tid; c < 2u * ntok; c += blockDim.x) cp_async4(&sxd[buf][c & 1u][c >> 1], xd + (u64)xrow[c >> 1] * kb + (k0 >> 5) + (c & 1u));
         cp_async_commit();
     };
+    // H16 decode of stage kt from this row's raw block in shared memory: 32 int8 weights and the two scales of 32-group G. IQ2_XS /
+    // IQ2_S: grid bytes (8, 25, 43) signed by the sign bits, scale d (0.5 + s) / 4 per 16; IQ1_M: 8 g + (delta < 0 ? -1 : 1) for grid
+    // values g in {-1, 0, 1} (8 times IQ1_M's g + delta, exactly), scale d (2 s + 1) / 8 per 16. Grid entries through __ldg.
+    auto decode_lb = [&](unsigned buf, unsigned kt) {
+        const unsigned G = (kt0 + kt) * 2u + dg, g8 = G & 7u;
+        const u8* b = drow + (u64)(G >> 3) * IqBlock<F>::B;
+        const u8* s = reinterpret_cast<const u8*>(&sraw[dr * (RAW ? IqRawLd<F>::W : 1u)]) + ((unsigned)(size_t)b & 3u);
+        auto s16 = [&](unsigned i) { return (unsigned)*reinterpret_cast<const unsigned short*>(s + i); };
+        unsigned o[8];
+        float sc0, sc1;
+        if constexpr (F == 6 || F == 7) {
+            const unsigned sb = s[(F == 6 ? 66u : 74u) + g8];
+            const float d = iq_f16(s16(0));
+            sc0 = d * (0.5f + (float)(sb & 0xfu)) * 0.25f;
+            sc1 = d * (0.5f + (float)(sb >> 4)) * 0.25f;
+#pragma unroll
+            for (unsigned l = 0; l < 4u; ++l) {
+                u64 gr;
+                unsigned sg;
+                if constexpr (F == 6) {
+                    const unsigned q = s16(2u + 2u * (4u * g8 + l));
+                    gr = __ldg(iq2xs_grid + (q & 511u));
+                    sg = ssig[q >> 9];
+                } else {
+                    const unsigned qh = s[66u + g8];
+                    gr = __ldg(iq2s_grid + ((unsigned)s[2u + 4u * g8 + l] | ((qh << (8u - 2u * l)) & 0x300u)));
+                    sg = s[34u + 4u * g8 + l];
+                }
+                o[2u * l] = sgn((unsigned)gr, sg);
+                o[2u * l + 1u] = sgn((unsigned)(gr >> 32), sg >> 4);
+            }
+        } else {   // IQ1_M
+            const unsigned sw[4] = {s16(48), s16(50), s16(52), s16(54)};
+            const float d = iq_f16((sw[0] >> 12) | ((sw[1] >> 8) & 0x00f0u) | ((sw[2] >> 4) & 0x0f00u) | (sw[3] & 0xf000u));
+            const unsigned sv = sw[g8 >> 1] >> (6u * (g8 & 1u));
+            sc0 = d * (float)(2u * (sv & 7u) + 1u) * 0.125f;
+            sc1 = d * (float)(2u * ((sv >> 3) & 7u) + 1u) * 0.125f;
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                const unsigned qh = s[32u + 2u * g8 + h], q2 = s16(4u * g8 + 2u * h);
+#pragma unroll
+                for (unsigned l = 0; l < 2u; ++l) {
+                    const u64 gr = __ldg(iq1s_grid + (((q2 >> (8u * l)) & 0xffu) | ((qh << (l ? 4u : 8u)) & 0x700u)));
+                    const int ds = (qh & (l ? 0x80u : 0x08u)) ? -1 : 1;
+#pragma unroll
+                    for (unsigned w = 0; w < 2u; ++w) {
+                        const unsigned v = (unsigned)(gr >> (32u * w));
+                        unsigned r = 0u;
+#pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j) r |= (unsigned)(u8)(8 * (int)(signed char)(v >> (8u * j)) + ds) << (8u * j);
+                        o[4u * h + 2u * l + w] = r;
+                    }
+                }
+            }
+        }
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u]) = make_uint4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[4], o[5], o[6], o[7]);
+        ssc[buf][dr][2u * dg] = sc0;
+        ssc[buf][dr][2u * dg + 1u] = sc1;
+    };
     static_assert(NW == 4u || (NW == 8u && RAW), "8 warps: RAW only");
     static_assert(!SWQ || (RAW && NW == 8u && TOK == 128u), "SWQ: RAW, 8 warps, 128 tokens");
     constexpr unsigned NT = TOK / 8u, NTW = NT * 4u / NW;   // token tiles in all / per warp
@@ -2078,7 +2143,10 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         issue(0u, 0u);
         cp_async_wait<0>();
         __syncthreads();
-        if (decoder) decode(0u, fetch(0u));
+        if (decoder) {
+            if constexpr (H16) decode_lb(0u, 0u);
+            else decode(0u, fetch(0u));
+        }
     } else {
         issue(0u, 0u);
         decode(0u, fetch(0u));
@@ -2105,7 +2173,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             // B matrices (token tile 2p / 2p + 1) x (bytes 0-15 / 16-31) = b0, b1 of each tile.
             unsigned a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sa[buf][wr * 16u + (lane & 15u)][kk * 32u + (lane >> 4) * 16u]);
-            const float sl = ssc[buf][rl][kk], sh = ssc[buf][rh][kk];
+            const float sl = ssc[buf][rl][H16 ? 2u * kk : kk], sh = ssc[buf][rh][H16 ? 2u * kk : kk];
 #pragma unroll
             for (unsigned np = 0; np < NTW / 2u; ++np) {
                 if (nt0 + 2u * np < ntiles) {
@@ -2116,12 +2184,23 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                         const unsigned nl = 2u * np + hh, nt = nt0 + nl;
                         if (nt < ntiles) {
                             const float2 xx = *reinterpret_cast<const float2*>(&sxd[buf][kk][nt * 8u + 2u * t]);
+                            if constexpr (H16) {
+                                const float sl1 = ssc[buf][rl][2u * kk + 1u], sh1 = ssc[buf][rh][2u * kk + 1u];
+                                int c[4], c1[4];
+                                mma_k16(c, a0, a1, bb[hh][0]);
+                                mma_k16(c1, a2, a3, bb[hh][1]);
+                                acc[nl][0] = fmaf(i2f_small(c1[0]), sl1 * xx.x, fmaf(i2f_small(c[0]), sl * xx.x, acc[nl][0]));
+                                acc[nl][1] = fmaf(i2f_small(c1[1]), sl1 * xx.y, fmaf(i2f_small(c[1]), sl * xx.y, acc[nl][1]));
+                                acc[nl][2] = fmaf(i2f_small(c1[2]), sh1 * xx.x, fmaf(i2f_small(c[2]), sh * xx.x, acc[nl][2]));
+                                acc[nl][3] = fmaf(i2f_small(c1[3]), sh1 * xx.y, fmaf(i2f_small(c[3]), sh * xx.y, acc[nl][3]));
+                            } else {
                             int c[4];
                             mma_k32(c, a0, a1, a2, a3, bb[hh][0], bb[hh][1]);
                             acc[nl][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nl][0]);
                             acc[nl][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nl][1]);
                             acc[nl][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nl][2]);
                             acc[nl][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nl][3]);
+                            }
                         }
                     }
                 }
@@ -2132,7 +2211,10 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                 cp_async_wait<0>();
                 __syncthreads();
             }
-            if (more && decoder) decode(buf ^ 1u, fetch(kt + 1u));
+            if (more && decoder) {
+                if constexpr (H16) decode_lb(buf ^ 1u, kt + 1u);
+                else decode(buf ^ 1u, fetch(kt + 1u));
+            }
         } else {
             if (more) decode(buf ^ 1u, nw);
             nw = nw2;
@@ -2252,6 +2334,10 @@ GEMM_IQ_S8_ENTRY(astral_gemm_iq3_s_s8_t128, 9, 128u)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_xxs_s8_t128r, 5, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_xxs_s8_t128r, 8, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
+// Q4-21 (ASTRAL_Q4_IQ_LB=1, raw blocks): IQ2_XS, IQ2_S and IQ1_M on the int8 kernels (a scale per 16: two k16 mma per 32-group; P1).
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_xs_s8_t128r, 6, 128u, true)
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_s_s8_t128r, 7, 128u, true)
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq1_m_s8_t128r, 4, 128u, true)
 // Q4-21 (ASTRAL_Q4_IQ_W8=1, with IQ_RAW): the t128r kernels on 8 warps (see gemm_iq_s8's NW); 256 threads.
 #define GEMM_IQ_S8_ENTRY_W(NAME, F, TOK)                                                                                         \
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                                    \
@@ -2265,6 +2351,9 @@ GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xxs_s8_t128w, 5, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_xxs_s8_t128w, 8, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xs_s8_t128w, 6, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_s_s8_t128w, 7, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq1_m_s8_t128w, 4, 128u)
 // Q4-21 (ASTRAL_Q4_IQ_SWQ=1, with IQ_W8): the t128w kernels on a gate_up matrix with SwiGLU + per-32 quantisation in the epilogue
 // (see gemm_iq_s8's SWQ): oq / od / oh are the down GEMM's activations (rows y_rows of N / 2); no split K.
 #define GEMM_IQ_S8_ENTRY_S(NAME, F)                                                                                              \
@@ -2279,6 +2368,9 @@ GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xxs_s8_t128s, 5)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_xxs_s8_t128s, 8)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_s_s8_t128s, 9)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xs_s8_t128s, 6)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_s_s8_t128s, 7)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq1_m_s8_t128s, 4)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \

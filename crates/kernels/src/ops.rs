@@ -478,13 +478,16 @@ pub struct Gemv {
     iq_t128: bool,
     /// Q4-21 (ASTRAL_Q4_IQ_RAW=1, with ASTRAL_Q4_IQ_T128): `astral_gemm_*_s8_t128r`, the raw blocks copied to shared memory by
     /// coalesced cp.async before decoding (the same bits).
-    iq_s8_t128r_fn: [Function; 3],
+    iq_s8_t128r_fn: [Function; 6],
     iq_raw: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_W8=1`, with IQ_RAW): `astral_gemm_*_s8_t128w`, the t128r kernels on 8 warps (256 threads; the same bits).
-    iq_s8_t128w_fn: [Function; 3],
+    iq_s8_t128w_fn: [Function; 6],
     iq_w8: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ`): `astral_gemm_*_s8_t128s`, t128w on a gate_up matrix with SwiGLU + quantise in the epilogue.
-    iq_s8_t128s_fn: [Function; 3],
+    iq_s8_t128s_fn: [Function; 6],
+    /// Q4-21 (`ASTRAL_Q4_IQ_LB=1`, opt-in, P1; with IQ_S8, IQ_T128 and IQ_RAW): IQ2_XS, IQ2_S and IQ1_M also take the raw-block int8
+    /// kernels (indexes 3 - 5 of the t128r / t128w / t128s lists; a scale per 16 weights, two k16 mma per 32-group).
+    iq_lb: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -819,10 +822,32 @@ impl Gemv {
             iq_s8: matches!(std::env::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
             iq_s8_t128_fn: [f("astral_gemm_iq2_xxs_s8_t128")?, f("astral_gemm_iq3_xxs_s8_t128")?, f("astral_gemm_iq3_s_s8_t128")?],
             iq_t128: matches!(std::env::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
-            iq_s8_t128r_fn: [f("astral_gemm_iq2_xxs_s8_t128r")?, f("astral_gemm_iq3_xxs_s8_t128r")?, f("astral_gemm_iq3_s_s8_t128r")?],
+            iq_s8_t128r_fn: [
+                f("astral_gemm_iq2_xxs_s8_t128r")?,
+                f("astral_gemm_iq3_xxs_s8_t128r")?,
+                f("astral_gemm_iq3_s_s8_t128r")?,
+                f("astral_gemm_iq2_xs_s8_t128r")?,
+                f("astral_gemm_iq2_s_s8_t128r")?,
+                f("astral_gemm_iq1_m_s8_t128r")?,
+            ],
             iq_raw: matches!(std::env::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
-            iq_s8_t128w_fn: [f("astral_gemm_iq2_xxs_s8_t128w")?, f("astral_gemm_iq3_xxs_s8_t128w")?, f("astral_gemm_iq3_s_s8_t128w")?],
-            iq_s8_t128s_fn: [f("astral_gemm_iq2_xxs_s8_t128s")?, f("astral_gemm_iq3_xxs_s8_t128s")?, f("astral_gemm_iq3_s_s8_t128s")?],
+            iq_s8_t128w_fn: [
+                f("astral_gemm_iq2_xxs_s8_t128w")?,
+                f("astral_gemm_iq3_xxs_s8_t128w")?,
+                f("astral_gemm_iq3_s_s8_t128w")?,
+                f("astral_gemm_iq2_xs_s8_t128w")?,
+                f("astral_gemm_iq2_s_s8_t128w")?,
+                f("astral_gemm_iq1_m_s8_t128w")?,
+            ],
+            iq_s8_t128s_fn: [
+                f("astral_gemm_iq2_xxs_s8_t128s")?,
+                f("astral_gemm_iq3_xxs_s8_t128s")?,
+                f("astral_gemm_iq3_s_s8_t128s")?,
+                f("astral_gemm_iq2_xs_s8_t128s")?,
+                f("astral_gemm_iq2_s_s8_t128s")?,
+                f("astral_gemm_iq1_m_s8_t128s")?,
+            ],
+            iq_lb: matches!(std::env::var("ASTRAL_Q4_IQ_LB").as_deref(), Ok("1")),
             iq_w8: matches!(std::env::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
@@ -1151,6 +1176,11 @@ impl Gemv {
         self.iq_w8 = on;
     }
 
+    /// Q4-21: with `on` (and IQ_S8, IQ_T128, IQ_RAW) IQ2_XS, IQ2_S and IQ1_M take the raw-block int8 kernels.
+    pub fn set_iq_lb(&mut self, on: bool) {
+        self.iq_lb = on;
+    }
+
     pub fn set_iq_raw(&mut self, on: bool) {
         self.iq_raw = on;
     }
@@ -1169,6 +1199,10 @@ impl Gemv {
             GemvType::Iq2Xxs => 0,
             GemvType::Iq3Xxs => 1,
             GemvType::Iq3S => 2,
+            // Raw-block kernels only (t128r / t128w / t128s).
+            GemvType::Iq2Xs if self.iq_lb && self.iq_t128 && self.iq_raw => 3,
+            GemvType::Iq2S if self.iq_lb && self.iq_t128 && self.iq_raw => 4,
+            GemvType::Iq1M if self.iq_lb && self.iq_t128 && self.iq_raw => 5,
             _ => return None,
         };
         (self.iq_s8 && m.k.is_multiple_of(256) && m.n.is_multiple_of(64)).then_some(si)

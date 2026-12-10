@@ -75,6 +75,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_iq_cases(ctx, &mut out)?;
     q4_iq_mma_cases(ctx, &mut out)?;
     q4_iq_s8_cases(ctx, &mut out)?;
+    q4_iq_lb_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_topk2_cases(ctx, &mut out)?;
@@ -1305,7 +1306,8 @@ fn comb_inj_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 
 /// Q4-21 ASTRAL_Q4_IQ_SWQ: `astral_gemm_*_s8_t128s` (gate_up GEMM with SwiGLU + per-32 quantisation in its epilogue) bit for bit
 /// `launch_mma` (t128w) then `astral_qw_swiglu_q8`: int8 values and scales of the down GEMM's activations, 2,200 slots over 8
-/// experts (no split K), IQ3_S / IQ3_XXS / IQ2_XXS gate_up of 2 x 512 rows over 2048, with timing.
+/// experts (no split K), IQ3_S / IQ3_XXS / IQ2_XXS (and, with `set_iq_lb`, IQ2_XS / IQ2_S / IQ1_M) gate_up of 2 x 512 rows over
+/// 2048, with timing.
 fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::QAct;
     use astral_kernels::qwen::QwenOps;
@@ -1315,11 +1317,12 @@ fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     g.set_iq_t128(true);
     g.set_iq_raw(true);
     g.set_iq_w8(true);
+    g.set_iq_lb(true);
     let qw = QwenOps::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x5A9);
     let (mats, inter, k, slots) = (8usize, 512usize, 2048usize, 2200usize);
-    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs] {
+    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
         let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
         let raw = random_ggml(&mut rng, ty, mats, 2 * inter, k);
         let m = GemvMatrix::upload(ctx, ty, (2 * inter) as u32, k as u32, mats as u32, &raw, &[], None)?;
@@ -2601,6 +2604,78 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             pass: nz == got.len() && error.max_scaled <= 1e-5,
             info: Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len())),
         });
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_IQ_LB: IQ2_XS, IQ2_S and IQ1_M on the raw-block int8 kernels (a scale per 16, two k16 mma per 32-group) vs the
+/// CPU decoders on the int8 activations they read, on 4 and 8 warps, at both expert shapes (items of 128, clamped ids, per-expert
+/// scales), and a split-K grid (few items).
+fn q4_iq_lb_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(true);
+    g.set_iq_t128(true);
+    g.set_iq_raw(true);
+    g.set_iq_lb(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1B16);
+    let mats = 8usize;
+    for ty in [GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
+        for (n, k, slots) in [(1024usize, 2048usize, 1100usize), (2048, 512, 1100), (1024, 2048, 9)] {
+            let mut ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+            ids[5] = -1;
+            ids[slots - 1] = 999;
+            let raw = random_ggml(&mut rng, ty, mats, n, k);
+            let w = astral_quant::dequantize(iq_ggml(ty), &raw, mats * n * k)?;
+            let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.0625 * e as f32).collect();
+            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(scales.as_slice()))?;
+            let x = rng.vec_f32(slots * k, 1.0);
+            let (dx, dids) = (DeviceBuffer::from_slice(ctx, &x)?, DeviceBuffer::from_slice(ctx, &ids)?);
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let tok = g.iq_s8_tok(&m);
+            let max_items = mats + slots.div_ceil(tok as usize);
+            let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+            let mut qa = QAct::with_f16(ctx, k as u32, slots as u32)?;
+            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
+            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qa)?;
+            let (xq, xd) = qa.to_host()?;
+            let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
+            for (s, &id) in ids.iter().enumerate() {
+                let e = (id as u32).min(mats as u32 - 1) as usize;
+                let xr: Vec<f64> = (0..k).map(|i| f64::from(xq[s * k + i]) * f64::from(xd[(s * k + i) / 32])).collect();
+                for r in 0..n {
+                    let (mut acc, mut a) = (0f64, 0f64);
+                    for (wv, xv) in w[(e * n + r) * k..(e * n + r + 1) * k].iter().zip(&xr) {
+                        let p = f64::from(*wv) * xv;
+                        acc += p;
+                        a += p.abs();
+                    }
+                    want[s * n + r] = (acc * f64::from(scales[e])) as f32;
+                    l1[s * n + r] = a * f64::from(scales[e]);
+                }
+            }
+            for w8 in [false, true] {
+                g.set_iq_w8(w8);
+                let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+                g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+                stream.synchronize()?;
+                let got = y.to_vec()?;
+                let nz = got.iter().filter(|v| **v != 0.0).count();
+                let error = err_vs_l1(&got, &want, &l1);
+                out.push(CaseResult {
+                    kernel: if w8 { "astral_gemm_iq_s8_t128w" } else { "astral_gemm_iq_s8_t128r" },
+                    case: format!("{ty:?} n{n} k{k} {slots} slots, items of {tok}: per-16 scales vs int8-activation reference"),
+                    error,
+                    tolerance: 1e-5,
+                    pass: tok == 128 && nz == got.len() && error.max_scaled <= 1e-5,
+                    info: Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len())),
+                });
+            }
+            g.set_iq_w8(false);
+        }
     }
     Ok(())
 }
