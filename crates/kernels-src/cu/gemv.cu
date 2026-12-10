@@ -1294,6 +1294,21 @@ __device__ __forceinline__ void mma_k16(int (&c)[4], unsigned a0, unsigned a1, u
                  : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(0), "r"(0), "r"(0), "r"(0));
 }
+// The int8 products with the accumulator starting at the bits of 1.5 * 2^23 (0x4B400000) instead of 0: the integer sum is the same,
+// so c holds what i2f_small adds before its subtraction, and m2f(c) == i2f_small(c - 0x4B400000) bit for bit without the four
+// integer adds per mma (the int8 GEMMs' epilogues are issue-bound: ncu7 t128s 2.3 IPC).
+#define I2F_MAGIC 0x4B400000
+__device__ __forceinline__ float m2f(int c) { return __int_as_float(c) - 12582912.0f; }
+__device__ __forceinline__ void mma_k32m(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                 : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC));
+}
+__device__ __forceinline__ void mma_k16m(int (&c)[4], unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                 : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC));
+}
 
 template <int WT>
 __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
@@ -2187,19 +2202,19 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                             if constexpr (H16) {
                                 const float sl1 = ssc[buf][rl][2u * kk + 1u], sh1 = ssc[buf][rh][2u * kk + 1u];
                                 int c[4], c1[4];
-                                mma_k16(c, a0, a1, bb[hh][0]);
-                                mma_k16(c1, a2, a3, bb[hh][1]);
-                                acc[nl][0] = fmaf(i2f_small(c1[0]), sl1 * xx.x, fmaf(i2f_small(c[0]), sl * xx.x, acc[nl][0]));
-                                acc[nl][1] = fmaf(i2f_small(c1[1]), sl1 * xx.y, fmaf(i2f_small(c[1]), sl * xx.y, acc[nl][1]));
-                                acc[nl][2] = fmaf(i2f_small(c1[2]), sh1 * xx.x, fmaf(i2f_small(c[2]), sh * xx.x, acc[nl][2]));
-                                acc[nl][3] = fmaf(i2f_small(c1[3]), sh1 * xx.y, fmaf(i2f_small(c[3]), sh * xx.y, acc[nl][3]));
+                                mma_k16m(c, a0, a1, bb[hh][0]);
+                                mma_k16m(c1, a2, a3, bb[hh][1]);
+                                acc[nl][0] = fmaf(m2f(c1[0]), sl1 * xx.x, fmaf(m2f(c[0]), sl * xx.x, acc[nl][0]));
+                                acc[nl][1] = fmaf(m2f(c1[1]), sl1 * xx.y, fmaf(m2f(c[1]), sl * xx.y, acc[nl][1]));
+                                acc[nl][2] = fmaf(m2f(c1[2]), sh1 * xx.x, fmaf(m2f(c[2]), sh * xx.x, acc[nl][2]));
+                                acc[nl][3] = fmaf(m2f(c1[3]), sh1 * xx.y, fmaf(m2f(c[3]), sh * xx.y, acc[nl][3]));
                             } else {
                             int c[4];
-                            mma_k32(c, a0, a1, a2, a3, bb[hh][0], bb[hh][1]);
-                            acc[nl][0] = fmaf(i2f_small(c[0]), sl * xx.x, acc[nl][0]);
-                            acc[nl][1] = fmaf(i2f_small(c[1]), sl * xx.y, acc[nl][1]);
-                            acc[nl][2] = fmaf(i2f_small(c[2]), sh * xx.x, acc[nl][2]);
-                            acc[nl][3] = fmaf(i2f_small(c[3]), sh * xx.y, acc[nl][3]);
+                            mma_k32m(c, a0, a1, a2, a3, bb[hh][0], bb[hh][1]);
+                            acc[nl][0] = fmaf(m2f(c[0]), sl * xx.x, acc[nl][0]);
+                            acc[nl][1] = fmaf(m2f(c[1]), sl * xx.y, acc[nl][1]);
+                            acc[nl][2] = fmaf(m2f(c[2]), sh * xx.x, acc[nl][2]);
+                            acc[nl][3] = fmaf(m2f(c[3]), sh * xx.y, acc[nl][3]);
                             }
                         }
                     }
@@ -4251,11 +4266,11 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_l(const u8
                 const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
                 const float x0 = xs[buf][r], x1 = xs[buf][r + 8u];
                 int s[4];
-                mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
             }
         }
         if (kt + 1u < kb && tid >= 128u) ws[buf ^ 1u][sr] = __half2float(__ushort_as_half(nw));
@@ -4350,11 +4365,11 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lc(const u
                 const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
                 const float x0 = xs[cb][r][ks], x1 = xs[cb][r + 8u][ks];
                 int s[4];
-                mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
             }
         }
         __syncthreads();
@@ -4452,11 +4467,11 @@ __device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const
                     const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
                     const float x0 = xs[cb][r][ks], x1 = xs[cb][r + 8u][ks];
                     int s[4];
-                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
                 }
             }
         }
@@ -4572,11 +4587,11 @@ __device__ __forceinline__ void gemm_q8_0_s8_lws(const u8* __restrict__ qs, cons
                     const unsigned r = wm + i * 16u + g;
                     const float x0 = X[r][q], x1 = X[r + 8u][q];
                     int s[4];
-                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
                 }
             }
         }
@@ -4688,11 +4703,11 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw4(const 
                     const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
                     const float x0 = xs[buf][r][q], x1 = xs[buf][r + 8u][q];
                     int s[4];
-                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
                 }
             }
         }
@@ -4798,11 +4813,11 @@ __device__ __forceinline__ void gemm_q8_0_s8_ks(const u8* __restrict__ qs, const
                     const unsigned r = wm + i * 16u + g;
                     const float x0 = xq_[r], x1 = xq_[r + 8u];
                     int s[4];
-                    mma_k32(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                    acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
                 }
             }
         }
@@ -4921,13 +4936,13 @@ __device__ __forceinline__ void gemm_q8_0_s8_g(const u8* __restrict__ qs, const 
                 const unsigned c = wn + j * 8u + 2u * t4;
                 const float w0 = wq_[c], w1 = wq_[c + 1u];
                 int s[4];
-                mma_k32(s, a[0][0], a[0][1], a[0][2], a[0][3], b[0][j][0], b[0][j][1]);
+                mma_k32m(s, a[0][0], a[0][1], a[0][2], a[0][3], b[0][j][0], b[0][j][1]);
 #pragma unroll
                 for (unsigned q = 1; q < KS; ++q) mma_k32_acc(s, a[q][0], a[q][1], a[q][2], a[q][3], b[q][j][0], b[q][j][1]);
-                acc[i][j][0] = fmaf(i2f_small(s[0]), w0 * x0, acc[i][j][0]);
-                acc[i][j][1] = fmaf(i2f_small(s[1]), w1 * x0, acc[i][j][1]);
-                acc[i][j][2] = fmaf(i2f_small(s[2]), w0 * x1, acc[i][j][2]);
-                acc[i][j][3] = fmaf(i2f_small(s[3]), w1 * x1, acc[i][j][3]);
+                acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
             }
         }
         if (st + 1u < ks && tid >= 128u) ws[(buf ^ 1u) * GL_BN + sr] = __half2float(__ushort_as_half(nw));
