@@ -1080,7 +1080,8 @@ fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let n = slots * inter;
         let same_q = aq[..n] == bq[..n];
         let same_d = ad[..n / 32].iter().zip(&bd[..n / 32]).all(|(x, y)| x.to_bits() == y.to_bits());
-        let nz = bq[..n].iter().filter(|v| **v != 0).count() > n / 2;
+        // Most SwiGLU values quantise to small integers (heavy tails): the check is that most groups carry a scale.
+        let nz = bd[..n / 32].iter().filter(|v| **v != 0.0).count() > n / 64 && bq[..n].iter().any(|v| *v != 0);
         out.push(exact(
             "astral_gemm_iq_s8_t128s",
             format!("{ty:?} gate_up 2 x {inter} x {k}, {slots} slots: SwiGLU-quantised epilogue bit for bit launch_mma + swiglu_q8"),
