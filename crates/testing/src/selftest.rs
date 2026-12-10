@@ -368,17 +368,25 @@ fn q4_hc_tile_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
     Ok(())
 }
 
-/// Q4-21: `astral_q4_idx_topk2` against `astral_q4_idx_topk` through `Qwen4Ops::idx_select`, equal kept blocks and counts:
-/// random keys (few ties), block keys drawn from 3 rows (heavy ties: the equal-key ranks decide), queries under K, a long
-/// context (51,200 blocks, K 512) and several score groups (t0 > 0).
+/// Q4-21: `astral_q4_idx_topk2` and `astral_q4_idx_topk3` against `astral_q4_idx_topk` through `Qwen4Ops::idx_select`, equal
+/// kept blocks and counts: random keys (few ties), block keys drawn from 3 rows (heavy ties: the equal-key ranks decide; at
+/// 51,200 blocks more keys of the selected top byte than topk3 holds in shared memory), queries under K, a long context
+/// (51,200 blocks, K 512), several score groups (t0 > 0) and rows that are not 16-byte aligned (nbmax 517).
 fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x42B2);
     // (K, nbmax, tokens, position, score rows, distinct block keys (0: all))
-    let cases: [(u32, u32, u32, i32, u32, usize); 6] =
-        [(64, 517, 200, 1500, 200, 0), (64, 517, 200, 1500, 64, 3), (512, 6000, 40, 23000, 40, 0), (512, 6000, 40, 23000, 40, 3), (512, 51200, 6, 204000, 3, 0), (16, 300, 37, 40, 37, 0)];
+    let cases: [(u32, u32, u32, i32, u32, usize); 7] = [
+        (64, 517, 200, 1500, 200, 0),
+        (64, 517, 200, 1500, 64, 3),
+        (512, 6000, 40, 23000, 40, 0),
+        (512, 6000, 40, 23000, 40, 3),
+        (512, 51200, 6, 204000, 3, 0),
+        (512, 51200, 6, 204000, 3, 3),
+        (16, 300, 37, 40, 37, 0),
+    ];
     let (ih, d, c) = (4u32, 128u32, 4u32);
     for (k, nbmax, t, pos, srows, distinct) in cases {
         let (tu, nu, du) = (t as usize, nbmax as usize, d as usize);
@@ -391,8 +399,9 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         };
         let bk = DeviceBuffer::from_slice(ctx, &keys)?;
         let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
-        let mut run = |on: bool| -> Result<(Vec<i32>, Vec<i32>)> {
-            q4.set_topk2(on);
+        let mut run = |v: u8| -> Result<(Vec<i32>, Vec<i32>)> {
+            q4.set_topk2(v == 2);
+            q4.set_topk3(v == 3);
             let mut sc = DeviceBuffer::<f32>::zeroed(ctx, srows as usize * nu)?;
             let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
             let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
@@ -400,12 +409,16 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             stream.synchronize()?;
             Ok((kept.to_vec()?, nk.to_vec()?))
         };
-        let (a, b) = (run(false)?, run(true)?);
-        let full = b.1.iter().filter(|n| **n == k as i32).count();
-        let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, {distinct} distinct keys: vs astral_q4_idx_topk, equal");
-        out.push(exact("astral_q4_idx_topk2", case, a == b && b.1.iter().all(|n| *n > 0), Some(format!("{full} of {t} queries kept K"))));
+        let a = run(0)?;
+        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3")] {
+            let b = run(v)?;
+            let full = b.1.iter().filter(|n| **n == k as i32).count();
+            let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, {distinct} distinct keys: vs astral_q4_idx_topk, equal");
+            out.push(exact(name, case, a == b && b.1.iter().all(|n| *n > 0), Some(format!("{full} of {t} queries kept K"))));
+        }
     }
     q4.set_topk2(false);
+    q4.set_topk3(false);
     Ok(())
 }
 

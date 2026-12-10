@@ -97,6 +97,10 @@ pub struct Qwen4Ops {
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
     idx_topk2: Function,
     topk2: bool,
+    /// Q4-21: `astral_q4_idx_topk3` (the same output: 4 scores per thread, the selected bin's keys in shared memory for the last
+    /// two passes) and whether `idx_select` uses it (`ASTRAL_Q4_TOPK3=1`, opt-in, before topk2; [`Qwen4Ops::set_topk3`]).
+    idx_topk3: Function,
+    topk3: bool,
     /// Q4-21 (`ASTRAL_Q4_IDX_G=1`, opt-in; [`Qwen4Ops::set_idx_g`]): `idx_select` scores and selects in groups of a multiple of
     /// [`IDX_G`] queries (the score buffer's rows rounded down, when it holds at least that many): whole 64-row score tiles and
     /// whole waves of the one-block-per-SM top-k (162 rows at 204,800: two waves, the second of 34 blocks). Every query's
@@ -194,6 +198,8 @@ impl Qwen4Ops {
             idx_topk: f("astral_q4_idx_topk")?,
             idx_topk2: f("astral_q4_idx_topk2")?,
             topk2: false,
+            idx_topk3: f("astral_q4_idx_topk3")?,
+            topk3: false,
             idx_g: false,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
@@ -265,6 +271,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
+        match std::env::var_os("ASTRAL_Q4_TOPK3") {
+            None => {}
+            Some(v) if v == "1" => q.topk3 = true,
+            Some(v) if v == "0" => q.topk3 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_IDX_G=1 scores and selects in groups of a multiple of IDX_G queries (the same output).
         match std::env::var_os("ASTRAL_Q4_IDX_G") {
             None => {}
@@ -322,6 +335,11 @@ impl Qwen4Ops {
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk2` (the same kept blocks and counts).
     pub fn set_topk2(&mut self, on: bool) {
         self.topk2 = on;
+    }
+
+    /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk3` (the same kept blocks and counts).
+    pub fn set_topk3(&mut self, on: bool) {
+        self.topk3 = on;
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -1016,7 +1034,14 @@ impl Qwen4Ops {
             }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];
-            Self::go(if self.topk2 { &self.idx_topk2 } else { &self.idx_topk }, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
+            let sel = if self.topk3 {
+                &self.idx_topk3
+            } else if self.topk2 {
+                &self.idx_topk2
+            } else {
+                &self.idx_topk
+            };
+            Self::go(sel, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
             t0 += g;
         }
         Ok(())
