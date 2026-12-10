@@ -2042,7 +2042,7 @@ fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let got = y.to_vec()?;
         // Q4-21 ASTRAL_Q4_IQ_RAW: the coalesced raw-block kernels must give the same bits; timed against the direct reads.
         if wide {
-            let mut time = |g: &Gemv, y: &mut DeviceBuffer<f32>| -> Result<f64> {
+            let time = |g: &Gemv, y: &mut DeviceBuffer<f32>| -> Result<f64> {
                 let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
                 e0.record(&stream)?;
                 for _ in 0..20 {
