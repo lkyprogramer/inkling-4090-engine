@@ -79,6 +79,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_topk2_cases(ctx, &mut out)?;
     q4_idx_g_cases(ctx, &mut out)?;
+    q4_idx_mma2_cases(ctx, &mut out)?;
     q4_sparse_group_cases(ctx, &mut out)?;
     q4_kv8_cases(ctx, &mut out)?;
     Ok(out)
@@ -454,6 +455,44 @@ fn q4_idx_g_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         out.push(exact("astral_q4_idx_select idx_g", case, a == b && b.1.iter().all(|n| *n > 0), None));
     }
     q4.set_idx_g(false);
+    q4.set_topk2(false);
+    q4.set_idx_mma(false);
+    Ok(())
+}
+
+/// Q4-21: `Qwen4Ops::idx_select` through `astral_q4_idx_score_mma2` against `astral_q4_idx_score_mma`, bit for bit (the whole
+/// score buffer after the last group, sentinel-filled, and the kept blocks and counts): a block-key count that is not a multiple of
+/// 128 (517), partial 64-row tiles, several groups (t0 > 0), and 51,200 blocks at K 512.
+fn q4_idx_mma2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1D2);
+    q4.set_idx_mma(true);
+    q4.set_topk2(true);
+    // (K, nbmax, tokens, position, score rows)
+    let cases: [(u32, u32, u32, i32, u32); 4] = [(64, 517, 200, 1500, 200), (64, 517, 200, 1500, 70), (512, 6000, 70, 23000, 70), (512, 51200, 40, 204000, 40)];
+    let (ih, d, c) = (4u32, 128u32, 4u32);
+    for (k, nbmax, t, pos, srows) in cases {
+        let (tu, nu, du) = (t as usize, nbmax as usize, d as usize);
+        let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * ih as usize * du, 1.0))?;
+        let bk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nu * du, 1.0))?;
+        let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
+        let mut run = |on: bool| -> Result<(Vec<u32>, Vec<i32>, Vec<i32>)> {
+            q4.set_idx_mma2(on);
+            let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; srows as usize * nu])?;
+            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
+            let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
+            q4.idx_select(&stream, &qi, &bk, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
+            stream.synchronize()?;
+            Ok((sc.to_vec()?.iter().map(|x| x.to_bits()).collect(), kept.to_vec()?, nk.to_vec()?))
+        };
+        let (a, b) = (run(false)?, run(true)?);
+        let same = a.0.iter().zip(&b.0).filter(|(x, y)| x == y).count();
+        let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}: scores, kept blocks and counts vs astral_q4_idx_score_mma");
+        out.push(exact("astral_q4_idx_score_mma2", case, a == b && b.2.iter().all(|n| *n > 0), Some(format!("{same} of {} scores equal", a.0.len()))));
+    }
+    q4.set_idx_mma2(false);
     q4.set_topk2(false);
     q4.set_idx_mma(false);
     Ok(())

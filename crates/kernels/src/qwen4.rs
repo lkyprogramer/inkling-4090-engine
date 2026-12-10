@@ -45,6 +45,8 @@ pub const IDX_RT_SMEM: u32 = 48 << 10;
 /// Q4-21: [`Qwen4Ops::idx_select`]'s group multiple under `ASTRAL_Q4_IDX_G=1`: two 64-row score tiles, and one top-k block per
 /// SM of a 128-SM part (RTX 4090).
 pub const IDX_G: u32 = 128;
+/// Q4-21: dynamic shared memory of `astral_q4_idx_score_mma2`: 64 query rows and 128 block keys of 136 f16.
+const IDXM2_SMEM: u32 = (64 + 128) * 136 * 2;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,10 @@ pub struct Qwen4Ops {
     /// Q4-21: `astral_q4_idx_score_mma` and whether launches of more than 16 tokens score through it (`ASTRAL_Q4_IDX_MMA=1`, opt-in).
     idx_score_mma: Function,
     idx_mma: bool,
+    /// Q4-21: `astral_q4_idx_score_mma2` (128 block keys per block, the same bits) and whether `idx_select` scores through it in
+    /// place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_MMA2=1`, opt-in; [`Qwen4Ops::set_idx_mma2`]).
+    idx_score_mma2: Function,
+    idx_mma2: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
@@ -194,6 +200,12 @@ impl Qwen4Ops {
             idx_score_rt: f("astral_q4_idx_score_rt")?,
             idx_score_mma: f("astral_q4_idx_score_mma")?,
             idx_mma: false,
+            idx_score_mma2: {
+                let x = f("astral_q4_idx_score_mma2")?;
+                x.set_max_dynamic_shared(IDXM2_SMEM)?;
+                x
+            },
+            idx_mma2: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
             idx_topk2: f("astral_q4_idx_topk2")?,
@@ -271,6 +283,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_IDX_MMA2=1 scores 128 block keys per block (with IDX_MMA; the same bits).
+        match std::env::var_os("ASTRAL_Q4_IDX_MMA2") {
+            None => {}
+            Some(v) if v == "1" => q.idx_mma2 = true,
+            Some(v) if v == "0" => q.idx_mma2 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA2={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
@@ -340,6 +359,11 @@ impl Qwen4Ops {
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk3` (the same kept blocks and counts).
     pub fn set_topk3(&mut self, on: bool) {
         self.topk3 = on;
+    }
+
+    /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`]) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma2`.
+    pub fn set_idx_mma2(&mut self, on: bool) {
+        self.idx_mma2 = on;
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -1022,7 +1046,11 @@ impl Qwen4Ops {
             if self.idx_mma && idim == 128 && ntok > 16 {
                 let mut gr = g;
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr)];
-                Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+                if self.idx_mma2 {
+                    Self::go(&self.idx_score_mma2, s, Self::cfg((nbmax.div_ceil(128), g.div_ceil(64), 1), 256, IDXM2_SMEM), &mut p)?;
+                } else {
+                    Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+                }
             } else if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);
                 let mut p =
