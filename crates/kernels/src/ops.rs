@@ -423,10 +423,6 @@ impl GemvMatrix {
     }
 }
 
-/// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_l3` (S8L3_SMEM): three stages of 128 + 128 rows of 48 bytes, two chunks of
-/// 128 x 8 activation scales (f32) and 128 x 8 weight scales (f16): 48 KiB, two blocks per SM.
-const S8L3_SMEM: u32 = 3 * 256 * 48 + 2 * 128 * 8 * 4 + 2 * 128 * 8 * 2;
-
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_k{ks}`: two stages of 128 activation and 128 weight rows of 32 ks + 16
 /// bytes, and their 2 x ks x 128 activation and weight scales.
 fn s8_ks_smem(ks: u32) -> u32 {
@@ -562,9 +558,7 @@ pub struct Gemv {
     s8_l_fn: Function,
     /// Q4-21 (`ASTRAL_Q4_S8_SC=1`): `astral_gemm_q8_0_s8_lc`, s8_l with the scales of eight stages read at once (same bits; K % 256).
     s8_lc_fn: Function,
-    /// `ASTRAL_Q4_S8_SC=3`: `astral_gemm_q8_0_s8_l3`, the same with a three-stage ring and one barrier per step (same bits).
-    s8_l3_fn: Function,
-    s8_sc: u8,
+    s8_sc: bool,
     dense_s8: bool,
     /// Q4-21: `astral_gemm_q8_0_s8_k2` / `_k4` and the Q8_0 blocks per pipeline stage [`Gemv::launch_q8_s8_l`] uses
     /// (`ASTRAL_Q4_S8_KS`: 1, the default, keeps `astral_gemm_q8_0_s8_l`; the same bits).
@@ -889,16 +883,7 @@ impl Gemv {
             bf16_m: matches!(std::env::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             s8_lc_fn: f("astral_gemm_q8_0_s8_lc")?,
-            s8_l3_fn: {
-                let f3 = f("astral_gemm_q8_0_s8_l3")?;
-                f3.set_max_dynamic_shared(S8L3_SMEM)?;
-                f3
-            },
-            s8_sc: match std::env::var("ASTRAL_Q4_S8_SC").as_deref() {
-                Ok("1") => 1,
-                Ok("3") => 3,
-                _ => 0,
-            },
+            s8_sc: matches!(std::env::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
             dense_s8: false,
             s8_k_fn: [f("astral_gemm_q8_0_s8_k2")?, f("astral_gemm_q8_0_s8_k4")?],
             s8_ks: 1,
@@ -1044,9 +1029,8 @@ impl Gemv {
         self.iq_t128 = on;
     }
 
-    /// 0: astral_gemm_q8_0_s8_l; 1: _lc (scales per eight stages); 3: _l3 (and a three-stage ring).
-    pub fn set_s8_sc(&mut self, mode: u8) {
-        self.s8_sc = mode;
+    pub fn set_s8_sc(&mut self, on: bool) {
+        self.s8_sc = on;
     }
 
     pub fn set_iq_raw(&mut self, on: bool) {
@@ -1255,9 +1239,7 @@ impl Gemv {
             (&self.s8_g_fn[(self.s8_g / 2 - 1) as usize], s8_g_smem(self.s8_g))
         } else if ks > 1 && (m.k / 32).is_multiple_of(ks) {
             (&self.s8_k_fn[(ks / 2 - 1) as usize], s8_ks_smem(ks))
-        } else if self.s8_sc == 3 && m.k.is_multiple_of(256) {
-            (&self.s8_l3_fn, S8L3_SMEM)
-        } else if self.s8_sc == 1 && m.k.is_multiple_of(256) {
+        } else if self.s8_sc && m.k.is_multiple_of(256) {
             (&self.s8_lc_fn, 0)
         } else {
             (&self.s8_l_fn, 0)

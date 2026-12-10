@@ -934,16 +934,16 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             ));
         }
         g.set_s8_ks(1)?;
-        // Q4-21 ASTRAL_Q4_S8_SC: the scales of eight stages per read (1), and a three-stage ring (3), bit for bit astral_gemm_q8_0_s8_l.
-        for (mode, name) in [(1u8, "astral_gemm_q8_0_s8_lc"), (3, "astral_gemm_q8_0_s8_l3")] {
-            g.set_s8_sc(mode);
+        // Q4-21 ASTRAL_Q4_S8_SC: the scales of eight stages per read, bit for bit astral_gemm_q8_0_s8_l.
+        for name in ["astral_gemm_q8_0_s8_lc"] {
+            g.set_s8_sc(true);
             let mut y3 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
             g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y3)?;
             stream.synchronize()?;
             let c3 = y3.to_vec()?;
             let same3 = c3.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
             let tc = time(&g, &mut y3)?;
-            g.set_s8_sc(0);
+            g.set_s8_sc(false);
             out.push(exact(
                 name,
                 format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_q8_0_s8_l"),
