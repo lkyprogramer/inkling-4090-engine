@@ -604,7 +604,18 @@ impl Qwen4Ops {
     /// normalised streams (the consumers normalise as they read: [`crate::ops::Gemv::launch_bf16_norm`],
     /// [`crate::ops::Gemv::hc_mix_mma_norm`]). Returns false, launching nothing, where `hc_inject_rms` would.
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_inject_inv(&self, s: &Stream, x: &mut impl DevMut<f32>, y: &impl Dev<f32>, inj: &impl Dev<f32>, inv: &mut impl DevMut<f32>, streams: u32, hidden: u32, eps: f32, ntok: u32) -> Result<bool> {
+    pub fn hc_inject_inv(
+        &self,
+        s: &Stream,
+        x: &mut impl DevMut<f32>,
+        y: &impl Dev<f32>,
+        inj: &impl Dev<f32>,
+        inv: &mut impl DevMut<f32>,
+        streams: u32,
+        hidden: u32,
+        eps: f32,
+        ntok: u32,
+    ) -> Result<bool> {
         if !self.fast_small || hidden != 2048 || streams == 0 {
             return Ok(false);
         }

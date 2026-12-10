@@ -1041,8 +1041,17 @@ impl Gemv {
     #[allow(clippy::too_many_arguments)]
     pub fn launch_bf16_norm(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, inv: &impl Dev<f32>, w: &impl Dev<f32>, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
         let wl = w.dlen();
-        if m.ty != GemvType::Bf16 || !self.bf16_l || rows <= 16 || !m.k.is_multiple_of(2048) || !Self::tf32_fits(m, m.k) || x.dptr() % 16 != 0
-            || wl == 0 || wl % 4 != 0 || m.k as usize % wl != 0 || w.dptr() % 16 != 0 || inv.dlen() < rows as usize * (m.k / 2048) as usize
+        if m.ty != GemvType::Bf16
+            || !self.bf16_l
+            || rows <= 16
+            || !m.k.is_multiple_of(2048)
+            || !Self::tf32_fits(m, m.k)
+            || x.dptr() % 16 != 0
+            || wl == 0
+            || wl % 4 != 0
+            || !(m.k as usize).is_multiple_of(wl)
+            || w.dptr() % 16 != 0
+            || inv.dlen() < rows as usize * (m.k / 2048) as usize
         {
             return Err(invalid(format!("gemm bf16 norm: {:?} n {} k {}, {rows} rows, weight {wl}, inv {}", m.ty, m.n, m.k, inv.dlen())));
         }
@@ -1291,11 +1300,11 @@ impl Gemv {
 
     /// Q4-21 (P1): the gated-residual mix of `rows` tokens in one launch: `out[t][h] = sum over k of sigm((up a[t])[k H + h])
     /// n[t][k][h] / 4` (`up`: `4 h` BF16 rows of `k`; `a`: `[rows][k]`; `n`: `[rows][4][h]`), f16 mma with f32 sums.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_hc_mix2(&mut self, on: bool) {
         self.hc_mix2 = on;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_mix_mma(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32) -> Result<()> {
         self.hc_mix_mma_any(stream, up, a, n, None, out, h, k, rows)
     }
@@ -1303,7 +1312,18 @@ impl Gemv {
     /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): [`Gemv::hc_mix_mma`] with `x` the un-normalised streams (`[rows][4][2048]`) and `n` taken as
     /// `x[t][k][i] inv[t][k] w[(k 2048 + i) % w.len()]`, the product `hc_inject_rms` would have stored: the same bits.
     #[allow(clippy::too_many_arguments)]
-    pub fn hc_mix_mma_norm(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, x: &impl Dev<f32>, inv: &impl Dev<f32>, w: &impl Dev<f32>, out: &mut impl DevMut<f32>, k: u32, rows: u32) -> Result<()> {
+    pub fn hc_mix_mma_norm(
+        &self,
+        stream: &Stream,
+        up: &impl Dev<u16>,
+        a: &impl Dev<f32>,
+        x: &impl Dev<f32>,
+        inv: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        out: &mut impl DevMut<f32>,
+        k: u32,
+        rows: u32,
+    ) -> Result<()> {
         let wl = w.dlen();
         if wl == 0 || wl % 4 != 0 || (4 * 2048) % wl != 0 || w.dptr() % 16 != 0 || inv.dlen() < rows as usize * 4 {
             return Err(invalid(format!("hc_mix_mma_norm: weight {wl}, inv {} for {rows} rows", inv.dlen())));
@@ -1312,7 +1332,18 @@ impl Gemv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hc_mix_mma_any(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, norm: Option<(u64, u64, u32)>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32) -> Result<()> {
+    fn hc_mix_mma_any(
+        &self,
+        stream: &Stream,
+        up: &impl Dev<u16>,
+        a: &impl Dev<f32>,
+        n: &impl Dev<f32>,
+        norm: Option<(u64, u64, u32)>,
+        out: &mut impl DevMut<f32>,
+        h: u32,
+        k: u32,
+        rows: u32,
+    ) -> Result<()> {
         if rows == 0 || !h.is_multiple_of(32) || !k.is_multiple_of(32) || a.dptr() % 16 != 0 || up.dptr() % 16 != 0 || n.dptr() % 8 != 0 || out.dptr() % 8 != 0 {
             return Err(invalid(format!("hc_mix_mma: h {h} k {k} rows {rows}")));
         }
