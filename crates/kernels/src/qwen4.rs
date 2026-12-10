@@ -98,6 +98,10 @@ pub struct Qwen4Ops {
     /// place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_MMA2=1`, opt-in; [`Qwen4Ops::set_idx_mma2`]).
     idx_score_mma2: Function,
     idx_mma2: bool,
+    /// Q4-21: `astral_q4_idx_score_mma_pf` (the next head's queries loaded during this head's products, the same bits) and whether
+    /// `idx_select` scores through it in place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_PF=1`, opt-in; [`Qwen4Ops::set_idx_pf`]).
+    idx_score_mma_pf: Function,
+    idx_pf: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
@@ -206,6 +210,8 @@ impl Qwen4Ops {
                 x
             },
             idx_mma2: false,
+            idx_score_mma_pf: f("astral_q4_idx_score_mma_pf")?,
+            idx_pf: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
             idx_topk2: f("astral_q4_idx_topk2")?,
@@ -290,6 +296,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.idx_mma2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA2={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_IDX_PF=1 prefetches the next head's queries in the tensor-core scores (the same bits).
+        match std::env::var_os("ASTRAL_Q4_IDX_PF") {
+            None => {}
+            Some(v) if v == "1" => q.idx_pf = true,
+            Some(v) if v == "0" => q.idx_pf = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_PF={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
@@ -364,6 +377,12 @@ impl Qwen4Ops {
     /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`]) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma2`.
     pub fn set_idx_mma2(&mut self, on: bool) {
         self.idx_mma2 = on;
+    }
+
+    /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`], without mma2) [`Qwen4Ops::idx_select`] scores through
+    /// `astral_q4_idx_score_mma_pf`.
+    pub fn set_idx_pf(&mut self, on: bool) {
+        self.idx_pf = on;
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -1049,7 +1068,8 @@ impl Qwen4Ops {
                 if self.idx_mma2 {
                     Self::go(&self.idx_score_mma2, s, Self::cfg((nbmax.div_ceil(128), g.div_ceil(64), 1), 256, IDXM2_SMEM), &mut p)?;
                 } else {
-                    Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+                    let k = if self.idx_pf { &self.idx_score_mma_pf } else { &self.idx_score_mma };
+                    Self::go(k, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
                 }
             } else if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);

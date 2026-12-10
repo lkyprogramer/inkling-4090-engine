@@ -460,7 +460,8 @@ fn q4_idx_g_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// Q4-21: `Qwen4Ops::idx_select` through `astral_q4_idx_score_mma2` against `astral_q4_idx_score_mma`, bit for bit (the whole
+/// Q4-21: `Qwen4Ops::idx_select` through `astral_q4_idx_score_mma2` and `astral_q4_idx_score_mma_pf` against `astral_q4_idx_score_mma`,
+/// bit for bit (the whole
 /// score buffer after the last group, sentinel-filled, and the kept blocks and counts): a block-key count that is not a multiple of
 /// 128 (517), partial 64-row tiles, several groups (t0 > 0), and 51,200 blocks at K 512.
 fn q4_idx_mma2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -478,8 +479,9 @@ fn q4_idx_mma2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
         let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * ih as usize * du, 1.0))?;
         let bk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nu * du, 1.0))?;
         let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
-        let mut run = |on: bool| -> Result<(Vec<u32>, Vec<i32>, Vec<i32>)> {
-            q4.set_idx_mma2(on);
+        let mut run = |v: u8| -> Result<(Vec<u32>, Vec<i32>, Vec<i32>)> {
+            q4.set_idx_mma2(v == 2);
+            q4.set_idx_pf(v == 3);
             let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; srows as usize * nu])?;
             let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
             let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
@@ -487,12 +489,16 @@ fn q4_idx_mma2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
             stream.synchronize()?;
             Ok((sc.to_vec()?.iter().map(|x| x.to_bits()).collect(), kept.to_vec()?, nk.to_vec()?))
         };
-        let (a, b) = (run(false)?, run(true)?);
-        let same = a.0.iter().zip(&b.0).filter(|(x, y)| x == y).count();
-        let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}: scores, kept blocks and counts vs astral_q4_idx_score_mma");
-        out.push(exact("astral_q4_idx_score_mma2", case, a == b && b.2.iter().all(|n| *n > 0), Some(format!("{same} of {} scores equal", a.0.len()))));
+        let a = run(0)?;
+        for (v, name) in [(2u8, "astral_q4_idx_score_mma2"), (3, "astral_q4_idx_score_mma_pf")] {
+            let b = run(v)?;
+            let same = a.0.iter().zip(&b.0).filter(|(x, y)| x == y).count();
+            let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}: scores, kept blocks and counts vs astral_q4_idx_score_mma");
+            out.push(exact(name, case, a == b && b.2.iter().all(|n| *n > 0), Some(format!("{same} of {} scores equal", a.0.len()))));
+        }
     }
     q4.set_idx_mma2(false);
+    q4.set_idx_pf(false);
     q4.set_topk2(false);
     q4.set_idx_mma(false);
     Ok(())
