@@ -988,7 +988,8 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     for &nt in &[300usize, 4096] {
         g.reserve_s8_workspace(ctx, k as u32, nt as u32)?;
         let zs = 2 * k;
-        let (dx, dz, dw) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * zs, 2.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(dv as usize, 1.0))?);
+        let (dx, dz, dw) =
+            (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * zs, 2.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(dv as usize, 1.0))?);
         let dgt = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 2.0))?;
         let fits = g.s8_per32(&m, nt as u32);
         let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
@@ -1009,7 +1010,12 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 100.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 100.0);
         let (a, b) = (ya.to_vec()?, yb.to_vec()?);
         let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
-        out.push(exact("astral_q4_gated_norm_q8", format!("{nt} rows, 32 x 128 -> 2048: bit for bit gated_norm + launch_tf32"), fits && nz && bits(&a, &b), Some(format!("{t1:.1} us vs {t0:.1} us (norm + GEMM)"))));
+        out.push(exact(
+            "astral_q4_gated_norm_q8",
+            format!("{nt} rows, 32 x 128 -> 2048: bit for bit gated_norm + launch_tf32"),
+            fits && nz && bits(&a, &b),
+            Some(format!("{t1:.1} us vs {t0:.1} us (norm + GEMM)")),
+        ));
         // QSA output gate.
         let mut xa = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
         let xb = DeviceBuffer::from_slice(ctx, &xa.to_vec()?)?;
