@@ -1213,6 +1213,40 @@ impl Gemv {
         self.dense_s8
     }
 
+    pub fn set_dense_s8(&mut self, on: bool) {
+        self.dense_s8 = on;
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_PREQ`): whether [`Gemv::launch_tf32`] of `m` over `rows` quantises its activations per 32 values into the
+    /// int8 workspace and runs the int8 GEMM, so that a producer may write that workspace itself ([`Gemv::launch_s8_with`]).
+    pub fn s8_per32(&self, m: &GemvMatrix, rows: u32) -> bool {
+        m.ty == GemvType::Q8_0
+            && self.dense_s8
+            && rows >= 256
+            && m.n >= 1024
+            && m.n_mats == 1
+            && !(m.b128 && m.k.is_multiple_of(128))
+            && Self::tf32_fits(m, m.k)
+            && self.s8_ws.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|(_, cap)| (m.k as usize) * (rows as usize) <= *cap))
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_PREQ`): the int8 GEMM of [`Gemv::launch_tf32`] (where [`Gemv::s8_per32`]) on activations `fill` writes into
+    /// the workspace (`rows` vectors of `m.k`, quantised per 32 as [`Gemv::quantize`] would): the same bits as `launch_tf32` on the
+    /// unquantised values, without them.
+    pub fn launch_s8_with(&self, stream: &Stream, m: &GemvMatrix, rows: u32, y: &mut impl DevMut<f32>, fill: impl FnOnce(&mut QAct) -> Result<()>) -> Result<()> {
+        if !self.s8_per32(m, rows) {
+            return Err(invalid(format!("gemm s8 with: {:?} n {} k {}, {rows} rows", m.ty, m.n, m.k)));
+        }
+        let mut ws = self.s8_ws.lock().map_err(|_| invalid("gemm s8: workspace lock poisoned".into()))?;
+        let (qa, cap) = ws.as_mut().ok_or_else(|| invalid("gemm s8 with: no workspace".into()))?;
+        (qa.k, qa.max_slots) = (m.k, (*cap / m.k as usize) as u32);
+        fill(qa)?;
+        if qa.slots != rows || qa.k != m.k {
+            return Err(invalid(format!("gemm s8 with: activations hold {} x {}, want {rows} x {}", qa.slots, qa.k, m.k)));
+        }
+        self.launch_q8_s8_l(stream, m, qa, rows, y)
+    }
+
     /// Q4-21: the activations' workspace of the int8 launches: `rows` vectors of up to `k` values (smaller ones fall back to
     /// the f16 kernels).
     pub fn reserve_s8_workspace(&self, ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, rows: u32) -> Result<()> {

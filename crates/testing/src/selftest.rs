@@ -57,6 +57,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     gdn_c8_cases(ctx, &mut out)?;
     hc_mix2_cases(ctx, &mut out)?;
     hc_lazy_cases(ctx, &mut out)?;
+    preq_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -964,6 +965,61 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             fused && lz && nz && bits(&xa, &xb) && bits(&dza, &dzb) && bits(&ina, &inb),
             Some(format!("x {}, dz {}, mix {}; dz (mn) {t_dz:.1} us vs stored n {t_ref:.1} us, mix {t_mix:.1} us", bits(&xa, &xb), bits(&dza, &dzb), bits(&ina, &inb))),
         ));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_PREQ: `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8` quantising into the int8 GEMM's activations
+/// ([`Gemv::launch_s8_with`]) bit for bit `gated_norm` / `mul_sigmoid` then [`Gemv::launch_tf32`] (which quantises), on Qwen4's
+/// output projections (4096 -> 2048), with timing of the producer + GEMM pairs.
+fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::{NormGate, Qwen4Ops};
+    let reg = KernelRegistry::load(ctx)?;
+    let q4 = Qwen4Ops::new(&reg)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_dense_s8(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x9E0);
+    let (n, k, vh, dv) = (2048usize, 4096usize, 32u32, 128u32);
+    let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
+    let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
+    let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for &nt in &[300usize, 4096] {
+        g.reserve_s8_workspace(ctx, k as u32, nt as u32)?;
+        let zs = 2 * k;
+        let (dx, dz, dw) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * zs, 2.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(dv as usize, 1.0))?);
+        let dgt = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 2.0))?;
+        let fits = g.s8_per32(&m, nt as u32);
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        // GDN output norm.
+        let mut yn = DeviceBuffer::<f32>::zeroed(ctx, nt * k)?;
+        let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            q4.gated_norm(&stream, &dx, &dz, zs, &dw, &mut yn, vh, dv, 1e-6, NormGate::Sigmoid, nt as u32)?;
+            g.launch_tf32(&stream, &m, &yn, k as u32, &mut ya, nt as u32)?;
+        }
+        ev[1].record(&stream)?;
+        for _ in 0..10 {
+            g.launch_s8_with(&stream, &m, nt as u32, &mut yb, |qa| q4.gated_norm_q8(&stream, &dx, &dz, zs, &dw, qa, vh, dv, 1e-6, NormGate::Sigmoid, nt as u32))?;
+        }
+        ev[2].record(&stream)?;
+        stream.synchronize()?;
+        let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 100.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 100.0);
+        let (a, b) = (ya.to_vec()?, yb.to_vec()?);
+        let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
+        out.push(exact("astral_q4_gated_norm_q8", format!("{nt} rows, 32 x 128 -> 2048: bit for bit gated_norm + launch_tf32"), fits && nz && bits(&a, &b), Some(format!("{t1:.1} us vs {t0:.1} us (norm + GEMM)"))));
+        // QSA output gate.
+        let mut xa = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 1.0))?;
+        let xb = DeviceBuffer::from_slice(ctx, &xa.to_vec()?)?;
+        q4.mul_sigmoid(&stream, &mut xa, &dgt, nt * k)?;
+        g.launch_tf32(&stream, &m, &xa, k as u32, &mut ya, nt as u32)?;
+        g.launch_s8_with(&stream, &m, nt as u32, &mut yb, |qa| q4.mul_sigmoid_q8(&stream, &xb, &dgt, qa, k as u32, nt as u32))?;
+        stream.synchronize()?;
+        let (a, b) = (ya.to_vec()?, yb.to_vec()?);
+        let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
+        out.push(exact("astral_q4_mul_sigmoid_q8", format!("{nt} rows of {k} -> 2048: bit for bit mul_sigmoid + launch_tf32"), fits && nz && bits(&a, &b), None));
     }
     Ok(())
 }

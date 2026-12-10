@@ -68,6 +68,23 @@ extern "C" __global__ void astral_q4_mul_sigmoid(float* __restrict__ x, const fl
     for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] *= sigm(g[i]);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_PREQ=1): x sigmoid(g) quantised as astral_quantize_x_q8 would quantise it (one warp per 32 values) into the
+// int8 activations of the next dense int8 GEMM; x is not updated. The same values, so the same bits. groups = n / 32.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_mul_sigmoid_q8(const float* __restrict__ x, const float* __restrict__ g,
+                                                                           signed char* __restrict__ xq, float* __restrict__ xd,
+                                                                           unsigned groups) { PDL_WAIT();
+    const unsigned b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+    if (b >= groups) return;
+    const u64 i = (u64)b * 32u + lane;
+    float v = x[i];
+    v *= sigm(g[i]);
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a * (1.0f / 127.0f);
+    xq[i] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+    if (lane == 0u) xd[b] = d;
+}
+
 // Embedding rows (BF16, gathered on the host) repeated into every stream: x[t][s][i] = e[t][i].
 // grid = (ceil(hidden / 256), T).
 extern "C" __global__ void astral_q4_embed_streams(const u16* __restrict__ e, float* __restrict__ x, unsigned hidden, unsigned streams) { PDL_WAIT();
@@ -326,6 +343,25 @@ extern "C" __global__ void astral_q4_gated_norm(const float* __restrict__ x, con
     if (i >= dv) return;
     const float zv = z[(u64)t * z_stride + (u64)h * dv + i];
     y[base + i] = v * inv * w[i] * (kind == 1u ? sigm(zv) : silu(zv));
+}
+
+// Q4-21 (opt-in ASTRAL_Q4_PREQ=1): astral_q4_gated_norm quantised as astral_quantize_x_q8 would quantise its output (one warp per
+// 32 values: d = amax / 127, q = rn(y / d)), into the int8 activations of the next dense int8 GEMM; y itself is not stored. The
+// same values, so the same bits as the two launches. dv threads (dv % 32 == 0); xq [t][vh dv], xd [t][vh dv / 32].
+extern "C" __global__ void astral_q4_gated_norm_q8(const float* __restrict__ x, const float* __restrict__ z, unsigned z_stride,
+                                                   const float* __restrict__ w, signed char* __restrict__ xq, float* __restrict__ xd,
+                                                   unsigned vh, unsigned dv, float eps, unsigned kind) { PDL_WAIT();
+    const unsigned h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const u64 base = ((u64)t * vh + h) * dv;
+    const float v = x[base + i];
+    const float inv = rsqrtf(block_sum(v * v) / (float)dv + eps);
+    const float zv = z[(u64)t * z_stride + (u64)h * dv + i];
+    const float yv = v * inv * w[i] * (kind == 1u ? sigm(zv) : silu(zv));
+    float a = fabsf(yv);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a * (1.0f / 127.0f);
+    xq[base + i] = (signed char)(a == 0.0f ? 0 : __float2int_rn(yv / d));
+    if ((i & 31u) == 0u) xd[(base + i) >> 5] = d;
 }
 
 // ---------------------------------------------------------------------------------------------

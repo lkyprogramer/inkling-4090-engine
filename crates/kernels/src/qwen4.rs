@@ -5,6 +5,7 @@
 //! before launching; device-side positions are clamped by the kernels. The CPU references are
 //! `astral_model::qwen4::{reference, gdn_ref, qsa_ref, model_ref}`.
 
+use crate::ops::QAct;
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DevicePtr, Function, LaunchConfig, Stream};
@@ -130,6 +131,9 @@ pub struct Qwen4Ops {
     hc_inject_rms_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): `astral_q4_hc_inject_inv_2048` ([`Qwen4Ops::hc_inject_inv`]).
     hc_inject_inv_2048: Function,
+    /// Q4-21 (`ASTRAL_Q4_PREQ`): `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8`, quantising into the next GEMM's activations.
+    gated_norm_q8: Function,
+    mul_sigmoid_q8: Function,
     hc_mix_s4r256: Function,
     router_r: [Function; 3],
     fast_small: bool,
@@ -207,6 +211,8 @@ impl Qwen4Ops {
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
+            gated_norm_q8: f("astral_q4_gated_norm_q8")?,
+            mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
@@ -769,6 +775,52 @@ impl Qwen4Ops {
         let (mut px, mut pz, mut zs, mut pw, mut py, mut v, mut d, mut e, mut kind) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), y.dptr(), vh, dv, eps, gate as u32);
         let mut p = [param(&mut px), param(&mut pz), param(&mut zs), param(&mut pw), param(&mut py), param(&mut v), param(&mut d), param(&mut e), param(&mut kind)];
         Self::go(&self.gated_norm, s, Self::cfg((vh, ntok, 1), dv, 0), &mut p)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_PREQ=1`): [`Qwen4Ops::gated_norm`] quantised per 32 values into `out` (`ntok` vectors of `vh dv`), as
+    /// [`crate::ops::Gemv::quantize`] would quantise its output: the same int8 values and scales. dv % 32 == 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm_q8(
+        &self,
+        s: &Stream,
+        x: &impl Dev<f32>,
+        z: &impl Dev<f32>,
+        z_stride: usize,
+        w: &impl Dev<f32>,
+        out: &mut QAct,
+        vh: u32,
+        dv: u32,
+        eps: f32,
+        gate: NormGate,
+        ntok: u32,
+    ) -> Result<()> {
+        let n = (ntok * vh * dv) as usize;
+        if ntok == 0 || dv == 0 || dv > 1024 || !dv.is_multiple_of(32) || z_stride < (vh * dv) as usize || out.k != vh * dv {
+            return Err(invalid(format!("qwen4 gated_norm_q8: dv {dv} z_stride {z_stride}, activations k {}", out.k)));
+        }
+        need("gated_norm x", x.dlen(), n)?;
+        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + (vh * dv) as usize)?;
+        need("gated_norm w", w.dlen(), dv as usize)?;
+        let (pq, pd, _) = out.planes_for(ntok)?;
+        let (mut px, mut pz, mut zs, mut pw, mut q, mut d_, mut v, mut d, mut e, mut kind) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), pq, pd, vh, dv, eps, gate as u32);
+        let mut p = [param(&mut px), param(&mut pz), param(&mut zs), param(&mut pw), param(&mut q), param(&mut d_), param(&mut v), param(&mut d), param(&mut e), param(&mut kind)];
+        Self::go(&self.gated_norm_q8, s, Self::cfg((vh, ntok, 1), dv, 0), &mut p)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_PREQ=1`): `x sigmoid(g)` (`ntok` rows of `k`, contiguous) quantised per 32 values into `out`, as
+    /// [`Qwen4Ops::mul_sigmoid`] then [`crate::ops::Gemv::quantize`] would: the same int8 values and scales; x is not updated.
+    pub fn mul_sigmoid_q8(&self, s: &Stream, x: &impl Dev<f32>, g: &impl Dev<f32>, out: &mut QAct, k: u32, ntok: u32) -> Result<()> {
+        let n = ntok as usize * k as usize;
+        if ntok == 0 || !k.is_multiple_of(32) || out.k != k {
+            return Err(invalid(format!("qwen4 mul_sigmoid_q8: k {k}, activations k {}", out.k)));
+        }
+        need("mul_sigmoid x", x.dlen(), n)?;
+        need("mul_sigmoid g", g.dlen(), n)?;
+        let (pq, pd, _) = out.planes_for(ntok)?;
+        let groups = (n / 32) as u32;
+        let (mut px, mut pg, mut q, mut d, mut gr) = (x.dptr(), g.dptr(), pq, pd, groups);
+        let mut p = [param(&mut px), param(&mut pg), param(&mut q), param(&mut d), param(&mut gr)];
+        Self::go(&self.mul_sigmoid_q8, s, Self::cfg((groups.div_ceil(8), 1, 1), 256, 0), &mut p)
     }
 
     /// Indexer queries (normalised, rotated at their positions) into `qi` (`[t][ih][idim]`), the

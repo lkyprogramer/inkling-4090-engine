@@ -807,6 +807,10 @@ struct Scratch {
     /// `n_ready`) says `hinv` holds them and `n` holds nothing.
     hc_lazy: bool,
     n_lazy: bool,
+    /// Q4-21 (`ASTRAL_Q4_PREQ=1`): the GDN output norm and the QSA output gate quantise straight into the int8 activations of the
+    /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
+    /// and one f32 round trip fewer.
+    preq: bool,
     hinv: DeviceBuffer<f32>,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
@@ -1650,6 +1654,7 @@ impl Session {
             hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
             n_ready: false,
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
+            preq: flag("ASTRAL_Q4_PREQ")?,
             n_lazy: false,
             hinv: z(t * st)?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
@@ -3186,6 +3191,10 @@ fn layer_forward(
                 GateKind::Sigmoid => NormGate::Sigmoid,
                 GateKind::Silu => NormGate::Silu,
             };
+            if s.preq && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(out, nt) {
+                let core = &s.core;
+                return ops.gemv.launch_s8_with(st, out, nt, &mut s.o, |qa| ops.q4.gated_norm_q8(st, core, &z, row, norm, qa, g.value_heads, g.value_dim, eps, gate, nt));
+            }
             ops.q4.gated_norm(st, &s.core, &z, row, norm, &mut s.gn, g.value_heads, g.value_dim, eps, gate, nt)?;
             mm(ops, st, out, &s.gn, &mut s.o, t, &s.zero_ids)
         }
@@ -3219,6 +3228,10 @@ fn layer_forward(
                         ops.q4.attn_sparse8(st, &qv, &*kc, &*vc, &*ks, &*vs, &mut s.work, &mut out, &kept, &nkept, kb, &pos, heads, kvh, q.compress, capacity, n as u32)?
                     }
                 }
+            }
+            if s.preq && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(wo, nt) {
+                let (attn, gate) = (&s.attn, &s.gate);
+                return ops.gemv.launch_s8_with(st, wo, nt, &mut s.o, |qa| ops.q4.mul_sigmoid_q8(st, attn, gate, qa, heads * hd, nt));
             }
             ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
             mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids)
