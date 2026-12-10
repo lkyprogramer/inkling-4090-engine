@@ -128,6 +128,8 @@ pub struct Qwen4Ops {
     rms_groups_2048: Function,
     /// Q4-21: `astral_q4_hc_inject_rms_2048` ([`Qwen4Ops::hc_inject_rms`]).
     hc_inject_rms_2048: Function,
+    /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): `astral_q4_hc_inject_inv_2048` ([`Qwen4Ops::hc_inject_inv`]).
+    hc_inject_inv_2048: Function,
     hc_mix_s4r256: Function,
     router_r: [Function; 3],
     fast_small: bool,
@@ -204,6 +206,7 @@ impl Qwen4Ops {
             read_ahead: f("astral_q4_read_ahead")?,
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
+            hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
@@ -595,6 +598,33 @@ impl Qwen4Ops {
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pw), param(&mut wp), param(&mut pn), param(&mut st), param(&mut e)];
         Self::go(&self.hc_inject_rms_2048, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
         Ok(true)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_HC_LAZY=1`): [`Qwen4Ops::hc_inject_rms`] storing each updated row's `1 / rms` in `inv[t][k]` instead of the
+    /// normalised streams (the consumers normalise as they read: [`crate::ops::Gemv::launch_bf16_norm`],
+    /// [`crate::ops::Gemv::hc_mix_mma_norm`]). Returns false, launching nothing, where `hc_inject_rms` would.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_inject_inv(&self, s: &Stream, x: &mut impl DevMut<f32>, y: &impl Dev<f32>, inj: &impl Dev<f32>, inv: &mut impl DevMut<f32>, streams: u32, hidden: u32, eps: f32, ntok: u32) -> Result<bool> {
+        if !self.fast_small || hidden != 2048 || streams == 0 {
+            return Ok(false);
+        }
+        let nt = ntok as usize;
+        if ntok == 0 {
+            return Err(invalid("qwen4 hc_inject_inv: no tokens".into()));
+        }
+        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject y", y.dlen(), nt * hidden as usize)?;
+        need("inject scales", inj.dlen(), nt * streams as usize)?;
+        need("inject inv", inv.dlen(), nt * streams as usize)?;
+        let (mut px, mut py, mut pj, mut pi, mut st, mut e) = (x.dptr(), y.dptr(), inj.dptr(), inv.dptr(), streams, eps);
+        let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
+        Self::go(&self.hc_inject_inv_2048, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
+        Ok(true)
+    }
+
+    /// Q4-21: whether the 2048-wide RMS kernels (and their fused forms) are on (`ASTRAL_Q4_FAST_SMALL`).
+    pub fn set_fast_small(&mut self, on: bool) {
+        self.fast_small = on;
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.

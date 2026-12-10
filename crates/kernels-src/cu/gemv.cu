@@ -4490,9 +4490,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_quantize_x_q8_b128(cons
 // astral_gemm_q8_0_f16_l. Activations are rounded to f16 and the BF16 weights converted to f16 (exact unless below f16's normal
 // range) when stored to shared memory; f32 sums in k order. TF32 mma (gemm_bf16_tf32) runs at half the f16 rate on sm_89.
 // BM tokens x BN outputs per block of 256 threads: warps of WTM x 32 (WTM = BM / (8 / (BN / 32))).
-template <unsigned BM, unsigned BN>
+// NRM (Q4-21 ASTRAL_Q4_HC_LAZY): x holds un-normalised streams of 2048 and the A operand is (x ninv[t][k / 2048]) nw[k % nwp], the
+// product astral_q4_rms_groups_2048 / hc_inject_rms_2048 would have stored (K % 2048 == 0, x_stride == K, nwp % 4 == 0).
+template <unsigned BM, unsigned BN, bool NRM = false>
 __device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
-                                                unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) {
+                                                unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale,
+                                                const float* __restrict__ ninv = nullptr, const float* __restrict__ nw = nullptr,
+                                                unsigned nwp = 0u) {
     constexpr unsigned WNW = BN / 32u, WMW = 8u / WNW, WTM = BM / WMW, MI = WTM / 16u, AL = BM / 32u, BL = BN / 64u;
     static_assert(WNW * WMW == 8u && MI >= 1u && AL >= 1u && BL >= 1u, "tile");
     __shared__ __align__(16) __half as[2][BM][GL_LD];
@@ -4509,6 +4513,13 @@ __device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const
         for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            if constexpr (NRM) {
+                if (m0 + r < T) {
+                    const float iv = ninv[(u64)(m0 + r) * (K >> 11) + ((k0 + c) >> 11)];
+                    const float4 wv = *reinterpret_cast<const float4*>(nw + (k0 + c) % nwp);
+                    ra[i] = make_float4(ra[i].x * iv * wv.x, ra[i].y * iv * wv.y, ra[i].z * iv * wv.z, ra[i].w * iv * wv.w);
+                }
+            }
         }
 #pragma unroll
         for (unsigned i = 0; i < BL; ++i) {   // BN rows x 4 chunks of 8 BF16
@@ -4592,13 +4603,26 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_m(const u
     gemm_bf16_f16_t<64u, 64u>(qs, x, y, N, K, x_stride, T, mat_scale);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_HC_LAZY=1): astral_gemm_bf16_f16_m on streams normalised as they are loaded (see gemm_bf16_f16_t's NRM):
+// the same f16 values in the same mma order as _m / _l on the stored normalised streams, so the same bits.
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mn(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                         float* __restrict__ y, unsigned N, unsigned K,
+                                                                         unsigned x_stride, unsigned T,
+                                                                         const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                         const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_t<64u, 64u, true>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_HC_FUSE=1, P1, with ASTRAL_Q4_HC_MMA): the gated-residual mix's dot products d = up a and its combine in one
 // kernel. A block makes 128 rows (tokens) x 32 hidden units x the S = 4 streams: its B tile row c is weight row (c / 32) H + h0 +
 // c % 32, and warp w's n8 tile j covers stream j, units h0 + 8 (w % 4) .. + 7, so a thread holds every stream's dot product of its
 // two units and rows: in[t][h] = (sum over k of sigm(d_k) n[t][k][h]) / S, k in order. Weights (BF16) and activations go to f16 when
 // staged (f16 mma, f32 sums), as astral_gemm_q8_0_f16_l. K % 32 == 0, H % 32 == 0, 4 streams. grid = (H / 32, ceil(T / 128)).
+// NRM (Q4-21 ASTRAL_Q4_HC_LAZY, H == 2048): n holds the un-normalised streams and each value is taken as (n ninv[t][k]) nw[(k H + h) % nwp].
+template <bool NRM>
 __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,
-                                             float* __restrict__ out, unsigned H, unsigned K, unsigned T) {
+                                             float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                             const float* __restrict__ nw, unsigned nwp) {
     __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
     __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
@@ -4675,7 +4699,12 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j) {
-                const float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                if constexpr (NRM) {
+                    const float iv = ninv[(u64)r * 4u + j];
+                    const float2 wv = *reinterpret_cast<const float2*>(nw + (j * H + u) % nwp);
+                    nv = make_float2(nv.x * iv * wv.x, nv.y * iv * wv.y);
+                }
                 s0 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h])), nv.x, s0);
                 s1 = fmaf(1.0f / (1.0f + expf(-acc[i][j][2u * h + 1u])), nv.y, s1);
             }
@@ -4686,7 +4715,7 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
 extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16* __restrict__ up, const float* __restrict__ a,
                                                                        const float* __restrict__ n, float* __restrict__ out,
                                                                        unsigned H, unsigned K, unsigned T) { PDL_WAIT();
-    hc_mix_mma_t(up, a, n, out, H, K, T);
+    hc_mix_mma_t<false>(up, a, n, out, H, K, T, nullptr, nullptr, 0u);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_HC_MIX2=1): the same kernel held to 128 registers, two blocks per SM (ncu1: 157 registers, one block per
@@ -4694,5 +4723,19 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma(const u16
 extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2(const u16* __restrict__ up, const float* __restrict__ a,
                                                                           const float* __restrict__ n, float* __restrict__ out,
                                                                           unsigned H, unsigned K, unsigned T) { PDL_WAIT();
-    hc_mix_mma_t(up, a, n, out, H, K, T);
+    hc_mix_mma_t<false>(up, a, n, out, H, K, T, nullptr, nullptr, 0u);
+}
+
+// Q4-21 (opt-in ASTRAL_Q4_HC_LAZY=1): _mma / _mma2 on un-normalised streams x (normalised as they are read; the same bits).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma_n(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                         const float* __restrict__ x, float* __restrict__ out,
+                                                                         unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                         const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true>(up, a, x, out, H, K, T, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2n(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                            const float* __restrict__ x, float* __restrict__ out,
+                                                                            unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                            const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true>(up, a, x, out, H, K, T, ninv, nw, nwp);
 }

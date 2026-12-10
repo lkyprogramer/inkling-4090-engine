@@ -1743,6 +1743,29 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_rms_2048(f
     for (unsigned j = 0; j < 8u; ++j) nr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_HC_LAZY=1): astral_q4_hc_inject_rms_2048 without the normalised streams: it stores x and each row's
+// 1 / rms (inv[t][g], the value hc_inject_rms_2048 scales by), and the next step's consumers normalise x as they read it.
+// grid = (S, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048(float* __restrict__ x, const float* __restrict__ y,
+                                                                               const float* __restrict__ inj, float* __restrict__ inv,
+                                                                               unsigned S, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    float* xr = x + ((u64)t * S + g) * 2048u;
+    const float* yr = y + (u64)t * 2048u;
+    const float sj = inj[(u64)t * S + g];
+    float v[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        v[j] = fmaf(yr[threadIdx.x + 256u * j], sj, xr[threadIdx.x + 256u * j]);
+        xr[threadIdx.x + 256u * j] = v[j];
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+    const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
+    if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
+}
+
 // astral_q4_hc_mix for S == 4 and R == 256: a warp's 32 up values (4 streams x 8 per lane) and 4 stream inputs are
 // loaded before the SiLU table is built; the dot products, sums and the mix are those of astral_q4_hc_mix.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,

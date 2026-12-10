@@ -802,6 +802,12 @@ struct Scratch {
     /// visit's attention step) ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
     hc_irms: bool,
     n_ready: bool,
+    /// Q4-21 (`ASTRAL_Q4_HC_LAZY=1`, with `hc_irms` and `hc_fuse`): an inject stores each row's `1 / rms` in `hinv` instead of the
+    /// normalised streams, and the next step's dz GEMM and mix normalise `x` as they read it (the same bits); `n_lazy` (with
+    /// `n_ready`) says `hinv` holds them and `n` holds nothing.
+    hc_lazy: bool,
+    n_lazy: bool,
+    hinv: DeviceBuffer<f32>,
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
@@ -1643,6 +1649,9 @@ impl Session {
             hc_fuse,
             hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
             n_ready: false,
+            hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
+            n_lazy: false,
+            hinv: z(t * st)?,
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
@@ -3049,16 +3058,27 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
     // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the previous step's inject already left this step's normalised streams in `n`.
-    if !std::mem::take(&mut s.n_ready) {
+    let ready = std::mem::take(&mut s.n_ready);
+    // Q4-21 (ASTRAL_Q4_HC_LAZY=1): the previous inject left x and its rows' 1 / rms (hinv), and n holds nothing.
+    let lazy = std::mem::take(&mut s.n_lazy) && ready;
+    if !ready {
         ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
     }
-    mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
+    if lazy {
+        ops.gemv.launch_bf16_norm(st, &hc.dz, &s.x, &s.hinv, &hc.norm, &mut s.dz, nt)?;
+    } else {
+        mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
+    }
     if nt > 16 && s.hc_mma {
         // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
         if s.hc_fuse && stn == 4 {
-            ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?;
+            if lazy {
+                ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?;
+            } else {
+                ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?;
+            }
         } else {
             ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
             ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
@@ -3078,12 +3098,31 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
         }
     }
     debug_assert!(hc.inject);
+    if lazy && !(nt > 16 && s.hc_mma && s.hc_fuse && stn == 4) {
+        return Err(bad("qwen4 hc_step: lazy normalised streams without the fused mix".to_string()));
+    }
     sub(s)?;
-    if let Some(nx) = next.filter(|_| s.hc_irms)
-        && ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)?
-    {
-        s.n_ready = true;
-        return Ok(());
+    if let Some(nx) = next.filter(|_| s.hc_irms) {
+        // Q4-21 (ASTRAL_Q4_HC_LAZY=1): only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
+        let lazy_ok = s.hc_lazy
+            && nt > 16
+            && s.hc_mma
+            && s.hc_fuse
+            && stn == 4
+            && h == 2048
+            && ops.gemv.p1_prefill().0
+            && ops.gemv.bf16_f16()
+            && nx.dz.ty == GemvType::Bf16
+            && nx.dz.k == stn * h
+            && Gemv::tf32_fits(&nx.dz, nx.dz.k);
+        if lazy_ok && ops.q4.hc_inject_inv(st, &mut s.x, &s.o, &s.inj, &mut s.hinv, stn, h, sp.rms_eps as f32, nt)? {
+            (s.n_ready, s.n_lazy) = (true, true);
+            return Ok(());
+        }
+        if ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)? {
+            (s.n_ready, s.n_lazy) = (true, false);
+            return Ok(());
+        }
     }
     ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
 }

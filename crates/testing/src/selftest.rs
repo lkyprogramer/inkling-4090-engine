@@ -56,6 +56,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     bf16_m_cases(ctx, &mut out)?;
     gdn_c8_cases(ctx, &mut out)?;
     hc_mix2_cases(ctx, &mut out)?;
+    hc_lazy_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
     sample_cases(ctx, &mut out)?;
@@ -895,6 +896,60 @@ fn hc_mix2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             format!("H {h}, rank {k}, {rows} rows: bit for bit astral_q4_hc_mix_mma"),
             same && nz > res[1].0.len() / 2,
             Some(format!("{:.1} us vs {:.1} us", res[1].1, res[0].1)),
+        ));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_HC_LAZY: `astral_q4_hc_inject_inv_2048` + `astral_gemm_bf16_f16_mn` + `astral_q4_hc_mix_mma_n` / `_mma2n` (streams
+/// normalised as read) against `astral_q4_hc_inject_rms_2048` + `launch_tf32` + `hc_mix_mma` on the stored normalised streams: x,
+/// the dz GEMM and the mix bit for bit, on Qwen4's shape (4 streams of 2048, dz 320 x 8192, rank 256), norm weights of 8192 and 2048.
+fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A2E);
+    let (s, h, r, nd) = (4usize, 2048usize, 256usize, 320usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let raw: Vec<u8> = rng.vec_f32(nd * s * h, 0.05).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+    let dzm = GemvMatrix::upload(ctx, GemvType::Bf16, nd as u32, (s * h) as u32, 1, &raw, &[], None)?;
+    let up: Vec<u16> = rng.vec_f32(s * h * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let du = DeviceBuffer::from_slice(ctx, &up)?;
+    for &(nt, wl, mix2) in &[(1000usize, s * h, true), (37, h, false), (4096, s * h, true)] {
+        let x0 = rng.vec_f32(nt * s * h, 1.0);
+        let (dy, dinj) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5))?);
+        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(wl, 1.0).iter().map(|v| 1.0 + 0.5 * v).collect::<Vec<f32>>())?;
+        let da = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * r, 1.0))?;
+        let mut g = Gemv::new(&reg)?;
+        g.set_bf16_l(true, true);
+        g.set_hc_mix2(mix2);
+        // Reference: inject + normalise, then the stored n.
+        let (mut xa, mut n) = (DeviceBuffer::from_slice(ctx, &x0)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s * h)?);
+        let fused = q4.hc_inject_rms(&stream, &mut xa, &dy, &dinj, &dw, &mut n, s as u32, h as u32, 1e-6, nt as u32)?;
+        let (mut dza, mut ina) = (DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
+        g.launch_tf32(&stream, &dzm, &n, (s * h) as u32, &mut dza, nt as u32)?;
+        g.hc_mix_mma(&stream, &du, &da, &n, &mut ina, h as u32, r as u32, nt as u32)?;
+        // Lazy: inject + 1 / rms, consumers normalise as they read.
+        let (mut xb, mut inv) = (DeviceBuffer::from_slice(ctx, &x0)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?);
+        let lz = q4.hc_inject_inv(&stream, &mut xb, &dy, &dinj, &mut inv, s as u32, h as u32, 1e-6, nt as u32)?;
+        let (mut dzb, mut inb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
+        let (e0, e1, e2) = (Event::new(ctx)?, Event::new(ctx)?, Event::new(ctx)?);
+        e0.record(&stream)?;
+        g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzb, nt as u32)?;
+        e1.record(&stream)?;
+        g.hc_mix_mma_norm(&stream, &du, &da, &xb, &inv, &dw, &mut inb, r as u32, nt as u32)?;
+        e2.record(&stream)?;
+        stream.synchronize()?;
+        let (t_dz, t_mix) = (f64::from(e0.elapsed_ms(&e1)?) * 1e3, f64::from(e1.elapsed_ms(&e2)?) * 1e3);
+        let (xa, xb, dza, dzb, ina, inb) = (xa.to_vec()?, xb.to_vec()?, dza.to_vec()?, dzb.to_vec()?, ina.to_vec()?, inb.to_vec()?);
+        let nz = dzb.iter().filter(|v| **v != 0.0).count() > dzb.len() / 2 && inb.iter().filter(|v| **v != 0.0).count() > inb.len() / 2;
+        out.push(exact(
+            "astral_q4_hc_inject_inv_2048",
+            format!("{nt} rows, norm weight {wl}, mix2 {mix2}: x, dz GEMM and mix bit for bit the stored normalised streams"),
+            fused && lz && nz && bits(&xa, &xb) && bits(&dza, &dzb) && bits(&ina, &inb),
+            Some(format!("x {}, dz {}, mix {}; dz (mn) {t_dz:.1} us, mix {t_mix:.1} us (one launch each)", bits(&xa, &xb), bits(&dza, &dzb), bits(&ina, &inb))),
         ));
     }
     Ok(())
