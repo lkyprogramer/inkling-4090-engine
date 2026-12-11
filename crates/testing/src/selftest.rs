@@ -1486,7 +1486,8 @@ fn iq_t256_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             ));
             if n == 1024 {
                 let nq = slots * n / 2;
-                let same = a.3 && b.3 && a.4.0[..nq] == b.4.0[..nq] && bits(&a.4.1[..nq / 32], &b.4.1[..nq / 32]);
+                let ((aq, ad), (bq, bd)) = (&a.4, &b.4);
+                let same = a.3 && b.3 && aq[..nq] == bq[..nq] && bits(&ad[..nq / 32], &bd[..nq / 32]);
                 out.push(exact(
                     "astral_gemm_iq_s8_t256s",
                     format!("{ty:?} gate_up 2 x 512 x {k}, {slots} slots: SwiGLU-quantised epilogue at 256 tokens bit for bit 128"),
