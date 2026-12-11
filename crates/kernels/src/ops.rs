@@ -428,6 +428,9 @@ impl GemvMatrix {
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lw4`: two stages of 128 + 128 rows of 144 bytes, 128 x 4 f32 and 128 x 4 f16
 /// scales per stage.
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
+/// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lwn`: two stages of 128 activation and 256 weight rows of 80 bytes, 128 x 4 f32
+/// and 256 x 4 f16 scales per chunk buffer.
+const S8LWN_SMEM: u32 = 2 * 128 * 80 + 2 * 256 * 80 + 2 * 128 * 16 + 2 * 256 * 8;
 /// `astral_gemm_bf16_f16_mw`: two stages of 32 + 320 rows of `GL_LD` (40) halves.
 const BF16_MW_SMEM: u32 = 2 * (32 + 320) * 40 * 2;
 /// `astral_gemm_*_s8_t256w` / `_t256s`: the activation tiles, two stages of 256 rows of `IS8_LD` (80) bytes.
@@ -587,6 +590,8 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_S8_LW=1` / `2` / `4`): `astral_gemm_q8_0_s8_lw` / `_lw2` (128 registers) / `_lw4` (128-byte runs,
     /// dynamic shared memory), s8_lc with 64- or 128-byte row runs per stage (same bits; K % 256); 0 = off.
     s8_lw_fn: [Function; 3],
+    /// Q4-21 (`ASTRAL_Q4_S8_LW=5` / `6`): `astral_gemm_q8_0_s8_lwn`, s8_lw on 128 x 256 tiles (the same bits), for n >= 2048 (5) or every n (6).
+    s8_lwn_fn: Function,
     s8_lw: u8,
     /// Q4-21 (`ASTRAL_Q4_S8_LWS=3` / `4`, with `S8_LW=1`): `astral_gemm_q8_0_s8_lws3` / `_lws4`, s8_lw with a 3- / 4-stage cp.async
     /// pipeline (dynamic shared memory; same bits; K % 256); 0 = off.
@@ -1009,10 +1014,18 @@ impl Gemv {
                 a[2].set_max_dynamic_shared(S8W4_SMEM)?;
                 a
             },
+            s8_lwn_fn: {
+                let x = f("astral_gemm_q8_0_s8_lwn")?;
+                x.set_carveout(100)?;
+                x.set_max_dynamic_shared(S8LWN_SMEM)?;
+                x
+            },
             s8_lw: match std::env::var("ASTRAL_Q4_S8_LW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("4") => 4,
+                Ok("5") => 5,
+                Ok("6") => 6,
                 _ => 0,
             },
             s8_lws_fn: {
@@ -1250,9 +1263,10 @@ impl Gemv {
         self.s8_lws = if matches!(v, 3 | 4) { v } else { 0 };
     }
 
-    /// 0 = off, 1 = `astral_gemm_q8_0_s8_lw`, 2 = `_lw2`, 4 = `_lw4` (anything else: off).
+    /// 0 = off, 1 = `astral_gemm_q8_0_s8_lw`, 2 = `_lw2`, 4 = `_lw4`, 5 / 6 = `_lwn` from n 2048 / for every n (else `_lw`); anything
+    /// else: off.
     pub fn set_s8_lw(&mut self, v: u8) {
-        self.s8_lw = if matches!(v, 1 | 2 | 4) { v } else { 0 };
+        self.s8_lw = if matches!(v, 1 | 2 | 4 | 5 | 6) { v } else { 0 };
     }
 
     pub fn set_s8_sc(&mut self, on: bool) {
@@ -1543,6 +1557,7 @@ impl Gemv {
         let (mut n, mut k, mut t) = (m.n, m.k, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
         let ks = self.s8_ks;
+        let lwn = m.k.is_multiple_of(256) && (self.s8_lw == 6 || (self.s8_lw == 5 && m.n >= 2048));
         let (f, smem) = if m.b128 && m.k.is_multiple_of(128) {
             (&self.s8_g_fn[(self.s8_g / 2 - 1) as usize], s8_g_smem(self.s8_g))
         } else if ks > 1 && (m.k / 32).is_multiple_of(ks) {
@@ -1551,16 +1566,19 @@ impl Gemv {
             (&self.s8_lws_fn[usize::from(self.s8_lws - 3)], u32::from(self.s8_lws) * S8WS_STAGE)
         } else if self.s8_lw == 4 && m.k.is_multiple_of(256) {
             (&self.s8_lw_fn[2], S8W4_SMEM)
+        } else if lwn {
+            (&self.s8_lwn_fn, S8LWN_SMEM)
         } else if self.s8_lw > 0 && m.k.is_multiple_of(256) {
-            (&self.s8_lw_fn[usize::from(self.s8_lw - 1)], 0)
+            (&self.s8_lw_fn[if self.s8_lw == 2 { 1 } else { 0 }], 0)
         } else if self.s8_sc && m.k.is_multiple_of(256) {
             (&self.s8_lc_fn, 0)
         } else {
             (&self.s8_l_fn, 0)
         };
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: smem };
+        let bn = if lwn && !(m.b128 && m.k.is_multiple_of(128)) && !(ks > 1 && (m.k / 32).is_multiple_of(ks)) { 256 } else { 128 };
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(bn), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: smem };
         let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut pxd), param(&mut py), param(&mut n), param(&mut k), param(&mut t), param(&mut psc)];
-        // SAFETY: params match astral_gemm_q8_0_s8_l; the planes were validated at upload (k bytes and k / 32 f16 scales per row), the
+        // SAFETY: params match astral_gemm_q8_0_s8_l (and _lwn, 256-row tiles on a grid of n / 256); the planes were validated at upload (k bytes and k / 32 f16 scales per row), the
         // activations hold `rows` quantised vectors of k (int8 and k / 32 scales) and y rows x n; k % 32 == 0 keeps every 16-byte
         // cp.async inside a row, and rows past `rows` or n read clamped rows and are not stored.
         unsafe { f.launch(cfg, stream, &mut params) }

@@ -4552,6 +4552,126 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw(const u
     gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_S8_LWN=1): astral_gemm_q8_0_s8_lw on 128-token x 256-row tiles (warp tiles 64 x 64), so each block's token
+// tile is read once per 256 weight rows: ncu8 found s8_lw's large shapes bound by L2 throughput (85%, issue 34%); A traffic halves.
+// Shared memory is dynamic (66 KB). The same products in the same order per output: the same bits.
+__device__ __forceinline__ void gemm_q8_0_s8_lwn(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
+                                                const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                const float* __restrict__ mat_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Dynamic shared memory (S8_LWN_SMEM in ops.rs): as, bs (256 rows), xs, ws.
+    extern __shared__ __align__(16) unsigned char lwn_smem[];
+    typedef signed char AsT[2][GL_BM][S8W_LD];
+    typedef u8 BsT[2][256][S8W_LD];
+    typedef float XsT[2][GL_BM][4];
+    typedef unsigned short WsT[2][256][4];
+    AsT& as = *reinterpret_cast<AsT*>(lwn_smem);
+    BsT& bs = *reinterpret_cast<BsT*>(lwn_smem + sizeof(AsT));
+    XsT& xs = *reinterpret_cast<XsT*>(lwn_smem + sizeof(AsT) + sizeof(BsT));
+    WsT& ws = *reinterpret_cast<WsT*>(lwn_smem + sizeof(AsT) + sizeof(BsT) + sizeof(XsT));
+    const u16* sc = reinterpret_cast<const u16*>(aux);
+    const unsigned kb = K >> 5, ns = kb >> 1;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.y * GL_BM, n0 = blockIdx.x * 256u;
+    const unsigned wm = (warp >> 2) * 64u, wn = (warp & 3u) * 64u;
+    const unsigned lr = tid >> 2, lc = (tid & 3u) * 16u, sr = tid & 127u;   // rows lr and lr + 64, bytes lc .. lc + 15 of the stage
+    const signed char* ga0 = xq + (u64)min(m0 + lr, T - 1u) * K + lc;
+    const signed char* ga1 = xq + (u64)min(m0 + lr + 64u, T - 1u) * K + lc;
+    const u8* gb0 = qs + (u64)min(n0 + lr, N - 1u) * K + lc;
+    const u8* gb1 = qs + (u64)min(n0 + lr + 64u, N - 1u) * K + lc;
+    const u8* gb2 = qs + (u64)min(n0 + lr + 128u, N - 1u) * K + lc;
+    const u8* gb3 = qs + (u64)min(n0 + lr + 192u, N - 1u) * K + lc;
+    const float* gx = xd + (u64)min(m0 + sr, T - 1u) * kb;
+    const u16* gw = sc + (u64)min(n0 + sr, N - 1u) * kb;
+    const u16* gw1 = sc + (u64)min(n0 + sr + 128u, N - 1u) * kb;
+    auto issue = [&](unsigned buf, unsigned s) {
+        const u64 o = (u64)s * 64u;
+        cp_async16(&as[buf][lr][lc], ga0 + o);
+        cp_async16(&as[buf][lr + 64u][lc], ga1 + o);
+        cp_async16(&bs[buf][lr][lc], gb0 + o);
+        cp_async16(&bs[buf][lr + 64u][lc], gb1 + o);
+        cp_async16(&bs[buf][lr + 128u][lc], gb2 + o);
+        cp_async16(&bs[buf][lr + 192u][lc], gb3 + o);
+        if ((s & 1u) == 0u) {   // blocks 2s .. 2s + 3: chunk s / 2
+            const unsigned cb = (s >> 1) & 1u, k = 2u * s;
+            if (tid < 128u) cp_async16(&xs[cb][sr][0], gx + k);
+            else {
+                cp_async8(&ws[cb][sr][0], gw + k);
+                cp_async8(&ws[cb][sr + 128u][0], gw1 + k);
+            }
+        }
+        cp_async_commit();
+    };
+    float acc[4][8][4];
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    issue(0u, 0u);
+    for (unsigned st = 0; st < ns; ++st) {
+        const unsigned buf = st & 1u, cb = (st >> 1) & 1u;
+        if (st + 1u < ns) {
+            issue(buf ^ 1u, st + 1u);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned q = 0; q < 2u; ++q) {
+            const unsigned ks = (st & 1u) * 2u + q;   // block 2 st + q, place in its chunk
+            unsigned a[4][4], b[8][2];
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][q * 32u + (lane >> 4) * 16u]);
+#pragma unroll
+            for (unsigned jj = 0; jj < 4u; ++jj)
+                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                        &bs[buf][wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][q * 32u + ((lane >> 3) & 1u) * 16u]);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+                const float w0 = __half2float(__ushort_as_half(ws[cb][c][ks])), w1 = __half2float(__ushort_as_half(ws[cb][c + 1u][ks]));
+#pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
+                    const float x0 = xs[cb][r][ks], x1 = xs[cb][r + 8u][ks];
+                    int s[4];
+                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float ms = mat_scale ? mat_scale[0] : 1.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 4u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            const unsigned n = n0 + wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                if (n < N) yr[n] = acc[i][j][2u * h] * ms;
+                if (n + 1u < N) yr[n + 1u] = acc[i][j][2u * h + 1u] * ms;
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_q8_0_s8_lwn(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                           const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                           float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                           const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lwn(qs, aux, xq, xd, y, N, K, T, mat_scale);
+}
+
 // Q4-21 (ASTRAL_Q4_S8_LW=2): the same kernel held to 128 registers so two blocks fit an SM (ncu4: s8_lw ran one block per SM,
 // 16.6% occupancy). The same code: the same bits.
 extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_s8_lw2(const u8* __restrict__ qs, const u8* __restrict__ aux,

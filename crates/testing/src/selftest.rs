@@ -1540,7 +1540,7 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let mut g = Gemv::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x4218);
-    for &(n, k, nt, scaled) in &[(2048usize, 2048usize, 600usize, false), (1088, 4096, 305, true), (1024, 512, 256, false), (4096, 2048, 2048, false)] {
+    for &(n, k, nt, scaled) in &[(2048usize, 2048usize, 600usize, false), (1088, 4096, 305, true), (1024, 512, 256, false), (4096, 2048, 2048, false), (12288, 2048, 4096, false)] {
         let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
         let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
         let sc = [1.375f32];
@@ -1610,7 +1610,7 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         ));
         // Q4-21 ASTRAL_Q4_S8_LW (64- / 128-byte row runs per stage) and S8_LWS (3 / 4 pipeline stages), K % 256: bit for bit
         // astral_gemm_q8_0_s8_l.
-        for (lw, lws) in [(1u8, 0u8), (2, 0), (4, 0), (1, 3), (1, 4)].into_iter().filter(|_| k % 256 == 0) {
+        for (lw, lws) in [(1u8, 0u8), (2, 0), (4, 0), (1, 3), (1, 4), (6, 0)].into_iter().filter(|_| k % 256 == 0) {
             g.set_s8_lw(lw);
             g.set_s8_lws(lws);
             let mut y4 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
@@ -1626,6 +1626,7 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
                     (1, 0) => "astral_gemm_q8_0_s8_lw",
                     (2, _) => "astral_gemm_q8_0_s8_lw2",
                     (4, _) => "astral_gemm_q8_0_s8_lw4",
+                    (6, _) => "astral_gemm_q8_0_s8_lwn",
                     (_, 3) => "astral_gemm_q8_0_s8_lws3",
                     _ => "astral_gemm_q8_0_s8_lws4",
                 },
