@@ -1352,7 +1352,9 @@ impl PrefixCache {
 
     /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none).
     pub fn with_marks(every: usize) -> Self {
-        Self { every, ..Self::default() }
+        let mut pc = Self::default();
+        pc.every = every;
+        pc
     }
 
     /// Q4-21: the positions in (start, len) at which a prefill from `start` of a prompt of `len` tokens stops for a mark.
