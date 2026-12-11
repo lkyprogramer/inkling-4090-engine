@@ -1938,7 +1938,13 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                                            float* __restrict__ od = nullptr, __half* __restrict__ oh = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) signed char sa[2][G2_ROWS][IS8_LD];
-    __shared__ __align__(16) signed char sb[2][TOK][IS8_LD];
+    // TOK 256 (Q4-21 ASTRAL_Q4_IQ_T256): the activation tiles (2 x 256 x 80 bytes) in dynamic shared memory (IQ_T256_SMEM in ops.rs),
+    // beside the static arrays; up to 128 tokens they stay static.
+    constexpr bool DYN = TOK > 128u;
+    __shared__ __align__(16) signed char sb_s[DYN ? 1u : 2u][DYN ? 1u : TOK][IS8_LD];
+    extern __shared__ __align__(16) unsigned char iq_dyn[];
+    typedef signed char SbT[2][TOK][IS8_LD];
+    SbT& sb = *reinterpret_cast<SbT*>(DYN ? static_cast<void*>(iq_dyn) : static_cast<void*>(&sb_s[0][0][0]));
     // H16 (Q4-21 ASTRAL_Q4_IQ_LB=1: IQ1_M, IQ2_XS, IQ2_S, raw blocks only): a scale per 16 weights, so each 32-group's product is two
     // k16 int8 mma (bytes 0 - 15 / 16 - 31 of the same ldmatrix fragments), each with its own scale.
     constexpr bool H16 = F == 4 || F == 6 || F == 7;
@@ -2142,8 +2148,9 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         ssc[buf][dr][2u * dg] = sc0;
         ssc[buf][dr][2u * dg + 1u] = sc1;
     };
-    static_assert(NW == 4u || (NW == 8u && RAW), "8 warps: RAW only");
-    static_assert(!SWQ || (RAW && NW == 8u && TOK == 128u), "SWQ: RAW, 8 warps, 128 tokens");
+    static_assert(NW == 4u || ((NW == 8u || NW == 16u) && RAW), "8 / 16 warps: RAW only");
+    static_assert(TOK <= 128u || NW == 16u, "256 tokens: 16 warps");
+    static_assert(!SWQ || (RAW && ((NW == 8u && TOK == 128u) || (NW == 16u && TOK == 256u))), "SWQ: RAW, 8 warps x 128 or 16 x 256 tokens");
     constexpr unsigned NT = TOK / 8u, NTW = NT * 4u / NW;   // token tiles in all / per warp
     const unsigned wr = warp & 3u, nt0 = (warp >> 2) * NTW;
     const bool decoder = NW == 4u || tid < 128u;
@@ -2240,8 +2247,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
     if constexpr (SWQ) {
         // The loop ended on a barrier: sa and sb are free. ub[unit][token]: the up values; am[gate warp][token]: partial maxima.
-        float* ub = reinterpret_cast<float*>(&sb[0][0][0]);   // 32 x 128 floats (16 KB of sb's 20)
-        float* am = reinterpret_cast<float*>(&sa[0][0][0]);   // 2 x 128 floats
+        float* ub = reinterpret_cast<float*>(&sb[0][0][0]);   // 32 x TOK floats (16 / 32 KB of sb's 20 / 40)
+        float* am = reinterpret_cast<float*>(&sa[0][0][0]);   // 2 x TOK floats
         const bool upw = wr >= 2u;
         const unsigned ul = (wr & 1u) * 16u + g, uh = ul + 8u;
         if (upw) {
@@ -2386,6 +2393,39 @@ GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_s_s8_t128s, 9)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xs_s8_t128s, 6)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_s_s8_t128s, 7)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq1_m_s8_t128s, 4)
+// Q4-21 (ASTRAL_Q4_IQ_T256=1, with IQ_W8 / IQ_SWQ): the t128w / t128s kernels over work items of up to 256 tokens on 16 warps
+// (512 threads; warps w, w + 4, w + 8, w + 12 share rows and take a quarter of the token tiles each), the activation tiles in
+// dynamic shared memory: each block decodes its rows once per 256 tokens. Every output is the same sequence of steps: the same bits.
+#define GEMM_IQ_S8_ENTRY_W16(NAME, F)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(512) NAME(                                                                    \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y,      \
+        unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,          \
+        const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                              \
+        const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();        \
+        gemm_iq_s8<F, 256u, true, 16u>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows, mat_scale,    \
+                                       n_mats, kt_per_split, partial);                                                       \
+    }
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq2_xxs_s8_t256w, 5)
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq3_xxs_s8_t256w, 8)
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq3_s_s8_t256w, 9)
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq2_xs_s8_t256w, 6)
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq2_s_s8_t256w, 7)
+GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq1_m_s8_t256w, 4)
+#define GEMM_IQ_S8_ENTRY_S16(NAME, F)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(512) NAME(                                                                    \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, unsigned N, unsigned K,    \
+        u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,     \
+        unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,              \
+        signed char* __restrict__ oq, float* __restrict__ od, __half* __restrict__ oh) { PDL_WAIT();                          \
+        gemm_iq_s8<F, 256u, true, 16u, true>(qs, xq, xd, nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,     \
+                                             mat_scale, n_mats, K / 64u, 0u, oq, od, oh);                                     \
+    }
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq2_xxs_s8_t256s, 5)
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq3_xxs_s8_t256s, 8)
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq3_s_s8_t256s, 9)
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq2_xs_s8_t256s, 6)
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq2_s_s8_t256s, 7)
+GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq1_m_s8_t256s, 4)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \

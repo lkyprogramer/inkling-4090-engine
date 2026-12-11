@@ -430,6 +430,8 @@ impl GemvMatrix {
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
 /// `astral_gemm_bf16_f16_mw`: two stages of 32 + 320 rows of `GL_LD` (40) halves.
 const BF16_MW_SMEM: u32 = 2 * (32 + 320) * 40 * 2;
+/// `astral_gemm_*_s8_t256w` / `_t256s`: the activation tiles, two stages of 256 rows of `IS8_LD` (80) bytes.
+const IQ_T256_SMEM: u32 = 2 * 256 * 80;
 /// `astral_gemm_bf16_f16_mw3`: two stages of 32 f16 rows and three of 320 BF16 rows, `GL_LD` (40) halves each.
 const BF16_MW3_SMEM: u32 = (2 * 32 + 3 * 320) * 40 * 2;
 /// Q4-21: one stage of `astral_gemm_q8_0_s8_lws{3,4}`: 128 + 128 rows of 80 bytes, 128 x 2 f32 and 128 x 2 f16 scales.
@@ -489,6 +491,11 @@ pub struct Gemv {
     iq_w8: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ`): `astral_gemm_*_s8_t128s`, t128w on a gate_up matrix with SwiGLU + quantise in the epilogue.
     iq_s8_t128s_fn: [Function; 6],
+    /// Q4-21 (`ASTRAL_Q4_IQ_T256=1`, with IQ_W8): `astral_gemm_*_s8_t256w` / `_t256s`, the t128w / t128s kernels over items of up to
+    /// 256 tokens on 16 warps (activation tiles in dynamic shared memory; the same bits), and whether they are on.
+    iq_s8_t256w_fn: [Function; 6],
+    iq_s8_t256s_fn: [Function; 6],
+    iq_t256: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_LB=1`, opt-in, P1; with IQ_S8, IQ_T128 and IQ_RAW): IQ2_XS, IQ2_S and IQ1_M also take the raw-block int8
     /// kernels (indexes 3 - 5 of the t128r / t128w / t128s lists; a scale per 16 weights, two k16 mma per 32-group).
     iq_lb: bool,
@@ -855,6 +862,31 @@ impl Gemv {
                 f("astral_gemm_iq2_s_s8_t128s")?,
                 f("astral_gemm_iq1_m_s8_t128s")?,
             ],
+            iq_s8_t256w_fn: {
+                let a = [
+                    f("astral_gemm_iq2_xxs_s8_t256w")?,
+                    f("astral_gemm_iq3_xxs_s8_t256w")?,
+                    f("astral_gemm_iq3_s_s8_t256w")?,
+                    f("astral_gemm_iq2_xs_s8_t256w")?,
+                    f("astral_gemm_iq2_s_s8_t256w")?,
+                    f("astral_gemm_iq1_m_s8_t256w")?,
+                ];
+                a.iter().try_for_each(|x| x.set_max_dynamic_shared(IQ_T256_SMEM))?;
+                a
+            },
+            iq_s8_t256s_fn: {
+                let a = [
+                    f("astral_gemm_iq2_xxs_s8_t256s")?,
+                    f("astral_gemm_iq3_xxs_s8_t256s")?,
+                    f("astral_gemm_iq3_s_s8_t256s")?,
+                    f("astral_gemm_iq2_xs_s8_t256s")?,
+                    f("astral_gemm_iq2_s_s8_t256s")?,
+                    f("astral_gemm_iq1_m_s8_t256s")?,
+                ];
+                a.iter().try_for_each(|x| x.set_max_dynamic_shared(IQ_T256_SMEM))?;
+                a
+            },
+            iq_t256: matches!(std::env::var("ASTRAL_Q4_IQ_T256").as_deref(), Ok("1")),
             iq_lb: matches!(std::env::var("ASTRAL_Q4_IQ_LB").as_deref(), Ok("1")),
             iq_w8: matches!(std::env::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
@@ -1197,6 +1229,16 @@ impl Gemv {
         self.iq_t128 = on;
     }
 
+    /// Q4-21 (`ASTRAL_Q4_IQ_T256`): with IQ_T128, IQ_RAW and IQ_W8 the IQ int8 kernels take items of up to 256 tokens.
+    pub fn set_iq_t256(&mut self, on: bool) {
+        self.iq_t256 = on;
+    }
+
+    /// Whether the 8-warp raw-block IQ int8 kernels run in their 256-token, 16-warp form.
+    fn iq_t256w(&self) -> bool {
+        self.iq_t256 && self.iq_t128 && self.iq_raw && self.iq_w8
+    }
+
     /// Q4-21: pipeline stages of s8_lw (with `set_s8_lw(1)`): 3 = `astral_gemm_q8_0_s8_lws3`, 4 = `_lws4`, anything else: off.
     pub fn set_s8_lws(&mut self, v: u8) {
         self.s8_lws = if matches!(v, 3 | 4) { v } else { 0 };
@@ -1228,6 +1270,7 @@ impl Gemv {
     /// `m` takes the IQ int8 kernel and ASTRAL_Q4_IQ_T128 is on, else [`MMA_TOKENS`]. Activations must carry an f16 copy.
     pub fn iq_s8_tok(&self, m: &GemvMatrix) -> u32 {
         match self.iq_s8_index(m) {
+            Some(_) if self.iq_t256w() => 256,
             Some(_) if self.iq_t128 => 128,
             _ => MMA_TOKENS as u32,
         }
@@ -1710,7 +1753,7 @@ impl Gemv {
         idx: &mut DeviceBuffer<u32>,
         tok: u32,
     ) -> Result<u32> {
-        if tok != MMA_TOKENS as u32 && tok != 128 {
+        if tok != MMA_TOKENS as u32 && tok != 128 && tok != 256 {
             return Err(invalid(format!("moe mma items: {tok} tokens per item")));
         }
         let max_items = n_mats + slots.div_ceil(tok);
@@ -1946,11 +1989,16 @@ impl Gemv {
             param(&mut pd8),
             param(&mut ph8),
         ];
-        let cfg = LaunchConfig { grid: (m.n / 64, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match GEMM_IQ_S8_ENTRY_S; the IQ plane was validated at upload (k / 256 blocks per row, padded for the raw
+        let wide = self.iq_t256w();
+        let cfg = match wide {
+            true => LaunchConfig { grid: (m.n / 64, n_items, 1), block: (512, 1, 1), shared_mem_bytes: IQ_T256_SMEM },
+            false => LaunchConfig { grid: (m.n / 64, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 },
+        };
+        let f = if wide { &self.iq_s8_t256s_fn[si] } else { &self.iq_s8_t128s_fn[si] };
+        // SAFETY: params match GEMM_IQ_S8_ENTRY_S (and _S16, items of up to 256 tokens from iq_s8_tok); the IQ plane was validated at upload (k / 256 blocks per row, padded for the raw
         // copies), the activations hold max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, `out` holds y_rows
         // vectors of n / 2 (planes_for), and the kernel clamps every index; n % 64, (n / 2) % 32 and k % 256 checked.
-        unsafe { self.iq_s8_t128s_fn[si].launch(cfg, stream, &mut params) }?;
+        unsafe { f.launch(cfg, stream, &mut params) }?;
         Ok(true)
     }
 
@@ -2026,8 +2074,12 @@ impl Gemv {
             let mut cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
             if let Some(si) = self.iq_s8_index(m) {
                 let w8 = self.iq_t128 && self.iq_raw && self.iq_w8;
+                let wide = self.iq_t256w();
                 if w8 {
                     cfg.block = (256, 1, 1);
+                }
+                if wide {
+                    (cfg.block, cfg.shared_mem_bytes) = ((512, 1, 1), IQ_T256_SMEM);
                 }
                 let mut params = [
                     param(&mut pq),
@@ -2049,6 +2101,7 @@ impl Gemv {
                     param(&mut partial),
                 ];
                 let f = match (self.iq_t128, self.iq_raw) {
+                    _ if wide => &self.iq_s8_t256w_fn[si],
                     _ if w8 => &self.iq_s8_t128w_fn[si],
                     (true, true) => &self.iq_s8_t128r_fn[si],
                     (true, false) => &self.iq_s8_t128_fn[si],

@@ -59,6 +59,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     hc_lazy_cases(ctx, &mut out)?;
     preq_cases(ctx, &mut out)?;
     iq_swq_cases(ctx, &mut out)?;
+    iq_t256_cases(ctx, &mut out)?;
     comb_inj_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
@@ -1416,6 +1417,84 @@ fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             fused && same_q && same_d && nz,
             Some(format!("fused {fused}, int8 {same_q}, scales {same_d}; {t1:.1} us vs {t0:.1} us")),
         ));
+    }
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_IQ_T256: the IQ int8 kernels over items of up to 256 tokens on 16 warps (`astral_gemm_*_s8_t256w` / `_t256s`) bit
+/// for bit the 128-token, 8-warp ones (t128w / t128s), on the six IQ types at Qwen4's expert shapes (gate_up 2 x 512 x 2048, also
+/// with the SwiGLU epilogue, and down 2048 x 512), 6,000 slots over 16 experts, with timing.
+fn iq_t256_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(true);
+    g.set_iq_t128(true);
+    g.set_iq_raw(true);
+    g.set_iq_w8(true);
+    g.set_iq_lb(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x7256);
+    let (mats, slots) = (16usize, 6000usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
+        for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
+            let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+            let raw = random_ggml(&mut rng, ty, mats, n, k);
+            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], None)?;
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+            let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+            let mut qx = QAct::with_f16(ctx, k as u32, slots as u32)?;
+            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qx)?;
+            // Per item size: (tokens, y, us, fused, SwiGLU int8 + scales, us).
+            let mut res = Vec::new();
+            for wide in [false, true] {
+                g.set_iq_t256(wide);
+                let tok = g.iq_s8_tok(&m);
+                let max_items = mats + slots.div_ceil(tok as usize);
+                let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+                let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
+                let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+                let mut qa = QAct::with_f16(ctx, (n / 2) as u32, slots as u32)?;
+                let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+                ev[0].record(&stream)?;
+                for _ in 0..10 {
+                    g.launch_mma(&stream, &m, &qx, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+                }
+                ev[1].record(&stream)?;
+                let mut fused = n == 1024;
+                if fused {
+                    for _ in 0..10 {
+                        fused &= g.launch_mma_swq(&stream, &m, &qx, slots as u32, &mut qa, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+                    }
+                }
+                ev[2].record(&stream)?;
+                stream.synchronize()?;
+                let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
+                res.push((tok, y.to_vec()?, us(0)?, fused, qa.to_host()?, us(1)?));
+            }
+            g.set_iq_t256(false);
+            let (a, b) = (&res[0], &res[1]);
+            let nz = b.1.iter().filter(|v| **v != 0.0).count() > b.1.len() / 2;
+            out.push(exact(
+                "astral_gemm_iq_s8_t256w",
+                format!("{ty:?} n{n} k{k}, {slots} slots over {mats} experts: items of {} bit for bit items of {}", b.0, a.0),
+                b.0 == 256 && a.0 == 128 && nz && bits(&a.1, &b.1),
+                Some(format!("{:.1} us vs {:.1} us", b.2, a.2)),
+            ));
+            if n == 1024 {
+                let nq = slots * n / 2;
+                let same = a.3 && b.3 && a.4.0[..nq] == b.4.0[..nq] && bits(&a.4.1[..nq / 32], &b.4.1[..nq / 32]);
+                out.push(exact(
+                    "astral_gemm_iq_s8_t256s",
+                    format!("{ty:?} gate_up 2 x 512 x {k}, {slots} slots: SwiGLU-quantised epilogue at 256 tokens bit for bit 128"),
+                    same,
+                    Some(format!("fused {} / {}; {:.1} us vs {:.1} us", b.3, a.3, b.5, a.5)),
+                ));
+            }
+        }
     }
     Ok(())
 }

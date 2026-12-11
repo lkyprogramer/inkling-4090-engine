@@ -1618,7 +1618,7 @@ impl Session {
                     qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
                     qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
                     items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
-                    // Q4-21 (ASTRAL_Q4_IQ_T128): the same work list in items of up to 128 slots, for the IQ int8 kernels.
+                    // Q4-21 (ASTRAL_Q4_IQ_T128 / _T256): the same work list in items of up to 128 (or 256) slots, for the IQ int8 kernels.
                     items128: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(128)))?,
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
                     xtok: DeviceBuffer::zeroed(ctx, t * k)?,
@@ -3376,15 +3376,21 @@ fn layer_forward(
             // under ASTRAL_Q4_IQ_T128); both lists come from the same sort, so idx is the same.
             let (tg, td) = (ops.gemv.iq_s8_tok(&l.moe.gate_up), ops.gemv.iq_s8_tok(&l.moe.down));
             let mut ni = 0;
-            if tg == astral_kernels::ops::MMA_TOKENS as u32 || td == astral_kernels::ops::MMA_TOKENS as u32 {
+            const MMA: u32 = astral_kernels::ops::MMA_TOKENS as u32;
+            if tg == MMA || td == MMA {
                 ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
             }
-            let mut ni128 = 0;
-            if tg == 128 || td == 128 {
-                ni128 = ops.gemv.moe_mma_items_tok(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items128, &mut q.idx, 128)?;
+            // Q4-21 (ASTRAL_Q4_IQ_T256): or 256 slots; the two matrices then take the same size (both IQ int8 kernels).
+            if tg > MMA && td > MMA && tg != td {
+                return Err(bad(format!("MoE work items of {tg} and {td} slots in one layer")));
             }
-            let (ig, ng) = if tg == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
-            let (id, nd) = if td == 128 { (&q.items128, ni128) } else { (&q.items, ni) };
+            let wide = if tg > MMA { tg } else { td };
+            let mut ni128 = 0;
+            if tg > MMA || td > MMA {
+                ni128 = ops.gemv.moe_mma_items_tok(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items128, &mut q.idx, wide)?;
+            }
+            let (ig, ng) = if tg > MMA { (&q.items128, ni128) } else { (&q.items, ni) };
+            let (id, nd) = if td > MMA { (&q.items128, ni128) } else { (&q.items, ni) };
             let xrows = if norep {
                 ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
                 // Q4-21 (ASTRAL_Q4_MIX_Q=1): hc_step's mix already wrote quantize(inp) into qx.
