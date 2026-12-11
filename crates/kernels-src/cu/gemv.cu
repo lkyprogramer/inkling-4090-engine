@@ -5230,11 +5230,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mn(const 
 #define MW_BM 32u
 #define MW_NT 5u
 #define MW_BN (8u * MW_NT * 8u)
-extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(const u8* __restrict__ qs, const float* __restrict__ x,
-                                                                            float* __restrict__ y, unsigned N, unsigned K,
-                                                                            unsigned x_stride, unsigned T,
-                                                                            const float* __restrict__ mat_scale, const float* __restrict__ ninv,
-                                                                            const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+// REV (Q4-21 ASTRAL_Q4_BF16_MW=2): blocks take the row tiles from the last one down, so the first blocks read the rows the inject
+// kernel wrote last (still in L2) and the last ones leave the first rows in L2 for hc_mix, which reads from the first row up. Only the
+// order of the blocks changes: the same bits.
+template <bool REV>
+__device__ __forceinline__ void gemm_bf16_f16_mw_t(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                   unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale,
+                                                   const float* __restrict__ ninv, const float* __restrict__ nw, unsigned nwp) {
     extern __shared__ __align__(16) unsigned char mw_smem[];
     typedef __half MwRow[GL_LD];
     MwRow* as = reinterpret_cast<MwRow*>(mw_smem);   // [2][MW_BM]
@@ -5242,7 +5244,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(con
     const u16* w = reinterpret_cast<const u16*>(qs);
     const unsigned kb = K / 32u;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
-    const unsigned m0 = blockIdx.x * MW_BM, wn = warp * (MW_NT * 8u);
+    const unsigned m0 = (REV ? gridDim.x - 1u - blockIdx.x : blockIdx.x) * MW_BM, wn = warp * (MW_NT * 8u);
     const unsigned ar = tid >> 3, ac = (tid & 7u) * 4u;
     float4 ra, nwv;
     float niv;
@@ -5312,6 +5314,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(con
             }
         }
     }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                            float* __restrict__ y, unsigned N, unsigned K,
+                                                                            unsigned x_stride, unsigned T,
+                                                                            const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                            const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<false>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwr(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                             float* __restrict__ y, unsigned N, unsigned K,
+                                                                             unsigned x_stride, unsigned T,
+                                                                             const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<true>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_BF16_MW=3): astral_gemm_bf16_f16_mw with the BF16 weights in a 3-stage cp.async pipeline: raw BF16 in shared

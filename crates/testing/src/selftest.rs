@@ -1089,10 +1089,10 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         stream.synchronize()?;
         let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
         let (t_dz, t_mix, t_ref) = (us(0)?, us(1)?, us(2)?);
-        // ASTRAL_Q4_BF16_MW=1 / 3: the dz GEMM through astral_gemm_bf16_f16_mw / _mw3 (32 rows x all 320 outputs per block), 10
-        // launches timed each.
+        // ASTRAL_Q4_BF16_MW=1 / 2 / 3: the dz GEMM through astral_gemm_bf16_f16_mw / _mwr / _mw3 (32 rows x all 320 outputs per
+        // block), 10 launches timed each.
         let mut mw = Vec::new();
-        for v in [1u8, 3] {
+        for v in [1u8, 2, 3] {
             g.set_bf16_mw(v);
             let mut dzw = DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?;
             g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzw, nt as u32)?;
@@ -1115,7 +1115,7 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         ));
         for (v, t_mw, dzw) in &mw {
             out.push(exact(
-                if *v == 1 { "astral_gemm_bf16_f16_mw" } else { "astral_gemm_bf16_f16_mw3" },
+                ["astral_gemm_bf16_f16_mw", "astral_gemm_bf16_f16_mwr", "astral_gemm_bf16_f16_mw3"][*v as usize - 1],
                 format!("{nt} rows, norm weight {wl}: the dz GEMM bit for bit astral_gemm_bf16_f16_mn (from 3,840 rows, else _mn itself)"),
                 nz && bits(&dzb, dzw),
                 Some(format!("mw{v} {t_mw:.1} us vs mn {t_dz:.1} us")),
