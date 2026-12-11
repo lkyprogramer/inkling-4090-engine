@@ -110,7 +110,14 @@ pub struct Qwen4Chat {
     pub tok: Tokenizer,
     data: Tokenizer,
     pub c: Controls,
+    /// Q4-21 (`ASTRAL_Q4_TOK_CACHE=1`, default off): the token ids of the last SEG_CACHE data segments of at least
+    /// SEG_CACHE_MIN bytes, so that a conversation sent again (a tool loop, a follow-up) does not tokenise its long turns again.
+    /// A segment is tokenised on its own, so the ids are those encode gives.
+    seg_cache: Option<std::sync::Mutex<std::collections::VecDeque<(String, Vec<u32>)>>>,
 }
+
+const SEG_CACHE: usize = 8;
+const SEG_CACHE_MIN: usize = 8192;
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -173,7 +180,14 @@ impl Qwen4Chat {
         if (1..all.len()).any(|i| all[..i].contains(&all[i])) {
             return Err("protocol control token ids must be distinct".into());
         }
-        Ok(Self { tok, data, c })
+        let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_some_and(|v| v == "1");
+        Ok(Self { tok, data, c, seg_cache: None }.with_seg_cache(cache))
+    }
+
+    /// Q4-21: with `on`, data segments of at least SEG_CACHE_MIN bytes are tokenised once ([`Qwen4Chat::seg_cache`]).
+    pub fn with_seg_cache(mut self, on: bool) -> Self {
+        self.seg_cache = on.then(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+        self
     }
 
     /// Tokens that end a generation.
@@ -195,7 +209,25 @@ impl Qwen4Chat {
 
     /// A data segment.
     fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
-        Self::enc(&self.data, out, text)
+        let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN) else {
+            return Self::enc(&self.data, out, text);
+        };
+        if let Ok(c) = cache.lock()
+            && let Some((_, ids)) = c.iter().find(|(s, _)| s == text)
+        {
+            out.extend_from_slice(ids);
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        Self::enc(&self.data, &mut ids, text)?;
+        out.extend_from_slice(&ids);
+        if let Ok(mut c) = cache.lock() {
+            if c.len() >= SEG_CACHE {
+                c.pop_front();
+            }
+            c.push_back((text.to_string(), ids));
+        }
+        Ok(())
     }
 
     /// The prompt of a chat request with the generation prompt (`<|im_start|>assistant\n<think>`, and
@@ -705,6 +737,18 @@ mod tests {
             t
         };
         Qwen4Chat::with(build(true), build(false)).unwrap()
+    }
+
+    #[test]
+    fn seg_cache_keeps_the_ids() {
+        // Q4-21: a long segment rendered through the cache, first and again, gives encode's ids; so does a short one.
+        let long: String = (0..2000).map(|i| format!("word{} ", i % 37)).collect();
+        let msgs = serde_json::json!([{ "role": "user", "content": long }, { "role": "user", "content": "short" }]);
+        let plain = toy().render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap();
+        let cached = toy().with_seg_cache(true);
+        assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
+        assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
+        assert_eq!(cached.seg_cache.as_ref().unwrap().lock().unwrap().len(), 1);
     }
 
     fn text(q: &Qwen4Chat, ids: &[u32]) -> String {
