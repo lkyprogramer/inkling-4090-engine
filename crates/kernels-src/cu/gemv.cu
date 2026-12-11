@@ -173,6 +173,43 @@ GEMV_ENTRY(astral_gemv_f32, 0)
 GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
+// Q4-21 (ASTRAL_Q4_GEMV_ST=1): the BF16 GEMV with every block's rows (2 per block, 4 warps) copied whole into shared memory by
+// cp.async before any product, so a row's loads are all in flight at once instead of one 256-byte stride per loop step (ncu9: the
+// decode HC dz GEMV at 39% DRAM, occupancy 16%, latency bound). Warp w < 2 then sums row w exactly as gemv<1> (lane strides of 4
+// values, the same fma order and the same shuffle tree): the same bits. Dynamic shared memory 2 K x 2 bytes; K % 8 == 0.
+extern "C" __global__ void __launch_bounds__(128) astral_gemv_bf16_st(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                      const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                                      unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride,
+                                                                      const int* __restrict__ ids, const float* __restrict__ mat_scale,
+                                                                      unsigned n_mats) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned char st_smem[];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, s = blockIdx.y;
+    const unsigned n0 = blockIdx.x * 2u;
+    const unsigned e = ids ? min((unsigned)ids[s], n_mats - 1u) : s;
+    const u16* wm = reinterpret_cast<const u16*>(qs + e * mat_qs);
+    const unsigned nr = min(2u, N - n0), chunks = K >> 3;   // 16-byte chunks per row
+    for (unsigned c = threadIdx.x; c < nr * chunks; c += blockDim.x) {
+        const unsigned r = c / chunks, j = c - r * chunks;
+        const unsigned saddr = (unsigned)__cvta_generic_to_shared(st_smem + ((size_t)r * K + j * 8u) * 2u);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr), "l"(wm + (u64)(n0 + r) * K + j * 8u));
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    if (warp >= nr) return;
+    const unsigned n = n0 + warp;
+    const uint2* w = reinterpret_cast<const uint2*>(st_smem + (size_t)warp * K * 2u);
+    const float4* xv = reinterpret_cast<const float4*>(x + (u64)s * x_stride);
+    float acc = 0.0f;
+    for (unsigned i = lane; i < (K >> 2); i += 32u) {
+        const uint2 a = w[i];
+        const float4 b = __ldg(xv + i);
+        acc = fmaf(bf16f(a.x & 0xffffu), b.x, acc); acc = fmaf(bf16f(a.x >> 16), b.y, acc);
+        acc = fmaf(bf16f(a.y & 0xffffu), b.z, acc); acc = fmaf(bf16f(a.y >> 16), b.w, acc);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[(u64)s * N + n] = mat_scale ? acc * mat_scale[e] : acc;
+}
 #define GEMV_ILP_ENTRY(NAME, WT)                                                                               \
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
         const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, \

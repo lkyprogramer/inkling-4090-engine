@@ -427,6 +427,8 @@ impl GemvMatrix {
 /// bytes, and their 2 x ks x 128 activation and weight scales.
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lw4`: two stages of 128 + 128 rows of 144 bytes, 128 x 4 f32 and 128 x 4 f16
 /// scales per stage.
+/// `astral_gemv_bf16_st`: the most dynamic shared memory it takes (2 rows of K <= 24,576 BF16 values).
+const BF16_ST_MAX_SMEM: u32 = 2 * 24_576 * 2;
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lwn`: two stages of 128 activation and 256 weight rows of 80 bytes, 128 x 4 f32
 /// and 256 x 4 f16 scales per chunk buffer.
@@ -541,6 +543,10 @@ pub struct Gemv {
     /// Q4-19: warps per block of the one-warp-per-row launches that would fill fewer than 128 blocks
     /// (`ASTRAL_GEMV_NARROW` 1, 2 or 4; 0, the default, keeps 8). A row's lanes and sums do not depend on the block.
     narrow: u32,
+    /// Q4-21 (`ASTRAL_Q4_GEMV_ST=1`): one-warp-per-row BF16 GEMVs through `astral_gemv_bf16_st` (2 rows per block, the rows copied
+    /// whole into shared memory first; the same bits) when K % 8 == 0 and 2 K x 2 bytes fit.
+    bf16_st_fn: Function,
+    bf16_st: bool,
     /// Q4-19c: `astral_gemv_{bf16,q8_0}_ilp` (four strides' loads issued together, the same bits) for the one-warp-per-row
     /// launches when `ilp` (`ASTRAL_GEMV_ILP=1`).
     f_ilp: [Function; 2],
@@ -942,6 +948,12 @@ impl Gemv {
                 _ => 1,
             },
             q8_rows_min_n: std::env::var("ASTRAL_Q8_WARP_ROWS_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
+            bf16_st_fn: {
+                let x = f("astral_gemv_bf16_st")?;
+                x.set_max_dynamic_shared(BF16_ST_MAX_SMEM)?;
+                x
+            },
+            bf16_st: matches!(std::env::var("ASTRAL_Q4_GEMV_ST").as_deref(), Ok("1")),
             narrow: match std::env::var("ASTRAL_GEMV_NARROW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
@@ -2810,8 +2822,11 @@ impl Gemv {
         if !rowblock && matches!(m.ty, GemvType::Bf16 | GemvType::Q8_0) && m.n_mats == 1 && slots > 1 && self.shared_rows > 1 && m.n >= self.shared_min_n {
             return self.raw_shared(stream, m, x, x_stride, y, slots);
         }
+        let st = !rowblock && self.bf16_st && m.ty == GemvType::Bf16 && m.k.is_multiple_of(8) && 4 * m.k <= BF16_ST_MAX_SMEM;
         let (f, cfg) = if rowblock {
             (&self.rb[m.ty.idx()], LaunchConfig { grid: (m.n, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 })
+        } else if st {
+            (&self.bf16_st_fn, LaunchConfig { grid: (m.n.div_ceil(2), slots, 1), block: (128, 1, 1), shared_mem_bytes: 4 * m.k })
         } else {
             let w =
                 if self.narrow > 0 && matches!(m.ty, GemvType::F32 | GemvType::Bf16 | GemvType::Q8_0) && m.n.div_ceil(Self::ROWS_PER_BLOCK) * slots < 128 { self.narrow } else { Self::ROWS_PER_BLOCK };
@@ -2861,6 +2876,11 @@ impl Gemv {
     /// longer depend on how many slots share the launch. Otherwise a short, wide matrix takes the block-per-row
     /// kernel when `n * slots < 2048`, which sums in another order (Q4-10a: one-token launches of the Qwen4 P0
     /// session drifted from launches of 128).
+    /// Q4-21 (`ASTRAL_Q4_GEMV_ST`): BF16 GEMVs through `astral_gemv_bf16_st`.
+    pub fn set_bf16_st(&mut self, on: bool) {
+        self.bf16_st = on;
+    }
+
     pub fn set_launch_invariant(&mut self, on: bool) {
         self.launch_invariant = on;
     }

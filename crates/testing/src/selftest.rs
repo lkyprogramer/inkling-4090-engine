@@ -47,6 +47,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     mxfp4_mma_cases(ctx, &mut out)?;
     gemv_cases(ctx, &mut out)?;
     gemv_launch_cases(ctx, &mut out)?;
+    gemv_st_cases(ctx, &mut out)?;
     gemv_shared_cases(ctx, &mut out)?;
     items1_cases(ctx, &mut out)?;
     split_k_cases(ctx, &mut out)?;
@@ -2921,6 +2922,45 @@ fn gemv_launch_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let nonzero = inv.0.iter().filter(|v| **v != 0.0).count();
     let info = Some(format!("{nonzero} of {} outputs nonzero; default kernel choice: {} differ", nt * n, differ(&def)));
     out.push(exact("astral_gemv_bf16 (launch-invariant)", format!("n{n} k{k}: {nt} tokens in one launch vs one per launch, bit for bit"), differ(&inv) == 0 && nonzero > nt * n / 2, info));
+    Ok(())
+}
+
+/// Q4-21 ASTRAL_Q4_GEMV_ST: `astral_gemv_bf16_st` (rows staged whole in shared memory) bit for bit the warp-per-row BF16 GEMV
+/// (launch-invariant, as decode runs it), odd and even row counts, one and three slots; GPU time of 100 warm launches each.
+fn gemv_st_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x57A6);
+    for &(n, k, slots) in &[(260usize, 8192usize, 1usize), (257, 8192, 1), (2048, 2048, 1), (64, 2048, 3), (8, 2048, 1)] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+        let zeros = DeviceBuffer::from_slice(ctx, &vec![0i32; slots])?;
+        let run = |st: bool| -> Result<(Vec<f32>, f64)> {
+            let mut g = Gemv::new(&reg)?;
+            g.set_launch_invariant(true);
+            g.set_bf16_st(st);
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            g.launch_ids(&stream, &m, &dx, k as u32, &mut y, &zeros)?;
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..100 {
+                g.launch_ids(&stream, &m, &dx, k as u32, &mut y, &zeros)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            Ok((y.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 10.0))
+        };
+        let ((a, ta), (b, tb)) = (run(false)?, run(true)?);
+        let same = a.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+        let nz = b.iter().filter(|v| **v != 0.0).count();
+        out.push(exact(
+            "astral_gemv_bf16_st",
+            format!("BF16 n{n} k{k} x{slots}: rows staged in shared memory, bit for bit the warp-per-row kernel"),
+            same == a.len() && nz > a.len() / 2,
+            Some(format!("{same} of {} equal; {tb:.2} us vs {ta:.2} us", a.len())),
+        ));
+    }
     Ok(())
 }
 
