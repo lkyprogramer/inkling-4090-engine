@@ -3484,6 +3484,49 @@ extern "C" __global__ void astral_q4_argmax_rows(const float* __restrict__ x, un
     if (lane == 0) out[blockIdx.x] = (int)bi;
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_ARGMAX_MB=1): astral_q4_argmax_rows over many blocks, the same choice. astral_q4_argmax_part:
+// block (p, r) keeps the first largest of chunk p of row r (P chunks of ceil(n / P)) as part[r][p] = {value bits, index},
+// {-inf, ~0} when nothing in the chunk is above -inf; astral_q4_argmax_fin merges a row's P partials (value, then the lower
+// index) and gives 0 when nothing is above -inf. A row's first largest is its chunk's first largest, so the merge finds it.
+__device__ __forceinline__ void argmax_block(float& bv, unsigned& bi, float* sv, unsigned* si) {
+    for (int o = 16; o > 0; o >>= 1) argmax_merge(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+    const unsigned w = threadIdx.x >> 5, lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
+    if (lane == 0) { sv[w] = bv; si[w] = bi; }
+    __syncthreads();
+    bv = lane < nw ? sv[lane] : -INFINITY;
+    bi = lane < nw ? si[lane] : 0xffffffffu;
+    for (int o = 16; o > 0; o >>= 1) argmax_merge(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_argmax_part(const float* __restrict__ x, unsigned n, unsigned stride, unsigned* __restrict__ part) { PDL_WAIT();
+    __shared__ float sv[32];
+    __shared__ unsigned si[32];
+    const unsigned p = blockIdx.x, P = gridDim.x, r = blockIdx.y;
+    const unsigned chunk = (n + P - 1u) / P, lo = min(p * chunk, n), hi = min(lo + chunk, n);
+    const float* l = x + (u64)r * stride;
+    float bv = -INFINITY;
+    unsigned bi = 0xffffffffu;
+    for (unsigned i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        const float v = l[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    argmax_block(bv, bi, sv, si);
+    if (threadIdx.x == 0) {
+        part[((u64)r * P + p) * 2u] = __float_as_uint(bv);
+        part[((u64)r * P + p) * 2u + 1u] = bi;
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_argmax_fin(const unsigned* __restrict__ part, unsigned P, int* __restrict__ out) { PDL_WAIT();
+    __shared__ float sv[32];
+    __shared__ unsigned si[32];
+    const unsigned r = blockIdx.x;
+    float bv = -INFINITY;
+    unsigned bi = 0xffffffffu;
+    for (unsigned p = threadIdx.x; p < P; p += blockDim.x)
+        argmax_merge(bv, bi, __uint_as_float(part[((u64)r * P + p) * 2u]), part[((u64)r * P + p) * 2u + 1u]);
+    argmax_block(bv, bi, sv, si);
+    if (threadIdx.x == 0) out[r] = bv == -INFINITY ? 0 : (int)bi;
+}
+
 // xr[t k + j] = x[t] (rows of dim): the expert GEMV reads one input row per (token, slot).
 // grid = (ceil(dim / 256), T k).
 extern "C" __global__ void astral_q4_rep_rows(const float* __restrict__ x, float* __restrict__ xr, unsigned dim, unsigned k) { PDL_WAIT();

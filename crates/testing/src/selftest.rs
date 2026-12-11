@@ -891,7 +891,7 @@ fn q4_moe_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<(
 
 fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
-    let q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let host = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as i32;
     let mut rng = Rng::new(0x414);
@@ -918,15 +918,48 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
         flat[r * st..r * st + m].copy_from_slice(v);
     }
     cases.push(("edges 7 x 5000 (stride 5003)".into(), m, st, flat));
+    // ARGMAX_MB: rows under ARGMAX_MB_P values (empty chunks), a tie across chunk borders, the largest at the last index.
+    let mut small = vec![-2.0f32; 3 * 100];
+    small[5] = 1.0;
+    small[100 + 99] = 1.0;
+    small[200 + 40] = 7.0;
+    small[200 + 41] = 7.0;
+    cases.push(("short 3 x 100".into(), 100, 100, small));
+    let mut tie = rng.vec_f32(2 * n, 1.0);
+    for i in [n / 128 * 3 + 1, n / 128 * 3 - 1, n - 1] {
+        tie[i] = 9.0;
+    }
+    tie[n + n - 1] = 50.0;
+    cases.push(("chunk-border tie 2 x 248320".into(), n, n, tie));
     for (name, n, st, x) in cases {
         let rows = x.len() / st;
         let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let want: Vec<i32> = (0..rows).map(|r| host(&x[r * st..r * st + n])).collect();
         let mut d = DeviceBuffer::<i32>::zeroed(ctx, rows)?;
         q4.argmax_rows(&stream, &dx, n as u32, st, &mut d, rows as u32)?;
         stream.synchronize()?;
         let got = d.to_vec()?;
-        let want: Vec<i32> = (0..rows).map(|r| host(&x[r * st..r * st + n])).collect();
-        out.push(exact("q4_argmax_rows", name, got == want, Some(format!("got {got:?}, want {want:?}"))));
+        out.push(exact("q4_argmax_rows", name.clone(), got == want, Some(format!("got {got:?}, want {want:?}"))));
+        q4.set_argmax_mb(true);
+        let mut part = DeviceBuffer::<u32>::zeroed(ctx, rows * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2)?;
+        let mut d = DeviceBuffer::from_slice(ctx, &vec![-7i32; rows])?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            q4.argmax_rows_mb(&stream, &dx, n as u32, st, &mut part, &mut d, rows as u32)?;
+        }
+        stream.synchronize()?;
+        let tm = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            q4.argmax_rows(&stream, &dx, n as u32, st, &mut d, rows as u32)?;
+        }
+        stream.synchronize()?;
+        let t1 = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+        q4.argmax_rows_mb(&stream, &dx, n as u32, st, &mut part, &mut d, rows as u32)?;
+        stream.synchronize()?;
+        let got = d.to_vec()?;
+        q4.set_argmax_mb(false);
+        out.push(exact("astral_q4_argmax_part", name, got == want, Some(format!("got {got:?}, want {want:?}; {tm:.1} us vs {t1:.1} us"))));
     }
     Ok(())
 }

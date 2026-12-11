@@ -50,6 +50,9 @@ const IDXM2_SMEM: u32 = (64 + 128) * 136 * 2;
 /// Q4-21 (`ASTRAL_Q4_TOPK_SEG`): scores per segment, the most candidates the merge holds (keys and indexes in shared memory),
 /// and the largest group it takes.
 const TOPK_SEG_S: u32 = 4096;
+/// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): blocks per row of `astral_q4_argmax_part`, and the most rows a session's partials hold.
+pub const ARGMAX_MB_P: u32 = 128;
+pub const ARGMAX_MB_ROWS: u32 = 64;
 const TOPK_SEG_CAP: u32 = 8192;
 const TOPK_SEG_ROWS: u32 = 16;
 
@@ -166,6 +169,11 @@ pub struct Qwen4Ops {
     copy_cols: Function,
     draft_attn: Function,
     argmax_rows: Function,
+    /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB=1`): `astral_q4_argmax_part` + `_fin`, the greedy choice over ARGMAX_MB_P blocks per row
+    /// (the same choice) when [`Qwen4Ops::argmax_rows_mb`] is given a partials buffer.
+    argmax_part: Function,
+    argmax_fin: Function,
+    argmax_mb: bool,
     read_ahead: Function,
     /// Q4-19: `astral_q4_rms_groups_2048`, `astral_q4_hc_mix_s4r256`, `astral_q4_router_r{4,8,16}` and whether
     /// decode launches use them (`ASTRAL_Q4_FAST_SMALL=1`; the same bits).
@@ -280,6 +288,9 @@ impl Qwen4Ops {
             copy_cols: f("astral_q4_copy_cols")?,
             draft_attn: f("astral_q4d_attn")?,
             argmax_rows: f("astral_q4_argmax_rows")?,
+            argmax_part: f("astral_q4_argmax_part")?,
+            argmax_fin: f("astral_q4_argmax_fin")?,
+            argmax_mb: false,
             read_ahead: f("astral_q4_read_ahead")?,
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
@@ -347,6 +358,13 @@ impl Qwen4Ops {
             Some(v) if v == "1" => q.topk3 = true,
             Some(v) if v == "0" => q.topk3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
+        }
+        // Q4-21 (default off): ASTRAL_Q4_ARGMAX_MB=1 picks the greedy choice over many blocks per row (the same choice).
+        match std::env::var_os("ASTRAL_Q4_ARGMAX_MB") {
+            None => {}
+            Some(v) if v == "1" => q.argmax_mb = true,
+            Some(v) if v == "0" => q.argmax_mb = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_ARGMAX_MB={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_TOPK_SEG=1 selects small groups' kept blocks in segments and a merge (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK_SEG") {
@@ -1447,6 +1465,31 @@ impl Qwen4Ops {
         let (mut px, mut nn, mut st, mut po) = (x.dptr(), n, stride as u32, out.dptr());
         let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut po)];
         Self::go(&self.argmax_rows, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
+    }
+
+    /// Q4-21: [`Qwen4Ops::argmax_rows`], through `astral_q4_argmax_part` and `_fin` when ARGMAX_MB is on and `part` holds
+    /// `rows * ARGMAX_MB_P * 2` values (the same choices).
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_rows_mb(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, part: &mut impl DevMut<u32>, out: &mut impl DevMut<i32>, rows: u32) -> Result<()> {
+        if !self.argmax_mb || part.dlen() < (rows * ARGMAX_MB_P * 2) as usize {
+            return self.argmax_rows(s, x, n, stride, out, rows);
+        }
+        if rows == 0 || n == 0 || n as usize > stride || stride > u32::MAX as usize {
+            return Err(invalid(format!("qwen4 argmax_rows_mb: {rows} rows of {n} (stride {stride})")));
+        }
+        need("argmax_rows x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
+        need("argmax_rows out", out.dlen(), rows as usize)?;
+        let (mut px, mut nn, mut st, mut pp) = (x.dptr(), n, stride as u32, part.dptr());
+        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut pp)];
+        Self::go(&self.argmax_part, s, Self::cfg((ARGMAX_MB_P, rows, 1), 256, 0), &mut p)?;
+        let (mut pp, mut np, mut po) = (part.dptr(), ARGMAX_MB_P, out.dptr());
+        let mut p = [param(&mut pp), param(&mut np), param(&mut po)];
+        Self::go(&self.argmax_fin, s, Self::cfg((rows, 1, 1), 128, 0), &mut p)
+    }
+
+    /// Q4-21: with `on` [`Qwen4Ops::argmax_rows_mb`] picks over ARGMAX_MB_P blocks per row (the same choices).
+    pub fn set_argmax_mb(&mut self, on: bool) {
+        self.argmax_mb = on;
     }
 
     /// `xr[t * k + j] = x[t]` (rows of `dim`).

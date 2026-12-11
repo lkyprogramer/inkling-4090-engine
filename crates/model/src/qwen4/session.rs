@@ -819,6 +819,9 @@ struct Scratch {
     /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
     /// and one f32 round trip fewer.
     preq: bool,
+    /// Q4-21 (`ASTRAL_Q4_NOREP1=1`): a one-token launch outside P1 / sorted MoE reads `inp` for every slot (x_stride 0) instead
+    /// of rep_rows' copies: the same inputs, one launch fewer.
+    norep1: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`, with SWQ8, IQ_RAW and IQ_W8): the IQ gate_up kernel applies SwiGLU and quantises in its epilogue.
     iq_swq: bool,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
@@ -885,6 +888,8 @@ struct Scratch {
     logits: DeviceBuffer<f32>,
     /// Q4-14: the greedy choices of the logits rows.
     choice: DeviceBuffer<i32>,
+    /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): the per-block partials of the greedy choice (up to ARGMAX_MB_ROWS rows).
+    choice_part: DeviceBuffer<u32>,
 }
 
 struct Ops {
@@ -1683,6 +1688,7 @@ impl Session {
             n_ready: false,
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
             preq: flag("ASTRAL_Q4_PREQ")?,
+            norep1: flag("ASTRAL_Q4_NOREP1")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
             qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
@@ -1739,6 +1745,7 @@ impl Session {
             pos: DeviceBuffer::zeroed(ctx, t.div_ceil(SPARSE_ROWS))?,
             logits: z(lmax * s.vocab as usize)?,
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
+            choice_part: DeviceBuffer::zeroed(ctx, (lmax.min(astral_kernels::qwen4::ARGMAX_MB_ROWS as usize) * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2).max(1))?,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -3016,7 +3023,7 @@ impl Session {
             let l = self.s.logits.to_vec_range(0, rows * v)?;
             return Ok(l.chunks(v).map(first_max).collect());
         }
-        self.ops.q4.argmax_rows(&self.stream, &self.s.logits, v as u32, v, &mut self.s.choice, rows as u32)?;
+        self.ops.q4.argmax_rows_mb(&self.stream, &self.s.logits, v as u32, v, &mut self.s.choice_part, &mut self.s.choice, rows as u32)?;
         self.stream.synchronize()?;
         Ok(self.s.choice.to_vec_range(0, rows)?.into_iter().map(|c| c as u32).collect())
     }
@@ -3366,7 +3373,8 @@ fn layer_forward(
         let p1 = t > 8 && ops.gemv.p1_prefill().1 && (nv || ops.gemv.iq_mma());
         let sorted = t > 8 && ops.gemv.moe_sort();
         let norep = p1 && s.p1.as_ref().is_some_and(|q| q.norep);
-        if !norep {
+        let one = s.norep1 && !p1 && !sorted && t == 1;
+        if !norep && !one {
             ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         }
         if p1 {
@@ -3421,6 +3429,8 @@ fn layer_forward(
                 ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
             } else if t > 1 {
                 ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
+            } else if one {
+                ops.gemv.launch_ids(st, &l.moe.gate_up, &s.inp, 0, &mut s.gu, &ids)?;
             } else {
                 ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
             }
