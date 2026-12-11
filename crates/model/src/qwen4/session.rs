@@ -1212,6 +1212,10 @@ pub struct PrefixCache {
     kv: Vec<u32>,
     /// Page-locked blocks of dropped marks, reused by later ones.
     pool: Vec<PinnedBuffer<f32>>,
+    /// The stream marks are copied to the host on, beside the prefill ([`PrefixCache::reserve`] makes it), and whether a copy
+    /// may still run ([`PrefixCache::settle`]).
+    copy: Option<Stream>,
+    pending: bool,
 }
 
 /// Q4-21: a [`Checkpoint`] copied to page-locked host memory ([`PrefixCache::mark`]): its f32 buffers in one block, in the
@@ -1240,17 +1244,21 @@ impl Checkpoint {
 }
 
 impl Session {
-    /// Q4-21: `ck` into `h` (sized [`Checkpoint::floats`]), on the session's stream; returns once the copy is done.
-    fn checkpoint_to_host(&self, ck: &Checkpoint, h: &mut HostCheckpoint) -> Result<()> {
+    /// Q4-21: `ck` into `h` (sized [`Checkpoint::floats`]) on `copy` (asynchronous: the caller waits on `copy` before it reads
+    /// `h` or writes `ck`), or on the session's stream when `copy` is None (returns once done).
+    fn checkpoint_to_host(&self, ck: &Checkpoint, h: &mut HostCheckpoint, copy: Option<&Stream>) -> Result<()> {
         if h.buf.len() != ck.floats() {
             return Err(bad(format!("host checkpoint of {} values for {}", h.buf.len(), ck.floats())));
         }
+        let st = copy.unwrap_or(&self.stream);
         let mut at = 0;
         for p in ck.parts() {
-            p.copy_to_pinned_async(&mut h.buf, at, &self.stream)?;
+            p.copy_to_pinned_async(&mut h.buf, at, st)?;
             at += p.len();
         }
-        self.stream.synchronize()?;
+        if copy.is_none() {
+            self.stream.synchronize()?;
+        }
         h.ple_history.clone_from(&ck.ple_history);
         (h.pos, h.resets) = (ck.pos, ck.resets);
         Ok(())
@@ -1273,10 +1281,18 @@ impl Session {
     }
 }
 
+impl Drop for PrefixCache {
+    /// A mark's host copy may still run into a block the drop frees.
+    fn drop(&mut self) {
+        let _ = self.settle();
+    }
+}
+
 impl PrefixCache {
     /// Prepares `s` for `prompt` (reset, rewound or left as it is); returns how many of its tokens the state holds
     /// and the path: "continue", "rewind" or "cold".
     pub fn begin(&mut self, s: &mut Session, prompt: &[u32]) -> Result<(usize, &'static str)> {
+        self.settle()?;
         if let Some(h) = &self.hist
             && !h.is_empty()
             && h.len() < prompt.len()
@@ -1325,6 +1341,7 @@ impl PrefixCache {
 
     /// After `prompt`'s prefill: the checkpoint at its end.
     pub fn prefilled(&mut self, s: &mut Session, prompt: &[u32]) -> Result<()> {
+        self.settle()?;
         self.ck_prompt.clear();
         s.checkpoint(&mut self.ck)?;
         self.ck_prompt = prompt.to_vec();
@@ -1351,6 +1368,7 @@ impl PrefixCache {
         if s.committed() != held.len() as u64 {
             return Err(bad(format!("mark at {} with {} tokens held", s.committed(), held.len())));
         }
+        self.settle()?;
         self.ck_prompt.clear();
         s.checkpoint(&mut self.ck)?;
         let (pos, floats) = self.ck.as_ref().map(|c| (c.pos, c.floats())).ok_or_else(|| bad("mark: no checkpoint".into()))?;
@@ -1360,7 +1378,8 @@ impl PrefixCache {
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
         let mut h = HostCheckpoint { pos, resets: 0, buf, ple_history: Vec::new() };
-        s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h)?;
+        s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h, self.copy.as_ref())?;
+        self.pending = self.copy.is_some();
         self.marks.push(h);
         self.kv = held.to_vec();
         Ok(())
@@ -1369,10 +1388,24 @@ impl PrefixCache {
     /// Q4-21: page-locked blocks for `n` marks allocated ahead (after a first checkpoint of `s`, at its current boundary), so
     /// that no request pays for the allocations.
     pub fn reserve(&mut self, s: &mut Session, n: usize) -> Result<()> {
+        self.settle()?;
+        if self.copy.is_none() {
+            self.copy = Some(Stream::new(&s.ctx)?);
+        }
         s.checkpoint(&mut self.ck)?;
         let f = self.ck.as_ref().map_or(0, Checkpoint::floats);
         while self.pool.len() < n {
             self.pool.push(PinnedBuffer::zeroed(&s.ctx, f)?);
+        }
+        Ok(())
+    }
+
+    /// Q4-21: waits for the last mark's host copy (it reads the device checkpoint and writes its block).
+    fn settle(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.pending)
+            && let Some(c) = &self.copy
+        {
+            c.synchronize()?;
         }
         Ok(())
     }
