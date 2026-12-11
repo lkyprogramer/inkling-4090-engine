@@ -1208,6 +1208,9 @@ pub struct PrefixCache {
     /// that shares kv's first p tokens). A request that leaves the held tokens part-way (a rewritten history, a branch)
     /// rewinds to the last usable mark instead of starting cold.
     every: usize,
+    /// The session's launch size: a prefill from an unaligned start takes its marks at start + k * step, so that the split
+    /// leaves its launches (and so its results) as they are without marks.
+    step: usize,
     marks: Vec<HostCheckpoint>,
     kv: Vec<u32>,
     /// Page-locked blocks of dropped marks, reused by later ones.
@@ -1350,19 +1353,31 @@ impl PrefixCache {
         Ok(())
     }
 
-    /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none).
-    pub fn with_marks(every: usize) -> Self {
+    /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none) of a session launching
+    /// `step` (tmax) tokens at a time.
+    pub fn with_marks(every: usize, step: usize) -> Self {
         let mut pc = Self::default();
         pc.every = every;
+        pc.step = step.max(1);
         pc
     }
 
-    /// Q4-21: the positions in (start, len) at which a prefill from `start` of a prompt of `len` tokens stops for a mark.
+    /// Q4-21: the positions in (start, len) at which a prefill from `start` of a prompt of `len` tokens stops for a mark: per
+    /// multiple of `every` past start, the first launch boundary (start + k * step) at or after it.
     pub fn mark_points(&self, start: usize, len: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new();
         if self.every == 0 {
-            return Vec::new();
+            return v;
         }
-        ((start / self.every + 1) * self.every..len).step_by(self.every).collect()
+        let mut m = (start / self.every + 1) * self.every;
+        while m < len {
+            let p = start + (m - start).div_ceil(self.step) * self.step;
+            if p < len && v.last() != Some(&p) {
+                v.push(p);
+            }
+            m += self.every;
+        }
+        v
     }
 
     /// Q4-21: a host checkpoint at the committed boundary; `held` is the prompt's first committed() tokens.
