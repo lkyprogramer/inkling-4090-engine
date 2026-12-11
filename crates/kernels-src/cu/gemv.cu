@@ -4620,27 +4620,33 @@ __device__ __forceinline__ void gemm_q8_0_s8_lwn(const u8* __restrict__ qs, cons
 #pragma unroll
         for (unsigned q = 0; q < 2u; ++q) {
             const unsigned ks = (st & 1u) * 2u + q;   // block 2 st + q, place in its chunk
-            unsigned a[4][4], b[8][2];
+            unsigned a[4][4];
 #pragma unroll
             for (unsigned i = 0; i < 4u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf][wm + i * 16u + (lane & 15u)][q * 32u + (lane >> 4) * 16u]);
+            // The 64 columns in two halves of four n8 tiles (fewer live B fragments: register pressure).
 #pragma unroll
-            for (unsigned jj = 0; jj < 4u; ++jj)
-                ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
-                        &bs[buf][wn + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][q * 32u + ((lane >> 3) & 1u) * 16u]);
+            for (unsigned jh = 0; jh < 2u; ++jh) {
+                unsigned b[4][2];
 #pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) {
-                const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
-                const float w0 = __half2float(__ushort_as_half(ws[cb][c][ks])), w1 = __half2float(__ushort_as_half(ws[cb][c + 1u][ks]));
+                for (unsigned jj = 0; jj < 2u; ++jj)
+                    ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
+                            &bs[buf][wn + jh * 32u + jj * 16u + ((lane >> 4) << 3) + (lane & 7u)][q * 32u + ((lane >> 3) & 1u) * 16u]);
 #pragma unroll
-                for (unsigned i = 0; i < 4u; ++i) {
-                    const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
-                    const float x0 = xs[cb][r][ks], x1 = xs[cb][r + 8u][ks];
-                    int s[4];
-                    mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                    acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
+                for (unsigned jl = 0; jl < 4u; ++jl) {
+                    const unsigned j = jh * 4u + jl;
+                    const unsigned c = wn + j * 8u + 2u * t4;   // C fragment: elements 0 / 2 in column c, 1 / 3 in c + 1
+                    const float w0 = __half2float(__ushort_as_half(ws[cb][c][ks])), w1 = __half2float(__ushort_as_half(ws[cb][c + 1u][ks]));
+#pragma unroll
+                    for (unsigned i = 0; i < 4u; ++i) {
+                        const unsigned r = wm + i * 16u + g;   // elements 0 / 1 in token r, 2 / 3 in r + 8
+                        const float x0 = xs[cb][r][ks], x1 = xs[cb][r + 8u][ks];
+                        int s[4];
+                        mma_k32m(s, a[i][0], a[i][1], a[i][2], a[i][3], b[jl][0], b[jl][1]);
+                        acc[i][j][0] = fmaf(m2f(s[0]), w0 * x0, acc[i][j][0]);
+                        acc[i][j][1] = fmaf(m2f(s[1]), w1 * x0, acc[i][j][1]);
+                        acc[i][j][2] = fmaf(m2f(s[2]), w0 * x1, acc[i][j][2]);
+                        acc[i][j][3] = fmaf(m2f(s[3]), w1 * x1, acc[i][j][3]);
+                    }
                 }
             }
         }
