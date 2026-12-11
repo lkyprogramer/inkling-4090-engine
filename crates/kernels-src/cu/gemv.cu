@@ -1982,8 +1982,10 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     const unsigned kb = K >> 5;
     const bool split = gridDim.z > 1 && !partial;
     if (partial) y += (u64)blockIdx.z * y_rows * N;
-    // Decode task of this thread: row r of the tile, 32-group gg of the 64-wide stage.
-    const unsigned dr = tid >> 1, dg = tid & 1u;
+    // Decode task of this thread: row r of the tile, 32-group gg of the 64-wide stage; on 16 warps (DH 4) half dh of it (16 weights,
+    // 256 decoding threads, as two 8-warp blocks have between them).
+    constexpr unsigned DH = NW == 16u ? 4u : 2u, NP = 16u / DH;   // decoding threads per row; uint (4-weight) outputs per thread
+    const unsigned dr = tid / DH, dg = (tid / (DH / 2u)) & 1u, dh = DH == 4u ? tid & 1u : 0u;
     // Tile row r's matrix row (SWQ: gate rows, then the matching up rows).
     const unsigned units = N >> 1;
     auto prow = [&](unsigned r) -> unsigned {
@@ -2048,36 +2050,39 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         return (v ^ m) + (m & 0x01010101u);
     };
     auto decode = [&](unsigned buf, const Raw& w) {
-        unsigned o[8];
+        unsigned o[NP];
         float sc;
         if constexpr (F == 9) {   // IQ3_S: 8 quads, 9-bit grid index (high bit from qh), sign nibbles
 #pragma unroll
-            for (unsigned p = 0; p < 8u; ++p) {
+            for (unsigned pp = 0; pp < NP; ++pp) {
+                const unsigned p = dh * NP + pp;
                 const unsigned idx = (((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu) | (((w.w3 >> p) & 1u) << 8);
-                o[p] = sgn(sgrid[idx], w.w4 >> (4u * p));
+                o[pp] = sgn(sgrid[idx], w.w4 >> (4u * p));
             }
             sc = iq_f16(w.w0 & 0xffffu) * (float)(1u + 2u * (w.w0 >> 16));
         } else if constexpr (F == 8) {   // IQ3_XXS: 8 quads, 8-bit grid index, signs by 7-bit ksigns index per 8
 #pragma unroll
-            for (unsigned p = 0; p < 8u; ++p) {
+            for (unsigned pp = 0; pp < NP; ++pp) {
+                const unsigned p = dh * NP + pp;
                 const unsigned idx = ((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu;
                 const unsigned sg = ssig[(w.w3 >> (7u * (p >> 1))) & 127u];
-                o[p] = sgn(sgrid[idx], sg >> (4u * (p & 1u)));
+                o[pp] = sgn(sgrid[idx], sg >> (4u * (p & 1u)));
             }
             sc = iq_f16(w.w0) * (0.5f + (float)(w.w3 >> 28)) * 0.5f;
         } else {   // IQ2_XXS: 4 octets, 8-bit index into 8-byte entries, signs by 7-bit ksigns index per 8
 #pragma unroll
-            for (unsigned l = 0; l < 4u; ++l) {
+            for (unsigned ll = 0; ll < NP / 2u; ++ll) {
+                const unsigned l = dh * (NP / 2u) + ll;
                 const unsigned idx = (w.w1 >> (8u * l)) & 0xffu;
                 const unsigned sg = ssig[(w.w2 >> (7u * l)) & 127u];
-                o[2u * l] = sgn(sgrid[2u * idx], sg);
-                o[2u * l + 1u] = sgn(sgrid[2u * idx + 1u], sg >> 4);
+                o[2u * ll] = sgn(sgrid[2u * idx], sg);
+                o[2u * ll + 1u] = sgn(sgrid[2u * idx + 1u], sg >> 4);
             }
             sc = iq_f16(w.w0) * (0.5f + (float)(w.w2 >> 28)) * 0.25f;
         }
-        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u]) = make_uint4(o[0], o[1], o[2], o[3]);
-        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[4], o[5], o[6], o[7]);
-        ssc[buf][dr][dg] = sc;
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + dh * 16u]) = make_uint4(o[0], o[1], o[2], o[3]);
+        if constexpr (NP == 8u) *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[NP / 2u], o[NP / 2u + 1u], o[NP / 2u + 2u], o[NP / 2u + 3u]);
+        if (dh == 0u) ssc[buf][dr][dg] = sc;
     };
     auto issue = [&](unsigned buf, unsigned kt) {
         const unsigned k0 = (kt0 + kt) * 64u;
@@ -2096,7 +2101,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         const u8* b = drow + (u64)(G >> 3) * IqBlock<F>::B;
         const u8* s = reinterpret_cast<const u8*>(&sraw[dr * (RAW ? IqRawLd<F>::W : 1u)]) + ((unsigned)(size_t)b & 3u);
         auto s16 = [&](unsigned i) { return (unsigned)*reinterpret_cast<const unsigned short*>(s + i); };
-        unsigned o[8];
+        unsigned o[NP];
         float sc0, sc1;
         if constexpr (F == 6 || F == 7) {
             const unsigned sb = s[(F == 6 ? 66u : 74u) + g8];
@@ -2104,7 +2109,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             sc0 = d * (0.5f + (float)(sb & 0xfu)) * 0.25f;
             sc1 = d * (0.5f + (float)(sb >> 4)) * 0.25f;
 #pragma unroll
-            for (unsigned l = 0; l < 4u; ++l) {
+            for (unsigned ll = 0; ll < NP / 2u; ++ll) {
+                const unsigned l = dh * (NP / 2u) + ll;
                 u64 gr;
                 unsigned sg;
                 if constexpr (F == 6) {
@@ -2116,8 +2122,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                     gr = __ldg(iq2s_grid + ((unsigned)s[2u + 4u * g8 + l] | ((qh << (8u - 2u * l)) & 0x300u)));
                     sg = s[34u + 4u * g8 + l];
                 }
-                o[2u * l] = sgn((unsigned)gr, sg);
-                o[2u * l + 1u] = sgn((unsigned)(gr >> 32), sg >> 4);
+                o[2u * ll] = sgn((unsigned)gr, sg);
+                o[2u * ll + 1u] = sgn((unsigned)(gr >> 32), sg >> 4);
             }
         } else {   // IQ1_M
             const unsigned sw[4] = {s16(48), s16(50), s16(52), s16(54)};
@@ -2126,7 +2132,8 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             sc0 = d * (float)(2u * (sv & 7u) + 1u) * 0.125f;
             sc1 = d * (float)(2u * ((sv >> 3) & 7u) + 1u) * 0.125f;
 #pragma unroll
-            for (unsigned h = 0; h < 2u; ++h) {
+            for (unsigned hh = 0; hh < NP / 4u; ++hh) {
+                const unsigned h = dh * (NP / 4u) + hh;
                 const unsigned qh = s[32u + 2u * g8 + h], q2 = s16(4u * g8 + 2u * h);
 #pragma unroll
                 for (unsigned l = 0; l < 2u; ++l) {
@@ -2138,22 +2145,24 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                         unsigned r = 0u;
 #pragma unroll
                         for (unsigned j = 0; j < 4u; ++j) r |= (unsigned)(u8)(8 * (int)(signed char)(v >> (8u * j)) + ds) << (8u * j);
-                        o[4u * h + 2u * l + w] = r;
+                        o[4u * hh + 2u * l + w] = r;
                     }
                 }
             }
         }
-        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u]) = make_uint4(o[0], o[1], o[2], o[3]);
-        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[4], o[5], o[6], o[7]);
-        ssc[buf][dr][2u * dg] = sc0;
-        ssc[buf][dr][2u * dg + 1u] = sc1;
+        *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + dh * 16u]) = make_uint4(o[0], o[1], o[2], o[3]);
+        if constexpr (NP == 8u) *reinterpret_cast<uint4*>(&sa[buf][dr][dg * 32u + 16u]) = make_uint4(o[NP / 2u], o[NP / 2u + 1u], o[NP / 2u + 2u], o[NP / 2u + 3u]);
+        if (dh == 0u) {
+            ssc[buf][dr][2u * dg] = sc0;
+            ssc[buf][dr][2u * dg + 1u] = sc1;
+        }
     };
     static_assert(NW == 4u || ((NW == 8u || NW == 16u) && RAW), "8 / 16 warps: RAW only");
     static_assert(TOK <= 128u || NW == 16u, "256 tokens: 16 warps");
     static_assert(!SWQ || (RAW && ((NW == 8u && TOK == 128u) || (NW == 16u && TOK == 256u))), "SWQ: RAW, 8 warps x 128 or 16 x 256 tokens");
     constexpr unsigned NT = TOK / 8u, NTW = NT * 4u / NW;   // token tiles in all / per warp
     const unsigned wr = warp & 3u, nt0 = (warp >> 2) * NTW;
-    const bool decoder = NW == 4u || tid < 128u;
+    const bool decoder = NW == 4u || tid < 64u * DH;
     (void)decoder;
     float acc[NTW][4];
 #pragma unroll
