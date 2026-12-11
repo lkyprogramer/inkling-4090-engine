@@ -1210,54 +1210,65 @@ pub struct PrefixCache {
     every: usize,
     marks: Vec<HostCheckpoint>,
     kv: Vec<u32>,
+    /// Page-locked blocks of dropped marks, reused by later ones.
+    pool: Vec<PinnedBuffer<f32>>,
 }
 
-/// Q4-21: a [`Checkpoint`] copied to host memory ([`PrefixCache::mark`]).
+/// Q4-21: a [`Checkpoint`] copied to page-locked host memory ([`PrefixCache::mark`]): its f32 buffers in one block, in the
+/// order [`Checkpoint::parts`] lists them.
 pub struct HostCheckpoint {
     pos: u32,
     resets: u64,
-    gdn: Vec<(Vec<f32>, Vec<f32>)>,
-    raw_tail: Vec<Vec<f32>>,
-    ple_conv: Vec<Vec<f32>>,
+    buf: PinnedBuffer<f32>,
     ple_history: Vec<i64>,
-    draft: Vec<Vec<f32>>,
-}
-
-impl HostCheckpoint {
-    /// Bytes of state it holds.
-    pub fn bytes(&self) -> usize {
-        let f = |v: &[Vec<f32>]| v.iter().map(|x| 4 * x.len()).sum::<usize>();
-        self.gdn.iter().map(|(a, b)| 4 * (a.len() + b.len())).sum::<usize>() + f(&self.raw_tail) + f(&self.ple_conv) + f(&self.draft) + 8 * self.ple_history.len()
-    }
 }
 
 impl Checkpoint {
-    fn to_host(&self) -> Result<HostCheckpoint> {
-        let v = |b: &[DeviceBuffer<f32>]| b.iter().map(|x| Ok(x.to_vec()?)).collect::<Result<Vec<_>>>();
-        Ok(HostCheckpoint {
-            pos: self.pos,
-            resets: self.resets,
-            gdn: self.gdn.iter().map(|(a, b)| Ok((a.to_vec()?, b.to_vec()?))).collect::<Result<Vec<_>>>()?,
-            raw_tail: v(&self.raw_tail)?,
-            ple_conv: v(&self.ple_conv)?,
-            ple_history: self.ple_history.clone(),
-            draft: v(&self.draft)?,
-        })
+    /// Every f32 buffer, in a fixed order (GDN conv / recurrence pairs, the QSA raw tails, PLE convs, the draft ring).
+    fn parts(&self) -> impl Iterator<Item = &DeviceBuffer<f32>> {
+        self.gdn.iter().flat_map(|(a, b)| [a, b]).chain(&self.raw_tail).chain(&self.ple_conv).chain(&self.draft)
     }
 
-    fn load_host(&mut self, h: &HostCheckpoint) -> Result<()> {
-        if h.gdn.len() != self.gdn.len() || h.raw_tail.len() != self.raw_tail.len() || h.ple_conv.len() != self.ple_conv.len() || h.draft.len() != self.draft.len() {
-            return Err(bad("host checkpoint: not this session's shapes".into()));
+    fn parts_mut(&mut self) -> impl Iterator<Item = &mut DeviceBuffer<f32>> {
+        self.gdn.iter_mut().flat_map(|(a, b)| [a, b]).chain(&mut self.raw_tail).chain(&mut self.ple_conv).chain(&mut self.draft)
+    }
+
+    /// f32 values it holds.
+    fn floats(&self) -> usize {
+        self.parts().map(DeviceBuffer::len).sum()
+    }
+}
+
+impl Session {
+    /// Q4-21: `ck` into `h` (sized [`Checkpoint::floats`]), on the session's stream; returns once the copy is done.
+    fn checkpoint_to_host(&self, ck: &Checkpoint, h: &mut HostCheckpoint) -> Result<()> {
+        if h.buf.len() != ck.floats() {
+            return Err(bad(format!("host checkpoint of {} values for {}", h.buf.len(), ck.floats())));
         }
-        for ((a, b), (ha, hb)) in self.gdn.iter_mut().zip(&h.gdn) {
-            a.copy_from_slice(ha)?;
-            b.copy_from_slice(hb)?;
+        let mut at = 0;
+        for p in ck.parts() {
+            p.copy_to_pinned_async(&mut h.buf, at, &self.stream)?;
+            at += p.len();
         }
-        for (d, x) in self.raw_tail.iter_mut().zip(&h.raw_tail).chain(self.ple_conv.iter_mut().zip(&h.ple_conv)).chain(self.draft.iter_mut().zip(&h.draft)) {
-            d.copy_from_slice(x)?;
+        self.stream.synchronize()?;
+        h.ple_history.clone_from(&ck.ple_history);
+        (h.pos, h.resets) = (ck.pos, ck.resets);
+        Ok(())
+    }
+
+    /// Q4-21: `h` back into `ck`, ordered before anything later on the session's stream.
+    fn checkpoint_from_host(&self, ck: &mut Checkpoint, h: &HostCheckpoint) -> Result<()> {
+        if h.buf.len() != ck.floats() {
+            return Err(bad(format!("host checkpoint of {} values for {}", h.buf.len(), ck.floats())));
         }
-        self.ple_history.clone_from(&h.ple_history);
-        (self.pos, self.resets) = (h.pos, h.resets);
+        let mut at = 0;
+        for p in ck.parts_mut() {
+            let n = p.len();
+            p.copy_from_pinned_at_async(&h.buf, at, &self.stream)?;
+            at += n;
+        }
+        ck.ple_history.clone_from(&h.ple_history);
+        (ck.pos, ck.resets) = (h.pos, h.resets);
         Ok(())
     }
 }
@@ -1275,7 +1286,7 @@ impl PrefixCache {
         {
             let n = h.len();
             self.kv = prompt[..n].to_vec();
-            self.marks.retain(|m| m.pos as usize <= n);
+            self.drop_marks(|p| p <= n);
             return Ok((n, "continue"));
         }
         if let Some(ck) = &self.ck
@@ -1287,7 +1298,7 @@ impl PrefixCache {
             let n = self.ck_prompt.len();
             self.hist = Some(self.ck_prompt.clone());
             self.kv = prompt[..n].to_vec();
-            self.marks.retain(|m| m.pos as usize <= n);
+            self.drop_marks(|p| p <= n);
             return Ok((n, "rewind"));
         }
         // Q4-21 (ASTRAL_Q4_REUSE_CK): the last mark inside the prefix the prompt shares with the held tokens.
@@ -1297,16 +1308,16 @@ impl PrefixCache {
         {
             // The device checkpoint is the staging buffer: the end-of-prompt one it held is gone.
             self.ck_prompt.clear();
-            if ck.load_host(&self.marks[i]).is_ok() && s.rewind(ck).is_ok() {
+            if s.checkpoint_from_host(ck, &self.marks[i]).is_ok() && s.rewind(ck).is_ok() {
                 let n = self.marks[i].pos as usize;
-                self.marks.truncate(i + 1);
+                self.drop_marks(|p| p <= n);
                 self.kv.truncate(n);
                 self.hist = Some(self.kv.clone());
                 return Ok((n, "mark"));
             }
         }
         self.hist = None;
-        self.marks.clear();
+        self.drop_marks(|_| false);
         self.kv.clear();
         s.reset()?;
         Ok((0, "cold"))
@@ -1342,16 +1353,40 @@ impl PrefixCache {
         }
         self.ck_prompt.clear();
         s.checkpoint(&mut self.ck)?;
-        let h = self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?.to_host()?;
-        self.marks.retain(|m| m.pos < h.pos);
+        let (pos, floats) = self.ck.as_ref().map(|c| (c.pos, c.floats())).ok_or_else(|| bad("mark: no checkpoint".into()))?;
+        self.drop_marks(|p| p < pos as usize);
+        let buf = match self.pool.pop() {
+            Some(b) if b.len() == floats => b,
+            _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
+        };
+        let mut h = HostCheckpoint { pos, resets: 0, buf, ple_history: Vec::new() };
+        s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h)?;
         self.marks.push(h);
         self.kv = held.to_vec();
         Ok(())
     }
 
+    /// Q4-21: page-locked blocks for `n` marks allocated ahead (after a first checkpoint of `s`, at its current boundary), so
+    /// that no request pays for the allocations.
+    pub fn reserve(&mut self, s: &mut Session, n: usize) -> Result<()> {
+        s.checkpoint(&mut self.ck)?;
+        let f = self.ck.as_ref().map_or(0, Checkpoint::floats);
+        while self.pool.len() < n {
+            self.pool.push(PinnedBuffer::zeroed(&s.ctx, f)?);
+        }
+        Ok(())
+    }
+
+    /// Q4-21: keeps the marks whose position satisfies `keep`, the others' blocks back to the pool.
+    fn drop_marks(&mut self, keep: impl Fn(usize) -> bool) {
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.marks).into_iter().partition(|m| keep(m.pos as usize));
+        self.marks = kept;
+        self.pool.extend(gone.into_iter().map(|m| m.buf));
+    }
+
     /// Q4-21: the marks held and their host bytes.
     pub fn marks(&self) -> (usize, usize) {
-        (self.marks.len(), self.marks.iter().map(HostCheckpoint::bytes).sum())
+        (self.marks.len(), self.marks.iter().map(|m| 4 * m.buf.len() + 8 * m.ple_history.len()).sum())
     }
 
     /// After a request that ran to its end: `out` is what it generated, in order; the state holds the prompt and the

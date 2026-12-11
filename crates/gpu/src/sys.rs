@@ -114,6 +114,7 @@ api_table! {
         cuMemcpyDtoH_v2(*mut c_void, CUdeviceptr, usize);
         cuMemcpyDtoDAsync_v2(CUdeviceptr, CUdeviceptr, usize, CUstream);
         cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
+        cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
         cuMemAllocHost_v2(*mut *mut c_void, usize);
         cuMemFreeHost(*mut c_void);
         cuMemsetD8_v2(CUdeviceptr, u8, usize);

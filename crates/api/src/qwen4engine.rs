@@ -100,7 +100,17 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 0,
         Some(v) => v.parse::<usize>().ok().filter(|&e| e % cfg.tmax == 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_CK={v}: a multiple of tmax {}", cfg.tmax)))?,
     };
-    Ok(Backend { s, block, pc: std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every)) })
+    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every));
+    if let Some(pc) = pc.as_mut()
+        && every > 0
+    {
+        // Page-locked blocks for every mark a full context takes, allocated before the first request.
+        let n = (s.capacity as usize - 1) / every;
+        pc.reserve(&mut s, n)?;
+        s.reset()?;
+        eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions)");
+    }
+    Ok(Backend { s, block, pc })
 }
 
 /// What a request did, for its receipt.

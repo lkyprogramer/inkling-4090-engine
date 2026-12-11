@@ -610,6 +610,37 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     }
 }
 
+impl<T: DeviceCopy> DeviceBuffer<T> {
+    /// Q4-21: asynchronous device-to-host copy of this whole buffer into `dst[offset..offset + len()]`, ordered on `stream`. The
+    /// caller reads `dst` only after the stream has passed the copy.
+    pub fn copy_to_pinned_async(&self, dst: &mut PinnedBuffer<T>, offset: usize, stream: &Stream) -> Result<()> {
+        if offset.checked_add(self.len).is_none_or(|e| e > dst.len) {
+            return Err(AstralError::Invalid(format!("pinned copy of {} at {offset} into {}", self.len, dst.len)));
+        }
+        if self.len == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the host range was bounds-checked against dst's allocation; the device buffer is live; ordering is on `stream`.
+        check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(offset) as *mut c_void, self.ptr, self.bytes(), stream.raw) })
+    }
+
+    /// Q4-21: asynchronous host-to-device copy of `src[offset..offset + len()]` into this whole buffer, ordered on `stream`.
+    pub fn copy_from_pinned_at_async(&mut self, src: &PinnedBuffer<T>, offset: usize, stream: &Stream) -> Result<()> {
+        if offset.checked_add(self.len).is_none_or(|e| e > src.len) {
+            return Err(AstralError::Invalid(format!("pinned copy of {} at {offset} from {}", self.len, src.len)));
+        }
+        if self.len == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the host range was bounds-checked against src's allocation; the device buffer is live; ordering is on `stream`.
+        check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(self.ptr, src.ptr.add(offset) as *const c_void, self.bytes(), stream.raw) })
+    }
+}
+
 /// Read access to a typed device range (a whole buffer or a view of one).
 pub trait Dev<T: DeviceCopy> {
     fn dptr(&self) -> DevicePtr;
