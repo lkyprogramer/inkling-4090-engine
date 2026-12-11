@@ -203,7 +203,7 @@ fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
             "--teacher" => teacher = Some(v.clone()),
             "--generate" => generate = v.parse().map_err(|_| bad(format!("generate {v}")))?,
             "--score-bytes" => score_bytes = v.parse().map_err(|_| bad(format!("score bytes {v}")))?,
-            "--tmax" => dump_tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
+            "--tmax" => dump_tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
             "--dump-layers" => dump = Some(v.split(',').map(|x| x.parse().map_err(|_| bad(format!("layer {x}")))).collect::<Result<_>>()?),
             "--loop" => loop_dir = Some(v.clone()),
             "--passes" => passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?),
@@ -1096,7 +1096,7 @@ fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Re
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--n" => n = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("n {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
             "--turns" => turns = v.split(',').map(|x| x.parse::<usize>().ok().filter(|&t| t > 0)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(format!("turns {v}")))?,
             o => return Err(bad(format!("unknown option {o}"))),
         }
@@ -1333,7 +1333,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--n" => n = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("n {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
             "--sweep" => sweep = Some(v.parse().map_err(|_| bad(format!("sweep {v}")))?),
             "--depth" => depths = list(v).filter(|l| !l.contains(&0)).ok_or_else(|| bad(format!("depth {v}")))?,
             "--hnorm" => hnorms = v.split(',').map(HNorm::parse).collect::<Option<Vec<_>>>().ok_or_else(|| bad(format!("hnorm {v} (global or stream)")))?,
@@ -2251,7 +2251,7 @@ impl Q4Xm {
             return Err(astral_core::AstralError::Invalid(format!("xm-score: ASTRAL_Q4_PROFILE {profile:?}: only P0 exists")));
         }
         let tmax = match std::env::var("ASTRAL_Q4_TMAX") {
-            Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=4096).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
+            Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=8192).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
             Err(_) => 128,
         };
         let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
@@ -2774,7 +2774,7 @@ fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
         match a[i].as_str() {
             "--draft" => draft = Some(v.clone()),
             "--ctx" => ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=4096).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=4096)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
             "--host" => host = v.clone(),
             "--port" => port = v.parse().map_err(|_| bad(format!("port {v}")))?,
             "--name" => name = v.clone(),
