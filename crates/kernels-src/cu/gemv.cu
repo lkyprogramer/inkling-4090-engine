@@ -5274,6 +5274,111 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(con
     }
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_BF16_MW=3): astral_gemm_bf16_f16_mw with the BF16 weights in a 3-stage cp.async pipeline: raw BF16 in shared
+// memory, each fragment converted to f16 after ldmatrix (the same f16 values as converting before the store: the same bits). The
+// activations stay staged through registers, loaded two steps ahead. Dynamic shared memory BF16_MW3_SMEM. grid = ceil(T / 32).
+#define MW3_ST 3u
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw3(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                             float* __restrict__ y, unsigned N, unsigned K,
+                                                                             unsigned x_stride, unsigned T,
+                                                                             const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned char mw_smem[];
+    typedef __half MwRow[GL_LD];
+    typedef u16 MwRaw[GL_LD];
+    MwRow* as = reinterpret_cast<MwRow*>(mw_smem);           // [2][MW_BM] f16
+    MwRaw* bs = reinterpret_cast<MwRaw*>(as + 2u * MW_BM);   // [MW3_ST][MW_BN] raw BF16
+    const u16* w = reinterpret_cast<const u16*>(qs);
+    const unsigned kb = K / 32u;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.x * MW_BM, wn = warp * (MW_NT * 8u);
+    const unsigned ar = tid >> 3, ac = (tid & 7u) * 4u;
+    // Rows past N are never copied: zero them once (their outputs are not stored either).
+    for (unsigned idx = tid; idx < MW3_ST * (MW_BN - min(N, MW_BN)) * 4u; idx += 256u) {
+        const unsigned per = (MW_BN - N) * 4u, st = idx / per, rem = idx % per;
+        *reinterpret_cast<uint4*>(&bs[st * MW_BN + N + (rem >> 2)][(rem & 3u) * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    auto load_b = [&](unsigned kt) {
+        if (kt < kb) {
+            const unsigned st = kt % MW3_ST, k0 = kt * 32u;
+#pragma unroll
+            for (unsigned i = 0; i < MW_NT; ++i) {
+                const unsigned idx = tid + 256u * i, r = idx >> 2, part = idx & 3u;
+                if (r < N) cp_async16(&bs[st * MW_BN + r][part * 8u], w + (u64)r * K + k0 + part * 8u);
+            }
+        }
+        cp_async_commit();
+    };
+    float4 ra, nwv;
+    float niv;
+    auto load_a = [&](unsigned k0) {
+        ra = m0 + ar < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + ar) * x_stride + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        niv = m0 + ar < T ? ninv[(u64)(m0 + ar) * (K >> 11) + ((k0 + ac) >> 11)] : 0.0f;
+        nwv = *reinterpret_cast<const float4*>(nw + (k0 + ac) % nwp);
+    };
+    auto store_a = [&](unsigned buf) {
+        const float4 v = make_float4(ra.x * niv * nwv.x, ra.y * niv * nwv.y, ra.z * niv * nwv.z, ra.w * niv * nwv.w);
+        *reinterpret_cast<uint2*>(&as[buf * MW_BM + ar][ac]) = make_uint2(f16x2_rn(make_float2(v.x, v.y)), f16x2_rn(make_float2(v.z, v.w)));
+    };
+    auto bf2h = [](unsigned v) -> unsigned {   // two BF16 (lo, hi) to two f16
+        return f16x2_rn(make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)));
+    };
+    float acc[2][MW_NT][4];
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+#pragma unroll
+    for (unsigned s = 0; s + 1u < MW3_ST; ++s) load_b(s);
+    load_a(0u);
+    store_a(0u);
+    if (kb > 1u) load_a(32u);
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        cp_async_wait<MW3_ST - 2>();   // this thread's copies of step kt landed; the barrier publishes everyone's (and as[kt & 1])
+        __syncthreads();
+        load_b(kt + MW3_ST - 1u);       // into the stage read at step kt - 1, which every thread has finished
+        const unsigned buf = kt & 1u, st = kt % MW3_ST;
+        unsigned b[MW_NT][4];   // n8 tile j: k 0-7, 8-15 (the first k16 step), 16-23, 24-31 (the second)
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) {
+            ldsm_x4(b[j][0], b[j][1], b[j][2], b[j][3], &bs[st * MW_BN + wn + j * 8u + (lane & 7u)][(lane >> 3) * 8u]);
+#pragma unroll
+            for (unsigned q = 0; q < 4u; ++q) b[j][q] = bf2h(b[j][q]);
+        }
+#pragma unroll
+        for (unsigned s = 0; s < 2u; ++s) {
+            unsigned a[2][4];
+#pragma unroll
+            for (unsigned i = 0; i < 2u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf * MW_BM + i * 16u + (lane & 15u)][s * 16u + (lane >> 4) * 8u]);
+#pragma unroll
+            for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < MW_NT; ++j) mma_f16(acc[i][j], a[i], b[j][2u * s], b[j][2u * s + 1u]);
+        }
+        if (kt + 1u < kb) {
+            store_a(buf ^ 1u);   // as[buf ^ 1] was read at step kt - 1
+            if (kt + 2u < kb) load_a((kt + 2u) * 32u);
+        }
+    }
+    cp_async_wait<0>();
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) {
+            const unsigned n = wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_HC_FUSE=1, P1, with ASTRAL_Q4_HC_MMA): the gated-residual mix's dot products d = up a and its combine in one
 // kernel. A block makes 128 rows (tokens) x 32 hidden units x the S = 4 streams: its B tile row c is weight row (c / 32) H + h0 +
 // c % 32, and warp w's n8 tile j covers stream j, units h0 + 8 (w % 4) .. + 7, so a thread holds every stream's dot product of its
