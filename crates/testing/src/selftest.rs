@@ -196,6 +196,14 @@ fn q4_sparse_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
                         Some(format!("{:.1} us vs _g1 {:.1} us", rt.1, r1.1)),
                     ));
                 }
+                // Diagnostic timing only (results not checked): g1u without QK / without PV.
+                let (dq, dp, du) = (mma(ns, true, 8)?, mma(ns, true, 9)?, mma(ns, true, 3)?);
+                out.push(exact(
+                    "diag_attn_g1u_phases",
+                    format!("{heads} heads on {kvh} KV heads, K {k}, {nt} queries from {pos0}, {ns} splits per block: timing only"),
+                    true,
+                    Some(format!("g1u {:.1} us, without QK {:.1} us, without PV {:.1} us", du.1, dq.1, dp.1)),
+                ));
                 let same1 = r1.0.len() == r.0.len() && r1.0.iter().zip(&r.0).all(|(x, y)| x.to_bits() == y.to_bits());
                 out.push(exact(
                     "astral_q4_attn_sparse8_mma_g1",
