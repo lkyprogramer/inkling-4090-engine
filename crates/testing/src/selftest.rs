@@ -404,8 +404,13 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x42B2);
     // (K, nbmax, tokens, position, score rows, distinct block keys (0: all))
-    let cases: [(u32, u32, u32, i32, u32, usize); 7] = [
+    let cases: [(u32, u32, u32, i32, u32, usize); 12] = [
         (64, 517, 200, 1500, 200, 0),
+        (512, 51712, 8, 206000, 8, 0),
+        (512, 51712, 1, 206000, 1, 3),
+        (64, 20003, 5, 80000, 5, 0),
+        (64, 20003, 5, 80000, 5, 2),
+        (512, 51200, 4, 1000, 4, 0),
         (64, 517, 200, 1500, 64, 3),
         (512, 6000, 40, 23000, 40, 0),
         (512, 6000, 40, 23000, 40, 3),
@@ -427,16 +432,19 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
         let mut run = |v: u8| -> Result<(Vec<i32>, Vec<i32>)> {
             q4.set_topk2(v == 2);
-            q4.set_topk3(v == 3);
+            q4.set_topk3(v >= 3);
+            q4.set_topk_seg(v == 4);
             let mut sc = DeviceBuffer::<f32>::zeroed(ctx, srows as usize * nu)?;
-            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
+            // v 4 (TOPK_SEG): rows past the tokens hold the segments' kept indexes, as the session's kept buffer of tmax rows.
+            let rows = if v == 4 { tu + 512 } else { tu };
+            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; rows * k as usize])?;
             let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
             q4.idx_select(&stream, &qi, &bk, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
             stream.synchronize()?;
-            Ok((kept.to_vec()?, nk.to_vec()?))
+            Ok((kept.to_vec_range(0, tu * k as usize)?, nk.to_vec()?))
         };
         let a = run(0)?;
-        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3")] {
+        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3"), (4, "astral_q4_idx_topk_seg")] {
             let b = run(v)?;
             let full = b.1.iter().filter(|n| **n == k as i32).count();
             let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, {distinct} distinct keys: vs astral_q4_idx_topk, equal");
@@ -445,6 +453,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     }
     q4.set_topk2(false);
     q4.set_topk3(false);
+    q4.set_topk_seg(false);
     Ok(())
 }
 

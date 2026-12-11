@@ -721,20 +721,17 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk2(const flo
 // 4,096 scores. ncu6: topk2 at 204,800 issued every 3 cycles, stalled on its one load per thread and on the shared atomics.
 // grid = group size, 1024 threads (32 warps).
 #define TOPK3_CAP 8192u
-extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
-                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
-                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+// The body of astral_q4_idx_topk3 for one row of nb scores (`sc`): the kept indexes into `out` (ascending) and their count into
+// *nk. Shared by the row kernel and the segment pass of astral_q4_idx_topk_seg (1024 threads).
+__device__ __forceinline__ void topk3_row(const float* __restrict__ sc, unsigned nb, unsigned K, int* __restrict__ out, int* __restrict__ nk) {
     __shared__ unsigned hist[256];
     __shared__ unsigned wsum[32];
     __shared__ unsigned sel_bin, sel_above, sel_cnt, ncand;
     __shared__ unsigned cand[TOPK3_CAP];
-    const unsigned t = blockIdx.x, tid = threadIdx.x, tq = t0 + t, lane = tid & 31u, warp = tid >> 5;
-    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax);
-    const float* sc = scores + (u64)t * nbmax;
-    int* out = kept + (u64)tq * K;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     if (nb <= K) {
         for (unsigned b = tid; b < nb; b += blockDim.x) out[b] = (int)b;
-        if (tid == 0) nkept[tq] = (int)nb;
+        if (tid == 0) *nk = (int)nb;
         return;
     }
     const unsigned lt = (1u << lane) - 1u;
@@ -867,6 +864,132 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const flo
         gcar += tot & 0xffffu;
         ecar += tot >> 16;
         __syncthreads();   // wsum is rewritten by the next round
+    }
+    if (tid == 0) *nk = (int)K;
+}
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
+                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
+                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+    const unsigned t = blockIdx.x, tq = t0 + t;
+    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax);
+    topk3_row(scores + (u64)t * nbmax, nb, K, kept + (u64)tq * K, nkept + tq);
+}
+
+// Q4-21 (opt-in ASTRAL_Q4_TOPK_SEG=1, with TOPK3; small groups: decode and verify): the kept blocks of a row in two launches
+// instead of one block over the whole row. astral_q4_idx_topk_seg: block (p, t) keeps the top K of segment p (S scores) of row t
+// by topk3_row into ws_i[t][p][..] (segment-local indexes, ascending) and its count into ws_n[t][p]. astral_q4_idx_topk_merge:
+// one block per row compacts the candidates (segment order: ascending block index) with their keys into shared memory and
+// selects K of them as topk3 does (the K-th largest key; of the keys equal to it, the first in index order), writing them in
+// ascending order. The row's top K (key descending, then index ascending) are each in its segment's top K, and the K-th largest
+// key and the ties among the candidates are those of the row: the same kept blocks and counts as astral_q4_idx_topk3.
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk_seg(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ ws_i,
+                                                                          int* __restrict__ ws_n, const int* __restrict__ pos_p, unsigned c,
+                                                                          unsigned K, unsigned t0, unsigned S, unsigned P) { PDL_WAIT();
+    const unsigned p = blockIdx.x, t = blockIdx.y, tq = t0 + t;
+    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax), s0 = p * S;
+    const unsigned len = nb > s0 ? min(S, nb - s0) : 0u;
+    topk3_row(scores + (u64)t * nbmax + s0, len, K, ws_i + ((u64)t * P + p) * K, ws_n + (u64)t * P + p);
+}
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk_merge(const float* __restrict__ scores, unsigned nbmax,
+                                                                            const int* __restrict__ ws_i, const int* __restrict__ ws_n,
+                                                                            int* __restrict__ kept, int* __restrict__ nkept,
+                                                                            const int* __restrict__ pos_p, unsigned c, unsigned K,
+                                                                            unsigned t0, unsigned S, unsigned P) { PDL_WAIT();
+    extern __shared__ unsigned tm_smem[];   // keys [P K], then block indexes [P K]
+    __shared__ unsigned hist[256], soff[33], wq[32], wt[32];
+    __shared__ unsigned sel_bin, sel_above;
+    const unsigned t = blockIdx.x, tid = threadIdx.x, tq = t0 + t, lane = tid & 31u, warp = tid >> 5;
+    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax);
+    int* out = kept + (u64)tq * K;
+    if (nb <= K) {
+        for (unsigned b = tid; b < nb; b += blockDim.x) out[b] = (int)b;
+        if (tid == 0) nkept[tq] = (int)nb;
+        return;
+    }
+    unsigned* keys = tm_smem;
+    unsigned* sidx = tm_smem + P * K;
+    const float* sc = scores + (u64)t * nbmax;
+    if (tid == 0) {
+        unsigned o = 0u;
+        for (unsigned p = 0; p < P; ++p) { soff[p] = o; o += (unsigned)ws_n[(u64)t * P + p]; }
+        soff[P] = o;
+    }
+    __syncthreads();
+    for (unsigned i = tid; i < P * K; i += blockDim.x) {
+        const unsigned p = i / K, j = i - p * K;
+        if (j < soff[p + 1u] - soff[p]) {
+            const unsigned b = p * S + (unsigned)ws_i[((u64)t * P + p) * K + j];
+            sidx[soff[p] + j] = b;
+            keys[soff[p] + j] = score_key(sc[b]);
+        }
+    }
+    __syncthreads();
+    const unsigned n = soff[P], lt = (1u << lane) - 1u;
+    unsigned prefix = 0u, mask = 0u, remaining = K;
+    for (int d = 24; d >= 0; d -= 8) {   // as astral_q4_idx_topk2, over the candidates
+        if (tid < 256u) hist[tid] = 0u;
+        __syncthreads();
+        for (unsigned i0 = 0; i0 < n; i0 += blockDim.x) {
+            const unsigned i = i0 + tid;
+            const unsigned u = i < n ? keys[i] : 0u;
+            const bool in = i < n && (u & mask) == prefix;
+            const unsigned bin = in ? (u >> d) & 255u : 256u;
+            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+            if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
+        }
+        __syncthreads();
+        if (warp == 0) {
+            unsigned hb[8], s = 0u;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) { hb[j] = hist[255u - 8u * lane - j]; s += hb[j]; }
+            unsigned x = s;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
+                if (lane >= (unsigned)o) x += u;
+            }
+            const unsigned excl = x - s;
+            const unsigned hit = __ballot_sync(0xffffffffu, x >= remaining);
+            const unsigned owner = hit ? (unsigned)(__ffs(hit) - 1) : 31u;
+            if (lane == owner) {
+                unsigned above = excl;
+                int bin = (int)(255u - 8u * lane - 7u);
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    const int bj = (int)(255u - 8u * lane - j);
+                    if (bj == 0 || above + hb[j] >= remaining) { bin = bj; break; }
+                    above += hb[j];
+                }
+                sel_bin = (unsigned)bin;
+                sel_above = above;
+            }
+        }
+        __syncthreads();
+        prefix |= sel_bin << d;
+        mask |= 255u << d;
+        remaining -= sel_above;
+        __syncthreads();
+    }
+    unsigned eq_carry = 0u, sel_carry = 0u;
+    for (unsigned i0 = 0; i0 < n; i0 += blockDim.x) {
+        const unsigned i = i0 + tid;
+        const unsigned u = i < n ? keys[i] : 0u;
+        const bool gt = i < n && u > prefix, eq = i < n && u == prefix;
+        const unsigned eb = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wq[warp] = __popc(eb);
+        __syncthreads();
+        unsigned eq_tot;
+        const unsigned eq_rank = eq_carry + topk2_warp_excl(wq, __popc(eb), warp, lane, &eq_tot) + __popc(eb & lt);
+        const bool take = gt || (eq && eq_rank < remaining);
+        const unsigned tb = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wt[warp] = __popc(tb);
+        __syncthreads();
+        unsigned sel_tot;
+        const unsigned at = sel_carry + topk2_warp_excl(wt, __popc(tb), warp, lane, &sel_tot) + __popc(tb & lt);
+        if (take) out[at] = (int)sidx[i];
+        eq_carry += eq_tot;
+        sel_carry += sel_tot;
+        __syncthreads();
     }
     if (tid == 0) nkept[tq] = (int)K;
 }

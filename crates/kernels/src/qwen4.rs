@@ -47,6 +47,11 @@ pub const IDX_RT_SMEM: u32 = 48 << 10;
 pub const IDX_G: u32 = 128;
 /// Q4-21: dynamic shared memory of `astral_q4_idx_score_mma2`: 64 query rows and 128 block keys of 136 f16.
 const IDXM2_SMEM: u32 = (64 + 128) * 136 * 2;
+/// Q4-21 (`ASTRAL_Q4_TOPK_SEG`): scores per segment, the most candidates the merge holds (keys and indexes in shared memory),
+/// and the largest group it takes.
+const TOPK_SEG_S: u32 = 4096;
+const TOPK_SEG_CAP: u32 = 8192;
+const TOPK_SEG_ROWS: u32 = 16;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +116,11 @@ pub struct Qwen4Ops {
     /// two passes) and whether `idx_select` uses it (`ASTRAL_Q4_TOPK3=1`, opt-in, before topk2; [`Qwen4Ops::set_topk3`]).
     idx_topk3: Function,
     topk3: bool,
+    /// Q4-21 (`ASTRAL_Q4_TOPK_SEG=1`, with TOPK3): `astral_q4_idx_topk_seg` + `_merge`, the kept blocks of small groups (decode,
+    /// verify) from per-segment top K and a merge (the same output); [`Qwen4Ops::set_topk_seg`].
+    idx_topk_seg: Function,
+    idx_topk_merge: Function,
+    topk_seg: bool,
     /// Q4-21 (`ASTRAL_Q4_IDX_G=1`, opt-in; [`Qwen4Ops::set_idx_g`]): `idx_select` scores and selects in groups of a multiple of
     /// [`IDX_G`] queries (the score buffer's rows rounded down, when it holds at least that many): whole 64-row score tiles and
     /// whole waves of the one-block-per-SM top-k (162 rows at 204,800: two waves, the second of 34 blocks). Every query's
@@ -229,6 +239,13 @@ impl Qwen4Ops {
             topk2: false,
             idx_topk3: f("astral_q4_idx_topk3")?,
             topk3: false,
+            idx_topk_seg: f("astral_q4_idx_topk_seg")?,
+            idx_topk_merge: {
+                let x = f("astral_q4_idx_topk_merge")?;
+                x.set_max_dynamic_shared(TOPK_SEG_CAP * 8)?;
+                x
+            },
+            topk_seg: false,
             idx_g: false,
             attn_sparse: f("astral_q4_attn_sparse")?,
             attn_sparse_merge: f("astral_q4_attn_sparse_merge")?,
@@ -331,6 +348,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // Q4-21 (default off): ASTRAL_Q4_TOPK_SEG=1 selects small groups' kept blocks in segments and a merge (the same output).
+        match std::env::var_os("ASTRAL_Q4_TOPK_SEG") {
+            None => {}
+            Some(v) if v == "1" => q.topk_seg = true,
+            Some(v) if v == "0" => q.topk_seg = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK_SEG={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_IDX_G=1 scores and selects in groups of a multiple of IDX_G queries (the same output).
         match std::env::var_os("ASTRAL_Q4_IDX_G") {
             None => {}
@@ -398,6 +422,12 @@ impl Qwen4Ops {
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk3` (the same kept blocks and counts).
     pub fn set_topk3(&mut self, on: bool) {
         self.topk3 = on;
+    }
+
+    /// Q4-21: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects the kept blocks of groups of up to `TOPK_SEG_ROWS` queries
+    /// by `astral_q4_idx_topk_seg` and `_merge` (the same kept blocks and counts).
+    pub fn set_topk_seg(&mut self, on: bool) {
+        self.topk_seg = on;
     }
 
     /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`]) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma2`.
@@ -1108,6 +1138,33 @@ impl Qwen4Ops {
             }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];
+            // Segments of TOPK_SEG_S scores; the per-segment kept indexes and counts go to kept's rows past ntok.
+            let segs = nbmax.div_ceil(TOPK_SEG_S);
+            let ws_rows = (g * segs * k + g * segs).div_ceil(k);
+            if self.topk3 && self.topk_seg && g <= TOPK_SEG_ROWS && (2..=32).contains(&segs) && segs * k <= TOPK_SEG_CAP && kept.dlen() >= ((ntok + ws_rows) * k) as usize {
+                let wi = kept.dptr() + u64::from(ntok * k) * 4;
+                let wn = wi + u64::from(g * segs * k) * 4;
+                let (mut pwi, mut pwn, mut ss, mut np) = (wi, wn, TOPK_SEG_S, segs);
+                let mut p1 = [param(&mut ps), param(&mut nb), param(&mut pwi), param(&mut pwn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first), param(&mut ss), param(&mut np)];
+                Self::go(&self.idx_topk_seg, s, Self::cfg((segs, g, 1), 1024, 0), &mut p1)?;
+                let mut p2 = [
+                    param(&mut ps),
+                    param(&mut nb),
+                    param(&mut pwi),
+                    param(&mut pwn),
+                    param(&mut pk),
+                    param(&mut pn),
+                    param(&mut pp),
+                    param(&mut cc),
+                    param(&mut kk),
+                    param(&mut first),
+                    param(&mut ss),
+                    param(&mut np),
+                ];
+                Self::go(&self.idx_topk_merge, s, Self::cfg((g, 1, 1), 1024, segs * k * 8), &mut p2)?;
+                t0 += g;
+                continue;
+            }
             let sel = if self.topk3 {
                 &self.idx_topk3
             } else if self.topk2 {
