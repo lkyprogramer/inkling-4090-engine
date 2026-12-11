@@ -1203,6 +1203,63 @@ pub struct PrefixCache {
     hist: Option<Vec<u32>>,
     ck_prompt: Vec<u32>,
     ck: Option<Checkpoint>,
+    /// Q4-21 (`ASTRAL_Q4_REUSE_CK=<tokens>`, 0: off): host checkpoints every `every` prompt positions ([`PrefixCache::mark`]),
+    /// ascending; `kv` the tokens the session's state chain holds since its last reset (a mark at p is usable for a prompt
+    /// that shares kv's first p tokens). A request that leaves the held tokens part-way (a rewritten history, a branch)
+    /// rewinds to the last usable mark instead of starting cold.
+    every: usize,
+    marks: Vec<HostCheckpoint>,
+    kv: Vec<u32>,
+}
+
+/// Q4-21: a [`Checkpoint`] copied to host memory ([`PrefixCache::mark`]).
+pub struct HostCheckpoint {
+    pos: u32,
+    resets: u64,
+    gdn: Vec<(Vec<f32>, Vec<f32>)>,
+    raw_tail: Vec<Vec<f32>>,
+    ple_conv: Vec<Vec<f32>>,
+    ple_history: Vec<i64>,
+    draft: Vec<Vec<f32>>,
+}
+
+impl HostCheckpoint {
+    /// Bytes of state it holds.
+    pub fn bytes(&self) -> usize {
+        let f = |v: &[Vec<f32>]| v.iter().map(|x| 4 * x.len()).sum::<usize>();
+        self.gdn.iter().map(|(a, b)| 4 * (a.len() + b.len())).sum::<usize>() + f(&self.raw_tail) + f(&self.ple_conv) + f(&self.draft) + 8 * self.ple_history.len()
+    }
+}
+
+impl Checkpoint {
+    fn to_host(&self) -> Result<HostCheckpoint> {
+        let v = |b: &[DeviceBuffer<f32>]| b.iter().map(|x| Ok(x.to_vec()?)).collect::<Result<Vec<_>>>();
+        Ok(HostCheckpoint {
+            pos: self.pos,
+            resets: self.resets,
+            gdn: self.gdn.iter().map(|(a, b)| Ok((a.to_vec()?, b.to_vec()?))).collect::<Result<Vec<_>>>()?,
+            raw_tail: v(&self.raw_tail)?,
+            ple_conv: v(&self.ple_conv)?,
+            ple_history: self.ple_history.clone(),
+            draft: v(&self.draft)?,
+        })
+    }
+
+    fn load_host(&mut self, h: &HostCheckpoint) -> Result<()> {
+        if h.gdn.len() != self.gdn.len() || h.raw_tail.len() != self.raw_tail.len() || h.ple_conv.len() != self.ple_conv.len() || h.draft.len() != self.draft.len() {
+            return Err(bad("host checkpoint: not this session's shapes".into()));
+        }
+        for ((a, b), (ha, hb)) in self.gdn.iter_mut().zip(&h.gdn) {
+            a.copy_from_slice(ha)?;
+            b.copy_from_slice(hb)?;
+        }
+        for (d, x) in self.raw_tail.iter_mut().zip(&h.raw_tail).chain(self.ple_conv.iter_mut().zip(&h.ple_conv)).chain(self.draft.iter_mut().zip(&h.draft)) {
+            d.copy_from_slice(x)?;
+        }
+        self.ple_history.clone_from(&h.ple_history);
+        (self.pos, self.resets) = (h.pos, h.resets);
+        Ok(())
+    }
 }
 
 impl PrefixCache {
@@ -1216,7 +1273,10 @@ impl PrefixCache {
             && s.committed() == h.len() as u64
             && s.usable().is_ok()
         {
-            return Ok((h.len(), "continue"));
+            let n = h.len();
+            self.kv = prompt[..n].to_vec();
+            self.marks.retain(|m| m.pos as usize <= n);
+            return Ok((n, "continue"));
         }
         if let Some(ck) = &self.ck
             && !self.ck_prompt.is_empty()
@@ -1224,10 +1284,30 @@ impl PrefixCache {
             && prompt.starts_with(&self.ck_prompt)
             && s.rewind(ck).is_ok()
         {
+            let n = self.ck_prompt.len();
             self.hist = Some(self.ck_prompt.clone());
-            return Ok((self.ck_prompt.len(), "rewind"));
+            self.kv = prompt[..n].to_vec();
+            self.marks.retain(|m| m.pos as usize <= n);
+            return Ok((n, "rewind"));
+        }
+        // Q4-21 (ASTRAL_Q4_REUSE_CK): the last mark inside the prefix the prompt shares with the held tokens.
+        let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        if let Some(i) = self.marks.iter().rposition(|m| m.pos as usize <= shared && (m.pos as usize) < prompt.len())
+            && let Some(ck) = self.ck.as_mut()
+        {
+            // The device checkpoint is the staging buffer: the end-of-prompt one it held is gone.
+            self.ck_prompt.clear();
+            if ck.load_host(&self.marks[i]).is_ok() && s.rewind(ck).is_ok() {
+                let n = self.marks[i].pos as usize;
+                self.marks.truncate(i + 1);
+                self.kv.truncate(n);
+                self.hist = Some(self.kv.clone());
+                return Ok((n, "mark"));
+            }
         }
         self.hist = None;
+        self.marks.clear();
+        self.kv.clear();
         s.reset()?;
         Ok((0, "cold"))
     }
@@ -1238,7 +1318,40 @@ impl PrefixCache {
         s.checkpoint(&mut self.ck)?;
         self.ck_prompt = prompt.to_vec();
         self.hist = Some(prompt.to_vec());
+        self.kv = prompt.to_vec();
         Ok(())
+    }
+
+    /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none).
+    pub fn with_marks(every: usize) -> Self {
+        Self { every, ..Self::default() }
+    }
+
+    /// Q4-21: the positions in (start, len) at which a prefill from `start` of a prompt of `len` tokens stops for a mark.
+    pub fn mark_points(&self, start: usize, len: usize) -> Vec<usize> {
+        if self.every == 0 {
+            return Vec::new();
+        }
+        ((start / self.every + 1) * self.every..len).step_by(self.every).collect()
+    }
+
+    /// Q4-21: a host checkpoint at the committed boundary; `held` is the prompt's first committed() tokens.
+    pub fn mark(&mut self, s: &mut Session, held: &[u32]) -> Result<()> {
+        if s.committed() != held.len() as u64 {
+            return Err(bad(format!("mark at {} with {} tokens held", s.committed(), held.len())));
+        }
+        self.ck_prompt.clear();
+        s.checkpoint(&mut self.ck)?;
+        let h = self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?.to_host()?;
+        self.marks.retain(|m| m.pos < h.pos);
+        self.marks.push(h);
+        self.kv = held.to_vec();
+        Ok(())
+    }
+
+    /// Q4-21: the marks held and their host bytes.
+    pub fn marks(&self) -> (usize, usize) {
+        (self.marks.len(), self.marks.iter().map(HostCheckpoint::bytes).sum())
     }
 
     /// After a request that ran to its end: `out` is what it generated, in order; the state holds the prompt and the
@@ -1250,6 +1363,9 @@ impl PrefixCache {
             h.extend_from_slice(&out[..held - prompt.len()]);
             h
         });
+        if let Some(h) = &self.hist {
+            self.kv.clone_from(h);
+        }
     }
 
     /// The held tokens are unknown (a cancelled or failed request); the checkpoint stays until the next reset.

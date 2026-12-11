@@ -94,7 +94,13 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s.commit(0)?;
         s.reset()?;
     }
-    Ok(Backend { s, block, pc: std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(PrefixCache::default) })
+    // Q4-21 (ASTRAL_Q4_REUSE_CK=<tokens>, with REUSE): host checkpoints every so many prompt positions, a multiple of tmax so
+    // that a prefill split at them takes the launches of an unsplit one.
+    let every = match std::env::var("ASTRAL_Q4_REUSE_CK").ok() {
+        None => 0,
+        Some(v) => v.parse::<usize>().ok().filter(|&e| e % cfg.tmax == 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_CK={v}: a multiple of tmax {}", cfg.tmax)))?,
+    };
+    Ok(Backend { s, block, pc: std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every)) })
 }
 
 /// What a request did, for its receipt.
@@ -111,6 +117,8 @@ struct Stats {
     /// Q4-18: the prefix path ("continue", "rewind", "cold"; empty without reuse) and the prompt tokens it skipped.
     reuse: &'static str,
     reused: usize,
+    /// Q4-21 (ASTRAL_Q4_REUSE_CK): the host checkpoints held after the request and their bytes.
+    marks: (usize, usize),
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
@@ -121,7 +129,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 json!({
                     "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                     "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused,
+                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks,
                 }),
             );
         }
@@ -156,6 +164,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
             Ok(f) if *f != "cancelled" => pc.finished(&b.s, &job.prompt, &st.tokens),
             _ => pc.forget(),
         }
+        st.marks = pc.marks();
     }
     end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
     let finish = result?;
@@ -181,12 +190,23 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
     let Backend { s, block, pc } = b;
     let block = *block as u64;
+    let stop = || job.cancel.load(Ordering::Relaxed);
+    let t0 = Instant::now();
+    // Q4-21 (ASTRAL_Q4_REUSE_CK): the prefill up to each mark point, a host checkpoint there.
+    let mut start = start;
+    if let Some(pc) = pc.as_mut() {
+        for m in pc.mark_points(start, job.prompt.len()) {
+            if s.prefill_until(&job.prompt[start..m], stop)?.is_none() {
+                return Ok("cancelled");
+            }
+            pc.mark(s, &job.prompt[..m])?;
+            start = m;
+        }
+    }
     // Q4-18: the state already holds the prompt's first `start` tokens.
     let rest = &job.prompt[start..];
-    let stop = || job.cancel.load(Ordering::Relaxed);
     let cap = u64::from(s.capacity);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-    let t0 = Instant::now();
     if let Some((temp, top_p, seed)) = job.sampling {
         st.mode = "plain-sampled";
         let Some(l) = s.prefill_until(rest, stop)? else { return Ok("cancelled") };
