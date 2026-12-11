@@ -1471,7 +1471,8 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
             let tp = Instant::now();
             let path = sess.propose(tok, Some(&mut det))?;
             let draft_ms = ms(tp);
-            let k = det.cand_ids.len() / path.len();
+            // Candidates come for all block - 1 rows; the path may be shorter (the draft floor), or empty.
+            let k = det.cand_ids.len() / (block - 1).max(1);
             let mut scores = Vec::with_capacity(path.len());
             let mut prev = tok;
             for e in 0..path.len() {
