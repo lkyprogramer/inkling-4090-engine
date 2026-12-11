@@ -428,6 +428,8 @@ impl GemvMatrix {
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lw4`: two stages of 128 + 128 rows of 144 bytes, 128 x 4 f32 and 128 x 4 f16
 /// scales per stage.
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
+/// `astral_gemm_bf16_f16_mw`: two stages of 32 + 320 rows of `GL_LD` (40) halves.
+const BF16_MW_SMEM: u32 = 2 * (32 + 320) * 40 * 2;
 /// Q4-21: one stage of `astral_gemm_q8_0_s8_lws{3,4}`: 128 + 128 rows of 80 bytes, 128 x 2 f32 and 128 x 2 f16 scales.
 const S8WS_STAGE: u32 = 2 * 128 * 80 + 128 * 8 + 128 * 4;
 
@@ -606,6 +608,9 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): `astral_q4_hc_mix_mma_n` / `_mma2n` and `astral_gemm_bf16_f16_mn`, on streams normalised as read.
     hc_mix_mma_n: [Function; 2],
     bf16_mn_fn: Function,
+    /// Q4-21 (`ASTRAL_Q4_BF16_MW=1`): `astral_gemm_bf16_f16_mw`, bf16_mn with 32 rows x every output (n <= 320) per block (same bits).
+    bf16_mw_fn: Function,
+    bf16_mw: bool,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -941,6 +946,12 @@ impl Gemv {
             hc_mix_mma2: f("astral_q4_hc_mix_mma2")?,
             hc_mix_mma_n: [f("astral_q4_hc_mix_mma_n")?, f("astral_q4_hc_mix_mma2n")?],
             bf16_mn_fn: f("astral_gemm_bf16_f16_mn")?,
+            bf16_mw_fn: {
+                let x = f("astral_gemm_bf16_f16_mw")?;
+                x.set_max_dynamic_shared(BF16_MW_SMEM)?;
+                x
+            },
+            bf16_mw: matches!(std::env::var("ASTRAL_Q4_BF16_MW").as_deref(), Ok("1")),
             hc_mix2: matches!(std::env::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
@@ -1142,11 +1153,26 @@ impl Gemv {
         let (mut pq, mut px, mut py, mut pi, mut pw) = (m.qs.device_ptr(), x.dptr(), y.dptr(), inv.dptr(), w.dptr());
         let (mut n, mut k, mut xs, mut t, mut wp) = (m.n, m.k, m.k, rows, wl as u32);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(64), rows.div_ceil(64), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let wide = self.bf16_mw && m.n <= 320;
+        let cfg = match wide {
+            true => LaunchConfig { grid: (rows.div_ceil(32), 1, 1), block: (256, 1, 1), shared_mem_bytes: BF16_MW_SMEM },
+            false => LaunchConfig { grid: (m.n.div_ceil(64), rows.div_ceil(64), 1), block: (256, 1, 1), shared_mem_bytes: 0 },
+        };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc), param(&mut pi), param(&mut pw), param(&mut wp)];
-        // SAFETY: params match astral_gemm_bf16_f16_mn; plane validated at upload, x / y by `check` (x stride k), inv holds k / 2048
-        // values per row and the weight's length divides k and is a multiple of 4 (every 16-byte read in bounds and aligned).
-        unsafe { self.bf16_mn_fn.launch(cfg, stream, &mut params) }
+        // SAFETY: params match astral_gemm_bf16_f16_mn and _mw (taken only with n <= 320, the outputs of its block); plane validated
+        // at upload, x / y by `check` (x stride k), inv holds k / 2048 values per row and the weight's length divides k and is a
+        // multiple of 4 (every 16-byte read in bounds and aligned).
+        unsafe {
+            match wide {
+                true => self.bf16_mw_fn.launch(cfg, stream, &mut params),
+                false => self.bf16_mn_fn.launch(cfg, stream, &mut params),
+            }
+        }
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_BF16_MW`): [`Gemv::launch_bf16_norm`] through `astral_gemm_bf16_f16_mw` where n <= 320.
+    pub fn set_bf16_mw(&mut self, on: bool) {
+        self.bf16_mw = on;
     }
 
     pub fn set_bf16_l(&mut self, on: bool, medium: bool) {

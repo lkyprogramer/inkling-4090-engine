@@ -1088,6 +1088,19 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         stream.synchronize()?;
         let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
         let (t_dz, t_mix, t_ref) = (us(0)?, us(1)?, us(2)?);
+        // ASTRAL_Q4_BF16_MW: the dz GEMM through astral_gemm_bf16_f16_mw (32 rows x all 320 outputs per block), 10 launches timed.
+        g.set_bf16_mw(true);
+        let mut dzw = DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?;
+        g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzw, nt as u32)?;
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzw, nt as u32)?;
+        }
+        ev[1].record(&stream)?;
+        stream.synchronize()?;
+        g.set_bf16_mw(false);
+        let t_mw = us(0)?;
+        let dzw = dzw.to_vec()?;
         let (xa, xb, dza, dzb, ina, inb) = (xa.to_vec()?, xb.to_vec()?, dza.to_vec()?, dzb.to_vec()?, ina.to_vec()?, inb.to_vec()?);
         let nz = dzb.iter().filter(|v| **v != 0.0).count() > dzb.len() / 2 && inb.iter().filter(|v| **v != 0.0).count() > inb.len() / 2;
         out.push(exact(
@@ -1095,6 +1108,12 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             format!("{nt} rows, norm weight {wl}, mix2 {mix2}: x, dz GEMM and mix bit for bit the stored normalised streams"),
             fused && lz && nz && bits(&xa, &xb) && bits(&dza, &dzb) && bits(&ina, &inb),
             Some(format!("x {}, dz {}, mix {}; dz (mn) {t_dz:.1} us vs stored n {t_ref:.1} us, mix {t_mix:.1} us", bits(&xa, &xb), bits(&dza, &dzb), bits(&ina, &inb))),
+        ));
+        out.push(exact(
+            "astral_gemm_bf16_f16_mw",
+            format!("{nt} rows, norm weight {wl}: the dz GEMM bit for bit astral_gemm_bf16_f16_mn"),
+            nz && bits(&dzb, &dzw),
+            Some(format!("mw {t_mw:.1} us vs mn {t_dz:.1} us")),
         ));
     }
     Ok(())

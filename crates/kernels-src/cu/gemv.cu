@@ -5183,6 +5183,97 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mn(const 
     gemm_bf16_f16_t<64u, 64u, true>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_BF16_MW=1): astral_gemm_bf16_f16_mn with each block making 32 rows x every output (N <= 320: 8 warps x 5
+// n8 tiles), so each block reads its rows' f32 streams once instead of once per 64 outputs (5 x on the 320 x 8192 dz matrix). Each
+// output is the same sequence of mma steps on the same f16 values: the same bits. Dynamic shared memory: 2 stages of 32 + 320 rows of
+// GL_LD halves (BF16_MW_SMEM in ops.rs). grid = ceil(T / 32).
+#define MW_BM 32u
+#define MW_NT 5u
+#define MW_BN (8u * MW_NT * 8u)
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                            float* __restrict__ y, unsigned N, unsigned K,
+                                                                            unsigned x_stride, unsigned T,
+                                                                            const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                            const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned char mw_smem[];
+    typedef __half MwRow[GL_LD];
+    MwRow* as = reinterpret_cast<MwRow*>(mw_smem);   // [2][MW_BM]
+    MwRow* bs = as + 2u * MW_BM;                        // [2][MW_BN]
+    const u16* w = reinterpret_cast<const u16*>(qs);
+    const unsigned kb = K / 32u;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.x * MW_BM, wn = warp * (MW_NT * 8u);
+    const unsigned ar = tid >> 3, ac = (tid & 7u) * 4u;
+    float4 ra, nwv;
+    float niv;
+    uint4 rb[MW_NT];
+    auto load = [&](unsigned k0) {
+        ra = m0 + ar < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + ar) * x_stride + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        niv = m0 + ar < T ? ninv[(u64)(m0 + ar) * (K >> 11) + ((k0 + ac) >> 11)] : 0.0f;
+        nwv = *reinterpret_cast<const float4*>(nw + (k0 + ac) % nwp);
+#pragma unroll
+        for (unsigned i = 0; i < MW_NT; ++i) {   // MW_BN rows x 4 chunks of 8 BF16
+            const unsigned idx = tid + 256u * i, r = idx >> 2, part = idx & 3u;
+            rb[i] = r < N ? *reinterpret_cast<const uint4*>(w + (u64)r * K + k0 + part * 8u) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto bf2h = [](unsigned v) -> unsigned {   // two BF16 (lo, hi) to two f16
+        return f16x2_rn(make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)));
+    };
+    auto store = [&](unsigned buf) {
+        const float4 v = make_float4(ra.x * niv * nwv.x, ra.y * niv * nwv.y, ra.z * niv * nwv.z, ra.w * niv * nwv.w);
+        *reinterpret_cast<uint2*>(&as[buf * MW_BM + ar][ac]) = make_uint2(f16x2_rn(make_float2(v.x, v.y)), f16x2_rn(make_float2(v.z, v.w)));
+#pragma unroll
+        for (unsigned i = 0; i < MW_NT; ++i) {
+            const unsigned idx = tid + 256u * i, r = idx >> 2, part = idx & 3u;
+            *reinterpret_cast<uint4*>(&bs[buf * MW_BN + r][part * 8u]) = make_uint4(bf2h(rb[i].x), bf2h(rb[i].y), bf2h(rb[i].z), bf2h(rb[i].w));
+        }
+    };
+    float acc[2][MW_NT][4];
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    load(0u);
+    store(0u);
+    __syncthreads();
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) load((kt + 1u) * 32u);
+        unsigned b[MW_NT][4];   // n8 tile j: k 0-7, 8-15 (the first k16 step), 16-23, 24-31 (the second)
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) ldsm_x4(b[j][0], b[j][1], b[j][2], b[j][3], &bs[buf * MW_BN + wn + j * 8u + (lane & 7u)][(lane >> 3) * 8u]);
+#pragma unroll
+        for (unsigned s = 0; s < 2u; ++s) {
+            unsigned a[2][4];
+#pragma unroll
+            for (unsigned i = 0; i < 2u; ++i) ldsm_x4(a[i][0], a[i][1], a[i][2], a[i][3], &as[buf * MW_BM + i * 16u + (lane & 15u)][s * 16u + (lane >> 4) * 8u]);
+#pragma unroll
+            for (unsigned i = 0; i < 2u; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < MW_NT; ++j) mma_f16(acc[i][j], a[i], b[j][2u * s], b[j][2u * s + 1u]);
+        }
+        if (kt + 1u < kb) store(buf ^ 1u);
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) {
+            const unsigned n = wn + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned r = m0 + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_HC_FUSE=1, P1, with ASTRAL_Q4_HC_MMA): the gated-residual mix's dot products d = up a and its combine in one
 // kernel. A block makes 128 rows (tokens) x 32 hidden units x the S = 4 streams: its B tile row c is weight row (c / 32) H + h0 +
 // c % 32, and warp w's n8 tile j covers stream j, units h0 + 8 (w % 4) .. + 7, so a thread holds every stream's dot product of its
