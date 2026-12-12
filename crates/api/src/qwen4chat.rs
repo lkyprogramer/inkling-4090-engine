@@ -109,6 +109,9 @@ impl Options {
 pub struct Qwen4Chat {
     pub tok: Tokenizer,
     data: Tokenizer,
+    /// Q4-21 (`ASTRAL_Q4_TOK_PAR=1`, default off): a data segment of TOK_PAR_MIN bytes or more is tokenised in pieces on up
+    /// to TOK_PAR threads ([`par_pieces`]).
+    par: bool,
     pub c: Controls,
     /// Q4-21 (`ASTRAL_Q4_TOK_CACHE=1`, default off): the token ids of the last SEG_CACHE data segments of at least
     /// SEG_CACHE_MIN bytes, so that a conversation sent again (a tool loop, a follow-up) does not tokenise its long turns again.
@@ -118,6 +121,38 @@ pub struct Qwen4Chat {
 
 const SEG_CACHE: usize = 8;
 const SEG_CACHE_MIN: usize = 8192;
+const TOK_PAR: usize = 16;
+const TOK_PAR_MIN: usize = 65536;
+
+/// Q4-21: `text` cut into at most `n` pieces whose ids, joined, are the whole text's: each cut is right after a '\n' that a
+/// letter or digit follows. The pre-tokeniser's pattern never matches across that pair (its letter run's one-character
+/// prefix excludes \r and \n, a punctuation run's newlines end it, and the whitespace runs hold no letter or digit), so a
+/// pre-token ends at every such cut, and BPE runs within pre-tokens.
+pub fn par_pieces(text: &str, n: usize) -> Vec<&str> {
+    let b = text.as_bytes();
+    let mut cuts = vec![0];
+    for k in 1..n {
+        let mut i = (text.len() * k / n).max(cuts[cuts.len() - 1] + 1);
+        let found = loop {
+            match b.get(i..).and_then(|r| r.iter().position(|&c| c == b'\n')) {
+                None => break None,
+                Some(j) => {
+                    let at = i + j + 1;
+                    if text[at..].chars().next().is_some_and(char::is_alphanumeric) {
+                        break Some(at);
+                    }
+                    i = at;
+                }
+            }
+        };
+        match found {
+            Some(at) if at < text.len() => cuts.push(at),
+            _ => break,
+        }
+    }
+    cuts.push(text.len());
+    cuts.windows(2).map(|w| &text[w[0]..w[1]]).filter(|p| !p.is_empty()).collect()
+}
 
 thread_local! {
     /// Q4-21: set on this thread while a request only counts tokens ([`without_cache_insert`]).
@@ -200,7 +235,8 @@ impl Qwen4Chat {
             return Err("protocol control token ids must be distinct".into());
         }
         let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_some_and(|v| v == "1");
-        Ok(Self { tok, data, c, seg_cache: None }.with_seg_cache(cache))
+        let par = std::env::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
+        Ok(Self { tok, data, c, seg_cache: None, par }.with_seg_cache(cache))
     }
 
     /// Q4-21: with `on`, data segments of at least SEG_CACHE_MIN bytes are tokenised once ([`Qwen4Chat::seg_cache`]).
@@ -226,10 +262,34 @@ impl Qwen4Chat {
         Self::enc(&self.tok, out, text)
     }
 
+    /// Q4-21: a data segment's ids, in pieces on threads when it is long and TOK_PAR is on.
+    fn enc_data(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+        if !self.par || text.len() < TOK_PAR_MIN {
+            return Self::enc(&self.data, out, text);
+        }
+        let pieces = par_pieces(text, TOK_PAR);
+        let ids: Vec<Result<Vec<u32>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = pieces
+                .iter()
+                .map(|p| {
+                    sc.spawn(move || {
+                        let mut v = Vec::new();
+                        Self::enc(&self.data, &mut v, p).map(|()| v)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("tokenize: a piece's thread panicked".into()))).collect()
+        });
+        for v in ids {
+            out.extend_from_slice(&v?);
+        }
+        Ok(())
+    }
+
     /// A data segment.
     fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
         let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN) else {
-            return Self::enc(&self.data, out, text);
+            return self.enc_data(out, text);
         };
         if let Ok(c) = cache.lock()
             && let Some((_, ids)) = c.iter().find(|(s, _)| s == text)
@@ -238,7 +298,7 @@ impl Qwen4Chat {
             return Ok(());
         }
         let mut ids = Vec::new();
-        Self::enc(&self.data, &mut ids, text)?;
+        self.enc_data(&mut ids, text)?;
         out.extend_from_slice(&ids);
         if NO_INSERT.get() {
             return Ok(());
@@ -759,6 +819,47 @@ mod tests {
             t
         };
         Qwen4Chat::with(build(true), build(false)).unwrap()
+    }
+
+    #[test]
+    fn par_pieces_cut_after_newlines() {
+        let t: String = (0..5000).map(|i| format!("line {i}, text.\n  indented\n\n{}\n", i % 7)).collect();
+        let p = par_pieces(&t, 16);
+        assert!(p.len() > 8 && p.concat() == t);
+        assert!(p[1..].iter().all(|s| s.chars().next().is_some_and(char::is_alphanumeric)));
+        assert!(p[..p.len() - 1].iter().all(|s| s.ends_with('\n')));
+        assert_eq!(par_pieces("no newline here", 4), vec!["no newline here"]);
+    }
+
+    /// Q4-21: with the release's tokenizer (ASTRAL_Q4_TOK_TEST_JSON) and a long text (ASTRAL_Q4_TOK_TEST_TEXT), the pieces'
+    /// ids joined equal the whole text's, for the text and for cuts of it at a few offsets (skipped without the files).
+    #[test]
+    fn par_pieces_keep_real_ids() {
+        let (Some(j), Some(t)) = (std::env::var_os("ASTRAL_Q4_TOK_TEST_JSON"), std::env::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
+            return;
+        };
+        let q = Qwen4Chat::from_file(std::path::Path::new(&j)).unwrap();
+        let all = String::from_utf8_lossy(&std::fs::read(t).unwrap()).into_owned();
+        let mut n = 0;
+        for (a, len) in [(0usize, 1usize << 20), (12_345, 3 << 20), (777, 300_000), (0, all.len())] {
+            let (mut a, mut e) = (a.min(all.len()), (a + len).min(all.len()));
+            while !all.is_char_boundary(a) {
+                a += 1;
+            }
+            while !all.is_char_boundary(e) {
+                e -= 1;
+            }
+            let text = &all[a..e];
+            let mut whole = Vec::new();
+            Qwen4Chat::enc(&q.data, &mut whole, text).unwrap();
+            let mut parts = Vec::new();
+            for p in par_pieces(text, TOK_PAR) {
+                Qwen4Chat::enc(&q.data, &mut parts, p).unwrap();
+            }
+            assert_eq!(parts, whole, "text at {a}..{e}");
+            n += whole.len();
+        }
+        eprintln!("par_pieces_keep_real_ids: {n} ids equal");
     }
 
     #[test]
