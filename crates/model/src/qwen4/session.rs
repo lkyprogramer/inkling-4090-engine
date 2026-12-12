@@ -105,6 +105,10 @@ struct Load<'a> {
     experts_gguf: Option<Gguf>,
     /// C1: the trunk's HC mixers' down / inject stacks in Q8_0 (`ASTRAL_Q4_HC_Q8=1`, a numeric change).
     hc_q8: bool,
+    /// Q4-21 (`ASTRAL_Q4_OVERLAY=<dir>`; Swift): tensors read from this set instead of the checkpoint (same names, dtypes and
+    /// shapes), and the names read from it so far.
+    overlay: Option<&'a SafetensorsSet>,
+    overlaid: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
@@ -172,6 +176,15 @@ impl Load<'_> {
     fn read(&self, name: &str) -> Result<(String, Vec<u64>, Vec<u8>)> {
         let full = Self::full(name);
         let t = self.set.tensor(&full).ok_or_else(|| bad(format!("missing tensor {full}")))?;
+        if let Some(o) = self.overlay
+            && let Some(v) = o.tensor(&full)
+        {
+            if v.dtype != t.dtype || v.shape != t.shape {
+                return Err(bad(format!("overlay {full}: {} {:?} where the checkpoint has {} {:?}", v.dtype, v.shape, t.dtype, t.shape)));
+            }
+            self.overlaid.lock().map_err(|_| bad("overlay lock".into()))?.insert(full.clone());
+            return Ok((v.dtype.clone(), v.shape.clone(), o.read(&full, 4 << 30)?));
+        }
         let (dtype, shape) = (t.dtype.clone(), t.shape.clone());
         Ok((dtype, shape, self.set.read(&full, 4 << 30)?))
     }
@@ -589,7 +602,10 @@ impl Weights {
             v => return Err(bad(format!("ASTRAL_Q4_HC_Q8={v:?}: want 0 or 1"))),
         };
         let dense = if hc_q8 { format!("{dense} + hc q8") } else { dense };
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, experts_gguf, hc_q8 };
+        // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
+        // same names (a numeric change); every overlay tensor must be one the load reads.
+        let overlay = std::env::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -702,6 +718,17 @@ impl Weights {
         let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
         let lm_head = l.dense("lm_head", &["lm_head.weight".to_string()])?;
         let bytes = l.bytes;
+        let dense = match &overlay {
+            None => dense,
+            Some(o) => {
+                let used = l.overlaid.lock().map_err(|_| bad("overlay lock".into()))?;
+                let unused: Vec<&str> = o.names().filter(|n| !used.contains(*n)).collect();
+                if !unused.is_empty() {
+                    return Err(bad(format!("ASTRAL_Q4_OVERLAY: {} tensors the load does not read, e.g. {:?}", unused.len(), &unused[..unused.len().min(4)])));
+                }
+                format!("{dense} + overlay {}", used.len())
+            }
+        };
         let arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
         let experts = match &l.experts_gguf {
             None => "nvfp4".to_string(),
@@ -2651,7 +2678,18 @@ impl Session {
             return Err(bad(format!("MTP depth {depth}: needs 1..={} (lmax - 1)", self.s.lmax.saturating_sub(1))));
         }
         let sp = self.w.spec.clone();
-        let mut l = Load { set: &self.w.set, ctx: &self.ctx, bytes: 0, dense_q8: false, dense_b128: false, dense_keep: Vec::new(), experts_gguf: None, hc_q8: false };
+        let mut l = Load {
+            set: &self.w.set,
+            ctx: &self.ctx,
+            bytes: 0,
+            dense_q8: false,
+            dense_b128: false,
+            dense_keep: Vec::new(),
+            experts_gguf: None,
+            hc_q8: false,
+            overlay: None,
+            overlaid: Default::default(),
+        };
         let w = MtpWeights::load(&mut l, &sp)?;
         let q = &sp.qsa;
         let (h, st) = (sp.hidden as usize, sp.hc.streams as usize);

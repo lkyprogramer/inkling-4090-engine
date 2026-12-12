@@ -98,6 +98,11 @@ impl SafetensorsSet {
         self.index.keys().map(String::as_str)
     }
 
+    /// Every tensor name of the set, sorted.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+
     pub fn shard_names(&self) -> impl Iterator<Item = &str> {
         self.shards.iter().map(|(f, _)| f.as_str())
     }
