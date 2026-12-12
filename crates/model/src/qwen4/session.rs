@@ -1213,6 +1213,10 @@ pub struct PrefixCache {
     step: usize,
     marks: Vec<HostCheckpoint>,
     kv: Vec<u32>,
+    /// Q4-21 (`ASTRAL_Q4_REUSE_TAIL=<n>`, 0: off; audit F5): also a host checkpoint at the end of each prompt's prefill (from the
+    /// end-of-prompt checkpoint, no second device copy), the newest `tails` kept: a session that grows in small appends takes
+    /// no grid marks, and a history edited inside its last turn then rewinds to the previous request's prompt end.
+    tails: usize,
     /// Page-locked blocks of dropped marks, reused by later ones.
     pool: Vec<PinnedBuffer<f32>>,
     /// The stream marks are copied to the host on, beside the prefill ([`PrefixCache::reserve`] makes it), and whether a copy
@@ -1227,6 +1231,8 @@ pub struct PrefixCache {
 /// order [`Checkpoint::parts`] lists them.
 pub struct HostCheckpoint {
     pos: u32,
+    /// Taken at a prompt's end ([`PrefixCache::prefilled`]), not at a grid point.
+    tail: bool,
     resets: u64,
     buf: PinnedBuffer<f32>,
     ple_history: Vec<i64>,
@@ -1352,7 +1358,46 @@ impl PrefixCache {
         self.ck_prompt = prompt.to_vec();
         self.hist = Some(prompt.to_vec());
         self.kv = prompt.to_vec();
+        self.tail_mark(s)
+    }
+
+    /// Q4-21 (ASTRAL_Q4_REUSE_TAIL): the end-of-prompt checkpoint copied to a host mark on the copy stream (after the device
+    /// checkpoint, no host wait); the oldest tail marks beyond `tails` go back to the pool.
+    fn tail_mark(&mut self, s: &Session) -> Result<()> {
+        if self.tails == 0 || self.copy.is_none() || self.ready.is_none() {
+            return Ok(());
+        }
+        let Some((pos, floats)) = self.ck.as_ref().map(|c| (c.pos, c.floats())) else { return Ok(()) };
+        self.drop_marks(|p| p < pos as usize);
+        let ntail = self.marks.iter().filter(|m| m.tail).count();
+        if ntail >= self.tails {
+            let old: Vec<u32> = self.marks.iter().filter(|m| m.tail).take(ntail + 1 - self.tails).map(|m| m.pos).collect();
+            self.drop_marks(|p| !old.contains(&(p as u32)));
+        }
+        let buf = match self.pool.pop() {
+            Some(b) if b.len() == floats => b,
+            _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
+        };
+        let mut h = HostCheckpoint { pos, tail: true, resets: 0, buf, ple_history: Vec::new() };
+        if let (Some(c), Some(e)) = (&self.copy, &self.ready) {
+            e.record(&s.stream)?;
+            c.wait_event(e)?;
+        }
+        self.pending = true;
+        let r = s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("tail mark: no checkpoint".into()))?, &mut h, self.copy.as_ref());
+        if r.is_err() {
+            let _ = self.settle();
+        }
+        r?;
+        self.marks.push(h);
         Ok(())
+    }
+
+    /// Q4-21 (ASTRAL_Q4_REUSE_TAIL): keep a host mark at each of the last `n` prompt ends (needs marks: `every` > 0 and
+    /// [`PrefixCache::reserve`]).
+    pub fn with_tails(mut self, n: usize) -> Self {
+        self.tails = n;
+        self
     }
 
     /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none) of a session launching
@@ -1403,7 +1448,7 @@ impl PrefixCache {
             Some(b) if b.len() == floats => b,
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
-        let mut h = HostCheckpoint { pos, resets: 0, buf, ple_history: Vec::new() };
+        let mut h = HostCheckpoint { pos, tail: false, resets: 0, buf, ple_history: Vec::new() };
         // Q4-21 (audit F6): pending before the copies are queued, and on a failure part-way the queued ones are waited for
         // before the block is freed.
         self.pending = self.copy.is_some();

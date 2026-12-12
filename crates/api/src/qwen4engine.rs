@@ -100,15 +100,20 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 0,
         Some(v) => v.parse::<usize>().ok().filter(|&e| e % cfg.tmax == 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_CK={v}: a multiple of tmax {}", cfg.tmax)))?,
     };
-    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax));
+    // Q4-21 (ASTRAL_Q4_REUSE_TAIL=<n>, with REUSE_CK; audit F5): also a host mark at each of the last n prompt ends.
+    let tails = match std::env::var("ASTRAL_Q4_REUSE_TAIL").ok() {
+        None => 0,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 8 && (n == 0 || every > 0)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_TAIL={v}: 0..=8, with ASTRAL_Q4_REUSE_CK")))?,
+    };
+    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
         // Page-locked blocks for every mark a full context takes, allocated before the first request.
-        let n = (s.capacity as usize - 1) / every;
+        let n = (s.capacity as usize - 1) / every + tails;
         pc.reserve(&mut s, n)?;
         s.reset()?;
-        eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions)");
+        eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends)");
     }
     Ok(Backend { s, block, pc })
 }
