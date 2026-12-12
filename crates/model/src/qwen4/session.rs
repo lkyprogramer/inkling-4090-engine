@@ -3426,6 +3426,10 @@ impl Session {
         // window + block before it: a launch before them is not fed, the launch holding their start from there on.
         let start = self.pos as usize;
         let need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
+        // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
+        // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
+        // output) until its own prefill refills it.
+        let last = std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
         // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
         // an earlier launch's logits).
         let nl0 = std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
@@ -3435,7 +3439,8 @@ impl Session {
                 self.staged = None;
                 return Ok(false);
             }
-            let upto = start + marks.get(next).copied().unwrap_or(tokens.len());
+            let stop_at = if last && next < marks.len() { marks.len() - 1 } else { next };
+            let upto = start + marks.get(stop_at).copied().unwrap_or(tokens.len());
             self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
             let first = need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
             self.dfeed_skip = first >= chunk.len();
