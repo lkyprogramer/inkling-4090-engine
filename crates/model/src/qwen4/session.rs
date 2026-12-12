@@ -3397,6 +3397,9 @@ impl Session {
         // window + block before it: a launch before them is not fed, the launch holding their start from there on.
         let start = self.pos as usize;
         let need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
+        // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
+        // an earlier launch's logits).
+        let nl0 = std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
         let mut next = 0;
         for (i, chunk) in chunks.iter().enumerate() {
             if stop() {
@@ -3408,7 +3411,8 @@ impl Session {
             let first = need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
             self.dfeed_skip = first >= chunk.len();
             self.dfeed_first = first.min(chunk.len());
-            let r = self.plain(chunk, 1, None, None, None);
+            let nl = if nl0 && i + 1 < chunks.len() { 0 } else { 1 };
+            let r = self.plain(chunk, nl, None, None, None);
             self.dfeed_skip = false;
             self.dfeed_first = 0;
             self.prefetch = None;
