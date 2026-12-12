@@ -2942,6 +2942,37 @@ impl Session {
         self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
     }
 
+    /// Q4-21 (`ASTRAL_Q4_PLE_WARM=1`; P-E): reads the embedding table and the PLE table once with `threads` readers, so that the
+    /// page cache holds them when requests come. [`Self::prepare`] reads their rows at every prefill; after a server load the
+    /// page cache held only part of them, and a new text prefilled 3-8 % slower than a repeated one (probes, v3.0.369). Returns
+    /// the bytes read.
+    pub fn warm_host_tables(&self, threads: usize) -> Result<u64> {
+        const PIECE: u64 = 64 << 20;
+        let emb = self.w.set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad("warm: no embed_tokens".into()))?;
+        let mut locs = vec![emb];
+        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
+            locs.extend(p.parts.iter().cloned());
+        }
+        let pieces: Vec<(&TensorLoc, u64, u64)> = locs.iter().flat_map(|l| (0..l.tensor().len.div_ceil(PIECE)).map(move |i| (l, i * PIECE, (l.tensor().len - i * PIECE).min(PIECE)))).collect();
+        let (set, threads) = (&*self.w.set, threads.clamp(1, 16));
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|k| {
+                    let pieces = &pieces;
+                    sc.spawn(move || -> Result<()> {
+                        let mut buf = vec![0u8; PIECE as usize];
+                        for &(l, at, n) in pieces.iter().skip(k).step_by(threads) {
+                            set.read_located(l, at, &mut buf[..n as usize])?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("warm reader thread panicked".into()))?)
+        })?;
+        Ok(pieces.iter().map(|p| p.2).sum())
+    }
+
     /// The host side of [`Self::upload`]: embedding rows and PLE rows of `tokens` after PLE history `hist` (left unchanged;
     /// the history after them is returned in the result).
     fn prepare(&self, tokens: &[u32], hist: &[i64]) -> Result<Staged> {

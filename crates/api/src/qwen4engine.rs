@@ -125,6 +125,13 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends)");
     }
     let flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+    // Q4-21 (ASTRAL_Q4_PLE_WARM=1; P-E): the embedding and PLE tables read into the page cache before the first request (their
+    // rows are read from the files at every prefill; rows the cache lost to the load were disk reads in the first requests).
+    if flag("ASTRAL_Q4_PLE_WARM") {
+        let t0 = std::time::Instant::now();
+        let n = s.warm_host_tables(4)?;
+        eprintln!("astral: embedding and PLE tables read ({:.2} GiB in {:.1} s)", n as f64 / f64::from(1u32 << 30), t0.elapsed().as_secs_f64());
+    }
     let spec_lead = match std::env::var("ASTRAL_Q4_SPEC_SAMPLE_LEAD").ok() {
         None => 4,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
@@ -213,7 +220,13 @@ fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut 
     for (j, &x) in accepted.iter().chain(std::iter::once(&next)).enumerate() {
         *fin = emit(job, st, x);
         if let Some(f) = *fin {
-            return if j >= accepted.len() { accepted.len() } else if f == "stop" { j } else { j + 1 };
+            return if j >= accepted.len() {
+                accepted.len()
+            } else if f == "stop" {
+                j
+            } else {
+                j + 1
+            };
         }
     }
     accepted.len()
