@@ -41,6 +41,9 @@ struct Backend {
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE=1`): sampled requests in speculative rounds (the draft's tokens accepted with the target's
     /// probability, a rejected one replaced from the rest: the target's distribution).
     spec_sample: bool,
+    /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE_LEAD=<n>`, default 4): plain steps before the speculative rounds of a sampled request, so that its
+    /// first visible text (after the opening tokens a client does not show) is not held for a round (HX16).
+    spec_lead: usize,
 }
 
 /// Loads the model on a new engine thread and returns once it is ready to serve.
@@ -122,7 +125,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends)");
     }
     let flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE") })
+    let spec_lead = match std::env::var("ASTRAL_Q4_SPEC_SAMPLE_LEAD").ok() {
+        None => 4,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
+    };
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead })
 }
 
 /// What a request did, for its receipt.
@@ -212,8 +219,8 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
-    let Backend { s, block, pc, gpu_sample, spec_sample } = b;
-    let (gpu_sample, spec_sample) = (*gpu_sample, *spec_sample);
+    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead } = b;
+    let (gpu_sample, spec_sample, spec_lead) = (*gpu_sample, *spec_sample, *spec_lead);
     let block = *block as u64;
     let stop = || job.cancel.load(Ordering::Relaxed);
     let t0 = Instant::now();
@@ -242,6 +249,17 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
         let mut fin = emit(job, st, t);
         if spec_sample && job.use_draft && s.draft().is_some() {
             st.mode = "spec-sampled";
+            for _ in 0..spec_lead {
+                if fin.is_some() {
+                    break;
+                }
+                if s.committed() >= cap {
+                    fin = Some("length");
+                    break;
+                }
+                t = sampled_step(s, st, &sp, gpu_sample, t)?;
+                fin = emit(job, st, t);
+            }
             while fin.is_none() {
                 if s.committed() + block > cap {
                     fin = Some("length");
@@ -299,20 +317,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 fin = Some("length");
                 break;
             }
-            let row = if gpu_sample {
-                s.step_launch(t)?;
-                match s.cand_rows(1, span, sp.top_k as usize)?.pop() {
-                    Some((m, Some(c))) => (m, c),
-                    _ => {
-                        st.sample_full_rows += 1;
-                        host_cands(&s.logits_row(0)?, span)
-                    }
-                }
-            } else {
-                host_cands(&s.step(t)?, span)
-            };
-            let (w, mass) = sp.dist(row);
-            t = pick(&w, unit(seed, s.committed()) * mass);
+            t = sampled_step(s, st, &sp, gpu_sample, t)?;
             fin = emit(job, st, t);
         }
         st.decode_ms = ms(td);
@@ -371,6 +376,25 @@ fn unit(seed: u64, pos: u64) -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Q4-21: one plain step of a sampled request: consumes `t` and draws the next token (candidates on the GPU with `gpu`).
+fn sampled_step(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, t: u32) -> Result<u32> {
+    let span = sp.span();
+    let row = if gpu {
+        s.step_launch(t)?;
+        match s.cand_rows(1, span, sp.top_k as usize)?.pop() {
+            Some((m, Some(c))) => (m, c),
+            _ => {
+                st.sample_full_rows += 1;
+                host_cands(&s.logits_row(0)?, span)
+            }
+        }
+    } else {
+        host_cands(&s.step(t)?, span)
+    };
+    let (w, mass) = sp.dist(row);
+    Ok(pick(&w, unit(sp.seed, s.committed()) * mass))
 }
 
 /// Q4-21: a draw never takes a token whose weight exp((logit - max) / temperature) is below exp(-SAMPLE_NATS), about 2e-9
