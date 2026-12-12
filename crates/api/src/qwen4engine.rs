@@ -205,6 +205,20 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// Q4-21: sends a speculative round's accepted drafts and then `next` until the request ends; returns how many drafts the
+/// session keeps (commits). A draft that is a stop token ends the request unsent: it and the drafts after it are not kept, so the
+/// state holds the prompt and exactly the tokens sent, and the next request of the conversation continues from it (HX17: a stop
+/// among the accepted drafts left the state past the history, and the next request rewound and prefilled the answer again).
+fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut Option<&'static str>) -> usize {
+    for (j, &x) in accepted.iter().chain(std::iter::once(&next)).enumerate() {
+        *fin = emit(job, st, x);
+        if let Some(f) = *fin {
+            return if j >= accepted.len() { accepted.len() } else if f == "stop" { j } else { j + 1 };
+        }
+    }
+    accepted.len()
+}
+
 /// Sends one token; Some(finish) when the request is over (a stop token, a cancel or the length).
 fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     if job.stop_ids.contains(&t) {
@@ -298,16 +312,11 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                         None => next = pick(&w, unit(seed, pos) * mass),
                     }
                 }
-                s.commit(acc)?;
+                t = next;
+                let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
+                s.commit(kept)?;
                 st.rounds += 1;
                 st.accepted += acc;
-                t = next;
-                for &x in drafts[..acc].iter().chain(std::iter::once(&t)) {
-                    fin = emit(job, st, x);
-                    if fin.is_some() {
-                        break;
-                    }
-                }
             }
             st.decode_ms = ms(td);
             return Ok(fin.unwrap_or("length"));
@@ -343,16 +352,11 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
             step.extend_from_slice(&drafts);
             let choice = s.verify_greedy(&step)?;
             let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
-            s.commit(acc)?;
+            t = choice[acc];
+            let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
+            s.commit(kept)?;
             st.rounds += 1;
             st.accepted += acc;
-            t = choice[acc];
-            for &x in drafts[..acc].iter().chain(std::iter::once(&t)) {
-                fin = emit(job, st, x);
-                if fin.is_some() {
-                    break;
-                }
-            }
         }
     } else {
         st.mode = "plain";
@@ -484,7 +488,30 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{host_cands, judge, pick, unit, Sampling};
+    use super::{emit_round, host_cands, judge, pick, unit, Sampling, Stats};
+    use crate::engine::{Event, Job};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn a_round_keeps_only_the_tokens_it_sent() {
+        // Q4-21 (HX17): a stop among the accepted drafts ends the request unsent and is not kept (nor the drafts after it); a
+        // length end keeps the token that reached it; a round that does not end keeps every accepted draft.
+        let run = |max_tokens: usize, acc: &[u32], next: u32| {
+            let (tx, rx) = mpsc::channel();
+            let job = Job { prompt: vec![1], max_tokens, stop_ids: vec![99], use_draft: true, sampling: None, top_k: 0, cancel: Arc::new(AtomicBool::new(false)), tx, trace: None };
+            let (mut st, mut fin) = (Stats::default(), None);
+            let kept = emit_round(&job, &mut st, acc, next, &mut fin);
+            drop(job);
+            let sent: Vec<u32> = rx.iter().filter_map(|e| if let Event::Token(t) = e { Some(t) } else { None }).collect();
+            (kept, fin, sent)
+        };
+        assert_eq!(run(100, &[1, 2, 99, 4], 5), (2, Some("stop"), vec![1, 2]));
+        assert_eq!(run(100, &[1, 2], 99), (2, Some("stop"), vec![1, 2]));
+        assert_eq!(run(2, &[1, 2, 3], 4), (2, Some("length"), vec![1, 2]));
+        assert_eq!(run(100, &[1, 2, 3], 4), (3, None, vec![1, 2, 3, 4]));
+        assert_eq!(run(100, &[], 99), (0, Some("stop"), vec![]));
+    }
 
     /// The token at `pos` drawn from a whole logits row (the plain sampled path).
     fn sample(l: &[f32], temp: f32, top_p: f32, top_k: u32, seed: u64, pos: u64) -> u32 {
