@@ -849,7 +849,10 @@ mod tests {
         // Q4-21 (audit F1): a bare tool definition (no {"type": "function"} wrapper) types its arguments as the wrapped one does.
         let q = toy();
         let raw = "\n<function=f>\n<parameter=s>\n123\n</parameter>\n</function>\n";
-        for tools in [json!([{"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}]), json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}}])] {
+        for tools in [
+            json!([{"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}]),
+            json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}}]),
+        ] {
             let p = q.parser(Options::from_body(&json!({})).unwrap(), Some(&tools));
             assert_eq!(parse_call(raw, &p.tools).unwrap().1["s"], json!("123"), "{tools}");
         }
