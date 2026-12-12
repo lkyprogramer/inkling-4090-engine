@@ -890,8 +890,9 @@ struct Scratch {
     choice: DeviceBuffer<i32>,
     /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): the per-block partials of the greedy choice (up to ARGMAX_MB_ROWS rows).
     choice_part: DeviceBuffer<u32>,
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]), allocated at first use.
-    cand: Option<DeviceBuffer<u32>>,
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]) and their per-row
+    /// spans, allocated at first use.
+    cand: Option<(DeviceBuffer<u32>, DeviceBuffer<f32>)>,
 }
 
 struct Ops {
@@ -1197,6 +1198,8 @@ impl Checkpoint {
 
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most candidates [`Session::cand_rows`] returns for one row.
 pub const SAMPLE_CAP: usize = 4096;
+/// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most `astral_q4_sample_cand` launches [`Session::cand_rows`] makes.
+pub const SAMPLE_TRIES: usize = 10;
 
 /// Q4-18: what one session keeps between requests to skip a prompt's computed prefix: the tokens its state holds
 /// (when known) and the last prompt with the checkpoint taken right after its prefill. A new prompt that extends the
@@ -3353,28 +3356,51 @@ impl Session {
 
     /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the sampling candidates of the last launch's first `rows` logits rows, found on the device
     /// (`astral_q4_sample_cand`): per row its largest finite logit and every finite (index, logit) within `span` of it, in no
-    /// fixed order; None for a row with more than [`SAMPLE_CAP`] (read it with [`Session::logits_row`]).
-    pub fn cand_rows(&mut self, rows: usize, span: f32) -> Result<Vec<(f32, Option<Vec<(u32, f32)>>)>> {
+    /// fixed order. A row with more than [`SAMPLE_CAP`] of them: with `top_k` > 0 its span is narrowed (bisection, at most
+    /// [`SAMPLE_TRIES`] launches) until it holds between top_k and SAMPLE_CAP, which contain its top_k exactly (every logit at or
+    /// above the k-th largest); otherwise, or when no span fits, None (read the row with [`Session::logits_row`]).
+    pub fn cand_rows(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<(f32, Option<Vec<(u32, f32)>>)>> {
         let v = self.w.spec.vocab as usize;
-        let need = 2 * rows * (1 + SAMPLE_CAP);
-        if self.s.cand.as_ref().is_none_or(|b| b.len() < need) {
-            self.s.cand = Some(DeviceBuffer::zeroed(&self.ctx, need.max(2 * self.s.lmax * (1 + SAMPLE_CAP)))?);
+        let lmax = self.s.lmax.max(rows);
+        if self.s.cand.as_ref().is_none_or(|b| b.1.len() < rows) {
+            self.s.cand = Some((DeviceBuffer::zeroed(&self.ctx, 2 * lmax * (1 + SAMPLE_CAP))?, DeviceBuffer::zeroed(&self.ctx, lmax)?));
         }
-        let buf = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
-        self.ops.q4.sample_cand(&self.stream, &self.s.logits, v as u32, v, span, SAMPLE_CAP as u32, buf, rows as u32)?;
-        self.stream.synchronize()?;
-        let head = buf.to_vec_range(0, 2 * rows)?;
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let (max, n) = (f32::from_bits(head[2 * r]), head[2 * r + 1] as usize);
-            if n > SAMPLE_CAP {
-                out.push((max, None));
-                continue;
+        let (buf, spans) = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
+        let mut out: Vec<Option<(f32, Option<Vec<(u32, f32)>>)>> = vec![None; rows];
+        let (mut lo, mut hi, mut cur) = (vec![0.0f32; rows], vec![span; rows], vec![span; rows]);
+        for t in 0..SAMPLE_TRIES {
+            let mut sp = vec![-1.0f32; spans.len()];
+            for r in (0..rows).filter(|&r| out[r].is_none()) {
+                sp[r] = cur[r];
             }
-            let body = if n == 0 { Vec::new() } else { buf.to_vec_range(2 * rows + 2 * SAMPLE_CAP * r, 2 * n)? };
-            out.push((max, Some(body.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect())));
+            spans.copy_from_slice(&sp)?;
+            self.ops.q4.sample_cand(&self.stream, &self.s.logits, v as u32, v, &*spans, SAMPLE_CAP as u32, &mut *buf, rows as u32)?;
+            self.stream.synchronize()?;
+            let head = buf.to_vec_range(0, 2 * rows)?;
+            for r in 0..rows {
+                if out[r].is_some() {
+                    continue;
+                }
+                let (max, n) = (f32::from_bits(head[2 * r]), head[2 * r + 1] as usize);
+                if n <= SAMPLE_CAP && (t == 0 || n >= top_k) {
+                    let body = if n == 0 { Vec::new() } else { buf.to_vec_range(2 * rows + 2 * SAMPLE_CAP * r, 2 * n)? };
+                    out[r] = Some((max, Some(body.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect())));
+                } else if top_k == 0 || t + 1 == SAMPLE_TRIES {
+                    out[r] = Some((max, None));
+                } else {
+                    if n > SAMPLE_CAP {
+                        hi[r] = cur[r];
+                    } else {
+                        lo[r] = cur[r];
+                    }
+                    cur[r] = if lo[r] == 0.0 { hi[r] / 4.0 } else { 0.5 * (lo[r] + hi[r]) };
+                }
+            }
+            if out.iter().all(Option::is_some) {
+                break;
+            }
         }
-        Ok(out)
+        out.into_iter().map(|o| o.ok_or_else(|| bad("cand_rows: a row left open".into()))).collect()
     }
 
     /// Q4-14: [`Session::step`] returning the greedy choice after the token.

@@ -1490,18 +1490,20 @@ impl Qwen4Ops {
         Self::go(&self.argmax_fin, s, Self::cfg((rows, 1, 1), 128, 0), &mut p)
     }
 
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): per row `r` of `rows` rows of `n` logits (`stride` apart), `out[2r]` = the bits of its
-    /// largest finite logit `m` (-inf when none), `out[2r + 1]` = how many finite logits lie in `[m - span, m]` (can pass `cap`),
-    /// and the first `min(count, cap)` as {index, logit bits} pairs, unordered, at `2 rows + 2 cap r`.
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): per row `r` of `rows` rows of `n` logits (`stride` apart; skipped when `spans[r] < 0`),
+    /// `out[2r]` = the bits of its largest finite logit `m` (-inf when none), `out[2r + 1]` = how many finite logits lie in
+    /// `[m - spans[r], m]` (can pass `cap`), and the first `min(count, cap)` as {index, logit bits} pairs, unordered, at
+    /// `2 rows + 2 cap r`.
     #[allow(clippy::too_many_arguments)]
-    pub fn sample_cand(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, span: f32, cap: u32, out: &mut impl DevMut<u32>, rows: u32) -> Result<()> {
-        if rows == 0 || n == 0 || cap == 0 || n as usize > stride || stride > u32::MAX as usize || span.is_nan() || span < 0.0 {
-            return Err(invalid(format!("qwen4 sample_cand: {rows} rows of {n} (stride {stride}), cap {cap}, span {span}")));
+    pub fn sample_cand(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, spans: &impl Dev<f32>, cap: u32, out: &mut impl DevMut<u32>, rows: u32) -> Result<()> {
+        if rows == 0 || n == 0 || cap == 0 || n as usize > stride || stride > u32::MAX as usize {
+            return Err(invalid(format!("qwen4 sample_cand: {rows} rows of {n} (stride {stride}), cap {cap}")));
         }
         need("sample_cand x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
+        need("sample_cand spans", spans.dlen(), rows as usize)?;
         need("sample_cand out", out.dlen(), 2 * rows as usize * (1 + cap as usize))?;
-        let (mut px, mut nn, mut st, mut sp, mut c, mut po) = (x.dptr(), n, stride as u32, span, cap, out.dptr());
-        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut c), param(&mut po)];
+        let (mut px, mut nn, mut st, mut ps, mut c, mut po) = (x.dptr(), n, stride as u32, spans.dptr(), cap, out.dptr());
+        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps), param(&mut c), param(&mut po)];
         Self::go(&self.sample_cand, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
     }
 

@@ -977,8 +977,9 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
     let dx = DeviceBuffer::from_slice(ctx, &x)?;
     for span in [6.0f32, 20.0] {
         let mut d = DeviceBuffer::<u32>::zeroed(ctx, 2 * 4 * (1 + cap))?;
+        let spans = DeviceBuffer::from_slice(ctx, &[span; 4])?;
         let t0 = std::time::Instant::now();
-        q4.sample_cand(&stream, &dx, n as u32, n, span, cap as u32, &mut d, 4)?;
+        q4.sample_cand(&stream, &dx, n as u32, n, &spans, cap as u32, &mut d, 4)?;
         stream.synchronize()?;
         let us = t0.elapsed().as_secs_f64() * 1e6;
         let all = d.to_vec()?;

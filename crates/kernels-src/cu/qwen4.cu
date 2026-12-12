@@ -3528,15 +3528,17 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_argmax_fin(const uns
 }
 
 // Q4-21 (ASTRAL_Q4_GPU_SAMPLE): a sampled row's candidates, so that the host reads a few hundred values, not the vocabulary.
-// One block per row r (rows stride apart, R = gridDim.x rows): out[2r] = the bits of the row's largest finite logit m
-// (-inf when none), out[2r + 1] = how many finite logits lie in [m - span, m] (it can pass C: the host then reads the row);
+// One block per row r (rows stride apart, R = gridDim.x rows; a row with spans[r] < 0 is skipped): out[2r] = the bits of the
+// row's largest finite logit m (-inf when none), out[2r + 1] = how many finite logits lie in [m - spans[r], m] (it can pass C);
 // the first min(count, C) of them as {index, logit bits} pairs at out + 2R + 2Cr, in no fixed order (the host orders them).
 // The host computes lo = m - span in f32 as here, so a row read whole gives the same set.
-extern "C" __global__ void __launch_bounds__(1024) astral_q4_sample_cand(const float* __restrict__ x, unsigned n, unsigned stride, float span, unsigned C,
-                                                                       unsigned* __restrict__ out) { PDL_WAIT();
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_sample_cand(const float* __restrict__ x, unsigned n, unsigned stride, const float* __restrict__ spans,
+                                                                       unsigned C, unsigned* __restrict__ out) { PDL_WAIT();
     __shared__ float sv[32];
     __shared__ unsigned cnt;
     const unsigned r = blockIdx.x, R = gridDim.x;
+    const float span = spans[r];
+    if (!(span >= 0.0f)) return;
     const float* l = x + (u64)r * stride;
     unsigned* body = out + 2u * R + 2u * (u64)C * r;
     float m = -INFINITY;

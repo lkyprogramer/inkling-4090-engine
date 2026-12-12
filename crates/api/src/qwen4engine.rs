@@ -141,6 +141,8 @@ struct Stats {
     reused: usize,
     /// Q4-21 (ASTRAL_Q4_REUSE_CK): the host checkpoints held after the request and their bytes.
     marks: (usize, usize),
+    /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): sampled rows read whole (no span held between top_k and the device's candidate cap).
+    sample_full_rows: usize,
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
@@ -151,7 +153,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 json!({
                     "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                     "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks,
+                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
                 }),
             );
         }
@@ -251,14 +253,17 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 step.extend_from_slice(&drafts);
                 let c0 = s.committed();
                 let rows = s.verify_rows(&step)?;
-                let found = if gpu_sample { Some(s.cand_rows(rows, span)?) } else { None };
+                let found = if gpu_sample { Some(s.cand_rows(rows, span, sp.top_k as usize)?) } else { None };
                 let mut acc = 0;
                 let mut next = 0;
                 for i in 0..rows {
                     let row = match &found {
                         Some(f) => match &f[i] {
                             (m, Some(c)) => (*m, c.clone()),
-                            (_, None) => host_cands(&s.logits_row(i)?, span),
+                            (_, None) => {
+                                st.sample_full_rows += 1;
+                                host_cands(&s.logits_row(i)?, span)
+                            }
                         },
                         None => host_cands(&s.logits_row(i)?, span),
                     };
@@ -296,9 +301,12 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
             }
             let row = if gpu_sample {
                 s.step_launch(t)?;
-                match s.cand_rows(1, span)?.pop() {
+                match s.cand_rows(1, span, sp.top_k as usize)?.pop() {
                     Some((m, Some(c))) => (m, c),
-                    _ => host_cands(&s.logits_row(0)?, span),
+                    _ => {
+                        st.sample_full_rows += 1;
+                        host_cands(&s.logits_row(0)?, span)
+                    }
                 }
             } else {
                 host_cands(&s.step(t)?, span)
