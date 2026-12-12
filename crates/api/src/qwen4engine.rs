@@ -9,7 +9,7 @@
 use crate::engine::{Engine, Event, Job};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::draft_ref::DraftSpec;
-use astral_model::qwen4::session::{PrefixCache, Session, Weights};
+use astral_model::qwen4::session::{PrefixCache, Session, Weights, END_MARKS};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -114,15 +114,22 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 0,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 8 && (n == 0 || every > 0)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_TAIL={v}: 0..=8, with ASTRAL_Q4_REUSE_CK")))?,
     };
-    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails));
+    // Q4-21 (ASTRAL_Q4_REUSE_END=<tokens>, with REUSE_CK): also a host mark at the last launch boundary at least so many
+    // tokens before each prompt's end (the newest END_MARKS kept).
+    let end = match std::env::var("ASTRAL_Q4_REUSE_END").ok() {
+        None => 0,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n == 0 || every > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END={v}: tokens, with ASTRAL_Q4_REUSE_CK")))?,
+    };
+    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
         // Page-locked blocks for every mark a full context takes, allocated before the first request.
-        let n = (s.capacity as usize - 1) / every + tails;
+        let ends = if end > 0 { END_MARKS } else { 0 };
+        let n = (s.capacity as usize - 1) / every + tails + ends;
         pc.reserve(&mut s, n)?;
         s.reset()?;
-        eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends)");
+        eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends, {ends} at {end} before them)");
     }
     let flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
     // Q4-21 (ASTRAL_Q4_PLE_WARM=1; P-E): the embedding and PLE tables read into the page cache before the first request (their
@@ -262,9 +269,13 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
     let stop = || job.cancel.load(Ordering::Relaxed);
     let t0 = Instant::now();
     // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
-    let marks: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, job.prompt.len()).iter().map(|m| m - start).collect()).unwrap_or_default();
+    // Q4-21 (ASTRAL_Q4_REUSE_END): and at the prefill's end point when it is not a grid point.
+    let grid: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, job.prompt.len())).unwrap_or_default();
+    let endp = pc.as_ref().and_then(|pc| pc.end_point(start, job.prompt.len())).filter(|p| !grid.contains(p));
+    let mut marks: Vec<usize> = grid.iter().copied().chain(endp).map(|m| m - start).collect();
+    marks.sort_unstable();
     let mut on_mark = |s: &mut Session, o: usize| match pc.as_mut() {
-        Some(pc) => pc.mark(s, &job.prompt[..start + o]),
+        Some(pc) => pc.mark(s, &job.prompt[..start + o], endp == Some(start + o)),
         None => Ok(()),
     };
     // Q4-18: the state already holds the prompt's first `start` tokens.
@@ -515,6 +526,25 @@ mod tests {
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn end_point_is_the_last_launch_boundary_before_the_ask() {
+        // Q4-21 (ASTRAL_Q4_REUSE_END): launch boundaries are start + k * tmax; the end point is the last one at least `end`
+        // tokens before the prompt's end, and none when that is not past the start.
+        use astral_model::qwen4::session::PrefixCache;
+        let pc = PrefixCache::with_marks(8192, 4096).with_end(256);
+        assert_eq!(pc.end_point(0, 194_815), Some(192_512));
+        assert_eq!(pc.end_point(0, 22_796), Some(20_480));
+        assert_eq!(pc.end_point(0, 192_600), Some(188_416));
+        assert_eq!(pc.end_point(16_384, 23_044), Some(20_480));
+        assert_eq!(pc.end_point(0, 4_000), None);
+        assert_eq!(pc.end_point(0, 4_352), Some(4_096));
+        assert_eq!(pc.end_point(0, 4_351), None);
+        assert_eq!(pc.end_point(194_815, 195_200), None);
+        assert_eq!(pc.end_point(0, 100), None);
+        assert_eq!(PrefixCache::with_marks(8192, 4096).end_point(0, 194_815), None);
+        assert_eq!(PrefixCache::with_marks(0, 4096).with_end(256).end_point(0, 194_815), None);
+    }
 
     #[test]
     fn a_round_keeps_only_the_tokens_it_sent() {

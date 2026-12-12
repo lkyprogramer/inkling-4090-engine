@@ -1252,6 +1252,10 @@ pub struct PrefixCache {
     /// end-of-prompt checkpoint, no second device copy), the newest `tails` kept: a session that grows in small appends takes
     /// no grid marks, and a history edited inside its last turn then rewinds to the previous request's prompt end.
     tails: usize,
+    /// Q4-21 (`ASTRAL_Q4_REUSE_END=<tokens>`, 0: off, with marks): also a host mark at the last launch boundary of a prefill
+    /// at least `end` tokens before its prompt's end, the newest END_MARKS kept: a reworded ask at the end of a long turn then
+    /// rewinds to within a launch of it instead of to the last grid mark.
+    end: usize,
     /// Page-locked blocks of dropped marks, reused by later ones.
     pool: Vec<PinnedBuffer<f32>>,
     /// The stream marks are copied to the host on, beside the prefill ([`PrefixCache::reserve`] makes it), and whether a copy
@@ -1262,12 +1266,18 @@ pub struct PrefixCache {
     ready: Option<Event>,
 }
 
+/// Q4-21 (ASTRAL_Q4_REUSE_END): end marks kept ([`PrefixCache::mark`]).
+pub const END_MARKS: usize = 2;
+
 /// Q4-21: a [`Checkpoint`] copied to page-locked host memory ([`PrefixCache::mark`]): its f32 buffers in one block, in the
 /// order [`Checkpoint::parts`] lists them.
 pub struct HostCheckpoint {
     pos: u32,
     /// Taken at a prompt's end ([`PrefixCache::prefilled`]), not at a grid point.
     tail: bool,
+    /// Q4-21 (ASTRAL_Q4_REUSE_END): taken at the last launch boundary before a prompt's last `end` tokens
+    /// ([`PrefixCache::end_point`]), not at a grid point.
+    end: bool,
     resets: u64,
     buf: PinnedBuffer<f32>,
     ple_history: Vec<i64>,
@@ -1413,7 +1423,7 @@ impl PrefixCache {
             Some(b) if b.len() == floats => b,
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
-        let mut h = HostCheckpoint { pos, tail: true, resets: 0, buf, ple_history: Vec::new() };
+        let mut h = HostCheckpoint { pos, tail: true, end: false, resets: 0, buf, ple_history: Vec::new() };
         if let (Some(c), Some(e)) = (&self.copy, &self.ready) {
             e.record(&s.stream)?;
             c.wait_event(e)?;
@@ -1433,6 +1443,24 @@ impl PrefixCache {
     pub fn with_tails(mut self, n: usize) -> Self {
         self.tails = n;
         self
+    }
+
+    /// Q4-21 (ASTRAL_Q4_REUSE_END): a host mark at the last launch boundary at least `n` tokens before each prompt's end
+    /// ([`PrefixCache::end_point`]; needs marks).
+    pub fn with_end(mut self, n: usize) -> Self {
+        self.end = n;
+        self
+    }
+
+    /// Q4-21 (ASTRAL_Q4_REUSE_END): the last launch boundary (start + k * step, k >= 1) of a prefill from `start` of a prompt
+    /// of `len` tokens that is at least `end` tokens before `len`; None when off or when there is none.
+    pub fn end_point(&self, start: usize, len: usize) -> Option<usize> {
+        if self.end == 0 || self.every == 0 {
+            return None;
+        }
+        let last = len.checked_sub(self.end)?;
+        let p = start + last.checked_sub(start)? / self.step * self.step;
+        (start + 1..len).contains(&p).then_some(p)
     }
 
     /// Q4-21: a prefix cache that also keeps host checkpoints every `every` positions (0: none) of a session launching
@@ -1462,8 +1490,9 @@ impl PrefixCache {
         v
     }
 
-    /// Q4-21: a host checkpoint at the committed boundary; `held` is the prompt's first committed() tokens.
-    pub fn mark(&mut self, s: &mut Session, held: &[u32]) -> Result<()> {
+    /// Q4-21: a host checkpoint at the committed boundary; `held` is the prompt's first committed() tokens; `end`: the
+    /// prefill's end point ([`PrefixCache::end_point`]), of which the newest END_MARKS are kept.
+    pub fn mark(&mut self, s: &mut Session, held: &[u32], end: bool) -> Result<()> {
         if s.committed() != held.len() as u64 {
             return Err(bad(format!("mark at {} with {} tokens held", s.committed(), held.len())));
         }
@@ -1483,7 +1512,7 @@ impl PrefixCache {
             Some(b) if b.len() == floats => b,
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
-        let mut h = HostCheckpoint { pos, tail: false, resets: 0, buf, ple_history: Vec::new() };
+        let mut h = HostCheckpoint { pos, tail: false, end, resets: 0, buf, ple_history: Vec::new() };
         // Q4-21 (audit F6): pending before the copies are queued, and on a failure part-way the queued ones are waited for
         // before the block is freed.
         self.pending = self.copy.is_some();
@@ -1494,6 +1523,11 @@ impl PrefixCache {
         r?;
         self.marks.push(h);
         self.kv = held.to_vec();
+        let ends: Vec<u32> = self.marks.iter().filter(|m| m.end).map(|m| m.pos).collect();
+        if ends.len() > END_MARKS {
+            let old = &ends[..ends.len() - END_MARKS];
+            self.drop_marks(|p| !old.contains(&(p as u32)));
+        }
         Ok(())
     }
 
