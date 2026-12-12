@@ -326,17 +326,27 @@ impl GpuDraft {
     /// Appends `rows` committed tokens at positions `pos..` to the context from their taps: row `t`
     /// of `cat` is `[tap 0 | tap 1 | ...]` of token `pos + t`.
     pub fn ingest(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, rows: usize, pos: u32) -> Result<()> {
+        self.ingest_rows(gemv, st, cat, 0, rows, pos)
+    }
+
+    /// Q4-21: the rows a proposal at position P reads from the ring lie in P - (window + block) .. P.
+    pub fn ctx_rows(&self) -> usize {
+        self.spec.window + self.spec.block
+    }
+
+    /// Q4-21: [`GpuDraft::ingest`] of rows `first .. first + rows` of `cat`, for tokens at positions `pos..`.
+    pub fn ingest_rows(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, first: usize, rows: usize, pos: u32) -> Result<()> {
         let s = &self.spec;
         let (h, kvh) = (s.hidden, s.kv_heads as u32);
         let kvw = kvh * HEAD_DIM;
         let fk = self.fc.k as usize;
-        if rows == 0 || rows > self.tmax || cat.len() < rows * fk {
-            return Err(bad(format!("ingest of {rows} rows (tmax {}, {} tap values)", self.tmax, cat.len())));
+        if rows == 0 || first + rows > self.tmax || cat.len() < (first + rows) * fk {
+            return Err(bad(format!("ingest of rows {first}..{} (tmax {}, {} tap values)", first + rows, self.tmax, cat.len())));
         }
         let (eps, theta, ru) = (s.eps as f32, s.rope_theta as f32, rows as u32);
         self.pos.copy_from_slice(&[i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?])?;
         let ids = self.zero_ids.view(0, rows)?;
-        gemv.launch_ids(st, &self.fc, &cat.view(0, rows * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, rows * h)?, &ids)?;
+        gemv.launch_ids(st, &self.fc, &cat.view(first * fk, rows * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, rows * h)?, &ids)?;
         self.ops.add_rms_q8(st, self.ctx_raw.dptr(), rows * h, None, None, &self.hidden_norm, Some(&mut self.ctx_n), None, ru, h as u32, eps)?;
         let at = DevIndex::of(&self.pos, 0)?;
         for (l, lw) in self.layers.iter().enumerate() {

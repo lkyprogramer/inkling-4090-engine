@@ -1658,11 +1658,12 @@ pub struct Session {
     pf_overlap: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
-    /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill launch whose tokens all lie a whole draft ring or more before the end of the
-    /// prefill does not feed the DFlash2 draft: the ring keeps a token's row at its position modulo the ring, so the tail's rows
-    /// overwrite every one of them and the ring ends as it would with them ([`Self::prefill_chunks`]).
+    /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill feeds the DFlash2 draft only the window + block rows before each stop (a mark
+    /// or its end): a proposal there or later reads no older row ([`Self::prefill_chunks`]).
     dfeed_tail: bool,
     dfeed_skip: bool,
+    /// Q4-21: rows at the start of the launch the draft is not fed (DFEED_TAIL: only the window + block rows before a stop).
+    dfeed_first: usize,
     /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`, with PF_OVERLAP): page-locked copies of the staged embedding and PLE rows (`tmax` rows each).
     pf_pin: Option<(PinnedBuffer<u16>, PinnedBuffer<u8>)>,
     s: Scratch,
@@ -1995,6 +1996,7 @@ impl Session {
             staged: None,
             dfeed_tail: std::env::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
             dfeed_skip: false,
+            dfeed_first: 0,
             pf_pin,
             s: sc,
             capacity,
@@ -2355,11 +2357,12 @@ impl Session {
 
     /// Q4-13: the draft's context takes the last launch's first `rows` tokens, committed at `pos..`.
     fn feed_draft(&mut self, pos: u32, rows: usize) -> Result<()> {
-        if self.dfeed_skip {
+        if self.dfeed_skip || self.dfeed_first >= rows {
             return Ok(());
         }
         if let (Some(d), Some(tp)) = (self.draft.as_mut(), self.taps.as_ref()) {
-            d.ingest(&self.ops.gemv, &self.stream, &tp.cat, rows, pos)?;
+            let f = self.dfeed_first;
+            d.ingest_rows(&self.ops.gemv, &self.stream, &tp.cat, f, rows - f, pos + f as u32)?;
         }
         Ok(())
     }
@@ -3227,10 +3230,10 @@ impl Session {
             return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
         }
         let chunks: Vec<&[u32]> = tokens.chunks(tmax).collect();
-        // Q4-21: the ring rows the next stop (a mark or the end) reads (DFEED_TAIL); a launch ending at or before stop - ring is
-        // not fed.
+        // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
+        // window + block before it: a launch before them is not fed, the launch holding their start from there on.
         let start = self.pos as usize;
-        let ring = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ring as usize);
+        let need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
         let mut next = 0;
         for (i, chunk) in chunks.iter().enumerate() {
             if stop() {
@@ -3239,9 +3242,12 @@ impl Session {
             }
             let upto = start + marks.get(next).copied().unwrap_or(tokens.len());
             self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
-            self.dfeed_skip = ring.is_some_and(|r| self.pos as usize + chunk.len() + r <= upto);
+            let first = need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
+            self.dfeed_skip = first >= chunk.len();
+            self.dfeed_first = first.min(chunk.len());
             let r = self.plain(chunk, 1, None, None, None);
             self.dfeed_skip = false;
+            self.dfeed_first = 0;
             self.prefetch = None;
             if r.is_err() {
                 self.staged = None;
