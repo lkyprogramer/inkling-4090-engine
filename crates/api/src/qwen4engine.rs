@@ -202,24 +202,19 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
     let block = *block as u64;
     let stop = || job.cancel.load(Ordering::Relaxed);
     let t0 = Instant::now();
-    // Q4-21 (ASTRAL_Q4_REUSE_CK): the prefill up to each mark point, a host checkpoint there.
-    let mut start = start;
-    if let Some(pc) = pc.as_mut() {
-        for m in pc.mark_points(start, job.prompt.len()) {
-            if s.prefill_until(&job.prompt[start..m], stop)?.is_none() {
-                return Ok("cancelled");
-            }
-            pc.mark(s, &job.prompt[..m])?;
-            start = m;
-        }
-    }
+    // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
+    let marks: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, job.prompt.len()).iter().map(|m| m - start).collect()).unwrap_or_default();
+    let mut on_mark = |s: &mut Session, o: usize| match pc.as_mut() {
+        Some(pc) => pc.mark(s, &job.prompt[..start + o]),
+        None => Ok(()),
+    };
     // Q4-18: the state already holds the prompt's first `start` tokens.
     let rest = &job.prompt[start..];
     let cap = u64::from(s.capacity);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     if let Some((temp, top_p, seed)) = job.sampling {
         st.mode = "plain-sampled";
-        let Some(l) = s.prefill_until(rest, stop)? else { return Ok("cancelled") };
+        let Some(l) = s.prefill_until_marked(rest, &marks, stop, &mut on_mark)? else { return Ok("cancelled") };
         if let Some(pc) = pc.as_mut() {
             pc.prefilled(s, &job.prompt)?;
         }
@@ -239,7 +234,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
         st.decode_ms = ms(td);
         return Ok(fin.unwrap_or("length"));
     }
-    let Some(mut t) = s.prefill_greedy_until(rest, stop)? else { return Ok("cancelled") };
+    let Some(mut t) = s.prefill_greedy_until_marked(rest, &marks, stop, &mut on_mark)? else { return Ok("cancelled") };
     if let Some(pc) = pc.as_mut() {
         pc.prefilled(s, &job.prompt)?;
     }

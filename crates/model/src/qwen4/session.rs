@@ -1219,6 +1219,8 @@ pub struct PrefixCache {
     /// may still run ([`PrefixCache::settle`]).
     copy: Option<Stream>,
     pending: bool,
+    /// Recorded on the session's stream after a mark's device checkpoint; the copy stream waits for it (no host wait).
+    ready: Option<Event>,
 }
 
 /// Q4-21: a [`Checkpoint`] copied to page-locked host memory ([`PrefixCache::mark`]): its f32 buffers in one block, in the
@@ -1387,7 +1389,14 @@ impl PrefixCache {
         }
         self.settle()?;
         self.ck_prompt.clear();
-        s.checkpoint(&mut self.ck)?;
+        match (&self.copy, &self.ready) {
+            (Some(c), Some(e)) => {
+                s.checkpoint_on(&mut self.ck, false)?;
+                e.record(&s.stream)?;
+                c.wait_event(e)?;
+            }
+            _ => s.checkpoint(&mut self.ck)?,
+        }
         let (pos, floats) = self.ck.as_ref().map(|c| (c.pos, c.floats())).ok_or_else(|| bad("mark: no checkpoint".into()))?;
         self.drop_marks(|p| p < pos as usize);
         let buf = match self.pool.pop() {
@@ -1408,6 +1417,7 @@ impl PrefixCache {
         self.settle()?;
         if self.copy.is_none() {
             self.copy = Some(Stream::new(&s.ctx)?);
+            self.ready = Some(Event::new_untimed(&s.ctx)?);
         }
         s.checkpoint(&mut self.ck)?;
         let f = self.ck.as_ref().map_or(0, Checkpoint::floats);
@@ -2049,6 +2059,12 @@ impl Session {
 
     /// Q4-18: copies the in-place state at the committed boundary into `ck` (its buffers allocated on first use).
     pub fn checkpoint(&mut self, ck: &mut Option<Checkpoint>) -> Result<()> {
+        self.checkpoint_on(ck, true)
+    }
+
+    /// Q4-21: [`Session::checkpoint`] with the copies only queued on the session's stream (`sync` false): later work on the
+    /// stream runs after them; another stream must wait for an event recorded after this.
+    fn checkpoint_on(&mut self, ck: &mut Option<Checkpoint>, sync: bool) -> Result<()> {
         self.usable()?;
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("checkpoint: an open step, an MTP draft or a looped plan".into()));
@@ -2096,7 +2112,9 @@ impl Session {
             Some(d) => d.save_ring(ctx, stream, &mut c.draft)?,
             None => c.draft.clear(),
         }
-        stream.synchronize()?;
+        if sync {
+            stream.synchronize()?;
+        }
         c.ple_history.clone_from(ple_history);
         (c.pos, c.resets) = (*pos, *resets);
         Ok(())
@@ -3165,43 +3183,63 @@ impl Session {
 
     /// The prompt in launches of `tmax`; returns the logits after its last token.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_chunks(tokens, || false)?;
+        self.prefill_chunks(tokens, &[], || false, |_, _| Ok(()))?;
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
     /// Q4-15: [`Session::prefill`] asking `stop` before each launch; None when it stopped part-way (the
     /// session then holds part of the prompt: reset() it).
     pub fn prefill_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
-        if !self.prefill_chunks(tokens, stop)? {
+        self.prefill_until_marked(tokens, &[], stop, |_, _| Ok(()))
+    }
+
+    /// Q4-15: [`Session::prefill_greedy`] asking `stop` before each launch, as [`Session::prefill_until`].
+    pub fn prefill_greedy_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<u32>> {
+        self.prefill_greedy_until_marked(tokens, &[], stop, |_, _| Ok(()))
+    }
+
+    /// Q4-21: [`Session::prefill_until`] calling `on_mark(self, o)` once the first `o` tokens are in, for each `o` of
+    /// `marks` (ascending, inside the prompt, multiples of tmax), between launches: one pass, so the next launch's rows are
+    /// still built ahead (PF_OVERLAP) and nothing waits for the logits of a mark.
+    pub fn prefill_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<Vec<f32>>> {
+        if !self.prefill_chunks(tokens, marks, stop, on_mark)? {
             return Ok(None);
         }
         Ok(Some(self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)?))
     }
 
-    /// Q4-15: [`Session::prefill_greedy`] asking `stop` before each launch, as [`Session::prefill_until`].
-    pub fn prefill_greedy_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<u32>> {
-        if !self.prefill_chunks(tokens, stop)? {
+    /// Q4-21: [`Session::prefill_greedy_until`] with marks, as [`Session::prefill_until_marked`].
+    pub fn prefill_greedy_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<u32>> {
+        if !self.prefill_chunks(tokens, marks, stop, on_mark)? {
             return Ok(None);
         }
         Ok(Some(self.greedy_rows(1)?[0]))
     }
 
-    /// The prompt in launches of `tmax`; false when `stop` said so before one.
-    fn prefill_chunks(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<bool> {
+    /// The prompt in launches of `tmax`; false when `stop` said so before one. `on_mark` runs after the launch that ends at
+    /// each offset of `marks`.
+    fn prefill_chunks(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, mut on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<bool> {
         if tokens.is_empty() {
             return Err(bad("empty prompt".into()));
         }
-        let chunks: Vec<&[u32]> = tokens.chunks(self.s.tmax).collect();
-        // Q4-21: the ring rows the end of this prefill reads (DFEED_TAIL); a launch ending at or before end - ring is not fed.
-        let end = self.pos as usize + tokens.len();
+        let tmax = self.s.tmax;
+        if marks.windows(2).any(|w| w[0] >= w[1]) || marks.iter().any(|&m| m == 0 || m >= tokens.len() || m % tmax != 0) {
+            return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
+        }
+        let chunks: Vec<&[u32]> = tokens.chunks(tmax).collect();
+        // Q4-21: the ring rows the next stop (a mark or the end) reads (DFEED_TAIL); a launch ending at or before stop - ring is
+        // not fed.
+        let start = self.pos as usize;
         let ring = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ring as usize);
+        let mut next = 0;
         for (i, chunk) in chunks.iter().enumerate() {
             if stop() {
                 self.staged = None;
                 return Ok(false);
             }
+            let upto = start + marks.get(next).copied().unwrap_or(tokens.len());
             self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
-            self.dfeed_skip = ring.is_some_and(|r| self.pos as usize + chunk.len() + r <= end);
+            self.dfeed_skip = ring.is_some_and(|r| self.pos as usize + chunk.len() + r <= upto);
             let r = self.plain(chunk, 1, None, None, None);
             self.dfeed_skip = false;
             self.prefetch = None;
@@ -3209,6 +3247,14 @@ impl Session {
                 self.staged = None;
             }
             r?;
+            if marks.get(next) == Some(&((i + 1) * tmax)) {
+                next += 1;
+                let r = on_mark(self, (i + 1) * tmax);
+                if r.is_err() {
+                    self.staged = None;
+                }
+                r?;
+            }
         }
         Ok(true)
     }
@@ -3221,7 +3267,7 @@ impl Session {
 
     /// Q4-14: [`Session::prefill`] returning the greedy choice after the prompt.
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.prefill_chunks(tokens, || false)?;
+        self.prefill_chunks(tokens, &[], || false, |_, _| Ok(()))?;
         Ok(self.greedy_rows(1)?[0])
     }
 
