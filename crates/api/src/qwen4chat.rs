@@ -460,7 +460,8 @@ impl Qwen4Chat {
             reasoning: String::new(),
             content: String::new(),
             calls: Vec::new(),
-            tools: tools.cloned().unwrap_or(Value::Null),
+            // Q4-21 (audit F1): the tools as rendered, so that a bare definition's schema types its arguments too.
+            tools: normalize_tools(tools).map_or(Value::Null, Value::Array),
         }
     }
 }
@@ -708,16 +709,19 @@ pub fn parse_call(raw: &str, tools: &Value) -> Option<(String, Map<String, Value
             at = start + 1;
             continue;
         }
-        let Some(gt) = body[start..].find('>') else { break };
+        // Q4-21 (audit F1): a parameter that opens and does not close as `<parameter=K>\nVALUE\n</parameter>`, or names a key
+        // twice, makes the call (and so the batch) invalid instead of being dropped.
+        let gt = body[start..].find('>')?;
         let key_end = start + gt;
         let key = &body[start + "<parameter=".len()..key_end];
         let vstart = key_end + 1;
-        let Some(value_from) = body[vstart..].strip_prefix('\n').map(|_| vstart + 1) else {
-            at = vstart;
-            continue;
-        };
-        let Some(close) = body[value_from..].find("\n</parameter>") else { break };
+        body[vstart..].strip_prefix('\n')?;
+        let value_from = vstart + 1;
+        let close = body[value_from..].find("\n</parameter>")?;
         let raw_value = &body[value_from..value_from + close];
+        if key.is_empty() || args.contains_key(key) {
+            return None;
+        }
         args.insert(key.to_string(), decode_value(raw_value, schemas.and_then(|s| s.get(key))));
         at = value_from + close + "\n</parameter>".len();
     }
@@ -819,6 +823,36 @@ mod tests {
             t
         };
         Qwen4Chat::with(build(true), build(false)).unwrap()
+    }
+
+    #[test]
+    fn parse_call_rejects_broken_parameters() {
+        // Q4-21 (audit F1): a parameter that is not closed, has no line break after its name, or repeats makes the call
+        // invalid; well-formed calls (no parameters, multi-line values) still parse.
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"x": {"type": "integer"}, "s": {"type": "string"}}}}}]);
+        let ok = parse_call("\n<function=f>\n<parameter=x>\n123\n</parameter>\n<parameter=s>\na\nb\n</parameter>\n</function>\n", &tools).unwrap();
+        assert_eq!(Value::Object(ok.1), json!({"x": 123, "s": "a\nb"}));
+        assert_eq!(parse_call("\n<function=f>\n</function>\n", &tools).map(|c| c.1.len()), Some(0));
+        for bad in [
+            "\n<function=f>\n<parameter=x>\n123\n</function>\n",
+            "\n<function=f>\n<parameter=x\n123\n</parameter>\n</function>\n",
+            "\n<function=f>\n<parameter=x>123\n</parameter>\n</function>\n",
+            "\n<function=f>\n<parameter=x>\n1\n</parameter>\n<parameter=x>\n2\n</parameter>\n</function>\n",
+            "\n<function=f>\n<parameter=s>\nok\n</parameter>\n<parameter=x>\n1\n</function>\n",
+        ] {
+            assert!(parse_call(bad, &tools).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parser_types_arguments_of_bare_tools() {
+        // Q4-21 (audit F1): a bare tool definition (no {"type": "function"} wrapper) types its arguments as the wrapped one does.
+        let q = toy();
+        let raw = "\n<function=f>\n<parameter=s>\n123\n</parameter>\n</function>\n";
+        for tools in [json!([{"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}]), json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"s": {"type": "string"}}}}}])] {
+            let p = q.parser(Options::from_body(&json!({})).unwrap(), Some(&tools));
+            assert_eq!(parse_call(raw, &p.tools).unwrap().1["s"], json!("123"), "{tools}");
+        }
     }
 
     #[test]

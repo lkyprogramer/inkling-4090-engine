@@ -261,6 +261,11 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
     Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
 }
 
+/// Q4-21 (audit F6): a prompt given as token ids, each within u32 (a larger one is refused, not truncated).
+fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
+    a.iter().map(|x| x.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("token id {x} is out of range"))).collect()
+}
+
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
     let text = if chat_req || body.get("messages").is_some() {
@@ -279,10 +284,10 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
     } else {
         match body.get("prompt") {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return Ok(a.iter().map(|x| x.as_u64().unwrap_or(0) as u32).collect()),
+            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a),
             Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
                 Value::String(s) => s.clone(),
-                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return Ok(ids.iter().map(|x| x.as_u64().unwrap_or(0) as u32).collect()),
+                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids),
                 _ => return Err("prompt must be a string or a list of token ids".into()),
             },
             Some(Value::Array(_)) => return Err("batched prompts are not supported; send one prompt per request".into()),
@@ -354,7 +359,12 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         Err(e) => return http::respond_error(stream, 400, &e),
     };
     let cap = app.engine.capacity as usize;
-    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true);
+    let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+        Ok(s) => s,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
+    // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds), so it needs no room for them.
+    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some());
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
         return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
@@ -370,10 +380,6 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
-    let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
-        Ok(s) => s,
-        Err(e) => return http::respond_error(stream, 400, &e),
-    };
     let stops = match stop_strings(body) {
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
@@ -447,7 +453,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            // Q4-21 (audit F6): the worker dropped the request without Done or Error (it died): an error, not a normal end.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                error = Some("the engine worker stopped before finishing the request".into());
+                break;
+            }
         };
         let delta = if chat_req {
             match token {
@@ -562,6 +572,13 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_ids_refuse_values_past_u32() {
+        // Q4-21 (audit F6): 4294967297 used to become 1.
+        assert_eq!(super::token_ids(&[serde_json::json!(1), serde_json::json!(4294967295u64)]), Ok(vec![1, u32::MAX]));
+        assert!(super::token_ids(&[serde_json::json!(4294967297u64)]).is_err());
+    }
+
     use super::{budget, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
 
@@ -845,6 +862,20 @@ mod tests {
             let _ = exit_tx.send(super::handle(&app, server));
         });
         (client, jobs.recv().unwrap(), exit_rx)
+    }
+
+    #[test]
+    fn a_dropped_worker_is_an_error_not_an_end() {
+        // Q4-21 (audit F6): the worker drops the job without Done or Error; the client gets a 500, not a 200 / length.
+        use std::io::Read;
+        let (mut client, job, exit) = stalled_completion(false);
+        job.tx.send(super::Event::Token(7)).unwrap();
+        drop(job);
+        let mut all = String::new();
+        client.read_to_string(&mut all).unwrap();
+        exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        assert!(all.starts_with("HTTP/1.1 500"), "{all}");
+        assert!(all.contains("engine worker stopped"), "{all}");
     }
 
     #[test]

@@ -1404,8 +1404,14 @@ impl PrefixCache {
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
         let mut h = HostCheckpoint { pos, resets: 0, buf, ple_history: Vec::new() };
-        s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h, self.copy.as_ref())?;
+        // Q4-21 (audit F6): pending before the copies are queued, and on a failure part-way the queued ones are waited for
+        // before the block is freed.
         self.pending = self.copy.is_some();
+        let r = s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h, self.copy.as_ref());
+        if r.is_err() {
+            let _ = self.settle();
+        }
+        r?;
         self.marks.push(h);
         self.kv = held.to_vec();
         Ok(())
