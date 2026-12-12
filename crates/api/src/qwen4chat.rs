@@ -109,9 +109,11 @@ impl Options {
 pub struct Qwen4Chat {
     pub tok: Tokenizer,
     data: Tokenizer,
-    /// Q4-21 (`ASTRAL_Q4_TOK_PAR=1`, default off): a data segment of TOK_PAR_MIN bytes or more is tokenised in pieces on up
-    /// to TOK_PAR threads ([`par_pieces`]).
+    /// Q4-21 (`ASTRAL_Q4_TOK_PAR=1`, default off): a data segment of `par_min` bytes or more is tokenised in pieces on up
+    /// to TOK_PAR threads ([`par_pieces`], [`par_count`]).
     par: bool,
+    /// Q4-21: `ASTRAL_Q4_TOK_PAR_MIN` (bytes, at least 4,096), TOK_PAR_MIN without it.
+    par_min: usize,
     pub c: Controls,
     /// Q4-21 (`ASTRAL_Q4_TOK_CACHE=1`, default off): the token ids of the last SEG_CACHE data segments of at least
     /// SEG_CACHE_MIN bytes, so that a conversation sent again (a tool loop, a follow-up) does not tokenise its long turns again.
@@ -123,6 +125,12 @@ const SEG_CACHE: usize = 8;
 const SEG_CACHE_MIN: usize = 8192;
 const TOK_PAR: usize = 16;
 const TOK_PAR_MIN: usize = 65536;
+
+/// Q4-21: the number of pieces for a data segment of `len` bytes: one per 4 KiB, 2 to TOK_PAR (TOK_PAR from 64 KiB on, as
+/// before `ASTRAL_Q4_TOK_PAR_MIN`).
+pub fn par_count(len: usize) -> usize {
+    (len / 4096).clamp(2, TOK_PAR)
+}
 
 /// Q4-21: `text` cut into at most `n` pieces whose ids, joined, are the whole text's: each cut is right after a '\n' that a
 /// letter or digit follows. The pre-tokeniser's pattern never matches across that pair (its letter run's one-character
@@ -236,7 +244,8 @@ impl Qwen4Chat {
         }
         let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_some_and(|v| v == "1");
         let par = std::env::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
-        Ok(Self { tok, data, c, seg_cache: None, par }.with_seg_cache(cache))
+        let par_min = std::env::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
+        Ok(Self { tok, data, c, seg_cache: None, par, par_min }.with_seg_cache(cache))
     }
 
     /// Q4-21: with `on`, data segments of at least SEG_CACHE_MIN bytes are tokenised once ([`Qwen4Chat::seg_cache`]).
@@ -264,10 +273,10 @@ impl Qwen4Chat {
 
     /// Q4-21: a data segment's ids, in pieces on threads when it is long and TOK_PAR is on.
     fn enc_data(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
-        if !self.par || text.len() < TOK_PAR_MIN {
+        if !self.par || text.len() < self.par_min {
             return Self::enc(&self.data, out, text);
         }
-        let pieces = par_pieces(text, TOK_PAR);
+        let pieces = par_pieces(text, par_count(text.len()));
         let ids: Vec<Result<Vec<u32>, String>> = std::thread::scope(|sc| {
             let hs: Vec<_> = pieces
                 .iter()
@@ -878,7 +887,7 @@ mod tests {
         let q = Qwen4Chat::from_file(std::path::Path::new(&j)).unwrap();
         let all = String::from_utf8_lossy(&std::fs::read(t).unwrap()).into_owned();
         let mut n = 0;
-        for (a, len) in [(0usize, 1usize << 20), (12_345, 3 << 20), (777, 300_000), (0, all.len())] {
+        for (a, len) in [(0usize, 1usize << 20), (12_345, 3 << 20), (777, 300_000), (0, all.len()), (4_321, 20_000), (99_999, 50_000)] {
             let (mut a, mut e) = (a.min(all.len()), (a + len).min(all.len()));
             while !all.is_char_boundary(a) {
                 a += 1;
@@ -894,6 +903,11 @@ mod tests {
                 Qwen4Chat::enc(&q.data, &mut parts, p).unwrap();
             }
             assert_eq!(parts, whole, "text at {a}..{e}");
+            parts.clear();
+            for p in par_pieces(text, par_count(text.len())) {
+                Qwen4Chat::enc(&q.data, &mut parts, p).unwrap();
+            }
+            assert_eq!(parts, whole, "text at {a}..{e}, {} pieces", par_count(text.len()));
             n += whole.len();
         }
         eprintln!("par_pieces_keep_real_ids: {n} ids equal");
