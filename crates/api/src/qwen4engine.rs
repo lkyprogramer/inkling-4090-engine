@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Synthetic Minds LTD
 //! Q4-15: the engine thread for Qwen4. One session, with an optional DFlash2 draft, runs one request at a time:
 //! a greedy request in speculative rounds (anchor and drafts verified in one launch, then committed) or in plain
-//! steps, a sampled one in plain steps drawn on the host. The prefill asks for a cancel before every launch, and a
+//! steps, a sampled one in plain steps drawn on the host (Q4-21: from candidates found on the GPU with ASTRAL_Q4_GPU_SAMPLE=1,
+//! in speculative rounds with ASTRAL_Q4_SPEC_SAMPLE=1). The prefill asks for a cancel before every launch, and a
 //! request ends at its first stop token: nothing runs after it.
 
 use crate::engine::{Engine, Event, Job};
@@ -35,6 +36,11 @@ struct Backend {
     block: usize,
     /// Q4-18 (`ASTRAL_Q4_REUSE=1`, default off): the computed prefix kept between requests.
     pc: Option<PrefixCache>,
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE=1`): a sampled row's candidates found on the GPU (the same draws as on the host).
+    gpu_sample: bool,
+    /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE=1`): sampled requests in speculative rounds (the draft's tokens accepted with the target's
+    /// probability, a rejected one replaced from the rest: the target's distribution).
+    spec_sample: bool,
 }
 
 /// Loads the model on a new engine thread and returns once it is ready to serve.
@@ -115,7 +121,8 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s.reset()?;
         eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends)");
     }
-    Ok(Backend { s, block, pc })
+    let flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE") })
 }
 
 /// What a request did, for its receipt.
@@ -203,7 +210,8 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
-    let Backend { s, block, pc } = b;
+    let Backend { s, block, pc, gpu_sample, spec_sample } = b;
+    let (gpu_sample, spec_sample) = (*gpu_sample, *spec_sample);
     let block = *block as u64;
     let stop = || job.cancel.load(Ordering::Relaxed);
     let t0 = Instant::now();
@@ -218,6 +226,8 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
     let cap = u64::from(s.capacity);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     if let Some((temp, top_p, seed)) = job.sampling {
+        let sp = Sampling { temp, top_p, top_k: job.top_k, seed };
+        let span = sp.span();
         st.mode = "plain-sampled";
         let Some(l) = s.prefill_until_marked(rest, &marks, stop, &mut on_mark)? else { return Ok("cancelled") };
         if let Some(pc) = pc.as_mut() {
@@ -225,15 +235,76 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
         }
         st.prefill_ms = ms(t0);
         let td = Instant::now();
-        let mut t = sample(&l, temp, top_p, seed, s.committed());
+        let (w, mass) = sp.dist(host_cands(&l, span));
+        let mut t = pick(&w, unit(seed, s.committed()) * mass);
         let mut fin = emit(job, st, t);
+        if spec_sample && job.use_draft && s.draft().is_some() {
+            st.mode = "spec-sampled";
+            while fin.is_none() {
+                if s.committed() + block > cap {
+                    fin = Some("length");
+                    break;
+                }
+                let drafts = s.propose(t, None)?;
+                let mut step = Vec::with_capacity(drafts.len() + 1);
+                step.push(t);
+                step.extend_from_slice(&drafts);
+                let c0 = s.committed();
+                let rows = s.verify_rows(&step)?;
+                let found = if gpu_sample { Some(s.cand_rows(rows, span)?) } else { None };
+                let mut acc = 0;
+                let mut next = 0;
+                for i in 0..rows {
+                    let row = match &found {
+                        Some(f) => match &f[i] {
+                            (m, Some(c)) => (*m, c.clone()),
+                            (_, None) => host_cands(&s.logits_row(i)?, span),
+                        },
+                        None => host_cands(&s.logits_row(i)?, span),
+                    };
+                    let (w, mass) = sp.dist(row);
+                    let pos = c0 + i as u64 + 1;
+                    match drafts.get(i) {
+                        Some(&d) => match judge(&w, mass, d, seed, pos) {
+                            None => acc += 1,
+                            Some(x) => {
+                                next = x;
+                                break;
+                            }
+                        },
+                        None => next = pick(&w, unit(seed, pos) * mass),
+                    }
+                }
+                s.commit(acc)?;
+                st.rounds += 1;
+                st.accepted += acc;
+                t = next;
+                for &x in drafts[..acc].iter().chain(std::iter::once(&t)) {
+                    fin = emit(job, st, x);
+                    if fin.is_some() {
+                        break;
+                    }
+                }
+            }
+            st.decode_ms = ms(td);
+            return Ok(fin.unwrap_or("length"));
+        }
         while fin.is_none() {
             if s.committed() >= cap {
                 fin = Some("length");
                 break;
             }
-            let l = s.step(t)?;
-            t = sample(&l, temp, top_p, seed, s.committed());
+            let row = if gpu_sample {
+                s.step_launch(t)?;
+                match s.cand_rows(1, span)?.pop() {
+                    Some((m, Some(c))) => (m, c),
+                    _ => host_cands(&s.logits_row(0)?, span),
+                }
+            } else {
+                host_cands(&s.step(t)?, span)
+            };
+            let (w, mass) = sp.dist(row);
+            t = pick(&w, unit(seed, s.committed()) * mass);
             fin = emit(job, st, t);
         }
         st.decode_ms = ms(td);
@@ -294,72 +365,110 @@ fn unit(seed: u64, pos: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// The first of `ids` at which the running sum of `w` passes `target` (the last one if none does).
-fn pick(ids: impl Iterator<Item = usize>, w: &[f64], target: f64) -> u32 {
-    let mut last = 0;
-    let mut c = 0.0;
-    for i in ids {
-        c += w[i];
-        last = i;
-        if target < c {
-            break;
-        }
-    }
-    last as u32
+/// Q4-21: a draw never takes a token whose weight exp((logit - max) / temperature) is below exp(-SAMPLE_NATS), about 2e-9
+/// of the most likely token's: the candidates are then a few hundred, found on the GPU (ASTRAL_Q4_GPU_SAMPLE) or the host alike.
+const SAMPLE_NATS: f32 = 20.0;
+
+/// Q4-21 (ASTRAL_Q4_SPEC_SAMPLE): the acceptance draw of a position uses another stream than its token draw.
+const ACCEPT_SALT: u64 = 0x5DEE_CE66_D1A4_F00D;
+
+/// A request's sampling: temperature, top_p, top_k (0: off; audit F4) and seed.
+struct Sampling {
+    temp: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64,
 }
 
-/// The token at `pos`, drawn from `logits` at temperature `temp` among the smallest set of the most likely
-/// tokens (ties by id) whose probability reaches `top_p`. It depends only on the logits, the seed and the position.
-fn sample(logits: &[f32], temp: f32, top_p: f32, seed: u64, pos: u64) -> u32 {
-    let m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+impl Sampling {
+    /// The candidates' logit span: weight >= exp(-SAMPLE_NATS) at this temperature.
+    fn span(&self) -> f32 {
+        SAMPLE_NATS * self.temp
+    }
+
+    /// The distribution a row's candidates `(max, [(id, logit)])` give: by logit (ties by id), the first top_k, then the smallest
+    /// prefix whose weight reaches top_p of theirs; (id, weight) and the weights' sum.
+    fn dist(&self, (max, mut c): (f32, Vec<(u32, f32)>)) -> (Vec<(u32, f64)>, f64) {
+        c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if self.top_k > 0 {
+            c.truncate(self.top_k as usize);
+        }
+        let inv = 1.0 / f64::from(self.temp);
+        let mut w: Vec<(u32, f64)> = c.into_iter().map(|(i, x)| (i, ((f64::from(x) - f64::from(max)) * inv).exp())).collect();
+        let total: f64 = w.iter().map(|p| p.1).sum();
+        if self.top_p < 1.0 {
+            let goal = f64::from(self.top_p) * total;
+            let mut acc = 0.0;
+            if let Some(k) = w.iter().position(|p| {
+                acc += p.1;
+                acc >= goal
+            }) {
+                w.truncate(k + 1);
+            }
+        }
+        let mass = w.iter().map(|p| p.1).sum();
+        (w, mass)
+    }
+}
+
+/// A row's candidates read on the host: its largest finite logit and every finite (index, logit) within `span` of it, the same
+/// set as `astral_q4_sample_cand` (the bound computed in f32 as there).
+fn host_cands(l: &[f32], span: f32) -> (f32, Vec<(u32, f32)>) {
+    let m = l.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
     if !m.is_finite() {
-        return 0;
+        return (m, Vec::new());
     }
-    let inv = 1.0 / f64::from(temp);
-    let w: Vec<f64> = logits.iter().map(|&x| if x.is_finite() { ((f64::from(x) - f64::from(m)) * inv).exp() } else { 0.0 }).collect();
-    let u = unit(seed, pos);
-    if top_p >= 1.0 {
-        let total: f64 = w.iter().sum();
-        return pick((0..w.len()).filter(|&i| w[i] > 0.0), &w, u * total);
+    let lo = m - span;
+    (m, l.iter().enumerate().filter(|(_, x)| x.is_finite() && **x >= lo).map(|(i, &x)| (i as u32, x)).collect())
+}
+
+/// The first token at which the running weight passes `target` (the last one if none does; 0 for none).
+fn pick(w: &[(u32, f64)], target: f64) -> u32 {
+    let mut c = 0.0;
+    for &(i, p) in w {
+        c += p;
+        if target < c {
+            return i;
+        }
     }
-    let goal = f64::from(top_p) * w.iter().sum::<f64>();
-    let by = |a: &usize, b: &usize| w[*b].total_cmp(&w[*a]).then(a.cmp(b));
-    let mut ids: Vec<usize> = (0..w.len()).filter(|&i| w[i] > 0.0).collect();
-    // Most of the mass sits in a few tokens: order the head first, everything only when it falls short.
-    let mut head = 1024.min(ids.len());
-    loop {
-        if head < ids.len() {
-            ids.select_nth_unstable_by(head, by);
-        }
-        ids[..head].sort_unstable_by(by);
-        let mut acc = 0.0;
-        let k = ids[..head].iter().position(|&i| {
-            acc += w[i];
-            acc >= goal
-        });
-        if let Some(k) = k {
-            let mass: f64 = ids[..=k].iter().map(|&i| w[i]).sum();
-            return pick(ids[..=k].iter().copied(), &w, u * mass);
-        }
-        if head == ids.len() {
-            return pick(ids.iter().copied(), &w, u * acc);
-        }
-        head = ids.len();
+    w.last().map_or(0, |p| p.0)
+}
+
+/// Q4-21 (ASTRAL_Q4_SPEC_SAMPLE): the draft's token `d` at `pos` (the draft is greedy: it proposes `d` with probability 1) is
+/// accepted with the target's probability of `d` (None); otherwise the token drawn from the target's other tokens. The token at
+/// `pos` then follows the target's distribution `w` (speculative sampling with a one-point draft distribution).
+fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32> {
+    let pd = w.iter().find(|p| p.0 == d).map_or(0.0, |p| p.1);
+    if unit(seed ^ ACCEPT_SALT, pos) * mass < pd {
+        return None;
     }
+    let rest: Vec<(u32, f64)> = w.iter().copied().filter(|p| p.0 != d).collect();
+    if rest.is_empty() {
+        return Some(d);
+    }
+    let rm: f64 = rest.iter().map(|p| p.1).sum();
+    Some(pick(&rest, unit(seed, pos) * rm))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{sample, unit};
+    use super::{host_cands, judge, pick, unit, Sampling};
+
+    /// The token at `pos` drawn from a whole logits row (the plain sampled path).
+    fn sample(l: &[f32], temp: f32, top_p: f32, top_k: u32, seed: u64, pos: u64) -> u32 {
+        let sp = Sampling { temp, top_p, top_k, seed };
+        let (w, mass) = sp.dist(host_cands(l, sp.span()));
+        pick(&w, unit(seed, pos) * mass)
+    }
 
     #[test]
     fn draws_are_fixed_by_seed_and_position() {
         let l: Vec<f32> = (0..2000).map(|i| ((i * 7919) % 113) as f32 / 10.0).collect();
         for pos in [0u64, 1, 77, 1 << 40] {
-            assert_eq!(sample(&l, 0.8, 0.9, 5, pos), sample(&l, 0.8, 0.9, 5, pos));
+            assert_eq!(sample(&l, 0.8, 0.9, 0, 5, pos), sample(&l, 0.8, 0.9, 0, 5, pos));
         }
-        let a: Vec<u32> = (0..64).map(|p| sample(&l, 1.0, 1.0, 5, p)).collect();
-        let b: Vec<u32> = (0..64).map(|p| sample(&l, 1.0, 1.0, 6, p)).collect();
+        let a: Vec<u32> = (0..64).map(|p| sample(&l, 1.0, 1.0, 0, 5, p)).collect();
+        let b: Vec<u32> = (0..64).map(|p| sample(&l, 1.0, 1.0, 0, 6, p)).collect();
         assert_ne!(a, b);
         assert!((0..10_000).map(|p| unit(3, p)).all(|u| (0.0..1.0).contains(&u)));
     }
@@ -370,12 +479,45 @@ mod tests {
         let mut l = vec![-20.0f32; 4096];
         l[3] = 6.0;
         l[9] = 5.0;
-        assert!((0..500).all(|p| sample(&l, 1.0, 0.7, 1, p) == 3));
-        let picks: Vec<u32> = (0..500).map(|p| sample(&l, 1.0, 0.9, 1, p)).collect();
+        assert!((0..500).all(|p| sample(&l, 1.0, 0.7, 0, 1, p) == 3));
+        let picks: Vec<u32> = (0..500).map(|p| sample(&l, 1.0, 0.9, 0, 1, p)).collect();
         assert!(picks.contains(&3) && picks.contains(&9) && picks.iter().all(|&t| t == 3 || t == 9));
         // At temperature 3 the rest holds about 0.29: top_p 1 gives other tokens too.
-        let picks: Vec<u32> = (0..2000).map(|p| sample(&l, 3.0, 1.0, 1, p)).collect();
+        let picks: Vec<u32> = (0..2000).map(|p| sample(&l, 3.0, 1.0, 0, 1, p)).collect();
         assert!(picks.iter().any(|&t| t != 3 && t != 9));
+    }
+
+    #[test]
+    fn top_k_comes_before_top_p() {
+        // Q4-21 (audit F4): weights 4, 3, 2, 1 (ids 10..13). top_k 2 keeps 10 and 11 only, whatever top_p; top_p 0.5 of the
+        // top-2 mass (7) needs 10 alone (4 >= 3.5).
+        let mut l = vec![f32::NEG_INFINITY; 64];
+        for (i, w) in [(10usize, 4.0f32), (11, 3.0), (12, 2.0), (13, 1.0)] {
+            l[i] = w.ln();
+        }
+        let picks: Vec<u32> = (0..4000).map(|p| sample(&l, 1.0, 1.0, 2, 9, p)).collect();
+        assert!(picks.iter().all(|&t| t == 10 || t == 11) && picks.contains(&11));
+        let n10 = picks.iter().filter(|&&t| t == 10).count() as f64 / 4000.0;
+        assert!((n10 - 4.0 / 7.0).abs() < 0.03, "{n10}");
+        assert!((0..500).all(|p| sample(&l, 1.0, 0.5, 2, 9, p) == 10));
+        assert!((0..4000).map(|p| sample(&l, 1.0, 1.0, 0, 9, p)).any(|t| t == 13));
+    }
+
+    #[test]
+    fn candidates_stop_at_the_span() {
+        // Tokens more than 20 nats (at temperature 1) below the largest are never drawn; at temperature 2 the span is 40.
+        let mut l = vec![-30.0f32; 100];
+        l[1] = 0.0;
+        l[2] = -19.5;
+        l[3] = f32::NAN;
+        l[4] = f32::INFINITY;
+        let (m, c) = host_cands(&l, 20.0);
+        assert_eq!(m, 0.0);
+        let mut ids: Vec<u32> = c.iter().map(|p| p.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(host_cands(&l, 40.0).1.len(), 99 - 1);
+        assert_eq!(host_cands(&[f32::NAN, f32::NEG_INFINITY], 20.0).1.len(), 0);
     }
 
     #[test]
@@ -383,7 +525,39 @@ mod tests {
         let mut l = vec![f32::NEG_INFINITY; 300];
         l[7] = 1.0;
         l[8] = f32::NAN;
-        assert!((0..100).all(|p| sample(&l, 1.5, 1.0, 2, p) == 7));
-        assert!((0..100).all(|p| sample(&l, 1.5, 0.5, 2, p) == 7));
+        assert!((0..100).all(|p| sample(&l, 1.5, 1.0, 0, 2, p) == 7));
+        assert!((0..100).all(|p| sample(&l, 1.5, 0.5, 0, 2, p) == 7));
+    }
+
+    #[test]
+    fn speculative_draws_follow_the_target() {
+        // Q4-21 (ASTRAL_Q4_SPEC_SAMPLE): accept the draft's token with its target probability, else draw from the rest: each
+        // outcome's frequency over 200,000 positions is the target's within 5 standard deviations, for a likely, an unlikely
+        // and an impossible draft token.
+        let w = [(5u32, 0.5f64), (6, 0.3), (7, 0.15), (8, 0.05)];
+        let n = 200_000u64;
+        for d in [5u32, 8, 99] {
+            let mut count = [0u64; 4];
+            let mut accepted = 0u64;
+            for pos in 0..n {
+                let t = match judge(&w, 1.0, d, 17, pos) {
+                    None => {
+                        accepted += 1;
+                        d
+                    }
+                    Some(x) => {
+                        assert_ne!(x, d);
+                        x
+                    }
+                };
+                count[w.iter().position(|p| p.0 == t).expect("a target token")] += 1;
+            }
+            for (k, &(_, p)) in w.iter().enumerate() {
+                let f = count[k] as f64 / n as f64;
+                assert!((f - p).abs() < 5.0 * (p * (1.0 - p) / n as f64).sqrt(), "draft {d}: token {k} {f} vs {p}");
+            }
+            let pd = w.iter().find(|p| p.0 == d).map_or(0.0, |p| p.1);
+            assert!((accepted as f64 / n as f64 - pd).abs() < 0.01, "draft {d}: accepted {accepted}");
+        }
     }
 }

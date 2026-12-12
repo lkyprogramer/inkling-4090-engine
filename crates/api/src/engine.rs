@@ -45,6 +45,8 @@ pub struct Job {
     pub use_draft: bool,
     /// `(temperature, top_p, seed)`; None: greedy.
     pub sampling: Option<(f32, f32, u64)>,
+    /// Q4-21 (audit F4): the request's top_k (0: off), before top_p; the Qwen4 engine applies it.
+    pub top_k: u32,
     /// Set when the client is gone: the job is dropped before its prefill, or at the next token.
     pub cancel: Arc<AtomicBool>,
     pub tx: Sender<Event>,
@@ -392,7 +394,7 @@ mod queue_tests {
     use super::*;
 
     fn job(token: u32) -> Job {
-        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0, trace: None }
+        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, top_k: 0, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0, trace: None }
     }
 
     #[test]

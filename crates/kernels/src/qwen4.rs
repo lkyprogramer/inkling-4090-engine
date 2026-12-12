@@ -173,6 +173,8 @@ pub struct Qwen4Ops {
     /// (the same choice) when [`Qwen4Ops::argmax_rows_mb`] is given a partials buffer.
     argmax_part: Function,
     argmax_fin: Function,
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): `astral_q4_sample_cand`, a sampled row's candidates ([`Qwen4Ops::sample_cand`]).
+    sample_cand: Function,
     argmax_mb: bool,
     read_ahead: Function,
     /// Q4-19: `astral_q4_rms_groups_2048`, `astral_q4_hc_mix_s4r256`, `astral_q4_router_r{4,8,16}` and whether
@@ -290,6 +292,7 @@ impl Qwen4Ops {
             argmax_rows: f("astral_q4_argmax_rows")?,
             argmax_part: f("astral_q4_argmax_part")?,
             argmax_fin: f("astral_q4_argmax_fin")?,
+            sample_cand: f("astral_q4_sample_cand")?,
             argmax_mb: false,
             read_ahead: f("astral_q4_read_ahead")?,
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
@@ -1485,6 +1488,21 @@ impl Qwen4Ops {
         let (mut pp, mut np, mut po) = (part.dptr(), ARGMAX_MB_P, out.dptr());
         let mut p = [param(&mut pp), param(&mut np), param(&mut po)];
         Self::go(&self.argmax_fin, s, Self::cfg((rows, 1, 1), 128, 0), &mut p)
+    }
+
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): per row `r` of `rows` rows of `n` logits (`stride` apart), `out[2r]` = the bits of its
+    /// largest finite logit `m` (-inf when none), `out[2r + 1]` = how many finite logits lie in `[m - span, m]` (can pass `cap`),
+    /// and the first `min(count, cap)` as {index, logit bits} pairs, unordered, at `2 rows + 2 cap r`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_cand(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, span: f32, cap: u32, out: &mut impl DevMut<u32>, rows: u32) -> Result<()> {
+        if rows == 0 || n == 0 || cap == 0 || n as usize > stride || stride > u32::MAX as usize || span.is_nan() || span < 0.0 {
+            return Err(invalid(format!("qwen4 sample_cand: {rows} rows of {n} (stride {stride}), cap {cap}, span {span}")));
+        }
+        need("sample_cand x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
+        need("sample_cand out", out.dlen(), 2 * rows as usize * (1 + cap as usize))?;
+        let (mut px, mut nn, mut st, mut sp, mut c, mut po) = (x.dptr(), n, stride as u32, span, cap, out.dptr());
+        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut c), param(&mut po)];
+        Self::go(&self.sample_cand, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::argmax_rows_mb`] picks over ARGMAX_MB_P blocks per row (the same choices).

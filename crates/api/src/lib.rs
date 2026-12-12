@@ -8,8 +8,8 @@
 //! `POST /tokenize`. One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
 //!
-//! Decoding is greedy unless the request sets `temperature` above 0; then `top_p` (default 1) and
-//! `seed` (default: one per request) apply. A fixed seed gives the same tokens with and without a
+//! Decoding is greedy unless the request sets `temperature` above 0; then `top_k` (Qwen4; default off), `top_p` (default 1)
+//! and `seed` (default: one per request) apply. A fixed seed gives the same tokens with and without a
 //! draft.
 
 #![forbid(unsafe_code)]
@@ -261,6 +261,20 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
     Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
 }
 
+/// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
+/// number (20 or 20.0), refused otherwise.
+fn top_k(body: &Value) -> std::result::Result<u32, String> {
+    let v = match body.get("top_k") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(v) => v,
+    };
+    match v.as_f64() {
+        Some(k) if k == -1.0 || k == 0.0 => Ok(0),
+        Some(k) if k >= 1.0 && k.fract() == 0.0 => Ok(if k >= f64::from(u32::MAX) { u32::MAX } else { k as u32 }),
+        _ => Err(format!("top_k must be a positive integer or -1, got {v}")),
+    }
+}
+
 /// Q4-21 (audit F6): a prompt given as token ids, each within u32 (a larger one is refused, not truncated).
 fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
     a.iter().map(|x| x.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("token id {x} is out of range"))).collect()
@@ -363,8 +377,14 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
-    // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds), so it needs no room for them.
-    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some());
+    let top_k = match top_k(body) {
+        Ok(k) => k,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
+    // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
+    // ASTRAL_Q4_SPEC_SAMPLE=1.
+    let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
+    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
         return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
@@ -397,7 +417,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, cancel, tx, trace };
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, top_k, cancel, tx, trace };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
@@ -572,6 +592,19 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn top_k_parses_integers_and_off() {
+        // Q4-21 (audit F4): the model card's top_k 20 reaches the engine; -1 / 0 / absent are off; others are refused.
+        assert_eq!(super::top_k(&json!({"top_k": 20})), Ok(20));
+        assert_eq!(super::top_k(&json!({"top_k": 20.0})), Ok(20));
+        for b in [json!({}), json!({"top_k": null}), json!({"top_k": 0}), json!({"top_k": -1})] {
+            assert_eq!(super::top_k(&b), Ok(0), "{b}");
+        }
+        for b in [json!({"top_k": 2.5}), json!({"top_k": -3}), json!({"top_k": "20"})] {
+            assert!(super::top_k(&b).is_err(), "{b}");
+        }
+    }
+
     #[test]
     fn token_ids_refuse_values_past_u32() {
         // Q4-21 (audit F6): 4294967297 used to become 1.

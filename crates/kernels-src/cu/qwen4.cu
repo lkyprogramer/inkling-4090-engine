@@ -3527,6 +3527,44 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_argmax_fin(const uns
     if (threadIdx.x == 0) out[r] = bv == -INFINITY ? 0 : (int)bi;
 }
 
+// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): a sampled row's candidates, so that the host reads a few hundred values, not the vocabulary.
+// One block per row r (rows stride apart, R = gridDim.x rows): out[2r] = the bits of the row's largest finite logit m
+// (-inf when none), out[2r + 1] = how many finite logits lie in [m - span, m] (it can pass C: the host then reads the row);
+// the first min(count, C) of them as {index, logit bits} pairs at out + 2R + 2Cr, in no fixed order (the host orders them).
+// The host computes lo = m - span in f32 as here, so a row read whole gives the same set.
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_sample_cand(const float* __restrict__ x, unsigned n, unsigned stride, float span, unsigned C,
+                                                                       unsigned* __restrict__ out) { PDL_WAIT();
+    __shared__ float sv[32];
+    __shared__ unsigned cnt;
+    const unsigned r = blockIdx.x, R = gridDim.x;
+    const float* l = x + (u64)r * stride;
+    unsigned* body = out + 2u * R + 2u * (u64)C * r;
+    float m = -INFINITY;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = l[i];
+        if (isfinite(v)) m = fmaxf(m, v);
+    }
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const unsigned w = threadIdx.x >> 5, lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
+    if (lane == 0) sv[w] = m;
+    if (threadIdx.x == 0) cnt = 0u;
+    __syncthreads();
+    m = lane < nw ? sv[lane] : -INFINITY;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (m != -INFINITY) {
+        const float lo = m - span;
+        for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = l[i];
+            if (isfinite(v) && v >= lo) {
+                const unsigned k = atomicAdd(&cnt, 1u);
+                if (k < C) { body[2u * k] = i; body[2u * k + 1u] = __float_as_uint(v); }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { out[2u * r] = __float_as_uint(m); out[2u * r + 1u] = cnt; }
+}
+
 // xr[t k + j] = x[t] (rows of dim): the expert GEMV reads one input row per (token, slot).
 // grid = (ceil(dim / 256), T k).
 extern "C" __global__ void astral_q4_rep_rows(const float* __restrict__ x, float* __restrict__ xr, unsigned dim, unsigned k) { PDL_WAIT();

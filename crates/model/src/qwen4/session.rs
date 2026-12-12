@@ -890,6 +890,8 @@ struct Scratch {
     choice: DeviceBuffer<i32>,
     /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): the per-block partials of the greedy choice (up to ARGMAX_MB_ROWS rows).
     choice_part: DeviceBuffer<u32>,
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]), allocated at first use.
+    cand: Option<DeviceBuffer<u32>>,
 }
 
 struct Ops {
@@ -1192,6 +1194,9 @@ impl Checkpoint {
         self.pos
     }
 }
+
+/// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most candidates [`Session::cand_rows`] returns for one row.
+pub const SAMPLE_CAP: usize = 4096;
 
 /// Q4-18: what one session keeps between requests to skip a prompt's computed prefix: the tokens its state holds
 /// (when known) and the last prompt with the checkpoint taken right after its prefill. A new prompt that extends the
@@ -2014,6 +2019,7 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
             choice_part: DeviceBuffer::zeroed(ctx, (lmax.min(astral_kernels::qwen4::ARGMAX_MB_ROWS as usize) * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2).max(1))?,
+            cand: None,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -3326,6 +3332,49 @@ impl Session {
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
         self.prefill_chunks(tokens, &[], || false, |_, _| Ok(()))?;
         Ok(self.greedy_rows(1)?[0])
+    }
+
+    /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): [`Session::step`] leaving the logits on the device ([`Session::cand_rows`] or
+    /// [`Session::logits_row`] read them).
+    pub fn step_launch(&mut self, token: u32) -> Result<()> {
+        self.plain(&[token], 1, None, None, None)
+    }
+
+    /// Q4-21 (ASTRAL_Q4_SPEC_SAMPLE): [`Session::verify`] leaving its logits rows on the device; returns how many.
+    pub fn verify_rows(&mut self, tokens: &[u32]) -> Result<usize> {
+        self.verify_launch(tokens)
+    }
+
+    /// Q4-21: row `r` of the last launch's logits.
+    pub fn logits_row(&self, r: usize) -> Result<Vec<f32>> {
+        let v = self.w.spec.vocab as usize;
+        self.s.logits.to_vec_range(r * v, v)
+    }
+
+    /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the sampling candidates of the last launch's first `rows` logits rows, found on the device
+    /// (`astral_q4_sample_cand`): per row its largest finite logit and every finite (index, logit) within `span` of it, in no
+    /// fixed order; None for a row with more than [`SAMPLE_CAP`] (read it with [`Session::logits_row`]).
+    pub fn cand_rows(&mut self, rows: usize, span: f32) -> Result<Vec<(f32, Option<Vec<(u32, f32)>>)>> {
+        let v = self.w.spec.vocab as usize;
+        let need = 2 * rows * (1 + SAMPLE_CAP);
+        if self.s.cand.as_ref().is_none_or(|b| b.len() < need) {
+            self.s.cand = Some(DeviceBuffer::zeroed(&self.ctx, need.max(2 * self.s.lmax * (1 + SAMPLE_CAP)))?);
+        }
+        let buf = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
+        self.ops.q4.sample_cand(&self.stream, &self.s.logits, v as u32, v, span, SAMPLE_CAP as u32, buf, rows as u32)?;
+        self.stream.synchronize()?;
+        let head = buf.to_vec_range(0, 2 * rows)?;
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let (max, n) = (f32::from_bits(head[2 * r]), head[2 * r + 1] as usize);
+            if n > SAMPLE_CAP {
+                out.push((max, None));
+                continue;
+            }
+            let body = if n == 0 { Vec::new() } else { buf.to_vec_range(2 * rows + 2 * SAMPLE_CAP * r, 2 * n)? };
+            out.push((max, Some(body.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect())));
+        }
+        Ok(out)
     }
 
     /// Q4-14: [`Session::step`] returning the greedy choice after the token.
