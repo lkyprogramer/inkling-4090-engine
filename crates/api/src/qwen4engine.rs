@@ -118,11 +118,18 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     // tokens before each prompt's end (the newest END_MARKS kept).
     // Q4-21 (ASTRAL_Q4_REUSE_END_IN=1): a long prefill's end mark exactly REUSE_END tokens before the end, inside a launch.
     let flag_in = std::env::var_os("ASTRAL_Q4_REUSE_END_IN").is_some_and(|v| v == "1");
+    // Q4-21 (ASTRAL_Q4_REUSE_END_IN_MIN=<tokens>): only prefills of at least so many tokens (the split costs about a launch).
+    let in_min = match std::env::var("ASTRAL_Q4_REUSE_END_IN_MIN").ok() {
+        None => 0,
+        Some(v) => v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END_IN_MIN={v}: tokens")))?,
+    };
     let end = match std::env::var("ASTRAL_Q4_REUSE_END").ok() {
         None => 0,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n == 0 || every > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END={v}: tokens, with ASTRAL_Q4_REUSE_CK")))?,
     };
-    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in));
+    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE")
+        .is_some_and(|v| v == "1")
+        .then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in).with_end_inner_min(in_min));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
@@ -554,6 +561,11 @@ mod tests {
         assert_eq!(pi.end_point(194_815, 198_910), None);
         assert_eq!(pi.end_point(194_815, 195_200), None);
         assert_eq!(pi.end_point(0, 8_300), None);
+        // ASTRAL_Q4_REUSE_END_IN_MIN: below it the aligned rule.
+        let pm = PrefixCache::with_marks(8192, 4096).with_end(256).with_end_inner(true).with_end_inner_min(65_536);
+        assert_eq!(pm.end_point(0, 194_815), Some(194_559));
+        assert_eq!(pm.end_point(0, 22_796), Some(20_480));
+        assert_eq!(pm.end_point(16_384, 23_044), Some(20_480));
     }
 
     #[test]

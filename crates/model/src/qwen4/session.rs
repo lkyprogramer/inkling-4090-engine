@@ -1260,6 +1260,9 @@ pub struct PrefixCache {
     /// `end` tokens before the prompt's end, inside the last launch (which is split there; P1: the split launches' results are
     /// close to, not bit-identical with, the unsplit one's).
     end_inner: bool,
+    /// Q4-21 (`ASTRAL_Q4_REUSE_END_IN_MIN=<tokens>`): the shortest prefill whose end mark goes inside its last launch (at least
+    /// `step`): the split costs about one launch, small against a long prefill.
+    end_inner_min: usize,
     /// Page-locked blocks of dropped marks, reused by later ones.
     pool: Vec<PinnedBuffer<f32>>,
     /// The stream marks are copied to the host on, beside the prefill ([`PrefixCache::reserve`] makes it), and whether a copy
@@ -1462,13 +1465,19 @@ impl PrefixCache {
         self
     }
 
+    /// Q4-21 (ASTRAL_Q4_REUSE_END_IN_MIN): the shortest prefill whose end mark goes inside its last launch.
+    pub fn with_end_inner_min(mut self, n: usize) -> Self {
+        self.end_inner_min = n;
+        self
+    }
+
     /// Q4-21 (ASTRAL_Q4_REUSE_END): the last launch boundary (start + k * step, k >= 1) of a prefill from `start` of a prompt
     /// of `len` tokens that is at least `end` tokens before `len`; None when off or when there is none.
     pub fn end_point(&self, start: usize, len: usize) -> Option<usize> {
         if self.end == 0 || self.every == 0 {
             return None;
         }
-        if self.end_inner && len >= start + self.step {
+        if self.end_inner && len >= start + self.step.max(self.end_inner_min) {
             // Only the last mark may leave the launch grid: none when a grid point lies at or past it.
             let p = len.checked_sub(self.end)?;
             let after = self.mark_points(start, len).last().is_some_and(|&g| g >= p);
