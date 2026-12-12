@@ -157,6 +157,11 @@ struct Stats {
     marks: (usize, usize),
     /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): sampled rows read whole (no span held between top_k and the device's candidate cap).
     sample_full_rows: usize,
+    /// Q4-21 (P-E): when the worker took the job; the prefix lookup (a rewind's restore included) and the first token sent, in ms
+    /// from then.
+    t_start: Option<Instant>,
+    begin_ms: f64,
+    first_ms: f64,
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
@@ -168,6 +173,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                     "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                     "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
                     "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
+                    "begin_ms": st.begin_ms, "first_ms": st.first_ms,
                 }),
             );
         }
@@ -180,13 +186,14 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     if job.cancelled_in_queue() {
         return Ok(());
     }
-    let mut st = Stats::default();
+    let mut st = Stats { t_start: Some(Instant::now()), ..Stats::default() };
     let mut reset = false;
     let result = (|| {
         let start = match b.pc.as_mut() {
             Some(pc) => {
                 let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
                 (st.reuse, st.reused) = (how, n);
+                st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                 n
             }
             None => {
@@ -239,6 +246,9 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     }
     if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
         return Some("cancelled");
+    }
+    if st.emitted == 0 {
+        st.first_ms = st.t_start.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1e3);
     }
     st.emitted += 1;
     st.tokens.push(t);

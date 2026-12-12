@@ -368,6 +368,7 @@ impl Drop for CancelOnDrop {
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
 fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> std::io::Result<()> {
+    let t_prompt = std::time::Instant::now();
     let prompt = match prompt_ids(app, body, chat_req) {
         Ok(p) => p,
         Err(e) => return http::respond_error(stream, 400, &e),
@@ -417,6 +418,10 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
+    // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
+    if let Some(t) = &trace {
+        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len() }));
+    }
     let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, top_k, cancel, tx, trace };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
