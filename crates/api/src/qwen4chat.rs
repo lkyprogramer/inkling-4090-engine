@@ -118,8 +118,18 @@ pub struct Qwen4Chat {
     /// Q4-21 (`ASTRAL_Q4_TOK_CACHE=1`, default off): the token ids of the last SEG_CACHE data segments of at least
     /// SEG_CACHE_MIN bytes, so that a conversation sent again (a tool loop, a follow-up) does not tokenise its long turns again.
     /// A segment is tokenised on its own, so the ids are those encode gives.
-    seg_cache: Option<std::sync::Mutex<std::collections::VecDeque<(String, Vec<u32>)>>>,
+    seg_cache: Option<std::sync::Mutex<std::collections::VecDeque<SegEntry>>>,
+    /// Q4-21 (`ASTRAL_Q4_TOK_PREFIX=1`, default off, with TOK_CACHE): a segment that the cache does not hold but that shares a
+    /// long start with one it holds keeps that segment's ids up to the last recorded cut inside the shared start and tokenises
+    /// only the rest ([`Qwen4Chat::enc_cuts`]): a long first turn whose ask is reworded is not tokenised again.
+    prefix: bool,
 }
+
+/// Q4-21: a cached data segment: its text, its ids, and (byte offset, id count) at each cut between its pieces.
+type SegEntry = (String, Vec<u32>, Vec<(usize, usize)>);
+
+#[cfg(test)]
+static PREFIX_REUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const SEG_CACHE: usize = 8;
 const SEG_CACHE_MIN: usize = 8192;
@@ -245,7 +255,8 @@ impl Qwen4Chat {
         let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_some_and(|v| v == "1");
         let par = std::env::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
         let par_min = std::env::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
-        Ok(Self { tok, data, c, seg_cache: None, par, par_min }.with_seg_cache(cache))
+        let prefix = std::env::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
+        Ok(Self { tok, data, c, seg_cache: None, par, par_min, prefix }.with_seg_cache(cache))
     }
 
     /// Q4-21: with `on`, data segments of at least SEG_CACHE_MIN bytes are tokenised once ([`Qwen4Chat::seg_cache`]).
@@ -295,19 +306,88 @@ impl Qwen4Chat {
         Ok(())
     }
 
+    /// Q4-21 (TOK_PREFIX): a data segment's ids and the cuts between its pieces ((byte offset, id count) after each piece but
+    /// the last). From par_min bytes on, pieces of about 4 KiB ([`par_pieces`]) go to up to TOK_PAR threads, a contiguous run
+    /// each; the cuts are where a later segment with the same start can pick up ([`Qwen4Chat::dt`]).
+    fn enc_cuts(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+        let mut ids = Vec::new();
+        if text.len() < self.par_min {
+            Self::enc(&self.data, &mut ids, text)?;
+            return Ok((ids, Vec::new()));
+        }
+        let pieces = par_pieces(text, (text.len() / 4096).max(2));
+        let per = pieces.len().div_ceil(TOK_PAR);
+        let runs: Vec<Result<Vec<Vec<u32>>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = pieces
+                .chunks(per)
+                .map(|run| {
+                    sc.spawn(move || {
+                        run.iter()
+                            .map(|p| {
+                                let mut v = Vec::new();
+                                Self::enc(&self.data, &mut v, p).map(|()| v)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("tokenize: a piece's thread panicked".into()))).collect()
+        });
+        let (mut cuts, mut at) = (Vec::new(), 0);
+        let mut lens = pieces.iter().map(|p| p.len());
+        for run in runs {
+            for v in run? {
+                ids.extend_from_slice(&v);
+                at += lens.next().unwrap_or(0);
+                cuts.push((at, ids.len()));
+            }
+        }
+        cuts.pop();
+        Ok((ids, cuts))
+    }
+
     /// A data segment.
     fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
         let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN) else {
             return self.enc_data(out, text);
         };
-        if let Ok(c) = cache.lock()
-            && let Some((_, ids)) = c.iter().find(|(s, _)| s == text)
-        {
-            out.extend_from_slice(ids);
-            return Ok(());
+        // TOK_PREFIX: the longest start of a cached segment that ends at one of its cuts at least 4 bytes inside the common
+        // start, so that the character after the cut (a letter or digit after a '\n') is the same in both texts and the cut is
+        // one in `text` too: its ids are encode's ids of that start.
+        let mut base: Option<(usize, Vec<u32>, Vec<(usize, usize)>)> = None;
+        if let Ok(c) = cache.lock() {
+            if let Some((_, ids, _)) = c.iter().find(|(s, _, _)| s == text) {
+                out.extend_from_slice(ids);
+                return Ok(());
+            }
+            if self.prefix {
+                for (s, ids, cuts) in c.iter() {
+                    let lcp = s.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(s.len().min(text.len()));
+                    if let Some(&(b, k)) = cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
+                        && base.as_ref().is_none_or(|x| b > x.0)
+                    {
+                        base = Some((b, ids[..k].to_vec(), cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
+                    }
+                }
+            }
         }
-        let mut ids = Vec::new();
-        self.enc_data(&mut ids, text)?;
+        let (ids, cuts) = match base {
+            Some((b, mut ids, mut cuts)) => {
+                #[cfg(test)]
+                PREFIX_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (rest, more) = self.enc_cuts(&text[b..])?;
+                let k = ids.len();
+                cuts.extend(more.into_iter().map(|(x, n)| (x + b, n + k)));
+                ids.extend_from_slice(&rest);
+                (ids, cuts)
+            }
+            None if self.prefix => self.enc_cuts(text)?,
+            None => {
+                let mut ids = Vec::new();
+                self.enc_data(&mut ids, text)?;
+                (ids, Vec::new())
+            }
+        };
         out.extend_from_slice(&ids);
         if NO_INSERT.get() {
             return Ok(());
@@ -316,7 +396,7 @@ impl Qwen4Chat {
             if c.len() >= SEG_CACHE {
                 c.pop_front();
             }
-            c.push_back((text.to_string(), ids));
+            c.push_back((text.to_string(), ids, cuts));
         }
         Ok(())
     }
@@ -911,6 +991,47 @@ mod tests {
             n += whole.len();
         }
         eprintln!("par_pieces_keep_real_ids: {n} ids equal");
+    }
+
+    /// Q4-21: with the release's tokenizer (ASTRAL_Q4_TOK_TEST_JSON) and a long text (ASTRAL_Q4_TOK_TEST_TEXT), the segment
+    /// cache with TOK_PREFIX gives encode's ids for 600 KB of the text, then for it with an ask appended, with another ask, with
+    /// a word put in the middle and with its last 1,000 bytes cut, the later ones reusing a cached start (skipped without the files).
+    #[test]
+    fn prefix_reuse_keeps_real_ids() {
+        let (Some(j), Some(t)) = (std::env::var_os("ASTRAL_Q4_TOK_TEST_JSON"), std::env::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
+            return;
+        };
+        let mut q = Qwen4Chat::from_file(std::path::Path::new(&j)).unwrap().with_seg_cache(true);
+        (q.par, q.prefix, q.par_min) = (true, true, 16384);
+        let all = String::from_utf8_lossy(&std::fs::read(t).unwrap()).into_owned();
+        let floor = |s: &str, mut i: usize| {
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let base = &all[..floor(&all, 600_000.min(all.len()))];
+        let mid = floor(base, base.len() / 2);
+        let texts = [
+            base.to_string(),
+            format!("{base}\n\n请用一句话概括上文。"),
+            format!("{base}\n\n请列出上文的三个要点。"),
+            format!("{}改动{}", &base[..mid], &base[mid..]),
+            base[..floor(base, base.len() - 1000)].to_string(),
+        ];
+        let before = PREFIX_REUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut n = 0;
+        for x in &texts {
+            let mut got = Vec::new();
+            q.dt(&mut got, x).unwrap();
+            let mut want = Vec::new();
+            Qwen4Chat::enc(&q.data, &mut want, x).unwrap();
+            assert_eq!(got, want, "text of {} bytes", x.len());
+            n += want.len();
+        }
+        let reused = PREFIX_REUSED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(reused, texts.len() - 1, "every text after the first reuses a cached start");
+        eprintln!("prefix_reuse_keeps_real_ids: {n} ids equal, {reused} reused");
     }
 
     #[test]
