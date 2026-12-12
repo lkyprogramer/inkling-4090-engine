@@ -69,7 +69,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
     let t = Instant::now();
     let w = Weights::load(&ctx, &cfg.dir, |_| {})?;
-    eprintln!("astral: loaded {:.2} GB of Qwen4 weights in {:.1} s", w.bytes as f64 / 1e9, t.elapsed().as_secs_f64());
+    eprintln!("astral: loaded {:.2} GB of Qwen4 weights in {:.1} s (dense {}; experts {})", w.bytes as f64 / 1e9, t.elapsed().as_secs_f64(), w.dense, w.experts);
     let block = match &cfg.draft {
         Some(d) => {
             let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("config.json"))?).map_err(|e| AstralError::Invalid(format!("draft config: {e}")))?;
