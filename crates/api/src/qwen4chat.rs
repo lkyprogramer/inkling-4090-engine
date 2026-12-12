@@ -119,6 +119,25 @@ pub struct Qwen4Chat {
 const SEG_CACHE: usize = 8;
 const SEG_CACHE_MIN: usize = 8192;
 
+thread_local! {
+    /// Q4-21: set on this thread while a request only counts tokens ([`without_cache_insert`]).
+    static NO_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Q4-21: runs `f` with the segment cache read but not filled on this thread: a request that only counts tokens (/tokenize)
+/// does not push the segments of conversations out, and does not tokenise a prompt ahead of its chat request.
+pub fn without_cache_insert<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_INSERT.set(false);
+        }
+    }
+    NO_INSERT.set(true);
+    let _reset = Reset;
+    f()
+}
+
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
 const THINK_O: &str = "<think>";
@@ -221,6 +240,9 @@ impl Qwen4Chat {
         let mut ids = Vec::new();
         Self::enc(&self.data, &mut ids, text)?;
         out.extend_from_slice(&ids);
+        if NO_INSERT.get() {
+            return Ok(());
+        }
         if let Ok(mut c) = cache.lock() {
             if c.len() >= SEG_CACHE {
                 c.pop_front();
@@ -748,6 +770,11 @@ mod tests {
         let cached = toy().with_seg_cache(true);
         assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
         assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
+        assert_eq!(cached.seg_cache.as_ref().unwrap().lock().unwrap().len(), 1);
+        // A count-only render reads the cache but does not fill it.
+        let other = serde_json::json!([{ "role": "user", "content": format!("{long}x") }]);
+        let ids = without_cache_insert(|| cached.render(&other, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap());
+        assert_eq!(ids, toy().render(&other, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap());
         assert_eq!(cached.seg_cache.as_ref().unwrap().lock().unwrap().len(), 1);
     }
 

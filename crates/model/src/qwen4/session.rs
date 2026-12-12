@@ -1648,6 +1648,11 @@ pub struct Session {
     pf_overlap: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
+    /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill launch whose tokens all lie a whole draft ring or more before the end of the
+    /// prefill does not feed the DFlash2 draft: the ring keeps a token's row at its position modulo the ring, so the tail's rows
+    /// overwrite every one of them and the ring ends as it would with them ([`Self::prefill_chunks`]).
+    dfeed_tail: bool,
+    dfeed_skip: bool,
     /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`, with PF_OVERLAP): page-locked copies of the staged embedding and PLE rows (`tmax` rows each).
     pf_pin: Option<(PinnedBuffer<u16>, PinnedBuffer<u8>)>,
     s: Scratch,
@@ -1978,6 +1983,8 @@ impl Session {
             pf_overlap,
             prefetch: None,
             staged: None,
+            dfeed_tail: std::env::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
+            dfeed_skip: false,
             pf_pin,
             s: sc,
             capacity,
@@ -2330,6 +2337,9 @@ impl Session {
 
     /// Q4-13: the draft's context takes the last launch's first `rows` tokens, committed at `pos..`.
     fn feed_draft(&mut self, pos: u32, rows: usize) -> Result<()> {
+        if self.dfeed_skip {
+            return Ok(());
+        }
         if let (Some(d), Some(tp)) = (self.draft.as_mut(), self.taps.as_ref()) {
             d.ingest(&self.ops.gemv, &self.stream, &tp.cat, rows, pos)?;
         }
@@ -3182,13 +3192,18 @@ impl Session {
             return Err(bad("empty prompt".into()));
         }
         let chunks: Vec<&[u32]> = tokens.chunks(self.s.tmax).collect();
+        // Q4-21: the ring rows the end of this prefill reads (DFEED_TAIL); a launch ending at or before end - ring is not fed.
+        let end = self.pos as usize + tokens.len();
+        let ring = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ring as usize);
         for (i, chunk) in chunks.iter().enumerate() {
             if stop() {
                 self.staged = None;
                 return Ok(false);
             }
             self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
+            self.dfeed_skip = ring.is_some_and(|r| self.pos as usize + chunk.len() + r <= end);
             let r = self.plain(chunk, 1, None, None, None);
+            self.dfeed_skip = false;
             self.prefetch = None;
             if r.is_err() {
                 self.staged = None;

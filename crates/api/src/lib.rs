@@ -294,7 +294,7 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
-    match prompt_ids(app, body, body.get("messages").is_some()) {
+    match qwen4chat::without_cache_insert(|| prompt_ids(app, body, body.get("messages").is_some())) {
         Ok(ids) => http::respond_json(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity })),
         Err(e) => http::respond_error(stream, 400, &e),
     }
