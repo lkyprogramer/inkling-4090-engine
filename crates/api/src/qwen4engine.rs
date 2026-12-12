@@ -116,11 +116,13 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     };
     // Q4-21 (ASTRAL_Q4_REUSE_END=<tokens>, with REUSE_CK): also a host mark at the last launch boundary at least so many
     // tokens before each prompt's end (the newest END_MARKS kept).
+    // Q4-21 (ASTRAL_Q4_REUSE_END_IN=1): a long prefill's end mark exactly REUSE_END tokens before the end, inside a launch.
+    let flag_in = std::env::var_os("ASTRAL_Q4_REUSE_END_IN").is_some_and(|v| v == "1");
     let end = match std::env::var("ASTRAL_Q4_REUSE_END").ok() {
         None => 0,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n == 0 || every > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END={v}: tokens, with ASTRAL_Q4_REUSE_CK")))?,
     };
-    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end));
+    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1").then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
@@ -544,6 +546,14 @@ mod tests {
         assert_eq!(pc.end_point(0, 100), None);
         assert_eq!(PrefixCache::with_marks(8192, 4096).end_point(0, 194_815), None);
         assert_eq!(PrefixCache::with_marks(0, 4096).with_end(256).end_point(0, 194_815), None);
+        // ASTRAL_Q4_REUSE_END_IN: exactly 256 before the end for a prefill of at least one launch, the aligned rule below it.
+        let pi = PrefixCache::with_marks(8192, 4096).with_end(256).with_end_inner(true);
+        assert_eq!(pi.end_point(0, 194_815), Some(194_559));
+        assert_eq!(pi.end_point(16_384, 23_044), Some(22_788));
+        assert_eq!(pi.end_point(194_815, 198_911), Some(198_655));
+        assert_eq!(pi.end_point(194_815, 198_910), None);
+        assert_eq!(pi.end_point(194_815, 195_200), None);
+        assert_eq!(pi.end_point(0, 8_300), None);
     }
 
     #[test]

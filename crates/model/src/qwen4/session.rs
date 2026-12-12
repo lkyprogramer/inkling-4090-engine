@@ -1256,6 +1256,10 @@ pub struct PrefixCache {
     /// at least `end` tokens before its prompt's end, the newest END_MARKS kept: a reworded ask at the end of a long turn then
     /// rewinds to within a launch of it instead of to the last grid mark.
     end: usize,
+    /// Q4-21 (`ASTRAL_Q4_REUSE_END_IN=1`, with REUSE_END): for a prefill of at least `step` tokens the end mark is at exactly
+    /// `end` tokens before the prompt's end, inside the last launch (which is split there; P1: the split launches' results are
+    /// close to, not bit-identical with, the unsplit one's).
+    end_inner: bool,
     /// Page-locked blocks of dropped marks, reused by later ones.
     pool: Vec<PinnedBuffer<f32>>,
     /// The stream marks are copied to the host on, beside the prefill ([`PrefixCache::reserve`] makes it), and whether a copy
@@ -1452,11 +1456,23 @@ impl PrefixCache {
         self
     }
 
+    /// Q4-21 (ASTRAL_Q4_REUSE_END_IN): the end mark of a long prefill inside its last launch ([`PrefixCache::end_point`]).
+    pub fn with_end_inner(mut self, on: bool) -> Self {
+        self.end_inner = on;
+        self
+    }
+
     /// Q4-21 (ASTRAL_Q4_REUSE_END): the last launch boundary (start + k * step, k >= 1) of a prefill from `start` of a prompt
     /// of `len` tokens that is at least `end` tokens before `len`; None when off or when there is none.
     pub fn end_point(&self, start: usize, len: usize) -> Option<usize> {
         if self.end == 0 || self.every == 0 {
             return None;
+        }
+        if self.end_inner && len >= start + self.step {
+            // Only the last mark may leave the launch grid: none when a grid point lies at or past it.
+            let p = len.checked_sub(self.end)?;
+            let after = self.mark_points(start, len).last().is_some_and(|&g| g >= p);
+            return ((start + 1..len).contains(&p) && !after).then_some(p);
         }
         let last = len.checked_sub(self.end)?;
         let p = start + last.checked_sub(start)? / self.step * self.step;
@@ -3383,16 +3399,20 @@ impl Session {
     }
 
     /// The prompt in launches of `tmax`; false when `stop` said so before one. `on_mark` runs after the launch that ends at
-    /// each offset of `marks`.
+    /// each offset of `marks`. Marks are multiples of `tmax` except perhaps the last (Q4-21 ASTRAL_Q4_REUSE_END_IN): the
+    /// launches then restart there, the tokens after it in launches of `tmax` of their own.
     fn prefill_chunks(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, mut on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<bool> {
         if tokens.is_empty() {
             return Err(bad("empty prompt".into()));
         }
         let tmax = self.s.tmax;
-        if marks.windows(2).any(|w| w[0] >= w[1]) || marks.iter().any(|&m| m == 0 || m >= tokens.len() || m % tmax != 0) {
+        let n = marks.len();
+        if marks.windows(2).any(|w| w[0] >= w[1]) || marks.iter().enumerate().any(|(i, &m)| m == 0 || m >= tokens.len() || (m % tmax != 0 && i + 1 < n)) {
             return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
         }
-        let chunks: Vec<&[u32]> = tokens.chunks(tmax).collect();
+        let split = marks.last().copied().filter(|m| m % tmax != 0).unwrap_or(tokens.len());
+        let chunks: Vec<&[u32]> = tokens[..split].chunks(tmax).chain(tokens[split..].chunks(tmax)).collect();
+        let mut done = 0;
         // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
         // window + block before it: a launch before them is not fed, the launch holding their start from there on.
         let start = self.pos as usize;
@@ -3420,9 +3440,10 @@ impl Session {
                 self.staged = None;
             }
             r?;
-            if marks.get(next) == Some(&((i + 1) * tmax)) {
+            done += chunk.len();
+            if marks.get(next) == Some(&done) {
                 next += 1;
-                let r = on_mark(self, (i + 1) * tmax);
+                let r = on_mark(self, done);
                 if r.is_err() {
                     self.staged = None;
                 }
