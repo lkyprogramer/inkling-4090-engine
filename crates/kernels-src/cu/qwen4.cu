@@ -3751,9 +3751,10 @@ extern "C" __global__ void __launch_bounds__(32 * Q4D_WARPS) astral_q4d_attn(con
 // L1 (v3.0.422, ASTRAL_Q4_DRAFT_ATTN2=1): astral_q4d_attn in two launches with its arithmetic. Block (w, t, kv) runs
 // warp w of astral_q4d_attn's block (t, h) for every query head h of KV head kv, one warp each (heads / kv_heads <= 8),
 // and keeps that warp's (m, l, acc) in part ([nblk][heads][Q4D_WARPS][Q4D_PS]); astral_q4d_attn_merge merges the
-// Q4D_WARPS partials of each (t, h) in astral_q4d_attn's order. A block's warps read the same keys (once from L2), where
-// astral_q4d_attn's blocks read each KV head's window once per query head.
+// Q4D_WARPS partials of each (t, h) in astral_q4d_attn's order. A warp loads and scores Q4D_U of its keys before their
+// (serial) softmax updates, so the loads and the shuffle sums overlap instead of each key waiting on the last.
 #define Q4D_PS (4 + Q4D_HD)
+#define Q4D_U 8
 extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const float* __restrict__ q, unsigned q_stride, const float* __restrict__ kc,
                                                                   const float* __restrict__ vc, float* __restrict__ part, const int* __restrict__ pos_p,
                                                                   unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) { PDL_WAIT();
@@ -3765,19 +3766,37 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const flo
     const int lo = max(0, hi - (int)window);
     const float4 qv = *reinterpret_cast<const float4*>(q + (u64)t * q_stride + h * Q4D_HD + lane * 4);
     float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int key = lo + (int)warp; key < hi; key += Q4D_WARPS) {
-        const u64 off = (u64)((unsigned)key % rows) * kvw + kh * Q4D_HD + lane * 4;
-        const float4 k = *reinterpret_cast<const float4*>(kc + off);
-        const float4 v = *reinterpret_cast<const float4*>(vc + off);
-        const float s = warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w) * scale;
-        const float mn = fmaxf(m, s);
-        const float corr = expf(m - mn), p = expf(s - mn);
-        l = l * corr + p;
-        a0 = a0 * corr + p * v.x;
-        a1 = a1 * corr + p * v.y;
-        a2 = a2 * corr + p * v.z;
-        a3 = a3 * corr + p * v.w;
-        m = mn;
+    // Q4D_U keys of the warp at a time: their loads and scores first (none depends on the running max), then the
+    // updates in key order, each as astral_q4d_attn's.
+    for (int key = lo + (int)warp; key < hi; key += Q4D_WARPS * Q4D_U) {
+        float4 kk[Q4D_U], vv[Q4D_U];
+        float sj[Q4D_U];
+#pragma unroll
+        for (int j = 0; j < Q4D_U; j++) {
+            const int kj = key + j * Q4D_WARPS;
+            kk[j] = vv[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (kj < hi) {
+                const u64 off = (u64)((unsigned)kj % rows) * kvw + kh * Q4D_HD + lane * 4;
+                kk[j] = *reinterpret_cast<const float4*>(kc + off);
+                vv[j] = *reinterpret_cast<const float4*>(vc + off);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < Q4D_U; j++) sj[j] = warp_sum(qv.x * kk[j].x + qv.y * kk[j].y + qv.z * kk[j].z + qv.w * kk[j].w) * scale;
+#pragma unroll
+        for (int j = 0; j < Q4D_U; j++) {
+            if (key + j * Q4D_WARPS >= hi) break;
+            const float s = sj[j];
+            const float4 v = vv[j];
+            const float mn = fmaxf(m, s);
+            const float corr = expf(m - mn), p = expf(s - mn);
+            l = l * corr + p;
+            a0 = a0 * corr + p * v.x;
+            a1 = a1 * corr + p * v.y;
+            a2 = a2 * corr + p * v.z;
+            a3 = a3 * corr + p * v.w;
+            m = mn;
+        }
     }
     float* pr = part + (((u64)t * heads + h) * Q4D_WARPS + warp) * Q4D_PS;
     if (lane == 0) {

@@ -1649,8 +1649,8 @@ impl Qwen4Ops {
     }
 
     /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_ATTN2=1`): [`Qwen4Ops::draft_attn`] bit for bit in two launches: `astral_q4d_attn_part`
-    /// (each of `astral_q4d_attn`'s 16 warps for all query heads of a KV head in one block, so a KV head's window is read once
-    /// per row, not once per query head) and `astral_q4d_attn_merge`. `part` holds [`Qwen4Ops::draft_attn_part_len`] floats;
+    /// (each of `astral_q4d_attn`'s 16 warps for all query heads of a KV head in one block, loading and scoring 8 keys before
+    /// their in-order softmax updates) and `astral_q4d_attn_merge`. `part` holds [`Qwen4Ops::draft_attn_part_len`] floats;
     /// at most 8 query heads per KV head.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_attn_split(
