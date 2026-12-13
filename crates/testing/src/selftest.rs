@@ -1177,7 +1177,7 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         // ASTRAL_Q4_BF16_MW=1 / 2 / 3: the dz GEMM through astral_gemm_bf16_f16_mw / _mwr / _mw3 (32 rows x all 320 outputs per
         // block), 10 launches timed each.
         let mut mw = Vec::new();
-        for v in [1u8, 2, 3] {
+        for v in [1u8, 2, 3, 4] {
             g.set_bf16_mw(v);
             let mut dzw = DeviceBuffer::<f32>::zeroed(ctx, nt * nd)?;
             g.launch_bf16_norm(&stream, &dzm, &xb, &inv, &dw, &mut dzw, nt as u32)?;
@@ -1200,7 +1200,7 @@ fn hc_lazy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         ));
         for (v, t_mw, dzw) in &mw {
             out.push(exact(
-                ["astral_gemm_bf16_f16_mw", "astral_gemm_bf16_f16_mwr", "astral_gemm_bf16_f16_mw3"][*v as usize - 1],
+                ["astral_gemm_bf16_f16_mw", "astral_gemm_bf16_f16_mwr", "astral_gemm_bf16_f16_mw3", "astral_gemm_bf16_f16_mw16"][*v as usize - 1],
                 format!("{nt} rows, norm weight {wl}: the dz GEMM bit for bit astral_gemm_bf16_f16_mn (from 3,840 rows, else _mn itself)"),
                 nz && bits(&dzb, dzw),
                 Some(format!("mw{v} {t_mw:.1} us vs mn {t_dz:.1} us")),
@@ -1335,6 +1335,19 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
         ev[2].record(&stream)?;
+        // Q4-21 ASTRAL_Q4_HC_MIX64: the same fused mix in 64-row blocks, bit for bit, 10 launches timed.
+        let (mut i64b, mut q64) = (DeviceBuffer::<f32>::zeroed(ctx, nt * h)?, QAct::with_f16(ctx, h as u32, nt as u32)?);
+        g.set_hc_mix64(true);
+        let ev64: Vec<Event> = (0..2).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev64[0].record(&stream)?;
+        for _ in 0..10 {
+            match lazy {
+                true => g.hc_mix_mma_norm_into(&stream, &du, &da, &dx, &dinv, &dw, &mut i64b, r as u32, nt as u32, &mut q64)?,
+                false => g.hc_mix_mma_into(&stream, &du, &da, &dx, &mut i64b, h as u32, r as u32, nt as u32, &mut q64)?,
+            }
+        }
+        ev64[1].record(&stream)?;
+        g.set_hc_mix64(false);
         // The int8 GEMM on the workspace the mix filled vs launch_tf32 (quantising the stored mix output itself).
         let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
         let fits = g.s8_per32(&m, nt as u32);
@@ -1357,6 +1370,15 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let nz = ib.iter().filter(|v| **v != 0.0).count() > ib.len() / 2 && bd.iter().filter(|v| **v != 0.0).count() > bd.len() / 2;
         let (ya, yb) = (ya.to_vec()?, yb.to_vec()?);
         let gemm = !fits || (bits(&ya, &yb) && yb.iter().filter(|v| **v != 0.0).count() > yb.len() / 2);
+        let t64 = f64::from(ev64[0].elapsed_ms(&ev64[1])?) * 100.0;
+        let (c64, (cq, cd), ch) = (i64b.to_vec()?, q64.to_host()?, q64.f16_to_host()?);
+        let same64 = bits(&ib, &c64) && cq == bq && bits(&cd, &bd) && ch == bh;
+        out.push(exact(
+            "astral_q4_hc_mix_mma64q",
+            format!("{nt} rows, lazy {lazy}: the fused mix in 64-row blocks bit for bit the 128-row one (mix, int8, scales, f16)"),
+            nz && same64,
+            Some(format!("equal {same64}; 64-row {t64:.1} us vs {} {t_q:.1} us", if mix2 { "mix2" } else { "mix1" })),
+        ));
         out.push(exact(
             "astral_q4_hc_mix_mma_q",
             format!("{nt} rows, lazy {lazy}, mix2 {mix2}: mix + per-32 int8 (values, scales, f16) bit for bit mix then quantize"),

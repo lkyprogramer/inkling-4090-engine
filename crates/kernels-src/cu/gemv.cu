@@ -5502,6 +5502,86 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwr(co
     gemm_bf16_f16_mw_t<true>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
 }
 
+// Q4-21 (opt-in ASTRAL_Q4_BF16_MW=4): astral_gemm_bf16_f16_mw with 16 warps (512 threads): warp w makes rows 16 (w / 8) .. + 15 of the
+// block's 32 x outputs 40 (w % 8) .. + 39 (ncu10: _mw at 8 warps per SM, 53% DRAM, latency bound). The block's tiles, their staging
+// (the same products and roundings) and each output's mma steps are those of _mw: the same bits. Dynamic shared memory BF16_MW_SMEM.
+// grid = ceil(T / 32).
+extern "C" __global__ void __launch_bounds__(512, 1) astral_gemm_bf16_f16_mw16(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                              float* __restrict__ y, unsigned N, unsigned K,
+                                                                              unsigned x_stride, unsigned T,
+                                                                              const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                              const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned char mw_smem[];
+    typedef __half MwRow[GL_LD];
+    MwRow* as = reinterpret_cast<MwRow*>(mw_smem);   // [2][MW_BM]
+    MwRow* bs = as + 2u * MW_BM;                        // [2][MW_BN]
+    const u16* w = reinterpret_cast<const u16*>(qs);
+    const unsigned kb = K / 32u;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
+    const unsigned m0 = blockIdx.x * MW_BM, wn = (warp & 7u) * (MW_NT * 8u), wi = warp >> 3;
+    const unsigned ar = tid >> 4, ac = (tid & 15u) * 2u;   // 32 rows x 16 pairs of f32
+    float2 ra, nwv;
+    float niv;
+    uint4 rb[3];   // MW_BN rows x 4 chunks of 8 BF16 = 1280 chunks: tid + 512 i < 1280
+    auto load = [&](unsigned k0) {
+        ra = m0 + ar < T ? *reinterpret_cast<const float2*>(x + (u64)(m0 + ar) * x_stride + k0 + ac) : make_float2(0.f, 0.f);
+        niv = m0 + ar < T ? ninv[(u64)(m0 + ar) * (K >> 11) + ((k0 + ac) >> 11)] : 0.0f;
+        nwv = *reinterpret_cast<const float2*>(nw + (k0 + ac) % nwp);
+#pragma unroll
+        for (unsigned i = 0; i < 3u; ++i) {
+            const unsigned idx = tid + 512u * i, r = idx >> 2, part = idx & 3u;
+            if (idx < MW_BN * 4u) rb[i] = r < N ? *reinterpret_cast<const uint4*>(w + (u64)r * K + k0 + part * 8u) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto bf2h = [](unsigned v) -> unsigned {   // two BF16 (lo, hi) to two f16
+        return f16x2_rn(make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)));
+    };
+    auto store = [&](unsigned buf) {
+        const float2 v = make_float2(ra.x * niv * nwv.x, ra.y * niv * nwv.y);
+        *reinterpret_cast<unsigned*>(&as[buf * MW_BM + ar][ac]) = f16x2_rn(v);
+#pragma unroll
+        for (unsigned i = 0; i < 3u; ++i) {
+            const unsigned idx = tid + 512u * i, r = idx >> 2, part = idx & 3u;
+            if (idx < MW_BN * 4u) *reinterpret_cast<uint4*>(&bs[buf * MW_BN + r][part * 8u]) = make_uint4(bf2h(rb[i].x), bf2h(rb[i].y), bf2h(rb[i].z), bf2h(rb[i].w));
+        }
+    };
+    float acc[MW_NT][4];
+#pragma unroll
+    for (unsigned j = 0; j < MW_NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    load(0u);
+    store(0u);
+    __syncthreads();
+    for (unsigned kt = 0; kt < kb; ++kt) {
+        const unsigned buf = kt & 1u;
+        if (kt + 1u < kb) load((kt + 1u) * 32u);
+        unsigned b[MW_NT][4];
+#pragma unroll
+        for (unsigned j = 0; j < MW_NT; ++j) ldsm_x4(b[j][0], b[j][1], b[j][2], b[j][3], &bs[buf * MW_BN + wn + j * 8u + (lane & 7u)][(lane >> 3) * 8u]);
+#pragma unroll
+        for (unsigned s = 0; s < 2u; ++s) {
+            unsigned a[4];
+            ldsm_x4(a[0], a[1], a[2], a[3], &as[buf * MW_BM + wi * 16u + (lane & 15u)][s * 16u + (lane >> 4) * 8u]);
+#pragma unroll
+            for (unsigned j = 0; j < MW_NT; ++j) mma_f16(acc[j], a, b[j][2u * s], b[j][2u * s + 1u]);
+        }
+        if (kt + 1u < kb) store(buf ^ 1u);
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned j = 0; j < MW_NT; ++j) {
+        const unsigned n = wn + j * 8u + 2u * t4;
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            const unsigned r = m0 + wi * 16u + g + 8u * h;
+            if (r >= T) continue;
+            float* yr = y + (u64)r * N;
+            const float v0 = acc[j][2u * h], v1 = acc[j][2u * h + 1u];
+            if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+            if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+        }
+    }
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_BF16_MW=3): astral_gemm_bf16_f16_mw with the BF16 weights in a 3-stage cp.async pipeline: raw BF16 in shared
 // memory, each fragment converted to f16 after ldmatrix (the same f16 values as converting before the store: the same bits). The
 // activations stay staged through registers, loaded two steps ahead. Dynamic shared memory BF16_MW3_SMEM. grid = ceil(T / 32).
@@ -5615,21 +5695,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw3(co
 // NRM (Q4-21 ASTRAL_Q4_HC_LAZY, H == 2048): n holds the un-normalised streams and each value is taken as (n ninv[t][k]) nw[(k H + h) % nwp].
 // Q (Q4-21 ASTRAL_Q4_MIX_Q): also each output row's per-32 int8 quantisation into xq / xd (and the f16 copy into xh when non-null), as
 // astral_quantize_x_q8 makes it from the stored values (a block's 32 units are one group): the same bits, without reading out again.
-template <bool NRM, bool Q = false>
+template <bool NRM, bool Q = false, unsigned BM = GL_BM>
 __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,
                                              float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
                                              const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq = nullptr,
                                              float* __restrict__ xd = nullptr, __half* __restrict__ xh = nullptr) {
-    __shared__ __align__(16) __half as[2][GL_BM][GL_LD];
+    __shared__ __align__(16) __half as[2][BM][GL_LD];
     __shared__ __align__(16) __half bs[2][GL_BN][GL_LD];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, t4 = lane & 3u, g = lane >> 2;
-    const unsigned m0 = blockIdx.y * GL_BM, h0 = blockIdx.x * 32u;
-    const unsigned wm = (warp >> 2) * 64u, wq = warp & 3u;
-    float4 ra[4];
+    const unsigned m0 = blockIdx.y * BM, h0 = blockIdx.x * 32u;
+    const unsigned wm = (warp >> 2) * (BM / 2u), wq = warp & 3u;
+    float4 ra[BM / 32u];
     uint4 rb[2];
     auto load = [&](unsigned k0) {
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i) {
+        for (unsigned i = 0; i < BM / 32u; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(a + (u64)(m0 + r) * K + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
@@ -5645,7 +5725,7 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
     };
     auto store = [&](unsigned buf) {
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i) {
+        for (unsigned i = 0; i < BM / 32u; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
             *reinterpret_cast<uint2*>(&as[buf][r][c]) = make_uint2(f16x2_rn(make_float2(ra[i].x, ra[i].y)), f16x2_rn(make_float2(ra[i].z, ra[i].w)));
         }
@@ -5655,9 +5735,9 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
             *reinterpret_cast<uint4*>(&bs[buf][c][part * 8u]) = make_uint4(bf2h(rb[i].x), bf2h(rb[i].y), bf2h(rb[i].z), bf2h(rb[i].w));
         }
     };
-    float acc[4][4][4];
+    float acc[BM / 32u][4][4];
 #pragma unroll
-    for (unsigned i = 0; i < 4u; ++i)
+    for (unsigned i = 0; i < BM / 32u; ++i)
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
     const unsigned kb = K / 32u;
@@ -5669,15 +5749,15 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
         if (kt + 1u < kb) load((kt + 1u) * 32u);
 #pragma unroll
         for (unsigned kk = 0; kk < 32u; kk += 16u) {
-            unsigned af[4][4], b[4][2];
+            unsigned af[BM / 32u][4], b[4][2];
 #pragma unroll
-            for (unsigned i = 0; i < 4u; ++i) ldsm_x4(af[i][0], af[i][1], af[i][2], af[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
+            for (unsigned i = 0; i < BM / 32u; ++i) ldsm_x4(af[i][0], af[i][1], af[i][2], af[i][3], &as[buf][wm + i * 16u + (lane & 15u)][kk + (lane >> 4) * 8u]);
 #pragma unroll
             for (unsigned jj = 0; jj < 2u; ++jj)
                 ldsm_x4(b[2u * jj][0], b[2u * jj][1], b[2u * jj + 1u][0], b[2u * jj + 1u][1],
                         &bs[buf][(2u * jj + (lane >> 4)) * 32u + wq * 8u + (lane & 7u)][kk + ((lane >> 3) & 1u) * 8u]);
 #pragma unroll
-            for (unsigned i = 0; i < 4u; ++i)
+            for (unsigned i = 0; i < BM / 32u; ++i)
 #pragma unroll
                 for (unsigned j = 0; j < 4u; ++j) mma_f16(acc[i][j], af[i], b[j][0], b[j][1]);
         }
@@ -5688,9 +5768,9 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
     if constexpr (Q) {
         // The loop ended on a barrier: as is free. am[wq][row of the block]: |max| of the row over warp wq's 8 units.
         float* am = reinterpret_cast<float*>(&as[0][0][0]);
-        float vq[4][2][2];
+        float vq[BM / 32u][2][2];
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i)
+        for (unsigned i = 0; i < BM / 32u; ++i)
 #pragma unroll
             for (unsigned h = 0; h < 2u; ++h) {
                 const unsigned rl = wm + i * 16u + g + 8u * h, r = m0 + rl;
@@ -5716,17 +5796,17 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
                 float m = fmaxf(fabsf(vq[i][h][0]), fabsf(vq[i][h][1]));
                 m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
                 m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-                if (t4 == 0u) am[wq * GL_BM + rl] = m;
+                if (t4 == 0u) am[wq * BM + rl] = m;
             }
         __syncthreads();
 #pragma unroll
-        for (unsigned i = 0; i < 4u; ++i)
+        for (unsigned i = 0; i < BM / 32u; ++i)
 #pragma unroll
             for (unsigned h = 0; h < 2u; ++h) {
                 const unsigned rl = wm + i * 16u + g + 8u * h, r = m0 + rl;
                 if (r >= T) continue;
                 const unsigned u = h0 + wq * 8u + 2u * t4;
-                const float m = fmaxf(fmaxf(am[rl], am[GL_BM + rl]), fmaxf(am[2u * GL_BM + rl], am[3u * GL_BM + rl]));
+                const float m = fmaxf(fmaxf(am[rl], am[BM + rl]), fmaxf(am[2u * BM + rl], am[3u * BM + rl]));
                 const float d = m * (1.0f / 127.0f);
                 const float v0 = vq[i][h][0], v1 = vq[i][h][1];
                 const int q0 = m == 0.0f ? 0 : __float2int_rn(v0 / d), q1 = m == 0.0f ? 0 : __float2int_rn(v1 / d);
@@ -5737,7 +5817,7 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
         return;
     }
 #pragma unroll
-    for (unsigned i = 0; i < 4u; ++i)
+    for (unsigned i = 0; i < BM / 32u; ++i)
 #pragma unroll
         for (unsigned h = 0; h < 2u; ++h) {
             const unsigned r = m0 + wm + i * 16u + g + 8u * h;
@@ -5802,3 +5882,16 @@ HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma_q, HC_MIX_LB1, false)
 HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma2q, HC_MIX_LB2, false)
 HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma_nq, HC_MIX_LB1, true)
 HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma2nq, HC_MIX_LB2, true)
+
+// Q4-21 (opt-in ASTRAL_Q4_HC_MIX64=1, with MIX_Q): _mma2q / _mma2nq with 64-row blocks (ncu10: _mma2nq at 58% DRAM, 20.6 cycles per
+// issue, the streams read only after the GEMM): twice the blocks, half the accumulators, three blocks per SM. The same bits.
+#define HC_MIX_Q64_ENTRY(NAME, NRM)                                                                                               \
+    extern "C" __global__ void __launch_bounds__(256, 3) NAME(const u16* __restrict__ up, const float* __restrict__ a,            \
+                                                              const float* __restrict__ n, float* __restrict__ out, unsigned H,   \
+                                                              unsigned K, unsigned T, const float* __restrict__ ninv,             \
+                                                              const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq, \
+                                                              float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();      \
+        hc_mix_mma_t<NRM, true, 64u>(up, a, n, out, H, K, T, ninv, nw, nwp, xq, xd, xh);                                         \
+    }
+HC_MIX_Q64_ENTRY(astral_q4_hc_mix_mma64q, false)
+HC_MIX_Q64_ENTRY(astral_q4_hc_mix_mma64nq, true)

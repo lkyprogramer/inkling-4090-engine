@@ -625,12 +625,15 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_HC_MIX2=1`): `astral_q4_hc_mix_mma2`, the same kernel at two blocks per SM (the same bits).
     hc_mix_mma2: Function,
     hc_mix2: bool,
+    /// Q4-21 (`ASTRAL_Q4_HC_MIX64=1`): the MIX_Q mix in 64-row blocks (`astral_q4_hc_mix_mma64q` / `_mma64nq`).
+    hc_mix64: bool,
+    hc_mix_mma64q: [Function; 2],
     /// Q4-21 (`ASTRAL_Q4_HC_LAZY`): `astral_q4_hc_mix_mma_n` / `_mma2n` and `astral_gemm_bf16_f16_mn`, on streams normalised as read.
     hc_mix_mma_n: [Function; 2],
     bf16_mn_fn: Function,
     /// Q4-21 (`ASTRAL_Q4_BF16_MW=1` / `2` / `3`): `astral_gemm_bf16_f16_mw` / `_mwr` (row tiles from the last down) / `_mw3` (3-stage
     /// cp.async weights), bf16_mn with 32 rows x every output (n <= 320) per block (same bits); 0 = off.
-    bf16_mw_fn: [Function; 3],
+    bf16_mw_fn: [Function; 4],
     bf16_mw: u8,
     mma_items: Function,
     p1_dense: bool,
@@ -999,19 +1002,23 @@ impl Gemv {
             hc_mix_mma_n: [f("astral_q4_hc_mix_mma_n")?, f("astral_q4_hc_mix_mma2n")?],
             bf16_mn_fn: f("astral_gemm_bf16_f16_mn")?,
             bf16_mw_fn: {
-                let a = [f("astral_gemm_bf16_f16_mw")?, f("astral_gemm_bf16_f16_mw3")?, f("astral_gemm_bf16_f16_mwr")?];
+                let a = [f("astral_gemm_bf16_f16_mw")?, f("astral_gemm_bf16_f16_mw3")?, f("astral_gemm_bf16_f16_mwr")?, f("astral_gemm_bf16_f16_mw16")?];
                 a[0].set_max_dynamic_shared(BF16_MW_SMEM)?;
                 a[1].set_max_dynamic_shared(BF16_MW3_SMEM)?;
                 a[2].set_max_dynamic_shared(BF16_MW_SMEM)?;
+                a[3].set_max_dynamic_shared(BF16_MW_SMEM)?;
                 a
             },
             bf16_mw: match std::env::var("ASTRAL_Q4_BF16_MW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("3") => 3,
+                Ok("4") => 4,
                 _ => 0,
             },
             hc_mix2: matches!(std::env::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
+            hc_mix64: matches!(std::env::var("ASTRAL_Q4_HC_MIX64").as_deref(), Ok("1")),
+            hc_mix_mma64q: [f("astral_q4_hc_mix_mma64q")?, f("astral_q4_hc_mix_mma64nq")?],
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
@@ -1222,19 +1229,20 @@ impl Gemv {
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
         // _mw's 32-row blocks fill the 128 SMs only on full launches; on fewer rows the 64 x 64 tiles are faster (selftest).
         let wide = match self.bf16_mw {
-            v @ 1..=3 if m.n <= 320 && rows >= 3840 => Some(match v {
+            v @ 1..=4 if m.n <= 320 && rows >= 3840 => Some(match v {
                 1 => (0, BF16_MW_SMEM),
                 2 => (2, BF16_MW_SMEM),
+                4 => (3, BF16_MW_SMEM),
                 _ => (1, BF16_MW3_SMEM),
             }),
             _ => None,
         };
         let cfg = match wide {
-            Some((_, smem)) => LaunchConfig { grid: (rows.div_ceil(32), 1, 1), block: (256, 1, 1), shared_mem_bytes: smem },
+            Some((i, smem)) => LaunchConfig { grid: (rows.div_ceil(32), 1, 1), block: (if i == 3 { 512 } else { 256 }, 1, 1), shared_mem_bytes: smem },
             None => LaunchConfig { grid: (m.n.div_ceil(64), rows.div_ceil(64), 1), block: (256, 1, 1), shared_mem_bytes: 0 },
         };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc), param(&mut pi), param(&mut pw), param(&mut wp)];
-        // SAFETY: params match astral_gemm_bf16_f16_mn, _mw, _mwr and _mw3 (the last three taken only with n <= 320, the outputs of its block); plane validated
+        // SAFETY: params match astral_gemm_bf16_f16_mn, _mw, _mwr, _mw3 and _mw16 (the last four taken only with n <= 320, the outputs of its block); plane validated
         // at upload, x / y by `check` (x stride k), inv holds k / 2048 values per row and the weight's length divides k and is a
         // multiple of 4 (every 16-byte read in bounds and aligned).
         unsafe {
@@ -1245,10 +1253,10 @@ impl Gemv {
         }
     }
 
-    /// Q4-21 (`ASTRAL_Q4_BF16_MW`): [`Gemv::launch_bf16_norm`] through `astral_gemm_bf16_f16_mw` (1) / `_mwr` (2) / `_mw3` (3) where
-    /// n <= 320 and rows >= 3840; anything else: off.
+    /// Q4-21 (`ASTRAL_Q4_BF16_MW`): [`Gemv::launch_bf16_norm`] through `astral_gemm_bf16_f16_mw` (1) / `_mwr` (2) / `_mw3` (3) / `_mw16`
+    /// (4) where n <= 320 and rows >= 3840; anything else: off.
     pub fn set_bf16_mw(&mut self, v: u8) {
-        self.bf16_mw = if matches!(v, 1..=3) { v } else { 0 };
+        self.bf16_mw = if matches!(v, 1..=4) { v } else { 0 };
     }
 
     pub fn set_bf16_l(&mut self, on: bool, medium: bool) {
@@ -1602,6 +1610,11 @@ impl Gemv {
         self.hc_mix2 = on;
     }
 
+    /// Q4-21 (`ASTRAL_Q4_HC_MIX64`): the MIX_Q mix in 64-row blocks (the same bits).
+    pub fn set_hc_mix64(&mut self, on: bool) {
+        self.hc_mix64 = on;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn hc_mix_mma(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32) -> Result<()> {
         self.hc_mix_mma_any(stream, up, a, n, None, out, h, k, rows)
@@ -1702,8 +1715,13 @@ impl Gemv {
             param(&mut pd),
             param(&mut ph),
         ];
-        let cfg = LaunchConfig { grid: (h / 32, rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let bm = if self.hc_mix64 { 64 } else { 128 };
+        let cfg = LaunchConfig { grid: (h / 32, rows.div_ceil(bm), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
         let fi = 2 * usize::from(norm.is_some()) + usize::from(self.hc_mix2);
+        if self.hc_mix64 {
+            // SAFETY: as below; _mma64q / _mma64nq take the same params, 64 rows per block.
+            return unsafe { self.hc_mix_mma64q[usize::from(norm.is_some())].launch(cfg, stream, &mut params) };
+        }
         // SAFETY: params match HC_MIX_Q_ENTRY; the buffers were size-checked as for hc_mix_mma (and the norm's inputs as for
         // hc_mix_mma_norm), the planes come from QAct::planes_for (rows <= max_slots vectors of h values, the f16 plane null when
         // absent), and rows past `rows` are neither read nor written.
