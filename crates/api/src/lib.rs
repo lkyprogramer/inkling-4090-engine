@@ -629,7 +629,7 @@ mod tests {
         assert!(super::token_ids(&[serde_json::json!(4294967297u64)]).is_err());
     }
 
-    use super::{budget, sampling, shown, stop_strings, thinking_alias};
+    use super::{budget, fit_budget, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
 
     type JobInput = (Vec<u32>, usize);

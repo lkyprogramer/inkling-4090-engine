@@ -406,7 +406,7 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
-    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead } = b;
+    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, .. } = b;
     let (gpu_sample, spec_sample, spec_lead) = (*gpu_sample, *spec_sample, *spec_lead);
     let block = *block as u64;
     let stop = || job.cancel.load(Ordering::Relaxed);
