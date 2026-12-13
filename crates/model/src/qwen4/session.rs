@@ -2449,10 +2449,14 @@ impl Session {
                 MixState::Gdn { .. } => 0,
             })
             .sum();
-        let fixed: usize = self.gdn.iter().map(|m| match m {
-            MixState::Gdn { conv, ssm } => conv.bytes() + ssm.bytes(),
-            MixState::Qsa { .. } => 0,
-        }).sum::<usize>()
+        let fixed: usize = self
+            .gdn
+            .iter()
+            .map(|m| match m {
+                MixState::Gdn { conv, ssm } => conv.bytes() + ssm.bytes(),
+                MixState::Qsa { .. } => 0,
+            })
+            .sum::<usize>()
             + self.ple_conv.iter().map(DeviceBuffer::bytes).sum::<usize>()
             + self.qsa.len() * 4 * (cmp - 1) * idim
             + if self.draft.is_some() { 64 << 20 } else { 0 };
@@ -2493,11 +2497,7 @@ impl Session {
             return Err(bad("unpark: an open step, an MTP draft or a looped plan".into()));
         }
         let n = p.ck.pos as usize;
-        if n > self.capacity as usize
-            || p.kv.len() != self.qsa.len()
-            || p.ck.gdn.len() != self.gdn.len()
-            || p.ck.ple_conv.len() != self.ple_conv.len()
-            || p.ck.draft.is_empty() != self.draft.is_none()
+        if n > self.capacity as usize || p.kv.len() != self.qsa.len() || p.ck.gdn.len() != self.gdn.len() || p.ck.ple_conv.len() != self.ple_conv.len() || p.ck.draft.is_empty() != self.draft.is_none()
         {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
