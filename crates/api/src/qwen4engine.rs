@@ -47,13 +47,13 @@ struct Backend {
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE_LEAD=<n>`, default 4): plain steps before the speculative rounds of a sampled request, so that its
     /// first visible text (after the opening tokens a client does not show) is not held for a round (HX16).
     spec_lead: usize,
-    /// Q4-22 (`ASTRAL_Q4_PARK=<MiB>`, with REUSE): other conversations' states parked on the device.
+    /// Q4-23 (`ASTRAL_Q4_PARK=<MiB>`, with REUSE): other conversations' states parked on the device.
     park: Option<Park>,
     /// `ASTRAL_REQUEST_LOG_TOKENS=0`: the request log leaves out the generated token ids.
     log_tokens: bool,
 }
 
-/// Q4-22: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
+/// Q4-23: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
 /// subagent's, or a subagent's after another's) continues it instead of a cold prefill.
 struct Park {
     lanes: Vec<Lane>,
@@ -97,7 +97,7 @@ impl Park {
     }
 }
 
-/// Q4-22: before `prompt`'s prefix lookup. Unparks the parked conversation that `prompt` continues (when it skips more than the
+/// Q4-23: before `prompt`'s prefix lookup. Unparks the parked conversation that `prompt` continues (when it skips more than the
 /// session's own state would), and first parks the session's conversation when the request would leave at least `min` of its
 /// tokens. Returns what it did ("" for nothing).
 fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]) -> Result<&'static str> {
@@ -258,7 +258,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 4,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
     };
-    // Q4-22 (ASTRAL_Q4_PARK=<MiB>, with REUSE; ASTRAL_Q4_PARK_MIN=<tokens>): parked conversations on the device.
+    // Q4-23 (ASTRAL_Q4_PARK=<MiB>, with REUSE; ASTRAL_Q4_PARK_MIN=<tokens>): parked conversations on the device.
     let park = match std::env::var("ASTRAL_Q4_PARK").ok() {
         None => None,
         Some(v) => {
@@ -301,7 +301,7 @@ struct Stats {
     t_start: Option<Instant>,
     begin_ms: f64,
     first_ms: f64,
-    /// Q4-22 (ASTRAL_Q4_PARK): what the request's switch did, its time, and the parked conversations and their bytes after it.
+    /// Q4-23 (ASTRAL_Q4_PARK): what the request's switch did, its time, and the parked conversations and their bytes after it.
     park: &'static str,
     park_ms: f64,
     lanes: (usize, usize),

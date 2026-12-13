@@ -760,7 +760,7 @@ impl QsaKv {
         })
     }
 
-    /// Q4-22: rows [src_row, src_row + rows) of `src` into rows [dst_row, ...) (both of the same kind), on `st`.
+    /// Q4-23: rows [src_row, src_row + rows) of `src` into rows [dst_row, ...) (both of the same kind), on `st`.
     #[allow(clippy::too_many_arguments)]
     fn copy_rows(&mut self, src: &QsaKv, dst_row: usize, src_row: usize, rows: usize, kvh: usize, hd: usize, st: &Stream) -> Result<()> {
         let (e, s) = (kvh * hd, kvh);
@@ -1235,7 +1235,7 @@ pub struct Checkpoint {
     draft: Vec<DeviceBuffer<f32>>,
 }
 
-/// Q4-22 (`ASTRAL_Q4_PARK`): a session's state parked on the device ([`Session::park`]).
+/// Q4-23 (`ASTRAL_Q4_PARK`): a session's state parked on the device ([`Session::park`]).
 pub struct Parked {
     ck: Checkpoint,
     kv: Vec<QsaKv>,
@@ -1311,7 +1311,7 @@ pub struct PrefixCache {
     ready: Option<Event>,
 }
 
-/// Q4-22 (`ASTRAL_Q4_PARK`): a parked conversation's [`PrefixCache`] part (without marks).
+/// Q4-23 (`ASTRAL_Q4_PARK`): a parked conversation's [`PrefixCache`] part (without marks).
 pub struct Chain {
     hist: Option<Vec<u32>>,
     ck_prompt: Vec<u32>,
@@ -1479,7 +1479,7 @@ impl PrefixCache {
         Ok((0, "cold"))
     }
 
-    /// Q4-22 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
+    /// Q4-23 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
     pub fn hit(&self, prompt: &[u32]) -> usize {
         let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let mark = self.marks.iter().map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
@@ -1487,12 +1487,12 @@ impl PrefixCache {
         chain.hit(prompt, self.ck.is_some()).max(mark)
     }
 
-    /// Q4-22: the tokens the session's state holds when they are known and `s` is at their end (a state worth parking).
+    /// Q4-23: the tokens the session's state holds when they are known and `s` is at their end (a state worth parking).
     pub fn parkable(&self, s: &Session) -> Option<usize> {
         self.hist.as_ref().map(Vec::len).filter(|&n| n > 0 && s.committed() == n as u64)
     }
 
-    /// Q4-22: the conversation's history and prompt-end checkpoint taken out (the marks dropped): the cache starts empty.
+    /// Q4-23: the conversation's history and prompt-end checkpoint taken out (the marks dropped): the cache starts empty.
     pub fn take_chain(&mut self) -> Result<Chain> {
         self.settle()?;
         self.drop_marks(|_| false);
@@ -1500,7 +1500,7 @@ impl PrefixCache {
         Ok(Chain { hist: self.hist.take(), ck_prompt: std::mem::take(&mut self.ck_prompt), ck: self.ck.take(), kv })
     }
 
-    /// Q4-22: a parked conversation's history and checkpoint back, after [`Session::unpark`] restored its state.
+    /// Q4-23: a parked conversation's history and checkpoint back, after [`Session::unpark`] restored its state.
     pub fn put_chain(&mut self, c: Chain) -> Result<()> {
         self.settle()?;
         self.drop_marks(|_| false);
@@ -2397,7 +2397,7 @@ impl Session {
         self.load_checkpoint(ck)
     }
 
-    /// Q4-18 / Q4-22: the in-place state of `ck` loaded (the caller checked that the QSA rows below its boundary are its run's).
+    /// Q4-18 / Q4-23: the in-place state of `ck` loaded (the caller checked that the QSA rows below its boundary are its run's).
     fn load_checkpoint(&mut self, ck: &Checkpoint) -> Result<()> {
         self.poisoned = true;
         for (m, (c2, s2)) in self.gdn.iter_mut().zip(&ck.gdn) {
@@ -2435,7 +2435,7 @@ impl Session {
         Ok(())
     }
 
-    /// Q4-22: device bytes [`Session::park`] takes for `n` tokens and the prompt-end checkpoint a parked conversation keeps
+    /// Q4-23: device bytes [`Session::park`] takes for `n` tokens and the prompt-end checkpoint a parked conversation keeps
     /// beside it (an estimate: the draft's ring counted at 64 MiB per copy).
     pub fn park_bytes(&self, n: usize) -> usize {
         let q = &self.w.spec.qsa;
@@ -2463,7 +2463,7 @@ impl Session {
         rows + 2 * fixed
     }
 
-    /// Q4-22 (`ASTRAL_Q4_PARK`): the state at the committed boundary copied to device buffers of its own: the QSA K / V rows and
+    /// Q4-23 (`ASTRAL_Q4_PARK`): the state at the committed boundary copied to device buffers of its own: the QSA K / V rows and
     /// indexer block keys below the boundary and a [`Checkpoint`] of the rest. Another conversation can then run on the session
     /// (a reset included) and this one come back by [`Session::unpark`] without a prefill, bit for bit.
     pub fn park(&mut self) -> Result<Parked> {
@@ -2490,7 +2490,7 @@ impl Session {
         Ok(Parked { ck, kv, bkeys })
     }
 
-    /// Q4-22: back to a parked state (see [`Session::park`]); the checkpoints taken on this session before are void after it
+    /// Q4-23: back to a parked state (see [`Session::park`]); the checkpoints taken on this session before are void after it
     /// (their QSA rows are gone) except `also`, a checkpoint of the parked run below its boundary, which is valid again.
     pub fn unpark(&mut self, p: &Parked, also: Option<&mut Checkpoint>) -> Result<()> {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {

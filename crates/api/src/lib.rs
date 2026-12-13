@@ -857,7 +857,7 @@ mod tests {
         assert_eq!(budget(&json!({})), Ok(None));
         assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
         assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
-        // Q4-22: past the room, an overflow error clients recognise, or the room with the clamp.
+        // Q4-23: past the room, an overflow error clients recognise, or the room with the clamp.
         assert!(fit_budget(Some(10), 9, true, false, 100).unwrap_err().contains("exceeds the context window"));
         assert_eq!(fit_budget(Some(10), 9, true, true, 100), Ok(9));
         assert_eq!(fit_budget(Some(5), 9, true, false, 100), Ok(5));
