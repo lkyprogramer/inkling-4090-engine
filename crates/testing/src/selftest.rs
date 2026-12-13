@@ -3006,6 +3006,11 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let reg = KernelRegistry::load(ctx)?;
     let mut g = Gemv::new(&reg)?;
     g.set_moe_group(true);
+    g.set_iq_mrx(false);
+    // L1 (v3.0.421): the multi-row kernels at every slot-count range (8, 16, 24+ slots).
+    let mut gm = Gemv::new(&reg)?;
+    gm.set_moe_group(true);
+    gm.set_iq_mrx(true);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
@@ -3017,21 +3022,25 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
             let raw = random_ggml(&mut rng, ty, mats, n, k);
             let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.125 * e as f32).collect();
             let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(&scales))?;
-            for t in [4usize, 5, 8] {
+            for t in [1usize, 2, 3, 4, 5, 8] {
                 let ids = verify(t);
                 let slots = ids.len();
                 let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
                 let dids = DeviceBuffer::from_slice(ctx, &ids)?;
                 let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+                let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
                 g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &dids)?;
                 g.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y1, &dids)?;
+                gm.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y2, &dids)?;
                 stream.synchronize()?;
-                let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+                let (a, b, c) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?);
                 let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+                let same_mrx = a.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits());
                 let nonzero = b.iter().filter(|v| **v != 0.0).count();
                 let info = Some(format!("{nonzero} of {} outputs nonzero; grouping {}", b.len(), g.moe_group()));
                 let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots, expert 0 x{t}): vs launch_ids, bit for bit");
-                out.push(exact("astral_gemv_iq grouped", case, same && g.moe_group() && nonzero > b.len() / 2, info));
+                out.push(exact("astral_gemv_iq grouped", case.clone(), same && g.moe_group() && nonzero > b.len() / 2, info));
+                out.push(exact("astral_gemv_iq mrx", case, same_mrx && nonzero > b.len() / 2, None));
             }
         }
     }
