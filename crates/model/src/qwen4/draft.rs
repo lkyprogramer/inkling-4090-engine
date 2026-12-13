@@ -104,6 +104,8 @@ pub struct GpuDraft {
     gu: DeviceBuffer<f32>,
     qkv: DeviceBuffer<f32>,
     att: DeviceBuffer<f32>,
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_ATTN2=1`): the split attention's partials (one float otherwise).
+    att_part: DeviceBuffer<f32>,
     dyn_a: DeviceBuffer<f32>,
     dyn_m: DeviceBuffer<f32>,
     hid: DeviceBuffer<f32>,
@@ -125,6 +127,8 @@ pub struct GpuDraft {
     /// Q4-17T: `ASTRAL_Q4_DRAFT_FLOOR=f` (0 < f < 1, default off) keeps the drafts while the product of the selector's
     /// chances stays at or above f; the rest are dropped before the verify (a round may then verify the anchor alone).
     floor: Option<f32>,
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_VOCAB`): the LM head rows proposals score, and their token ids ([`GpuDraft::set_vocab`]).
+    vocab_sub: Option<(GemvMatrix, DeviceBuffer<i32>)>,
 }
 
 fn bf16_f32(b: &[u8]) -> Vec<f32> {
@@ -235,6 +239,7 @@ impl GpuDraft {
         let (nb, nd) = (s.block, s.block - 1);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let parts = nd * (DF2_PARTS * DF2_TOPK) as usize;
+        let q4 = Qwen4Ops::new(reg)?;
         let mut me = Self {
             kc: (0..s.layers).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
             vc: (0..s.layers).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
@@ -254,6 +259,7 @@ impl GpuDraft {
             gu: z(nb * 2 * s.inter)?,
             qkv: z(nb * (qw + 2 * kvw))?,
             att: z(nb * qw)?,
+            att_part: z(if q4.draft_attn2() { Qwen4Ops::draft_attn_part_len(nb as u32, s.heads as u32) } else { 1 })?,
             dyn_a: z(nb * g)?,
             dyn_m: z(nb * g)?,
             hid: z(nb * h)?,
@@ -270,7 +276,8 @@ impl GpuDraft {
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
             ops: DsparkOps::new(reg)?,
-            q4: Qwen4Ops::new(reg)?,
+            q4,
+            vocab_sub: None,
             state_bytes: 0,
             arena: None,
             target_hidden,
@@ -303,6 +310,7 @@ impl GpuDraft {
                 &me.gu,
                 &me.qkv,
                 &me.att,
+                &me.att_part,
                 &me.dyn_a,
                 &me.dyn_m,
                 &me.hid,
@@ -398,7 +406,11 @@ impl GpuDraft {
             self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut self.qkv, stride: qkvw }, Some(&lw.q_norm), true, at, nbu, heads, theta, eps)?;
             self.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, nbu, kvh, theta, eps)?;
             self.ops.head_prep(st, qp + 4 * u64::from(qw + kvw), qkvw, HeadDst::Cache(Self::kv_ref(&self.vc[l], self.ring, kvw)), None, false, at, nbu, kvh, theta, eps)?;
-            self.q4.draft_attn(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
+            if self.q4.draft_attn2() {
+                self.q4.draft_attn_split(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att_part, &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
+            } else {
+                self.q4.draft_attn(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
+            }
             gemv.launch_ids(st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?;
             self.ops.df2_conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu)?;
             // res += attention side; hn = post_norm(res).
@@ -414,11 +426,52 @@ impl GpuDraft {
         // Rows 1..block: the target LM head, top-16, the selector's gate and its walk.
         let rows = self.hid.view(h, nd * h)?;
         let ids = self.zero_ids.view(0, nd)?;
-        gemv.launch_ids(st, lm_head, &rows, hu, &mut self.logits, &ids)?;
-        self.ops.df2_topk(st, &self.logits, lm_head.n, s.vocab as u32, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
+        // L1 (v3.0.422, ASTRAL_Q4_DRAFT_VOCAB): only the subset's rows, the candidates mapped back to token ids.
+        let (lm, nv) = match &self.vocab_sub {
+            Some((m, _)) => (m, m.n),
+            None => (lm_head, s.vocab as u32),
+        };
+        gemv.launch_ids(st, lm, &rows, hu, &mut self.logits, &ids)?;
+        self.ops.df2_topk(st, &self.logits, lm.n, nv, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
+        if let Some((_, map)) = &self.vocab_sub {
+            self.q4.draft_remap(st, &mut self.cand_i, map, nd as u32 * DF2_TOPK)?;
+        }
         gemv.launch_ids(st, &self.sel, &rows, hu, &mut self.gate, &ids)?;
         self.ops.df2_select(st, &self.cand_i, &self.cand_v, &self.gate, &self.pred, &self.succ, s.selector_rank as u32, s.vocab as u32, &self.token, nd as u32, 0.0, &mut self.chance, None)?;
         Ok(())
+    }
+
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_VOCAB`): proposals score only the LM head rows of `ids` (token ids in any order, repeats
+    /// dropped; a copy of those rows) and map their candidates back to token ids. Only the drafts change (the verify keeps
+    /// the output). Drops a captured proposal graph.
+    pub fn set_vocab(&mut self, ctx: &Arc<Context>, lm_head: &GemvMatrix, ids: &[u32]) -> Result<()> {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let vocab = self.spec.vocab.min(lm_head.n as usize);
+        if ids.len() < DF2_TOPK as usize || ids.last().is_some_and(|&t| t as usize >= vocab) || lm_head.n_mats != 1 || lm_head.ty.iq_block_bytes().is_some() || lm_head.frag.is_some() || lm_head.mx_scale.is_some() {
+            return Err(bad(format!("draft vocabulary of {} ids (largest {:?}) for a {:?} LM head of {} rows", ids.len(), ids.last(), lm_head.ty, lm_head.n)));
+        }
+        let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
+        let (qs, aux) = (lm_head.qs.to_vec()?, lm_head.aux.to_vec()?);
+        let (mut sq, mut sa) = (Vec::with_capacity(ids.len() * rq), Vec::with_capacity(ids.len() * ra));
+        for &t in &ids {
+            let t = t as usize;
+            sq.extend_from_slice(&qs[t * rq..(t + 1) * rq]);
+            sa.extend_from_slice(&aux[t * ra..(t + 1) * ra]);
+        }
+        let mut m = GemvMatrix::upload(ctx, lm_head.ty, ids.len() as u32, lm_head.k, 1, &sq, &sa, None)?;
+        m.b128 = lm_head.b128;
+        let map: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
+        self.weight_bytes += (m.bytes() + 4 * map.len()) as u64;
+        self.vocab_sub = Some((m, DeviceBuffer::from_slice(ctx, &map)?));
+        self.graph.1 = None;
+        Ok(())
+    }
+
+    /// L1 (v3.0.422): the LM head rows proposals score under [`GpuDraft::set_vocab`] (None: all).
+    pub fn vocab_rows(&self) -> Option<u32> {
+        self.vocab_sub.as_ref().map(|(m, _)| m.n)
     }
 
     /// The `block - 1` draft tokens after `anchor` (raw target embedding row `anchor_row`) for the

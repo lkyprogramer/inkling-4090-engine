@@ -3748,6 +3748,70 @@ extern "C" __global__ void __launch_bounds__(32 * Q4D_WARPS) astral_q4d_attn(con
     out[(u64)t * heads * Q4D_HD + h * Q4D_HD + d] = den > 0.0f ? num / den : 0.0f;
 }
 
+// L1 (v3.0.422, ASTRAL_Q4_DRAFT_ATTN2=1): astral_q4d_attn in two launches with its arithmetic. Block (w, t, kv) runs
+// warp w of astral_q4d_attn's block (t, h) for every query head h of KV head kv, one warp each (heads / kv_heads <= 8),
+// and keeps that warp's (m, l, acc) in part ([nblk][heads][Q4D_WARPS][Q4D_PS]); astral_q4d_attn_merge merges the
+// Q4D_WARPS partials of each (t, h) in astral_q4d_attn's order. A block's warps read the same keys (once from L2), where
+// astral_q4d_attn's blocks read each KV head's window once per query head.
+#define Q4D_PS (4 + Q4D_HD)
+extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const float* __restrict__ q, unsigned q_stride, const float* __restrict__ kc,
+                                                                  const float* __restrict__ vc, float* __restrict__ part, const int* __restrict__ pos_p,
+                                                                  unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) { PDL_WAIT();
+    const unsigned warp = blockIdx.x, t = blockIdx.y, kh = blockIdx.z, lane = threadIdx.x & 31u;
+    const unsigned g = heads / kv_heads;
+    if ((threadIdx.x >> 5) >= g) return;
+    const unsigned h = kh * g + (threadIdx.x >> 5), kvw = kv_heads * Q4D_HD;
+    const int hi = pos_p[0] + (int)t + 1;
+    const int lo = max(0, hi - (int)window);
+    const float4 qv = *reinterpret_cast<const float4*>(q + (u64)t * q_stride + h * Q4D_HD + lane * 4);
+    float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int key = lo + (int)warp; key < hi; key += Q4D_WARPS) {
+        const u64 off = (u64)((unsigned)key % rows) * kvw + kh * Q4D_HD + lane * 4;
+        const float4 k = *reinterpret_cast<const float4*>(kc + off);
+        const float4 v = *reinterpret_cast<const float4*>(vc + off);
+        const float s = warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w) * scale;
+        const float mn = fmaxf(m, s);
+        const float corr = expf(m - mn), p = expf(s - mn);
+        l = l * corr + p;
+        a0 = a0 * corr + p * v.x;
+        a1 = a1 * corr + p * v.y;
+        a2 = a2 * corr + p * v.z;
+        a3 = a3 * corr + p * v.w;
+        m = mn;
+    }
+    float* pr = part + (((u64)t * heads + h) * Q4D_WARPS + warp) * Q4D_PS;
+    if (lane == 0) {
+        pr[0] = m;
+        pr[1] = l;
+    }
+    *reinterpret_cast<float4*>(pr + 4 + lane * 4) = make_float4(a0, a1, a2, a3);
+}
+
+extern "C" __global__ void __launch_bounds__(Q4D_HD) astral_q4d_attn_merge(const float* __restrict__ part, float* __restrict__ out, unsigned heads) { PDL_WAIT();
+    const unsigned t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const float* pr = part + ((u64)t * heads + h) * Q4D_WARPS * Q4D_PS;
+    float mm = -INFINITY;
+    for (int w = 0; w < Q4D_WARPS; w++) mm = fmaxf(mm, pr[w * Q4D_PS]);
+    float num = 0.0f, den = 0.0f;
+    for (int w = 0; w < Q4D_WARPS; w++) {
+        const float mw = pr[w * Q4D_PS];
+        if (mw == -INFINITY) continue;
+        const float c = expf(mw - mm);
+        num += c * pr[w * Q4D_PS + 4 + d];
+        den += c * pr[w * Q4D_PS + 1];
+    }
+    out[(u64)t * heads * Q4D_HD + h * Q4D_HD + d] = den > 0.0f ? num / den : 0.0f;
+}
+
+// L1 (v3.0.422, ASTRAL_Q4_DRAFT_VOCAB): the draft's candidates over a subset of the LM head's rows back to token ids,
+// ids[i] = map[ids[i]] for ids[i] in [0, m).
+extern "C" __global__ void astral_q4d_remap(int* __restrict__ ids, const int* __restrict__ map, unsigned n, unsigned m) { PDL_WAIT();
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int v = ids[i];
+    if (v >= 0 && (unsigned)v < m) ids[i] = map[v];
+}
+
 // Q4-17R: L2 weight read-ahead (after NInfer's weight_read_ahead). A side stream reads the given
 // spans of 128-byte lines through L2 only (one word of every 32-byte sector), so the kernels that
 // come to them find them in L2. Launches alternate between two lanes and take turns by `turn`:

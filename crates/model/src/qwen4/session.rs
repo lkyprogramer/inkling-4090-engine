@@ -2919,6 +2919,13 @@ impl Session {
         // from one more VMM range, as the trunk's weights are; the draft launches the trunk's kernel modules.
         let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
         let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
+        // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
+        if let Some(p) = std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB") {
+            let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
+            let ids = txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>()?;
+            d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
+            eprintln!("qwen4 draft: proposing from {} of {} LM head rows", d.vocab_rows().unwrap_or(0), self.w.lm_head.n);
+        }
         if self.s.lmax < d.spec.block {
             return Err(bad(format!("lmax {} below the draft block {}", self.s.lmax, d.spec.block)));
         }

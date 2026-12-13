@@ -168,6 +168,12 @@ pub struct Qwen4Ops {
     loop_mix: Function,
     copy_cols: Function,
     draft_attn: Function,
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_ATTN2=1`): `astral_q4d_attn_part` + `_merge` ([`Qwen4Ops::draft_attn_split`]), and the
+    /// draft's candidate remap ([`Qwen4Ops::draft_remap`]).
+    draft_attn_part: Function,
+    draft_attn_merge: Function,
+    draft_remap: Function,
+    draft_attn2: bool,
     argmax_rows: Function,
     /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB=1`): `astral_q4_argmax_part` + `_fin`, the greedy choice over ARGMAX_MB_P blocks per row
     /// (the same choice) when [`Qwen4Ops::argmax_rows_mb`] is given a partials buffer.
@@ -292,6 +298,10 @@ impl Qwen4Ops {
             loop_mix: f("astral_q4_loop_mix")?,
             copy_cols: f("astral_q4_copy_cols")?,
             draft_attn: f("astral_q4d_attn")?,
+            draft_attn_part: f("astral_q4d_attn_part")?,
+            draft_attn_merge: f("astral_q4d_attn_merge")?,
+            draft_remap: f("astral_q4d_remap")?,
+            draft_attn2: matches!(std::env::var("ASTRAL_Q4_DRAFT_ATTN2").as_deref(), Ok("1")),
             argmax_rows: f("astral_q4_argmax_rows")?,
             argmax_part: f("astral_q4_argmax_part")?,
             argmax_fin: f("astral_q4_argmax_fin")?,
@@ -860,6 +870,11 @@ impl Qwen4Ops {
     /// `astral_q4_hc_mix_s4r256_mt` (`ASTRAL_Q4_HC_MIX_MT=1`): the same bits.
     pub fn set_hc_mix_mt(&mut self, on: bool) {
         self.hc_mix_mt = on;
+    }
+
+    /// L1 (v3.0.422): whether the draft runs its attention as [`Qwen4Ops::draft_attn_split`] (`ASTRAL_Q4_DRAFT_ATTN2=1`).
+    pub fn draft_attn2(&self) -> bool {
+        self.draft_attn2
     }
 
     /// Q4-21: whether the 2048-wide RMS kernels (and their fused forms) are on (`ASTRAL_Q4_FAST_SMALL`).
@@ -1626,5 +1641,62 @@ impl Qwen4Ops {
         let (mut h, mut kh, mut win, mut r, mut sc) = (heads, kv_heads, window, rows, 1.0f32 / (HD as f32).sqrt());
         let mut p = [param(&mut pq), param(&mut qs), param(&mut pk), param(&mut pv), param(&mut po), param(&mut pp), param(&mut h), param(&mut kh), param(&mut win), param(&mut r), param(&mut sc)];
         Self::go(&self.draft_attn, s, Self::cfg((nblk, heads, 1), 32 * 16, 0), &mut p)
+    }
+
+    /// L1 (v3.0.422): floats of [`Qwen4Ops::draft_attn_split`]'s `part` for `nblk` rows of `heads` query heads.
+    pub fn draft_attn_part_len(nblk: u32, heads: u32) -> usize {
+        (nblk * heads) as usize * 16 * (4 + 128)
+    }
+
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_ATTN2=1`): [`Qwen4Ops::draft_attn`] bit for bit in two launches: `astral_q4d_attn_part`
+    /// (each of `astral_q4d_attn`'s 16 warps for all query heads of a KV head in one block, so a KV head's window is read once
+    /// per row, not once per query head) and `astral_q4d_attn_merge`. `part` holds [`Qwen4Ops::draft_attn_part_len`] floats;
+    /// at most 8 query heads per KV head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_attn_split(
+        &self,
+        s: &Stream,
+        q: &impl Dev<f32>,
+        q_stride: u32,
+        kc: &impl Dev<f32>,
+        vc: &impl Dev<f32>,
+        part: &mut impl DevMut<f32>,
+        out: &mut impl DevMut<f32>,
+        pos: &impl Dev<i32>,
+        nblk: u32,
+        heads: u32,
+        kv_heads: u32,
+        window: u32,
+        rows: u32,
+    ) -> Result<()> {
+        const HD: u32 = 128;
+        if nblk == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || heads / kv_heads > 8 || window == 0 || rows < window + nblk || q_stride < heads * HD || !q_stride.is_multiple_of(4) {
+            return Err(invalid(format!("qwen4 draft_attn_split: {nblk} rows, {heads} / {kv_heads} heads, window {window}, {rows} cache rows, q stride {q_stride}")));
+        }
+        need("draft_attn_split q", q.dlen(), (nblk - 1) as usize * q_stride as usize + (heads * HD) as usize)?;
+        need("draft_attn_split kc", kc.dlen(), (rows * kv_heads * HD) as usize)?;
+        need("draft_attn_split vc", vc.dlen(), (rows * kv_heads * HD) as usize)?;
+        need("draft_attn_split part", part.dlen(), Self::draft_attn_part_len(nblk, heads))?;
+        need("draft_attn_split out", out.dlen(), (nblk * heads * HD) as usize)?;
+        need("draft_attn_split pos", pos.dlen(), 1)?;
+        let (mut pq, mut qs, mut pk, mut pv, mut pw, mut pp) = (q.dptr(), q_stride, kc.dptr(), vc.dptr(), part.dptr(), pos.dptr());
+        let (mut h, mut kh, mut win, mut r, mut sc) = (heads, kv_heads, window, rows, 1.0f32 / (HD as f32).sqrt());
+        let mut p = [param(&mut pq), param(&mut qs), param(&mut pk), param(&mut pv), param(&mut pw), param(&mut pp), param(&mut h), param(&mut kh), param(&mut win), param(&mut r), param(&mut sc)];
+        Self::go(&self.draft_attn_part, s, Self::cfg((16, nblk, kv_heads), 256, 0), &mut p)?;
+        let (mut pw, mut po, mut h) = (part.dptr(), out.dptr(), heads);
+        let mut p = [param(&mut pw), param(&mut po), param(&mut h)];
+        Self::go(&self.draft_attn_merge, s, Self::cfg((nblk, heads, 1), HD, 0), &mut p)
+    }
+
+    /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_VOCAB`): `ids[i] = map[ids[i]]` for the first `n` ids that index `map` (candidates over a
+    /// subset of the LM head's rows back to token ids).
+    pub fn draft_remap(&self, s: &Stream, ids: &mut impl DevMut<i32>, map: &impl Dev<i32>, n: u32) -> Result<()> {
+        need("draft_remap ids", ids.dlen(), n as usize)?;
+        if n == 0 || map.dlen() == 0 {
+            return Err(invalid(format!("qwen4 draft_remap: {n} ids, map of {}", map.dlen())));
+        }
+        let (mut pi, mut pm, mut nn, mut mm) = (ids.dptr(), map.dptr(), n, map.dlen() as u32);
+        let mut p = [param(&mut pi), param(&mut pm), param(&mut nn), param(&mut mm)];
+        Self::go(&self.draft_remap, s, Self::cfg((n.div_ceil(128), 1, 1), 128, 0), &mut p)
     }
 }

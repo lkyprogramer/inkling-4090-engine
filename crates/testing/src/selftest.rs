@@ -80,6 +80,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_iq_s8_cases(ctx, &mut out)?;
     q4_iq_lb_cases(ctx, &mut out)?;
     q4_hc_mix_mt_cases(ctx, &mut out)?;
+    q4_draft_attn2_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
     q4_topk2_cases(ctx, &mut out)?;
@@ -380,6 +381,44 @@ fn q4_hc_mix_mt_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<(
         let same = nz && bits(&res[0].0, &res[1].0) && bits(&res[0].1, &res[1].1);
         out.push(exact("astral_q4_hc_mix_s4r256_mt", format!("{t} tokens: inputs and inject scales bit for bit s4r256"), same, None));
     }
+    Ok(())
+}
+
+/// L1 (v3.0.422): `astral_q4d_attn_part` + `_merge` against `astral_q4d_attn` bit for bit: the draft's shape (block 8,
+/// 16 heads over 2 KV heads, window 2048, a ring of 4096 rows) at the first position, inside the first window, at its end,
+/// where the window wraps the ring, and one row; 8 heads over 2 KV heads with a small window and ring. Then
+/// `astral_q4d_remap` against the host map (ids outside the map unchanged).
+fn q4_draft_attn2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let q4 = Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1422);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let cases: [(u32, u32, u32, u32, u32, i32); 7] =
+        [(8, 16, 2, 2048, 4096, 0), (8, 16, 2, 2048, 4096, 100), (8, 16, 2, 2048, 4096, 2040), (8, 16, 2, 2048, 4096, 7001), (8, 16, 2, 2048, 4096, 204_800), (1, 16, 2, 2048, 4096, 5000), (8, 8, 2, 64, 80, 300)];
+    for (nb, heads, kvh, win, rows, pos) in cases {
+        let qs = (heads + 2 * kvh) * 128;
+        let q = DeviceBuffer::from_slice(ctx, &rng.vec_f32((nb * qs) as usize, 1.0))?;
+        let kc = DeviceBuffer::from_slice(ctx, &rng.vec_f32((rows * kvh * 128) as usize, 1.0))?;
+        let vc = DeviceBuffer::from_slice(ctx, &rng.vec_f32((rows * kvh * 128) as usize, 1.0))?;
+        let p = DeviceBuffer::from_slice(ctx, &[pos])?;
+        let (mut o1, mut o2) = (DeviceBuffer::<f32>::zeroed(ctx, (nb * heads * 128) as usize)?, DeviceBuffer::<f32>::zeroed(ctx, (nb * heads * 128) as usize)?);
+        let mut part = DeviceBuffer::<f32>::zeroed(ctx, Qwen4Ops::draft_attn_part_len(nb, heads))?;
+        q4.draft_attn(&stream, &q, qs, &kc, &vc, &mut o1, &p, nb, heads, kvh, win, rows)?;
+        q4.draft_attn_split(&stream, &q, qs, &kc, &vc, &mut part, &mut o2, &p, nb, heads, kvh, win, rows)?;
+        stream.synchronize()?;
+        let (a, b) = (o1.to_vec()?, o2.to_vec()?);
+        let nz = b.iter().filter(|v| **v != 0.0).count() > b.len() / 2;
+        out.push(exact("astral_q4d_attn_part", format!("{nb} rows, {heads} / {kvh} heads, window {win}, ring {rows}, position {pos}: bit for bit astral_q4d_attn"), nz && bits(&a, &b), None));
+    }
+    let map: Vec<i32> = (0..1000).map(|i| i * 7 + 3).collect();
+    let ids: Vec<i32> = (0..112).map(|i| if i == 5 { -1 } else if i == 9 { 1000 } else { (i * 37) % 1000 }).collect();
+    let want: Vec<i32> = ids.iter().map(|&v| if (0..1000).contains(&v) { map[v as usize] } else { v }).collect();
+    let (dm, mut di) = (DeviceBuffer::from_slice(ctx, &map)?, DeviceBuffer::from_slice(ctx, &ids)?);
+    q4.draft_remap(&stream, &mut di, &dm, ids.len() as u32)?;
+    stream.synchronize()?;
+    out.push(exact("astral_q4d_remap", "112 ids over a map of 1000, two outside it".into(), di.to_vec()? == want, None));
     Ok(())
 }
 
