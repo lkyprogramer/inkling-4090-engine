@@ -62,8 +62,9 @@ pub struct QwenOps {
     /// Q4-21: `astral_qw_gdn_recur8v` (recur8 with 16-byte q / k reads, the same bits) in place of recur8 (`ASTRAL_GDN_R8V=1`).
     gdn_recur8v: Function,
     gdn_r8v: bool,
-    /// Q4-21 (`ASTRAL_GDN_R8U=2` / `4`, with R8V): `astral_qw_gdn_recur8u2` / `u4`, recur8v with the token loop unrolled (same bits).
-    gdn_recur8u: [Function; 2],
+    /// Q4-21 (`ASTRAL_GDN_R8U=2` / `4`, with R8V): `astral_qw_gdn_recur8u2` / `u4`, recur8v with the token loop unrolled (same bits);
+    /// `5`: `astral_qw_gdn_recur8u5` (u4 with the next tile prefetched, same bits).
+    gdn_recur8u: [Function; 3],
     gdn_r8u: u8,
     /// Q4-21: `astral_qw_gdn_chunk8` (8-token sub-chunks) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_C8=1`,
     /// opt-in, P1; before R8).
@@ -123,10 +124,11 @@ impl QwenOps {
             gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
             gdn_recur8v: f("astral_qw_gdn_recur8v")?,
             gdn_r8v: std::env::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
-            gdn_recur8u: [f("astral_qw_gdn_recur8u2")?, f("astral_qw_gdn_recur8u4")?],
+            gdn_recur8u: [f("astral_qw_gdn_recur8u2")?, f("astral_qw_gdn_recur8u4")?, f("astral_qw_gdn_recur8u5")?],
             gdn_r8u: match std::env::var("ASTRAL_GDN_R8U").as_deref() {
                 Ok("2") => 2,
                 Ok("4") => 4,
+                Ok("5") => 5,
                 _ => 0,
             },
             gdn_chunk8: {
@@ -287,6 +289,7 @@ impl QwenOps {
             let fr = match (self.gdn_r8v, self.gdn_r8u) {
                 (true, 2) => &self.gdn_recur8u[0],
                 (true, 4) => &self.gdn_recur8u[1],
+                (true, 5) => &self.gdn_recur8u[2],
                 (true, _) => &self.gdn_recur8v,
                 _ => &self.gdn_recur8,
             };
@@ -302,7 +305,7 @@ impl QwenOps {
         self.gdn_r8v = on;
     }
 
-    /// Q4-21: with R8V, `u` 2 / 4 takes `astral_qw_gdn_recur8u2` / `u4` (0: recur8v).
+    /// Q4-21: with R8V, `u` 2 / 4 / 5 takes `astral_qw_gdn_recur8u2` / `u4` / `u5` (0: recur8v).
     pub fn set_gdn_r8u(&mut self, u: u8) {
         self.gdn_r8u = u;
     }

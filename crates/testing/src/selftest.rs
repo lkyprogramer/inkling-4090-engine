@@ -1011,24 +1011,24 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
 fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen::{GdnShape, QwenOps};
     let reg = KernelRegistry::load(ctx)?;
-    // recur8 (the reference here), chunk8, recur16, recur8v, recur8u2, recur8u4 (the last three bit for bit recur8)
-    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
+    // recur8 (the reference here), chunk8, recur16, recur8v, recur8u2, recur8u4, recur8u5 (the last four bit for bit recur8)
+    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
     ops[0].set_gdn_long(false, false, true)?;
     ops[1].set_gdn_long(true, false, false)?;
     ops[2].set_gdn_long(false, true, false)?;
     ops[3].set_gdn_long(false, false, true)?;
     ops[3].set_gdn_r8v(true);
-    for (o, u) in ops[4..].iter_mut().zip([2u8, 4]) {
+    for (o, u) in ops[4..].iter_mut().zip([2u8, 4, 5]) {
         o.set_gdn_long(false, false, true)?;
         o.set_gdn_r8v(true);
         o.set_gdn_r8u(u);
     }
-    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16", "astral_qw_gdn_recur8v", "astral_qw_gdn_recur8u2", "astral_qw_gdn_recur8u4"];
+    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16", "astral_qw_gdn_recur8v", "astral_qw_gdn_recur8u2", "astral_qw_gdn_recur8u4", "astral_qw_gdn_recur8u5"];
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x6DC8);
     let sh = GdnShape { k_heads: 16, v_heads: 32, head_dim: 128 };
     let (vh, d, w) = (32usize, 128usize, sh.qkv_width() as usize);
-    for &nt in &[37usize, 300, 2048] {
+    for &nt in &[37usize, 300, 2048, 4096] {
         let qkv = rng.vec_f32(nt * w, 1.0);
         let b = rng.vec_f32(nt * vh, 2.0);
         let a = rng.vec_f32(nt * vh, 2.0);
@@ -1057,7 +1057,7 @@ fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
         }
         let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        for i in 3..6 {
+        for i in 3..7 {
             out.push(exact(
                 names[i],
                 format!("GDN 16/32 heads, {nt} tokens: outputs and final state bit for bit astral_qw_gdn_recur8"),
