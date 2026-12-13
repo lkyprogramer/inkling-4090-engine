@@ -908,9 +908,10 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// `qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
-/// LQ-P00, one session's phases laid out for a profiler's timeline (`nsys profile --trace=cuda`), P0, tmax 128:
-/// `prefill` (the prompt in launches of 128), `decode` (`--decode` greedy steps, default 32, at least 1), one
+/// `qwen4-prof <dir> <out> [--capacity n] [--tmax n] [--append n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
+/// LQ-P00, one session's phases laid out for a profiler's timeline (`nsys profile --trace=cuda`), P0, tmax 128 (`--tmax`
+/// sets the prefill launch size): `prefill` (the prompt in launches of tmax; with `--append n` all but its last n tokens, which
+/// an `append` phase then prefills onto that context), `decode` (`--decode` greedy steps, default 32, at least 1), one
 /// `verify_k` per width k (`--reps` speculative steps of k rows at the boundary, each rolled back; default widths
 /// 1,2,4,8, 8 reps) and `commit` (`--reps` steps of the widest k, each committed at j = k / 2: restore and replay
 /// unless every row is kept). Before each phase the device stays idle for `--gap-ms` (default 300), so a timeline
@@ -920,12 +921,15 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// after `decode`. A `warm` phase (one verify of the widest k, rolled back) comes before `verify_1`: the first
 /// speculative step allocates the snapshot buffers. Writes `<out>.json`: the phases in order (name, rows per launch, launches, tokens, wall ms),
 /// the memory marks and the host's resident set (VmHWM / VmRSS).
+/// L0a: `ASTRAL_PROF_PHASES=decode,verify_8,..` runs the named phases inside `cuProfilerStart` / `cuProfilerStop`, for a
+/// profiler whose capture starts off (`ncu --profile-from-start off`, `nsys --capture-range=cudaProfilerApi`).
 fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{LoopWeights, Session, Weights};
     use serde_json::json;
     use std::time::Instant;
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-prof: {m}"));
     let (mut capacity, mut decode, mut reps, mut gap_ms) = (0u32, 32usize, 8usize, 300u64);
+    let (mut tmax, mut append) = (128usize, 0usize);
     let mut widths = vec![1usize, 2, 4, 8];
     let (mut loop_dir, mut passes, mut draft_dir, mut i) = (None::<String>, None::<u32>, None::<String>, 0usize);
     while i < args.len() && args[i].starts_with("--") {
@@ -933,6 +937,8 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--decode" => decode = v.parse().ok().filter(|&d| d > 0).ok_or_else(|| bad(format!("decode {v} (at least 1)")))?,
+            "--tmax" => tmax = v.parse().ok().filter(|&t| t > 0).ok_or_else(|| bad(format!("tmax {v}")))?,
+            "--append" => append = v.parse().map_err(|_| bad(format!("append {v}")))?,
             "--reps" => reps = v.parse().ok().filter(|&r| r > 0).ok_or_else(|| bad(format!("reps {v}")))?,
             "--gap-ms" => gap_ms = v.parse().map_err(|_| bad(format!("gap {v}")))?,
             "--verify" => widths = v.split(',').map(|x| x.parse().ok().filter(|k| (1..=16).contains(k)).ok_or_else(|| bad(format!("verify width {x} (1..=16)")))).collect::<Result<_>>()?,
@@ -944,8 +950,19 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         i += 2;
     }
     let ids = read_ids(&args[i..])?;
+    if append >= ids.len() {
+        return Err(bad(format!("append {append} of a {}-token prompt", ids.len())));
+    }
+    let marked: Vec<String> = std::env::var("ASTRAL_PROF_PHASES").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default();
     let kmax = widths.iter().copied().max().unwrap_or(1);
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
+    let range = |name: &str, on: bool| -> Result<()> {
+        if marked.iter().any(|m| m == name) {
+            ctx.profiler(on)
+        } else {
+            Ok(())
+        }
+    };
     let mut marks = vec![("context", ctx.mem_info()?)];
     let t0 = Instant::now();
     let w = Weights::load(&ctx, std::path::Path::new(dir), |l| eprintln!("qwen4-prof: layer {l} loaded ({:.0} s)", t0.elapsed().as_secs_f64()))?;
@@ -956,12 +973,12 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let cap = capacity.max(need).next_multiple_of(c);
     let (mut sess, loop_info) = match &loop_dir {
         None if passes.is_some() => return Err(bad("--passes needs --loop".into())),
-        None => (Session::new(&ctx, w, cap, 128, kmax)?, serde_json::Value::Null),
+        None => (Session::new(&ctx, w, cap, tmax, kmax)?, serde_json::Value::Null),
         Some(d) => {
             let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
             let t = passes.unwrap_or(lr.cfg.num_passes);
             let lw = LoopWeights::upload(&ctx, &lr, t)?;
-            let s = Session::new_looped(&ctx, w, lw, cap, 128, kmax, astral_model::qwen4::memory::INDEXER_SCORE_BYTES)?;
+            let s = Session::new_looped(&ctx, w, lw, cap, tmax, kmax, astral_model::qwen4::memory::INDEXER_SCORE_BYTES)?;
             (s, json!({"dir": d, "passes": t, "core": [lr.cfg.core.start, lr.cfg.core.end], "mixer_layers": lr.cfg.mixer_layers}))
         }
     };
@@ -981,12 +998,24 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let gap = || std::thread::sleep(std::time::Duration::from_millis(gap_ms));
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let mut phases = Vec::new();
+    let split = ids.len() - append;
     gap();
+    range("prefill", true)?;
     let t = Instant::now();
-    let mut l = sess.prefill(&ids)?;
-    phases.push(json!({"name": "prefill", "rows": ids.len().min(128), "launches": ids.len().div_ceil(128), "tokens": ids.len(), "wall_ms": ms(t)}));
+    let mut l = sess.prefill(&ids[..split])?;
+    phases.push(json!({"name": "prefill", "rows": split.min(tmax), "launches": split.div_ceil(tmax), "tokens": split, "wall_ms": ms(t)}));
+    range("prefill", false)?;
+    if append > 0 {
+        gap();
+        range("append", true)?;
+        let t = Instant::now();
+        l = sess.prefill(&ids[split..])?;
+        phases.push(json!({"name": "append", "rows": append.min(tmax), "launches": append.div_ceil(tmax), "tokens": append, "context": split, "wall_ms": ms(t)}));
+        range("append", false)?;
+    }
     let mut g = Vec::with_capacity(decode);
     gap();
+    range("decode", true)?;
     let t = Instant::now();
     for _ in 0..decode {
         let next = argmax(&l);
@@ -994,15 +1023,18 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         l = sess.step(next)?;
     }
     phases.push(json!({"name": "decode", "rows": 1, "launches": decode, "tokens": decode, "wall_ms": ms(t)}));
+    range("decode", false)?;
     let step_of = |a: u32, k: usize| -> Vec<u32> { std::iter::once(a).chain(g.iter().copied().cycle().take(k - 1)).collect() };
     let anchor = argmax(&l);
     if let Some(nd) = sess.draft().map(|d| d.spec.block - 1) {
         gap();
+        range("propose", true)?;
         let t = Instant::now();
         for _ in 0..reps {
             sess.propose(anchor, None)?;
         }
         phases.push(json!({"name": "propose", "rows": nd, "launches": reps, "tokens": nd * reps, "wall_ms": ms(t)}));
+        range("propose", false)?;
     }
     gap();
     let t = Instant::now();
@@ -1011,18 +1043,22 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     phases.push(json!({"name": "warm", "rows": kmax, "launches": 1, "tokens": kmax, "wall_ms": ms(t)}));
     for &k in &widths {
         let toks = step_of(anchor, k);
+        let name = format!("verify_{k}");
         gap();
+        range(&name, true)?;
         let t = Instant::now();
         for _ in 0..reps {
             sess.verify(&toks)?;
             sess.rollback()?;
         }
-        phases.push(json!({"name": format!("verify_{k}"), "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": ms(t)}));
+        phases.push(json!({"name": name, "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": ms(t)}));
+        range(&name, false)?;
     }
     let j = kmax / 2;
     let replay = j + 1 < kmax;
     let mut a = anchor;
     gap();
+    range("commit", true)?;
     let t = Instant::now();
     for _ in 0..reps {
         let rows = sess.verify(&step_of(a, kmax))?;
@@ -1030,11 +1066,12 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         a = argmax(&rows[j * v..(j + 1) * v]);
     }
     phases.push(json!({"name": "commit", "rows": kmax, "kept": j + 1, "launches": reps * (1 + usize::from(replay)), "tokens": reps * (kmax + if replay { j + 1 } else { 0 }), "wall_ms": ms(t)}));
+    range("commit", false)?;
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |key: &str| status.lines().find(|x| x.starts_with(key)).and_then(|x| x.split_whitespace().nth(1)).and_then(|x| x.parse::<u64>().ok());
     marks.push(("end", ctx.mem_info()?));
-    let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, 128)?;
-    let report = json!({"dir": dir, "prompt_tokens": ids.len(), "capacity": cap, "tmax": 128, "lmax": kmax, "gap_ms": gap_ms, "reps": reps,
+    let (mem, ledger_ok) = qwen4_memory(&marks, &sess, weight_bytes, tmax)?;
+    let report = json!({"dir": dir, "prompt_tokens": ids.len(), "capacity": cap, "tmax": tmax, "append": append, "lmax": kmax, "gap_ms": gap_ms, "reps": reps,
                         "loop": loop_info, "draft": draft_info, "gemv_shared": sess.gemv_shared(), "commit_mode": format!("{:?}", sess.commit_mode()), "visits": sess.plan().visits.len(), "plan_fingerprint": format!("{:016x}", sess.plan().fingerprint()),
                         "snapshot_bytes": sess.snapshot_bytes(), "phases": phases, "decoded": g, "memory": mem, "load_seconds": load_s,
                         "host_rss_kb": {"peak": kb("VmHWM:"), "now": kb("VmRSS:")}});

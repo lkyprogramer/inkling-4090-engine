@@ -325,6 +325,19 @@ impl Context {
         check("cuCtxSynchronize", unsafe { (d.fns.cuCtxSynchronize)() })
     }
 
+    /// L0a: `cuProfilerStart` (`on`) or `cuProfilerStop` after a synchronize, so a profiler whose capture starts off
+    /// (`ncu --profile-from-start off`, `nsys --capture-range=cudaProfilerApi`) sees only the work in between.
+    pub fn profiler(&self, on: bool) -> Result<()> {
+        self.synchronize()?;
+        let d = drv()?;
+        // SAFETY: context is current; both calls take no arguments.
+        if on {
+            check("cuProfilerStart", unsafe { (d.fns.cuProfilerStart)() })
+        } else {
+            check("cuProfilerStop", unsafe { (d.fns.cuProfilerStop)() })
+        }
+    }
+
     /// (free, total) bytes as reported by `cuMemGetInfo`.
     /// On unified-memory devices this over-reports free memory (spec 01 §4).
     pub fn mem_info(&self) -> Result<(usize, usize)> {
