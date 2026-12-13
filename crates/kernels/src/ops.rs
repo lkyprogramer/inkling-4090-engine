@@ -564,6 +564,9 @@ pub struct Gemv {
     /// L1 (v3.0.421): `astral_gemv_<iq>_mrx{0,1,2}` and whether [`Gemv::launch_ids_grouped`] uses them (`ASTRAL_Q4_IQ_MRX=1`).
     grouped_iq_mrx: [[Function; 3]; 6],
     iq_mrx: bool,
+    /// L1 (v3.0.425, B class): `astral_gemv_iq3_xxs_dq` / `_iq3_s_dq` and whether the MoE may use them (`ASTRAL_Q4_IQ_DQ=1`).
+    dq_iq: [Function; 2],
+    iq_dq: bool,
     sorted_iq: [Function; 6],
     moe_sort: bool,
     /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
@@ -987,6 +990,8 @@ impl Gemv {
                 [v("iq1_m")?, v("iq2_xxs")?, v("iq2_xs")?, v("iq2_s")?, v("iq3_xxs")?, v("iq3_s")?]
             },
             iq_mrx: matches!(std::env::var("ASTRAL_Q4_IQ_MRX").as_deref(), Ok("1")),
+            dq_iq: [f("astral_gemv_iq3_xxs_dq")?, f("astral_gemv_iq3_s_dq")?],
+            iq_dq: matches!(std::env::var("ASTRAL_Q4_IQ_DQ").as_deref(), Ok("1")),
             sorted_iq: [
                 f("astral_gemv_iq1_m_sorted")?,
                 f("astral_gemv_iq2_xxs_sorted")?,
@@ -1190,6 +1195,16 @@ impl Gemv {
     /// `astral_gemv_<iq>_mrx*` (`ASTRAL_Q4_IQ_MRX=1`): the same bits, 2 rows a warp up to 16 slots and 4 above.
     pub fn set_iq_mrx(&mut self, on: bool) {
         self.iq_mrx = on;
+    }
+
+    /// L1 (v3.0.425, B class): with `on` [`Gemv::iq_dq`] admits IQ3_XXS / IQ3_S matrices (`ASTRAL_Q4_IQ_DQ=1`).
+    pub fn set_iq_dq(&mut self, on: bool) {
+        self.iq_dq = on;
+    }
+
+    /// Whether [`Gemv::launch_ids_dq`] takes `m` (an IQ3_XXS / IQ3_S matrix) under [`Gemv::set_iq_dq`].
+    pub fn iq_dq(&self, m: &GemvMatrix) -> bool {
+        self.iq_dq && matches!(m.ty, GemvType::Iq3Xxs | GemvType::Iq3S)
     }
 
     /// The [`Gemv::set_moe_group`] setting.
@@ -2965,6 +2980,48 @@ impl Gemv {
         // SAFETY: params match GEMV_IQ_MRX_ENTRY in gemv.cu (the astral_gemv_<iq>_grouped list); plane sizes were validated at
         // upload and x / y by the callers via `check`; slots <= 64 (two ballots), device ids clamped to n_mats - 1 in the kernel.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): an IQ3_XXS / IQ3_S launch of 1 to 64 slots with int8 activations
+    /// (`astral_gemv_<iq>_dq`): slot `s` reads quantised row `s / xdiv` of `x` ([`Gemv::quantize`] or a SwiGLU that quantises;
+    /// `x.k == m.k`). Not the bits of [`Gemv::launch_ids`]: the activations' int8 rounding, as the prefill int8 kernels.
+    pub fn launch_ids_dq(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, xdiv: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
+        let slots = ids.dlen() as u32;
+        let fi = match m.ty {
+            GemvType::Iq3Xxs => 0,
+            GemvType::Iq3S => 1,
+            t => return Err(invalid(format!("launch_ids_dq: {t:?} has no int8-activation GEMV"))),
+        };
+        if !(1..=64).contains(&slots) || xdiv == 0 || x.k != m.k || x.slots == 0 || (slots - 1) / xdiv >= x.slots {
+            return Err(invalid(format!("launch_ids_dq: {slots} slots, xdiv {xdiv}, x holds {} rows of {} (matrix k {})", x.slots, x.k, m.k)));
+        }
+        if y.dlen() < slots as usize * m.n as usize {
+            return Err(invalid(format!("launch_ids_dq: y has {} values, need {}", y.dlen(), slots as usize * m.n as usize)));
+        }
+        let (rq, _) = m.ty.row_bytes(m.k);
+        let (xq, xd) = x.planes();
+        let (mut pq, mut pxq, mut pxd, mut py) = (m.qs.device_ptr(), xq, xd, y.dptr());
+        let (mut n, mut k, mut mq, mut xv, mut pid, mut nm, mut sl) = (m.n, m.k, (rq * m.n as usize) as u64, xdiv, ids.dptr(), m.n_mats, slots);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut params = [
+            param(&mut pq),
+            param(&mut pxq),
+            param(&mut pxd),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut mq),
+            param(&mut xv),
+            param(&mut pid),
+            param(&mut psc),
+            param(&mut nm),
+            param(&mut sl),
+        ];
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK * 2), slots, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match GEMV_IQ_DQ_ENTRY in gemv.cu; the weight planes were validated at upload, x holds the rows the
+        // slots read ((slots - 1) / xdiv < x.slots, k values and k / 32 scales each) and y slots x n values; slots <= 64 (two
+        // ballots), device ids clamped to n_mats - 1 in the kernel.
+        unsafe { self.dq_iq[fi].launch(cfg, stream, &mut params) }
     }
 
     /// Q4-14b: [`Gemv::launch_ids`] for an NVFP4 launch of 2 to 64 slots (a verify): the slots that chose the same

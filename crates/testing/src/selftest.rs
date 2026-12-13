@@ -7,7 +7,7 @@ use crate::{compare, ErrorStats, Rng};
 use astral_core::Result;
 use astral_gpu::{Context, DevMut, DeviceBuffer, Event, Stream, VirtualRange};
 use astral_kernels::backend::{rmsnorm_chain, CpuBackend, CudaBackend};
-use astral_kernels::ops::{GemmMxfp4MmaF32, Gemv, GemvMatrix, GemvMxfp4F32, GemvType, RmsNormF32};
+use astral_kernels::ops::{GemmMxfp4MmaF32, Gemv, GemvMatrix, GemvMxfp4F32, GemvType, QAct, RmsNormF32};
 use astral_kernels::{reference, KernelRegistry};
 use astral_mem::{GpuArena, SlabPool};
 use serde::Serialize;
@@ -3101,6 +3101,9 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let mut gm = Gemv::new(&reg)?;
     gm.set_moe_group(true);
     gm.set_iq_mrx(true);
+    // L1 (v3.0.425, B class): the int8-activation kernels (IQ3_XXS / IQ3_S).
+    let mut gd = Gemv::new(&reg)?;
+    gd.set_iq_dq(true);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
@@ -3132,6 +3135,34 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
                 let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots, expert 0 x{t}): vs launch_ids, bit for bit");
                 out.push(exact("astral_gemv_iq grouped", case.clone(), same && g.moe_group() && nonzero > b.len() / 2, info));
                 out.push(exact("astral_gemv_iq mrx", case, same_mrx && nonzero > b.len() / 2, None));
+            }
+            // L1 (v3.0.425, B class): astral_gemv_<iq>_dq takes int8 activations, so it is not bit for bit: relative rms error
+            // against launch_ids under 2%, and the quantised token rows read with xdiv 8 give the bits of the replicated rows.
+            if gd.iq_dq(&m) {
+                for t in [1usize, 2, 4, 5, 8] {
+                    let ids = verify(t);
+                    let slots = ids.len();
+                    let xt = rng.vec_f32(t * k, 1.0);
+                    let rep: Vec<f32> = (0..slots).flat_map(|sl| xt[(sl / 8) * k..(sl / 8 + 1) * k].iter().copied()).collect();
+                    let (dt, dr) = (DeviceBuffer::from_slice(ctx, &xt)?, DeviceBuffer::from_slice(ctx, &rep)?);
+                    let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+                    let (mut qt, mut qr) = (QAct::new(ctx, k as u32, t as u32)?, QAct::new(ctx, k as u32, slots as u32)?);
+                    gd.quantize(&stream, &dt, k as u32, t as u32, &mut qt)?;
+                    gd.quantize(&stream, &dr, k as u32, slots as u32, &mut qr)?;
+                    let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+                    let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+                    g.launch_ids(&stream, &m, &dr, k as u32, &mut y0, &dids)?;
+                    gd.launch_ids_dq(&stream, &m, &qt, 8, &mut y1, &dids)?;
+                    gd.launch_ids_dq(&stream, &m, &qr, 1, &mut y2, &dids)?;
+                    stream.synchronize()?;
+                    let (a, b, c) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?);
+                    let same = b.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits());
+                    let (num, den) = a.iter().zip(&b).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
+                    let rel = (num / den.max(1e-30)).sqrt();
+                    let nonzero = b.iter().filter(|v| **v != 0.0).count();
+                    let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots): xdiv 8 == replicated rows, rms error vs launch_ids < 2%");
+                    out.push(exact("astral_gemv_iq dq", case, same && rel < 0.02 && nonzero > b.len() / 2, Some(format!("relative rms error {rel:.3e}"))));
+                }
             }
         }
     }

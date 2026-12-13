@@ -564,6 +564,134 @@ GEMV_IQ_MRX_ENTRIES(iq2_s, 7)
 GEMV_IQ_MRX_ENTRIES(iq3_xxs, 8)
 GEMV_IQ_MRX_ENTRIES(iq3_s, 9)
 
+// L1 (v3.0.425, B class, ASTRAL_Q4_IQ_DQ=1): the routed-expert IQ3_XXS / IQ3_S GEMV of a verify or decode (1 to 64 slots) with
+// int8 activations, astral_quantize_x_q8's per-32 values and scales (as the prefill int8 kernels): each unit's 16 weights decode
+// to 4 words of signed int8 grid values (iq_unit_q: iq_unit's values and scale), 4 dp4a per slot, and (weight scale x
+// activation scale) x the integer sum goes into the f32 sum in iq_grouped_mrx's order (its grouping, 2 rows a warp, slots in
+// passes of 2). The x row of slot s is s / xdiv (xdiv = top-k: the token's quantised input, no rep_rows copies). Lossy against
+// astral_gemv_<iq> by the activations' int8 rounding (tools/q4/l1_iq_dp4a_bench.cu, IQ3_S at the Qwen4 shapes: rms relative
+// error 0.54%; 40 layers 0.69 -> 0.63, 1.27 -> 1.06, 1.95 -> 1.61, 3.34 -> 2.69 ms at 1, 2, 4, 8 tokens).
+template <int F>
+__device__ __forceinline__ float iq_unit_q(const u8* b, unsigned g, unsigned h, int* wq) {
+    static_assert(F == 8 || F == 9, "iq_unit_q: IQ3_XXS and IQ3_S");
+    float scale;
+    unsigned g1[2], g2[2], sg[2];
+    if constexpr (F == 8) {
+        const unsigned a = iq_u32(b, 66u + 4u * g);
+        scale = iq_f16(iq_u16(b, 0)) * (0.5f + (float)(a >> 28)) * 0.5f;
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) {
+            const unsigned l = 2u * h + i;
+            sg[i] = __ldg(ksigns_iq2xs + ((a >> (7u * l)) & 127u));
+            const unsigned q2 = iq_u16(b, 2u + 8u * g + 2u * l);
+            g1[i] = __ldg(iq3xxs_grid + (q2 & 0xffu));
+            g2[i] = __ldg(iq3xxs_grid + (q2 >> 8));
+        }
+    } else {
+        const unsigned sb = __ldg(b + 106u + (g >> 1));
+        scale = iq_f16(iq_u16(b, 0)) * (float)(1u + 2u * ((g & 1u) ? sb >> 4 : sb & 0xfu));
+        const unsigned qh = __ldg(b + 66u + g);
+        const unsigned s2 = iq_u16(b, 74u + 4u * g + 2u * h);
+#pragma unroll
+        for (unsigned i = 0; i < 2u; ++i) {
+            const unsigned l = 2u * h + i;
+            const unsigned q2 = iq_u16(b, 2u + 8u * g + 2u * l);
+            g1[i] = __ldg(iq3s_grid + ((q2 & 0xffu) | ((qh << (8u - 2u * l)) & 256u)));
+            g2[i] = __ldg(iq3s_grid + ((q2 >> 8) | ((qh << (7u - 2u * l)) & 256u)));
+            sg[i] = (s2 >> (8u * i)) & 0xffu;
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 2u; ++i) {
+        // 0xff in byte j where sign bit j (weight j of the grid entry) is set; (v ^ m) - m negates those bytes
+        const unsigned m1 = __vcmpne4(((sg[i] & 0xfu) * 0x01010101u) & 0x08040201u, 0u);
+        const unsigned m2 = __vcmpne4(((sg[i] >> 4) * 0x01010101u) & 0x08040201u, 0u);
+        wq[2u * i] = (int)__vsub4(g1[i] ^ m1, m1);
+        wq[2u * i + 1u] = (int)__vsub4(g2[i] ^ m2, m2);
+    }
+    return scale;
+}
+
+template <int F, int R, int P>
+__device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                              float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, unsigned xdiv,
+                                              const int* __restrict__ ids, const float* __restrict__ mat_scale, unsigned n_mats,
+                                              unsigned slots) {
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned n0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
+    if (n0 >= N) return;
+    const unsigned s = blockIdx.y, top = n_mats - 1u;
+    const unsigned e = min((unsigned)ids[s], top);
+    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
+    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
+    u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
+    if ((unsigned)(__ffsll((long long)m) - 1) != s) return;
+    const unsigned bpr = K >> 8, kb = K >> 5;
+    const u64 rb = (u64)bpr * IqBlock<F>::B;
+    const u8* row = qs + e * mat_qs + (u64)n0 * rb;
+    const unsigned nr = min((unsigned)R, N - n0);
+    while (m) {
+        unsigned sl[P], xr[P], rc = 0u;
+#pragma unroll
+        for (int i = 0; i < P; ++i) {
+            if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; rc = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
+            xr[i] = sl[i] / xdiv;
+        }
+        float acc[R][P];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int i = 0; i < P; ++i) acc[r][i] = 0.0f;
+        for (unsigned u = lane; u < 16u * bpr; u += 32u) {
+            int4 xv[P];
+            float dx[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) {
+                xv[i] = (unsigned)i < rc ? __ldg(reinterpret_cast<const int4*>(xq + (u64)xr[i] * K + (u64)u * 16u)) : make_int4(0, 0, 0, 0);
+                dx[i] = (unsigned)i < rc ? __ldg(xd + (u64)xr[i] * kb + (u >> 1)) : 0.0f;
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if ((unsigned)r < nr) {
+                    int wq[4];
+                    const float scale = iq_unit_q<F>(row + r * rb + (u >> 4) * IqBlock<F>::B, (u >> 1) & 7u, u & 1u, wq);
+#pragma unroll
+                    for (int i = 0; i < P; ++i) {
+                        if ((unsigned)i < rc) {
+                            int sm = __dp4a(wq[0], xv[i].x, 0);
+                            sm = __dp4a(wq[1], xv[i].y, sm);
+                            sm = __dp4a(wq[2], xv[i].z, sm);
+                            sm = __dp4a(wq[3], xv[i].w, sm);
+                            acc[r][i] = fmaf(scale * dx[i], (float)sm, acc[r][i]);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int i = 0; i < P; ++i) {
+                if ((unsigned)i < rc) {
+                    float a = acc[r][i];
+                    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+                    if (lane == 0 && (unsigned)r < nr) y[(u64)sl[i] * N + n0 + r] = mat_scale ? a * mat_scale[e] : a;
+                }
+            }
+    }
+}
+
+// grid (ceil(N / 16), slots), 256 threads; slots <= 64, K % 256 == 0, x rows of K int8 values and K / 32 scales.
+#define GEMV_IQ_DQ_ENTRY(T, F)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_##T##_dq(                                       \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
+        unsigned N, unsigned K, u64 mat_qs, unsigned xdiv, const int* __restrict__ ids, const float* __restrict__ mat_scale, \
+        unsigned n_mats, unsigned slots) { PDL_WAIT();                                                             \
+        iq_grouped_dq<F, 2, 2>(qs, xq, xd, y, N, K, mat_qs, xdiv, ids, mat_scale, n_mats, slots);                 \
+    }
+GEMV_IQ_DQ_ENTRY(iq3_xxs, 8)
+GEMV_IQ_DQ_ENTRY(iq3_s, 9)
+
 // Q4-14b / Q4-14c: astral_gemv_nvfp4's arithmetic for r <= 4 slots (sl) of expert e that share each weight load: per
 // slot the same lane split, order and reduction, so each output is that kernel's bit for bit.
 __device__ __forceinline__ void nvfp4_slots4(const u8* __restrict__ wq, const u8* __restrict__ wd, const float* __restrict__ x,

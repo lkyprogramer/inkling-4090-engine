@@ -946,6 +946,9 @@ struct Scratch {
     route_visit: usize,
     /// L1 (`ASTRAL_Q4_PAR=1`): the second lane of [`layer_forward`] for launches of at most 8 tokens.
     par: Option<Par>,
+    /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): the int8 activations of the IQ3_XXS / IQ3_S routed experts at most 8 tokens
+    /// (`quantize(inp)`: 8 rows of hidden; SwiGLU's: 8 x top-k rows of inter), [`Gemv::launch_ids_dq`].
+    iq_dq: Option<(QAct, QAct)>,
 }
 
 struct Ops {
@@ -2263,6 +2266,7 @@ impl Session {
             },
             route_visit: ROUTE_LOG_VISITS,
             par: if flag("ASTRAL_Q4_PAR")? { Some(Par::new(ctx)?) } else { None },
+            iq_dq: if flag("ASTRAL_Q4_IQ_DQ")? { Some((QAct::new(ctx, h as u32, 8)?, QAct::new(ctx, inter as u32, (8 * k) as u32)?)) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -4231,7 +4235,11 @@ fn layer_forward(
         let sorted = t > 8 && ops.gemv.moe_sort();
         let norep = p1 && s.p1.as_ref().is_some_and(|q| q.norep);
         let one = s.norep1 && !p1 && !sorted && t == 1;
-        if !norep && !one {
+        // L1 (ASTRAL_Q4_IQ_DQ=1, B class): at most 8 tokens, IQ3_XXS / IQ3_S experts take int8 activations (dp4a): gate_up reads
+        // quantize(inp) (slot s: token s / k, no rep_rows), down reads SwiGLU's int8 output; other types keep the exact path.
+        let dq = s.iq_dq.is_some() && !p1 && !sorted && t <= 8;
+        let (dq_g, dq_d) = (dq && ops.gemv.iq_dq(&l.moe.gate_up), dq && ops.gemv.iq_dq(&l.moe.down));
+        if !norep && !one && !dq_g {
             ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         }
         if p1 {
@@ -4284,6 +4292,10 @@ fn layer_forward(
             if sorted {
                 ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
                 ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
+            } else if dq_g {
+                let (qx, _) = s.iq_dq.as_mut().ok_or_else(|| bad("IQ_DQ buffers missing".into()))?;
+                ops.gemv.quantize(st, &s.inp, h, t as u32, qx)?;
+                ops.gemv.launch_ids_dq(st, &l.moe.gate_up, qx, k, &mut s.gu, &ids)?;
             } else if t > 1 {
                 ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
             } else if one {
@@ -4291,9 +4303,17 @@ fn layer_forward(
             } else {
                 ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
             }
-            ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+            if dq_d {
+                let (_, qa) = s.iq_dq.as_mut().ok_or_else(|| bad("IQ_DQ buffers missing".into()))?;
+                ops.qw.swiglu_q8(st, &s.gu, 2 * inter as usize, qa, tk as u32)?;
+            } else {
+                ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
+            }
             if sorted {
                 ops.gemv.launch_sorted(st, &l.moe.down, &s.act, inter, &mut s.y, &s.sort_order, &s.sort_start, tk as u32)?;
+            } else if dq_d {
+                let (_, qa) = s.iq_dq.as_ref().ok_or_else(|| bad("IQ_DQ buffers missing".into()))?;
+                ops.gemv.launch_ids_dq(st, &l.moe.down, qa, 1, &mut s.y, &ids)?;
             } else if t > 1 {
                 ops.gemv.launch_ids_grouped(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
             } else {
