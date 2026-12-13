@@ -28,6 +28,9 @@ pub struct Qwen4Config {
     pub tmax: usize,
     /// Requests waiting beyond the running one.
     pub queue: usize,
+    /// LQ-R03: the Looped-Qwen4 checkpoint directory and its pass count (None: the checkpoint's `num_passes`); None: the
+    /// trunk plan. Takes no draft and no `ASTRAL_Q4_REUSE` (checkpoints refuse a looped plan).
+    pub looped: Option<(PathBuf, Option<u32>)>,
 }
 
 /// The session and the tokens one speculative round verifies (anchor and drafts; 1 without a draft).
@@ -78,7 +81,19 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 1,
     };
     let capacity = cfg.ctx.next_multiple_of(w.spec.qsa.compress);
-    let mut s = Session::new(&ctx, w, capacity, cfg.tmax, block)?;
+    let mut s = match &cfg.looped {
+        None => Session::new(&ctx, w, capacity, cfg.tmax, block)?,
+        Some((d, passes)) => {
+            if cfg.draft.is_some() || std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1") {
+                return Err(AstralError::Invalid("a looped plan takes no draft and no ASTRAL_Q4_REUSE".into()));
+            }
+            let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
+            let t = passes.unwrap_or(lr.cfg.num_passes);
+            let lw = astral_model::qwen4::session::LoopWeights::upload_with(&ctx, &lr, t, Default::default())?;
+            eprintln!("astral: looped plan {} at {t} passes", d.display());
+            Session::new_looped(&ctx, w, lw, capacity, cfg.tmax, block, astral_model::qwen4::memory::INDEXER_SCORE_BYTES)?
+        }
+    };
     if let Some(d) = &cfg.draft {
         let bytes = s.attach_draft(d)?;
         eprintln!("astral: DFlash2 draft attached ({} MiB, block {block})", bytes >> 20);
