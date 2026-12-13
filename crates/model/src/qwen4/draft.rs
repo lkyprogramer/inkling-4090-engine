@@ -22,7 +22,7 @@ use super::draft_ref::DraftSpec;
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
-use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
+use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MultiItem, QAct};
 use astral_kernels::qwen4::Qwen4Ops;
 use astral_kernels::KernelRegistry;
 use astral_loader::safetensors_set::SafetensorsSet;
@@ -129,6 +129,18 @@ pub struct GpuDraft {
     floor: Option<f32>,
     /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_VOCAB`): the LM head rows proposals score, and their token ids ([`GpuDraft::set_vocab`]).
     vocab_sub: Option<(GemvMatrix, DeviceBuffer<i32>)>,
+    /// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`, Q8_0 draft): the int8 activations of the layers' GEMVs ([`DraftS8`]).
+    s8: Option<DraftS8>,
+}
+
+/// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`): a proposal's layer GEMVs (aproj, wqkv, wo, mproj, wgu, wdown) on the int8 tensor cores
+/// ([`Gemv::launch_q_multi_mma`]) instead of the f32-activation shared GEMVs; the kernels before them quantise per 32 (add_rms_q8,
+/// df2_conv, swiglu_q8; quant after the attention). Only the drafts change (their int8 rounding): the verify keeps every output.
+struct DraftS8 {
+    hn: QAct,
+    cin: QAct,
+    att: QAct,
+    act: QAct,
 }
 
 fn bf16_f32(b: &[u8]) -> Vec<f32> {
@@ -278,6 +290,16 @@ impl GpuDraft {
             ops: DsparkOps::new(reg)?,
             q4,
             vocab_sub: None,
+            s8: match q8 && std::env::var("ASTRAL_Q4_DRAFT_S8").is_ok_and(|v| v == "1") {
+                true if [h, qw, s.inter].iter().all(|d| d % 128 == 0) => Some(DraftS8 {
+                    hn: QAct::new(ctx, h as u32, nb as u32)?,
+                    cin: QAct::new(ctx, h as u32, nb as u32)?,
+                    att: QAct::new(ctx, qw as u32, nb as u32)?,
+                    act: QAct::new(ctx, s.inter as u32, nb as u32)?,
+                }),
+                true => return Err(bad(format!("ASTRAL_Q4_DRAFT_S8: widths {h} / {qw} / {} must be multiples of 128", s.inter))),
+                false => None,
+            },
             state_bytes: 0,
             arena: None,
             target_hidden,
@@ -398,10 +420,21 @@ impl GpuDraft {
         for (l, lw) in self.layers.iter().enumerate() {
             // res = x (+ the previous layer's MLP output); hn = input_norm(res).
             let (xp, add) = if l == 0 { (self.xin.dptr(), None) } else { (self.res.dptr(), Some(&self.cbuf as &dyn Dev<f32>)) };
-            self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-            gemv.launch_ids(st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
-            self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu)?;
-            gemv.launch_ids(st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
+            match self.s8.as_mut() {
+                // L1 (ASTRAL_Q4_DRAFT_S8=1): int8 activations from the norm and the convolution, the GEMVs on int8 tensor cores.
+                Some(q) => {
+                    self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), Some(&mut q.hn), nbu, hu, eps)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.aproj, x: &q.hn, y: &mut self.dyn_a }], nbu)?;
+                    self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wqkv, x: &q.cin, y: &mut self.qkv }], nbu)?;
+                }
+                None => {
+                    self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
+                    gemv.launch_ids(st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
+                    self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu)?;
+                    gemv.launch_ids(st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
+                }
+            }
             let qp = self.qkv.dptr();
             self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut self.qkv, stride: qkvw }, Some(&lw.q_norm), true, at, nbu, heads, theta, eps)?;
             self.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, nbu, kvh, theta, eps)?;
@@ -411,15 +444,33 @@ impl GpuDraft {
             } else {
                 self.q4.draft_attn(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
             }
-            gemv.launch_ids(st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?;
+            match self.s8.as_mut() {
+                Some(q) => {
+                    self.ops.quant(st, &self.att, qw, nbu, &mut q.att)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wo, x: &q.att, y: &mut self.tmp }], nbu)?;
+                }
+                None => gemv.launch_ids(st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?,
+            }
             self.ops.df2_conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu)?;
             // res += attention side; hn = post_norm(res).
-            self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-            gemv.launch_ids(st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
-            self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu)?;
-            gemv.launch_ids(st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
-            self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
-            gemv.launch_ids(st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
+            match self.s8.as_mut() {
+                Some(q) => {
+                    self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), Some(&mut q.hn), nbu, hu, eps)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.mproj, x: &q.hn, y: &mut self.dyn_m }], nbu)?;
+                    self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wgu, x: &q.cin, y: &mut self.gu }], nbu)?;
+                    self.ops.swiglu_q8(st, &self.gu, nbu, &mut q.act)?;
+                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wdown, x: &q.act, y: &mut self.mlp }], nbu)?;
+                }
+                None => {
+                    self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
+                    gemv.launch_ids(st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
+                    self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu)?;
+                    gemv.launch_ids(st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
+                    self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
+                    gemv.launch_ids(st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
+                }
+            }
             self.ops.df2_conv(st, &self.mlp, &self.dyn_m, &lw.mbase, 1, Some(&mut self.cbuf), None, nbu, hu)?;
         }
         self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &self.norm, Some(&mut self.hid), None, nbu, hu, eps)?;
