@@ -395,8 +395,15 @@ fn q4_draft_attn2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1422);
     let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-    let cases: [(u32, u32, u32, u32, u32, i32); 7] =
-        [(8, 16, 2, 2048, 4096, 0), (8, 16, 2, 2048, 4096, 100), (8, 16, 2, 2048, 4096, 2040), (8, 16, 2, 2048, 4096, 7001), (8, 16, 2, 2048, 4096, 204_800), (1, 16, 2, 2048, 4096, 5000), (8, 8, 2, 64, 80, 300)];
+    let cases: [(u32, u32, u32, u32, u32, i32); 7] = [
+        (8, 16, 2, 2048, 4096, 0),
+        (8, 16, 2, 2048, 4096, 100),
+        (8, 16, 2, 2048, 4096, 2040),
+        (8, 16, 2, 2048, 4096, 7001),
+        (8, 16, 2, 2048, 4096, 204_800),
+        (1, 16, 2, 2048, 4096, 5000),
+        (8, 8, 2, 64, 80, 300),
+    ];
     for (nb, heads, kvh, win, rows, pos) in cases {
         let qs = (heads + 2 * kvh) * 128;
         let q = DeviceBuffer::from_slice(ctx, &rng.vec_f32((nb * qs) as usize, 1.0))?;
@@ -413,7 +420,17 @@ fn q4_draft_attn2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result
         out.push(exact("astral_q4d_attn_part", format!("{nb} rows, {heads} / {kvh} heads, window {win}, ring {rows}, position {pos}: bit for bit astral_q4d_attn"), nz && bits(&a, &b), None));
     }
     let map: Vec<i32> = (0..1000).map(|i| i * 7 + 3).collect();
-    let ids: Vec<i32> = (0..112).map(|i| if i == 5 { -1 } else if i == 9 { 1000 } else { (i * 37) % 1000 }).collect();
+    let ids: Vec<i32> = (0..112)
+        .map(|i| {
+            if i == 5 {
+                -1
+            } else if i == 9 {
+                1000
+            } else {
+                (i * 37) % 1000
+            }
+        })
+        .collect();
     let want: Vec<i32> = ids.iter().map(|&v| if (0..1000).contains(&v) { map[v as usize] } else { v }).collect();
     let (dm, mut di) = (DeviceBuffer::from_slice(ctx, &map)?, DeviceBuffer::from_slice(ctx, &ids)?);
     q4.draft_remap(&stream, &mut di, &dm, ids.len() as u32)?;

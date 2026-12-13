@@ -449,7 +449,13 @@ impl GpuDraft {
         ids.sort_unstable();
         ids.dedup();
         let vocab = self.spec.vocab.min(lm_head.n as usize);
-        if ids.len() < DF2_TOPK as usize || ids.last().is_some_and(|&t| t as usize >= vocab) || lm_head.n_mats != 1 || lm_head.ty.iq_block_bytes().is_some() || lm_head.frag.is_some() || lm_head.mx_scale.is_some() {
+        if ids.len() < DF2_TOPK as usize
+            || ids.last().is_some_and(|&t| t as usize >= vocab)
+            || lm_head.n_mats != 1
+            || lm_head.ty.iq_block_bytes().is_some()
+            || lm_head.frag.is_some()
+            || lm_head.mx_scale.is_some()
+        {
             return Err(bad(format!("draft vocabulary of {} ids (largest {:?}) for a {:?} LM head of {} rows", ids.len(), ids.last(), lm_head.ty, lm_head.n)));
         }
         let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
