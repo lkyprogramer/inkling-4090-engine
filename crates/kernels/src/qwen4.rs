@@ -202,8 +202,10 @@ pub struct Qwen4Ops {
     router_r: [Function; 3],
     fast_small: bool,
     /// L1 (v3.0.425, `ASTRAL_Q4_ROUTER_FUSE=1`, with fast_small): `astral_q4_router_fused_r{4,8,16}`; [`Qwen4Ops::router_fused`].
-    router_fused: [Function; 3],
+    /// `=2` (router_sel): `astral_q4_router_fused_x{4,8,16}`, the picks by warp reductions (the same ids and weights).
+    router_fused: [Function; 6],
     router_fuse: bool,
+    router_sel: bool,
 }
 
 /// Q4-17R: spans per [`Qwen4Ops::read_ahead`] launch (`Q4_AHEAD_SPANS`).
@@ -322,16 +324,25 @@ impl Qwen4Ops {
             hc_mix_mt: matches!(std::env::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
-            router_fused: [f("astral_q4_router_fused_r4")?, f("astral_q4_router_fused_r8")?, f("astral_q4_router_fused_r16")?],
+            router_fused: [
+                f("astral_q4_router_fused_r4")?,
+                f("astral_q4_router_fused_r8")?,
+                f("astral_q4_router_fused_r16")?,
+                f("astral_q4_router_fused_x4")?,
+                f("astral_q4_router_fused_x8")?,
+                f("astral_q4_router_fused_x16")?,
+            ],
             router_fuse: false,
+            router_sel: false,
         };
         // L1 (v3.0.425, default off): ASTRAL_Q4_ROUTER_FUSE=1 (with ASTRAL_Q4_FAST_SMALL=1) lets the session run the router of up to
-        // 8 tokens as one launch (Qwen4Ops::router_fused, the same bits).
+        // 8 tokens as one launch (Qwen4Ops::router_fused, the same bits); =2 also picks the top k by warp reductions (the same bits).
         match std::env::var_os("ASTRAL_Q4_ROUTER_FUSE") {
             None => {}
             Some(v) if v == "1" => q.router_fuse = true,
+            Some(v) if v == "2" => (q.router_fuse, q.router_sel) = (true, true),
             Some(v) if v == "0" => q.router_fuse = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_ROUTER_FUSE={}: want 0 or 1", v.to_string_lossy()))),
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_ROUTER_FUSE={}: want 0, 1 or 2", v.to_string_lossy()))),
         }
         // Q4-19 (default off): ASTRAL_Q4_FAST_SMALL=1 runs rms_groups (group 2048), hc_mix (4 streams, lowrank 256,
         // untiled) and the router (128, 256 or 512 experts) through kernels that load ahead (the same bits).
@@ -1505,6 +1516,11 @@ impl Qwen4Ops {
         self.router_fuse && self.fast_small
     }
 
+    /// L1 (v3.0.425): [`Qwen4Ops::router_fused`] picks the top k by warp reductions (`ASTRAL_Q4_ROUTER_FUSE=2`; the same bits).
+    pub fn set_router_sel(&mut self, on: bool) {
+        self.router_sel = on;
+    }
+
     /// L1 (v3.0.425): the BF16 router GEMV `logits = m x` of [`crate::ops::Gemv::launch_ids`] on its warp-a-row kernel (the caller
     /// checks [`crate::ops::Gemv::bf16_warp_rows`]), [`Qwen4Ops::router`] on those logits and, with `q`, [`crate::ops::Gemv::quantize`]
     /// of `x` (rows `m.k` apart) in one launch (`astral_q4_router_fused_r{4,8,16}`): the same logits, ids, weights and int8 rows.
@@ -1525,10 +1541,11 @@ impl Qwen4Ops {
         q: Option<&mut QAct>,
     ) -> Result<()> {
         let experts = m.n;
+        let sel = if self.router_sel { 3 } else { 0 };
         let f = match experts {
-            128 => &self.router_fused[0],
-            256 => &self.router_fused[1],
-            512 => &self.router_fused[2],
+            128 => &self.router_fused[sel],
+            256 => &self.router_fused[sel + 1],
+            512 => &self.router_fused[sel + 2],
             _ => return Err(invalid(format!("qwen4 router_fused: {experts} experts"))),
         };
         if !(1..=8).contains(&ntok) || m.ty != GemvType::Bf16 || m.n_mats != 1 || m.mat_scale.is_some() || !m.k.is_multiple_of(32) || m.k / 32 > experts || k == 0 || k > ROUTER_MAX_K || k > experts {

@@ -3443,7 +3443,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_mt(con
 // astral_q4_router for E == 32 J: each lane's J logits (e = lane + 32 j) are loaded once into registers; the max, the
 // sum, the k picks (same ties) and the weights are those of astral_q4_router.
 // Token t in the warp of lane "lane"; CG: the logits are read through L2 (ld.global.cg), for astral_q4_router_fused_r<J>.
-template <unsigned J, bool CG = false>
+template <unsigned J, bool CG = false, bool SEL = false>
 __device__ __forceinline__ void router_reg(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, int* __restrict__ ids,
                                            float* __restrict__ w, unsigned t, unsigned lane) {
     const float* l = logits + (u64)t * E;
@@ -3458,29 +3458,62 @@ __device__ __forceinline__ void router_reg(const float* __restrict__ logits, uns
 #pragma unroll
     for (unsigned j = 0; j < J; ++j) z += expf(lv[j] - mx);
     z = warp_sum(z);
-    unsigned taken = 0u;
     float wsum = 0.0f, wv[16];
     int iv[16];
-    for (unsigned r = 0; r < k && r < 16u; ++r) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
+    if constexpr (SEL) {
+        // L1 (v3.0.425, ASTRAL_Q4_ROUTER_FUSE=2): each round's pick by two warp reductions (redux.sync) on order-preserving
+        // keys instead of five shuffle rounds of (value, index): the largest value, then of the elements holding it the smallest
+        // index e = lane + 32 j, as the comparisons below (-0 and +0 compare equal, so both take +0's key; a NaN never wins).
+        unsigned key[J];
 #pragma unroll
         for (unsigned j = 0; j < J; ++j) {
-            if (taken & (1u << j)) continue;
-            const float v = lv[j];
-            const int e = (int)(lane + 32u * j);
-            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+            const unsigned f = lv[j] == 0.0f ? 0u : __float_as_uint(lv[j]);
+            key[j] = lv[j] != lv[j] ? 0u : (f & 0x80000000u) ? ~f : (f | 0x80000000u);
         }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        for (unsigned r = 0; r < k && r < 16u; ++r) {
+            unsigned lk = 0u, lj = 0u;
+#pragma unroll
+            for (unsigned j = 0; j < J; ++j) lk = max(lk, key[j]);
+#pragma unroll
+            for (unsigned j = J; j-- > 0;) if (key[j] == lk) lj = j;
+            const unsigned mk = __reduce_max_sync(0xffffffffu, lk);
+            const unsigned me = __reduce_min_sync(0xffffffffu, mk != 0u && lk == mk ? lane + 32u * lj : 0xffffffffu);
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            if (mk != 0u) {
+                bi = (int)me;
+                bv = __uint_as_float((mk & 0x80000000u) ? (mk & 0x7fffffffu) : ~mk);
+#pragma unroll
+                for (unsigned j = 0; j < J; ++j) if ((me & 31u) == lane && (me >> 5) == j) key[j] = 0u;
+            }
+            const float p = expf(bv - mx) / z;
+            wv[r] = p;
+            iv[r] = bi;
+            wsum += p;
         }
-        if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
-        const float p = expf(bv - mx) / z;
-        wv[r] = p;
-        iv[r] = bi;
-        wsum += p;
+    } else {
+        unsigned taken = 0u;
+        for (unsigned r = 0; r < k && r < 16u; ++r) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+    #pragma unroll
+            for (unsigned j = 0; j < J; ++j) {
+                if (taken & (1u << j)) continue;
+                const float v = lv[j];
+                const int e = (int)(lane + 32u * j);
+                if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
+            const float p = expf(bv - mx) / z;
+            wv[r] = p;
+            iv[r] = bi;
+            wsum += p;
+        }
     }
     if (lane == 0) {
         for (unsigned r = 0; r < k && r < 16u; ++r) {
@@ -3504,7 +3537,7 @@ ROUTER_REG(16)
 // quantises 32-value group w gridDim.x + b of token s as astral_quantize_x_q8 does. The last block to arrive (a device counter
 // that this block sets back to 0) runs astral_q4_router_r<J> on token w in warp w, reading the logits through L2: the same ids
 // and weights. grid = (E / 8, T), 256 threads, T <= 8, K / 32 <= E.
-template <unsigned J>
+template <unsigned J, bool SEL>
 __device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits,
                                              unsigned E, unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w,
                                              unsigned* __restrict__ cnt, signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) {
@@ -3544,19 +3577,23 @@ __device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const f
     __syncthreads();
     if (!last) return;
     __threadfence();
-    if (warp < gridDim.y) router_reg<J, true>(logits, E, k, norm, ids, w, warp, lane);
+    if (warp < gridDim.y) router_reg<J, true, SEL>(logits, E, k, norm, ids, w, warp, lane);
     if (threadIdx.x == 0) *cnt = 0u;
 }
-#define ROUTER_FUSED(J)                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(256) astral_q4_router_fused_r##J(                                              \
+#define ROUTER_FUSED(NAME, J, SEL)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                                     \
         const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits, unsigned E,     \
         unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w, unsigned* __restrict__ cnt,       \
         signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                           \
-        router_fused<J>(wr, x, x_stride, logits, E, K, k, norm, ids, w, cnt, xq, xd, xh);                                       \
+        router_fused<J, SEL>(wr, x, x_stride, logits, E, K, k, norm, ids, w, cnt, xq, xd, xh);                                  \
     }
-ROUTER_FUSED(4)
-ROUTER_FUSED(8)
-ROUTER_FUSED(16)
+ROUTER_FUSED(astral_q4_router_fused_r4, 4, false)
+ROUTER_FUSED(astral_q4_router_fused_r8, 8, false)
+ROUTER_FUSED(astral_q4_router_fused_r16, 16, false)
+// L1 (v3.0.425, ASTRAL_Q4_ROUTER_FUSE=2): the same kernels with the redux.sync picks (the same ids and weights).
+ROUTER_FUSED(astral_q4_router_fused_x4, 4, true)
+ROUTER_FUSED(astral_q4_router_fused_x8, 8, true)
+ROUTER_FUSED(astral_q4_router_fused_x16, 16, true)
 
 // Q4-14 greedy choice on the device: out[r] = the first index of the largest of row r's n logits (rows
 // stride apart), as the host's argmax (a NaN never wins; a row with nothing above -inf gives 0). One block
