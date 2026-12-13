@@ -62,6 +62,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     iq_swq_cases(ctx, &mut out)?;
     iq_t256_cases(ctx, &mut out)?;
     comb_inj_cases(ctx, &mut out)?;
+    router_fused_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
     pinned_cases(ctx, &mut out)?;
@@ -1510,6 +1511,69 @@ fn qx_share_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             fits && same && nz,
             Some(format!("int8 path {fits}, equal {same}")),
         ));
+    }
+    Ok(())
+}
+
+/// L1 (v3.0.425) ASTRAL_Q4_ROUTER_FUSE: `astral_q4_router_fused_r{4,8}` bit for bit the BF16 router GEMV (`launch_ids`, warp a
+/// row) + `router` (fast_small) + `quantize` of the same rows: logits, ids, weights, int8 values and scales, 1 to 8 tokens at
+/// 128 and 256 experts over 2048, top 8; each case launches twice (the counter is set back by the kernel), with timing.
+fn router_fused_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_launch_invariant(true);
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x2F05);
+    let (kd, top) = (2048usize, 8usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for &e in &[128usize, 256] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, e, kd);
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, e as u32, kd as u32, 1, &raw, &[], None)?;
+        let mut cnt = DeviceBuffer::<u32>::zeroed(ctx, 1)?;
+        for nt in [1usize, 2, 3, 4, 5, 8] {
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * kd, 1.0))?;
+            let zid = DeviceBuffer::<i32>::zeroed(ctx, nt)?;
+            let warp_rows = g.bf16_warp_rows(&m, nt as u32);
+            let (mut la, mut ia, mut wa) = (DeviceBuffer::<f32>::zeroed(ctx, nt * e)?, DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut lb, mut ib, mut wb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * e)?, DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut qa, mut qb) = (QAct::new(ctx, kd as u32, 8)?, QAct::new(ctx, kd as u32, 8)?);
+            let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+            ev[0].record(&stream)?;
+            for _ in 0..2 {
+                g.launch_ids(&stream, &m, &dx, kd as u32, &mut la, &zid)?;
+                q4.router(&stream, &la, e as u32, top as u32, true, &mut ia, &mut wa, nt as u32)?;
+                g.quantize(&stream, &dx, kd as u32, nt as u32, &mut qa)?;
+            }
+            ev[1].record(&stream)?;
+            let mut same = true;
+            for rep in 0..2 {
+                q4.router_fused(&stream, &m, &dx, &mut lb, top as u32, true, &mut ib, &mut wb, nt as u32, &mut cnt, Some(&mut qb))?;
+                if rep == 0 {
+                    stream.synchronize()?;
+                    same &= ib.to_vec()? == ia.to_vec()? && bits(&wb.to_vec()?, &wa.to_vec()?);
+                    lb.copy_from_slice(&vec![0f32; nt * e])?;
+                }
+            }
+            ev[2].record(&stream)?;
+            stream.synchronize()?;
+            let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 500.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 500.0);
+            let (sl, si, sw) = (bits(&la.to_vec()?, &lb.to_vec()?), ia.to_vec()? == ib.to_vec()?, bits(&wa.to_vec()?, &wb.to_vec()?));
+            let ((aq, ad), (bq, bd)) = (qa.to_host()?, qb.to_host()?);
+            let n = nt * kd;
+            let (sq, sd) = (aq[..n] == bq[..n], bits(&ad[..n / 32], &bd[..n / 32]));
+            let c = cnt.to_vec()?[0];
+            let ids_ok = ib.to_vec()?.iter().all(|&i| (0..e as i32).contains(&i));
+            out.push(exact(
+                "astral_q4_router_fused",
+                format!("{e} experts x {kd}, top {top}, {nt} tokens: bit for bit launch_ids (BF16) + router + quantize"),
+                warp_rows && same && sl && si && sw && sq && sd && c == 0 && ids_ok,
+                Some(format!("warp rows {warp_rows}, logits {sl}, ids {si}, weights {sw}, int8 {sq}, scales {sd}, counter {c}; {t1:.1} us vs {t0:.1} us")),
+            ));
+        }
     }
     Ok(())
 }

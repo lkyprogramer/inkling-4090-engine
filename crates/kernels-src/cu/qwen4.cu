@@ -3442,14 +3442,14 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_mt(con
 
 // astral_q4_router for E == 32 J: each lane's J logits (e = lane + 32 j) are loaded once into registers; the max, the
 // sum, the k picks (same ties) and the weights are those of astral_q4_router.
-template <unsigned J>
+// Token t in the warp of lane "lane"; CG: the logits are read through L2 (ld.global.cg), for astral_q4_router_fused_r<J>.
+template <unsigned J, bool CG = false>
 __device__ __forceinline__ void router_reg(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, int* __restrict__ ids,
-                                           float* __restrict__ w) {
-    const unsigned t = blockIdx.x, lane = threadIdx.x;
+                                           float* __restrict__ w, unsigned t, unsigned lane) {
     const float* l = logits + (u64)t * E;
     float lv[J];
 #pragma unroll
-    for (unsigned j = 0; j < J; ++j) lv[j] = l[lane + 32u * j];
+    for (unsigned j = 0; j < J; ++j) lv[j] = CG ? __ldcg(l + lane + 32u * j) : l[lane + 32u * j];
     float mx = -INFINITY;
 #pragma unroll
     for (unsigned j = 0; j < J; ++j) mx = fmaxf(mx, lv[j]);
@@ -3492,11 +3492,71 @@ __device__ __forceinline__ void router_reg(const float* __restrict__ logits, uns
 #define ROUTER_REG(J)                                                                                                     \
     extern "C" __global__ void astral_q4_router_r##J(const float* __restrict__ logits, unsigned E, unsigned k, unsigned norm, \
                                                      int* __restrict__ ids, float* __restrict__ w) { PDL_WAIT();             \
-        router_reg<J>(logits, E, k, norm, ids, w);                                                                            \
+        router_reg<J>(logits, E, k, norm, ids, w, blockIdx.x, threadIdx.x);                                                   \
     }
 ROUTER_REG(4)
 ROUTER_REG(8)
 ROUTER_REG(16)
+
+// L1 (v3.0.425, opt-in ASTRAL_Q4_ROUTER_FUSE=1, with FAST_SMALL): the router of a launch of up to 8 tokens in one kernel instead
+// of astral_gemv_bf16 + astral_q4_router_r<J> (+ astral_quantize_x_q8 of the same rows under ASTRAL_Q4_IQ_DQ). Block (b, s):
+// warp w computes logit 8 b + w of token s with astral_gemv_bf16's fmaf chain and shuffle sum (the same bits) and, with xq,
+// quantises 32-value group w gridDim.x + b of token s as astral_quantize_x_q8 does. The last block to arrive (a device counter
+// that this block sets back to 0) runs astral_q4_router_r<J> on token w in warp w, reading the logits through L2: the same ids
+// and weights. grid = (E / 8, T), 256 threads, T <= 8, K / 32 <= E.
+template <unsigned J>
+__device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits,
+                                             unsigned E, unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w,
+                                             unsigned* __restrict__ cnt, signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) {
+    __shared__ unsigned last;
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, s = blockIdx.y;
+    const unsigned n = blockIdx.x * 8u + warp;
+    const float* xs = x + (u64)s * x_stride;
+    if (n < E) {
+        const uint2* wv = reinterpret_cast<const uint2*>(wr + (u64)n * K);
+        const float4* xv = reinterpret_cast<const float4*>(xs);
+        float acc = 0.0f;
+        for (unsigned i = lane; i < (K >> 2); i += 32u) {
+            const uint2 a = __ldg(wv + i);
+            const float4 b = __ldg(xv + i);
+            acc = fmaf(bf16f((u16)(a.x & 0xffffu)), b.x, acc); acc = fmaf(bf16f((u16)(a.x >> 16)), b.y, acc);
+            acc = fmaf(bf16f((u16)(a.y & 0xffffu)), b.z, acc); acc = fmaf(bf16f((u16)(a.y >> 16)), b.w, acc);
+        }
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) logits[(u64)s * E + n] = acc;
+    }
+    if (xq) {
+        const unsigned per = K >> 5, kb = warp * gridDim.x + blockIdx.x;
+        if (kb < per) {
+            const float v = xs[kb * 32u + lane];
+            float a = fabsf(v);
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const float d = a * (1.0f / 127.0f);
+            const int q = a == 0.0f ? 0 : __float2int_rn(v / d);
+            xq[(u64)s * K + kb * 32u + lane] = (signed char)q;
+            if (lane == 0) xd[(u64)s * per + kb] = d;
+            if (xh) xh[(u64)s * K + kb * 32u + lane] = __float2half_rn(v);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(cnt, 1u) == gridDim.x * gridDim.y - 1u ? 1u : 0u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (warp < gridDim.y) router_reg<J, true>(logits, E, k, norm, ids, w, warp, lane);
+    if (threadIdx.x == 0) *cnt = 0u;
+}
+#define ROUTER_FUSED(J)                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256) astral_q4_router_fused_r##J(                                              \
+        const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits, unsigned E,     \
+        unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w, unsigned* __restrict__ cnt,       \
+        signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                           \
+        router_fused<J>(wr, x, x_stride, logits, E, K, k, norm, ids, w, cnt, xq, xd, xh);                                       \
+    }
+ROUTER_FUSED(4)
+ROUTER_FUSED(8)
+ROUTER_FUSED(16)
 
 // Q4-14 greedy choice on the device: out[r] = the first index of the largest of row r's n logits (rows
 // stride apart), as the host's argmax (a NaN never wins; a row with nothing above -inf gives 0). One block

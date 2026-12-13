@@ -2932,6 +2932,16 @@ impl Gemv {
         self.launch_invariant = on;
     }
 
+    /// L1 (v3.0.425): whether [`Gemv::launch_ids`] of the BF16 matrix `m` over `slots` slots takes the warp-a-row kernel
+    /// (`astral_gemv_bf16`, its ILP form or the narrow block: one sum per row in one order), whose bits
+    /// [`crate::qwen4::Qwen4Ops::router_fused`] reproduces; not the block-a-row, shared-rows or staged kernels.
+    pub fn bf16_warp_rows(&self, m: &GemvMatrix, slots: u32) -> bool {
+        let rowblock = !self.launch_invariant && m.n * slots < 2048 && m.k >= 1024;
+        let shared = m.n_mats == 1 && slots > 1 && self.shared_rows > 1 && m.n >= self.shared_min_n;
+        let st = self.bf16_st && m.k.is_multiple_of(8) && 4 * m.k <= BF16_ST_MAX_SMEM;
+        m.ty == GemvType::Bf16 && !rowblock && !shared && !st
+    }
+
     /// `y[s] = W_s x_s` for every matrix `s < m.n_mats` (`x_stride = 0` shares one `x`).
     pub fn launch(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>) -> Result<()> {
         Self::check(m, x.dlen(), x_stride, y.dlen(), m.n_mats)?;

@@ -5,7 +5,7 @@
 //! before launching; device-side positions are clamped by the kernels. The CPU references are
 //! `astral_model::qwen4::{reference, gdn_ref, qsa_ref, model_ref}`.
 
-use crate::ops::QAct;
+use crate::ops::{GemvMatrix, GemvType, QAct};
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DevicePtr, Function, LaunchConfig, Stream};
@@ -201,6 +201,9 @@ pub struct Qwen4Ops {
     hc_mix_mt: bool,
     router_r: [Function; 3],
     fast_small: bool,
+    /// L1 (v3.0.425, `ASTRAL_Q4_ROUTER_FUSE=1`, with fast_small): `astral_q4_router_fused_r{4,8,16}`; [`Qwen4Ops::router_fused`].
+    router_fused: [Function; 3],
+    router_fuse: bool,
 }
 
 /// Q4-17R: spans per [`Qwen4Ops::read_ahead`] launch (`Q4_AHEAD_SPANS`).
@@ -319,7 +322,17 @@ impl Qwen4Ops {
             hc_mix_mt: matches!(std::env::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
+            router_fused: [f("astral_q4_router_fused_r4")?, f("astral_q4_router_fused_r8")?, f("astral_q4_router_fused_r16")?],
+            router_fuse: false,
         };
+        // L1 (v3.0.425, default off): ASTRAL_Q4_ROUTER_FUSE=1 (with ASTRAL_Q4_FAST_SMALL=1) lets the session run the router of up to
+        // 8 tokens as one launch (Qwen4Ops::router_fused, the same bits).
+        match std::env::var_os("ASTRAL_Q4_ROUTER_FUSE") {
+            None => {}
+            Some(v) if v == "1" => q.router_fuse = true,
+            Some(v) if v == "0" => q.router_fuse = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_ROUTER_FUSE={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-19 (default off): ASTRAL_Q4_FAST_SMALL=1 runs rms_groups (group 2048), hc_mix (4 streams, lowrank 256,
         // untiled) and the router (128, 256 or 512 experts) through kernels that load ahead (the same bits).
         match std::env::var_os("ASTRAL_Q4_FAST_SMALL") {
@@ -1485,6 +1498,72 @@ impl Qwen4Ops {
             _ => &self.router,
         };
         Self::go(f, s, Self::cfg((ntok, 1, 1), 32, 0), &mut p)
+    }
+
+    /// L1 (v3.0.425): whether [`Qwen4Ops::router_fused`] is on (`ASTRAL_Q4_ROUTER_FUSE=1` with fast_small).
+    pub fn router_fuse(&self) -> bool {
+        self.router_fuse && self.fast_small
+    }
+
+    /// L1 (v3.0.425): the BF16 router GEMV `logits = m x` of [`crate::ops::Gemv::launch_ids`] on its warp-a-row kernel (the caller
+    /// checks [`crate::ops::Gemv::bf16_warp_rows`]), [`Qwen4Ops::router`] on those logits and, with `q`, [`crate::ops::Gemv::quantize`]
+    /// of `x` (rows `m.k` apart) in one launch (`astral_q4_router_fused_r{4,8,16}`): the same logits, ids, weights and int8 rows.
+    /// At most 8 tokens; `cnt` is one u32 that is 0 between launches (the kernel's last block sets it back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_fused(
+        &self,
+        s: &Stream,
+        m: &GemvMatrix,
+        x: &impl Dev<f32>,
+        logits: &mut impl DevMut<f32>,
+        k: u32,
+        norm_topk: bool,
+        ids: &mut impl DevMut<i32>,
+        w: &mut impl DevMut<f32>,
+        ntok: u32,
+        cnt: &mut impl DevMut<u32>,
+        q: Option<&mut QAct>,
+    ) -> Result<()> {
+        let experts = m.n;
+        let f = match experts {
+            128 => &self.router_fused[0],
+            256 => &self.router_fused[1],
+            512 => &self.router_fused[2],
+            _ => return Err(invalid(format!("qwen4 router_fused: {experts} experts"))),
+        };
+        if !(1..=8).contains(&ntok) || m.ty != GemvType::Bf16 || m.n_mats != 1 || m.mat_scale.is_some() || !m.k.is_multiple_of(32) || m.k / 32 > experts || k == 0 || k > ROUTER_MAX_K || k > experts {
+            return Err(invalid(format!("qwen4 router_fused: {:?} x{} {experts} x {}, k {k}, {ntok} tokens", m.ty, m.n_mats, m.k)));
+        }
+        let nt = ntok as usize;
+        need("router_fused x", x.dlen(), nt * m.k as usize)?;
+        need("router_fused logits", logits.dlen(), nt * experts as usize)?;
+        need("router_fused ids", ids.dlen(), nt * k as usize)?;
+        need("router_fused weights", w.dlen(), nt * k as usize)?;
+        need("router_fused counter", cnt.dlen(), 1)?;
+        let (mut qq, mut qd, mut qh) = match q {
+            Some(q) if q.k == m.k => q.planes_for(ntok)?,
+            Some(q) => return Err(invalid(format!("qwen4 router_fused: activations of {} values for a router over {}", q.k, m.k))),
+            None => (0, 0, 0),
+        };
+        let (mut pw, mut px, mut xs, mut pl, mut e, mut kd) = (m.qs.device_ptr(), x.dptr(), m.k, logits.dptr(), experts, m.k);
+        let (mut kk, mut nm, mut pi, mut pr, mut pc) = (k, u32::from(norm_topk), ids.dptr(), w.dptr(), cnt.dptr());
+        let mut p = [
+            param(&mut pw),
+            param(&mut px),
+            param(&mut xs),
+            param(&mut pl),
+            param(&mut e),
+            param(&mut kd),
+            param(&mut kk),
+            param(&mut nm),
+            param(&mut pi),
+            param(&mut pr),
+            param(&mut pc),
+            param(&mut qq),
+            param(&mut qd),
+            param(&mut qh),
+        ];
+        Self::go(f, s, Self::cfg((experts / 8, ntok, 1), 256, 0), &mut p)
     }
 
     /// Q4-14: `out[r]` = the greedy choice of row `r` of `rows` rows of `n` logits (`stride` apart): the first

@@ -949,6 +949,8 @@ struct Scratch {
     /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): the int8 activations of the IQ3_XXS / IQ3_S routed experts at most 8 tokens
     /// (`quantize(inp)`: 8 rows of hidden; SwiGLU's: 8 x top-k rows of inter), [`Gemv::launch_ids_dq`].
     iq_dq: Option<(QAct, QAct)>,
+    /// L1 (v3.0.425, `ASTRAL_Q4_ROUTER_FUSE=1`): the counter of [`Qwen4Ops::router_fused`] (one u32, 0 between launches).
+    router_cnt: Option<DeviceBuffer<u32>>,
 }
 
 struct Ops {
@@ -2267,6 +2269,7 @@ impl Session {
             route_visit: ROUTE_LOG_VISITS,
             par: if flag("ASTRAL_Q4_PAR")? { Some(Par::new(ctx)?) } else { None },
             iq_dq: if flag("ASTRAL_Q4_IQ_DQ")? { Some((QAct::new(ctx, h as u32, 8)?, QAct::new(ctx, inter as u32, (8 * k) as u32)?)) } else { None },
+            router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -4211,12 +4214,26 @@ fn layer_forward(
         }
         // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input; Q4-21
         // (ASTRAL_Q4_P1_ROUTER=1) moves a prefill's router onto the tensor cores too.
-        if s.p1_router && t > 16 {
-            mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
+        // L1 (v3.0.425, ASTRAL_Q4_ROUTER_FUSE=1): at most 8 tokens, the router GEMV, its top-k and (IQ_DQ gate_up) quantize(inp) in
+        // one launch, the same bits as the separate kernels below.
+        let fuse_router = t <= 8 && s.router_cnt.is_some() && l.moe.router.n == ex && ops.gemv.bf16_warp_rows(&l.moe.router, nt);
+        let mut router_qx = false;
+        if fuse_router {
+            let qx = match s.iq_dq.as_mut() {
+                Some((qx, _)) if ops.gemv.iq_dq(&l.moe.gate_up) => Some(qx),
+                _ => None,
+            };
+            router_qx = qx.is_some();
+            let cnt = s.router_cnt.as_mut().ok_or_else(|| bad("router counter missing".into()))?;
+            ops.q4.router_fused(st, &l.moe.router, &s.inp, &mut s.rl, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt, cnt, qx)?;
         } else {
-            ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
+            if s.p1_router && t > 16 {
+                mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
+            } else {
+                ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
+            }
+            ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         }
-        ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
         // L0 (ASTRAL_Q4_ROUTE_LOG=1): the routed ids of a launch of at most lmax rows into this visit's slot.
         if t <= s.lmax && s.route_visit < ROUTE_LOG_VISITS {
             let off = s.route_visit * s.lmax * k as usize;
@@ -4294,7 +4311,9 @@ fn layer_forward(
                 ops.gemv.launch_sorted(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &s.sort_order, &s.sort_start, tk as u32)?;
             } else if dq_g {
                 let (qx, _) = s.iq_dq.as_mut().ok_or_else(|| bad("IQ_DQ buffers missing".into()))?;
-                ops.gemv.quantize(st, &s.inp, h, t as u32, qx)?;
+                if !router_qx {
+                    ops.gemv.quantize(st, &s.inp, h, t as u32, qx)?;
+                }
                 ops.gemv.launch_ids_dq(st, &l.moe.gate_up, qx, k, &mut s.gu, &ids)?;
             } else if t > 1 {
                 ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
