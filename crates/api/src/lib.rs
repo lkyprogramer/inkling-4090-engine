@@ -453,6 +453,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let mut completion = String::new();
     let mut completion_tokens = 0;
     let mut finish = "length";
+    let mut cached = 0usize;
     let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut error: Option<String> = None;
@@ -481,8 +482,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                 completion_tokens += 1;
                 Some(t)
             }
-            Ok(Event::Done { finish: f }) => {
+            Ok(Event::Done { finish: f, cached: c }) => {
                 finish = f;
+                cached = c.min(prompt.len());
                 None
             }
             Ok(Event::Error(e)) => {
@@ -563,7 +565,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     if !tool_calls.is_empty() {
         finish = "tool_calls";
     }
-    let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens });
+    // `cached_tokens` (OpenAI's field, read by clients such as pi as cache reads) is the prompt prefix the engine reused.
+    let usage = json!({
+        "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": cached },
+    });
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
@@ -657,7 +663,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = job.tx.send(super::Event::Done { finish });
+            let _ = job.tx.send(super::Event::Done { finish, cached: 0 });
             Some((job.prompt, job.max_tokens))
         });
         let (server, _) = listener.accept().unwrap();
@@ -938,7 +944,7 @@ mod tests {
     fn half_closed_nonstreaming_receives_the_final_status() {
         use std::io::Read;
         use std::net::Shutdown;
-        for (event, expected_status) in [(super::Event::Done { finish: "stop" }, "200 OK"), (super::Event::Error("fixture failure".into()), "500 Internal Server Error")] {
+        for (event, expected_status) in [(super::Event::Done { finish: "stop", cached: 1 }, "200 OK"), (super::Event::Error("fixture failure".into()), "500 Internal Server Error")] {
             let (mut client, job, exit) = stalled_completion(false);
             client.shutdown(Shutdown::Write).unwrap();
             let mut prefix = [0; 9];
@@ -957,6 +963,7 @@ mod tests {
             let value: Value = serde_json::from_str(body).unwrap();
             if expected_status.starts_with("200") {
                 assert_eq!(value["choices"][0]["finish_reason"], "stop");
+                assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 1);
             } else {
                 assert_eq!(value["error"]["message"], "fixture failure");
             }
@@ -980,7 +987,7 @@ mod tests {
         assert_ne!(response.read_line(&mut comment).unwrap(), 0);
         assert!(comment.starts_with(':'));
         assert!(!job.cancel.load(super::Ordering::Relaxed));
-        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+        job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
 
         let mut events = String::new();
         response.read_to_string(&mut events).unwrap();
@@ -1014,7 +1021,7 @@ mod tests {
         let err = client.read(&mut [0]).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock));
         assert!(!job.cancel.load(super::Ordering::Relaxed));
-        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+        job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
 
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();

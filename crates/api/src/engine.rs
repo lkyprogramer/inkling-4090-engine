@@ -31,9 +31,11 @@ pub struct EngineConfig {
 
 pub enum Event {
     Token(u32),
-    /// The request finished: "stop" (a stop token) or "length".
+    /// The request finished: "stop" (a stop token) or "length". `cached`: the prompt tokens taken from the kept prefix instead
+    /// of computed (reported as `usage.prompt_tokens_details.cached_tokens`; 0 without prefix reuse).
     Done {
         finish: &'static str,
+        cached: usize,
     },
     Error(String),
 }
@@ -289,7 +291,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
                 }),
             );
         }
-        let _ = job.tx.send(Event::Done { finish: "length" });
+        let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
         return Ok(());
     }
     if job.cancelled_in_queue() {
@@ -319,7 +321,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
     }
     let finish = result?;
     if finish != "cancelled" {
-        let _ = job.tx.send(Event::Done { finish });
+        let _ = job.tx.send(Event::Done { finish, cached: 0 });
     }
     Ok(())
 }

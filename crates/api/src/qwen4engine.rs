@@ -324,7 +324,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     };
     if job.prompt.is_empty() || job.max_tokens == 0 {
         end("length", &Stats::default(), 0);
-        let _ = job.tx.send(Event::Done { finish: "length" });
+        let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
         return Ok(());
     }
     if job.cancelled_in_queue() {
@@ -364,7 +364,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
     let finish = result?;
     if finish != "cancelled" {
-        let _ = job.tx.send(Event::Done { finish });
+        let _ = job.tx.send(Event::Done { finish, cached: st.reused });
     }
     Ok(())
 }
