@@ -760,6 +760,25 @@ impl QsaKv {
         })
     }
 
+    /// Q4-22: rows [src_row, src_row + rows) of `src` into rows [dst_row, ...) (both of the same kind), on `st`.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(&mut self, src: &QsaKv, dst_row: usize, src_row: usize, rows: usize, kvh: usize, hd: usize, st: &Stream) -> Result<()> {
+        let (e, s) = (kvh * hd, kvh);
+        match (self, src) {
+            (Self::F16 { kc, vc }, QsaKv::F16 { kc: k2, vc: v2 }) => {
+                kc.copy_range_from_async(dst_row * e, k2, src_row * e, rows * e, st)?;
+                vc.copy_range_from_async(dst_row * e, v2, src_row * e, rows * e, st)
+            }
+            (Self::Fp8 { kc, vc, ks, vs }, QsaKv::Fp8 { kc: k2, vc: v2, ks: s2, vs: w2 }) => {
+                kc.copy_range_from_async(dst_row * e, k2, src_row * e, rows * e, st)?;
+                vc.copy_range_from_async(dst_row * e, v2, src_row * e, rows * e, st)?;
+                ks.copy_range_from_async(dst_row * s, s2, src_row * s, rows * s, st)?;
+                vs.copy_range_from_async(dst_row * s, w2, src_row * s, rows * s, st)
+            }
+            _ => Err(bad("QSA K / V copy between f16 and FP8 states".into())),
+        }
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Self::F16 { kc, vc } => kc.bytes() + vc.bytes(),
@@ -1216,6 +1235,25 @@ pub struct Checkpoint {
     draft: Vec<DeviceBuffer<f32>>,
 }
 
+/// Q4-22 (`ASTRAL_Q4_PARK`): a session's state parked on the device ([`Session::park`]).
+pub struct Parked {
+    ck: Checkpoint,
+    kv: Vec<QsaKv>,
+    bkeys: Vec<DeviceBuffer<f32>>,
+}
+
+impl Parked {
+    /// The boundary it holds.
+    pub fn pos(&self) -> u32 {
+        self.ck.pos
+    }
+
+    /// Device bytes it holds.
+    pub fn bytes(&self) -> usize {
+        4 * self.ck.floats() + self.kv.iter().map(QsaKv::bytes).sum::<usize>() + self.bkeys.iter().map(DeviceBuffer::bytes).sum::<usize>()
+    }
+}
+
 impl Checkpoint {
     /// The boundary it holds.
     pub fn pos(&self) -> u32 {
@@ -1271,6 +1309,45 @@ pub struct PrefixCache {
     pending: bool,
     /// Recorded on the session's stream after a mark's device checkpoint; the copy stream waits for it (no host wait).
     ready: Option<Event>,
+}
+
+/// Q4-22 (`ASTRAL_Q4_PARK`): a parked conversation's [`PrefixCache`] part (without marks).
+pub struct Chain {
+    hist: Option<Vec<u32>>,
+    ck_prompt: Vec<u32>,
+    ck: Option<Checkpoint>,
+    kv: Vec<u32>,
+}
+
+impl Chain {
+    /// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
+    fn hit(&self, prompt: &[u32], ck: bool) -> usize {
+        match &self.hist {
+            Some(h) if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) => h.len(),
+            _ if ck && !self.ck_prompt.is_empty() && self.ck_prompt.len() < prompt.len() && prompt.starts_with(&self.ck_prompt) => self.ck_prompt.len(),
+            _ => 0,
+        }
+    }
+
+    /// [`Chain::hit`] with its own checkpoint.
+    pub fn hit_of(&self, prompt: &[u32]) -> usize {
+        self.hit(prompt, self.ck.is_some())
+    }
+
+    /// The tokens the parked state holds.
+    pub fn held(&self) -> usize {
+        self.hist.as_ref().map_or(0, Vec::len)
+    }
+
+    /// The prompt-end checkpoint, to re-validate at [`Session::unpark`].
+    pub fn checkpoint_mut(&mut self) -> Option<&mut Checkpoint> {
+        self.ck.as_mut()
+    }
+
+    /// Device bytes of its checkpoint.
+    pub fn bytes(&self) -> usize {
+        self.ck.as_ref().map_or(0, |c| 4 * c.floats())
+    }
 }
 
 /// Q4-21 (ASTRAL_Q4_REUSE_END): end marks kept ([`PrefixCache::mark`]).
@@ -1400,6 +1477,40 @@ impl PrefixCache {
         self.kv.clear();
         s.reset()?;
         Ok((0, "cold"))
+    }
+
+    /// Q4-22 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
+    pub fn hit(&self, prompt: &[u32]) -> usize {
+        let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let mark = self.marks.iter().map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
+        let chain = Chain { hist: self.hist.clone(), ck_prompt: self.ck_prompt.clone(), ck: None, kv: Vec::new() };
+        chain.hit(prompt, self.ck.is_some()).max(mark)
+    }
+
+    /// Q4-22: the tokens the session's state holds when they are known and `s` is at their end (a state worth parking).
+    pub fn parkable(&self, s: &Session) -> Option<usize> {
+        self.hist.as_ref().map(Vec::len).filter(|&n| n > 0 && s.committed() == n as u64)
+    }
+
+    /// Q4-22: the conversation's history and prompt-end checkpoint taken out (the marks dropped): the cache starts empty.
+    pub fn take_chain(&mut self) -> Result<Chain> {
+        self.settle()?;
+        self.drop_marks(|_| false);
+        let kv = std::mem::take(&mut self.kv);
+        Ok(Chain { hist: self.hist.take(), ck_prompt: std::mem::take(&mut self.ck_prompt), ck: self.ck.take(), kv })
+    }
+
+    /// Q4-22: a parked conversation's history and checkpoint back, after [`Session::unpark`] restored its state.
+    pub fn put_chain(&mut self, c: Chain) -> Result<()> {
+        self.settle()?;
+        self.drop_marks(|_| false);
+        self.hist = c.hist;
+        self.ck_prompt = c.ck_prompt;
+        if c.ck.is_some() {
+            self.ck = c.ck;
+        }
+        self.kv = c.kv;
+        Ok(())
     }
 
     /// After `prompt`'s prefill: the checkpoint at its end.
@@ -2283,6 +2394,11 @@ impl Session {
         {
             return Err(bad(format!("rewind to {} from {}: not this session's run", ck.pos, self.committed())));
         }
+        self.load_checkpoint(ck)
+    }
+
+    /// Q4-18 / Q4-22: the in-place state of `ck` loaded (the caller checked that the QSA rows below its boundary are its run's).
+    fn load_checkpoint(&mut self, ck: &Checkpoint) -> Result<()> {
         self.poisoned = true;
         for (m, (c2, s2)) in self.gdn.iter_mut().zip(&ck.gdn) {
             let MixState::Gdn { conv, ssm } = m else {
@@ -2316,6 +2432,96 @@ impl Session {
         self.txn.advance(u64::from(ck.pos)).map_err(txn_err)?;
         self.pending.clear();
         self.poisoned = false;
+        Ok(())
+    }
+
+    /// Q4-22: device bytes [`Session::park`] takes for `n` tokens and the prompt-end checkpoint a parked conversation keeps
+    /// beside it (an estimate: the draft's ring counted at 64 MiB per copy).
+    pub fn park_bytes(&self, n: usize) -> usize {
+        let q = &self.w.spec.qsa;
+        let (cmp, idim) = (q.compress as usize, q.index_head_dim as usize);
+        let cap = (self.capacity as usize).max(1);
+        let rows: usize = self
+            .qsa
+            .iter()
+            .map(|m| match m {
+                MixState::Qsa { kv, bkeys, .. } => kv.bytes() / cap * n.max(1) + 4 * (n.div_ceil(cmp) * idim).min(bkeys.len()).max(1),
+                MixState::Gdn { .. } => 0,
+            })
+            .sum();
+        let fixed: usize = self.gdn.iter().map(|m| match m {
+            MixState::Gdn { conv, ssm } => conv.bytes() + ssm.bytes(),
+            MixState::Qsa { .. } => 0,
+        }).sum::<usize>()
+            + self.ple_conv.iter().map(DeviceBuffer::bytes).sum::<usize>()
+            + self.qsa.len() * 4 * (cmp - 1) * idim
+            + if self.draft.is_some() { 64 << 20 } else { 0 };
+        rows + 2 * fixed
+    }
+
+    /// Q4-22 (`ASTRAL_Q4_PARK`): the state at the committed boundary copied to device buffers of its own: the QSA K / V rows and
+    /// indexer block keys below the boundary and a [`Checkpoint`] of the rest. Another conversation can then run on the session
+    /// (a reset included) and this one come back by [`Session::unpark`] without a prefill, bit for bit.
+    pub fn park(&mut self) -> Result<Parked> {
+        let mut ck = None;
+        self.checkpoint(&mut ck)?;
+        let ck = ck.ok_or_else(|| bad("park: no checkpoint".into()))?;
+        let n = ck.pos as usize;
+        let q = &self.w.spec.qsa;
+        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
+        let (mut kv, mut bkeys) = (Vec::with_capacity(self.qsa.len()), Vec::with_capacity(self.qsa.len()));
+        for m in &self.qsa {
+            let MixState::Qsa { kv: src, bkeys: bk, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            let mut d = QsaKv::new(&self.ctx, n.max(1), kvh, hd, matches!(src, QsaKv::Fp8 { .. }))?;
+            d.copy_rows(src, 0, 0, n, kvh, hd, &self.stream)?;
+            let nb = (n.div_ceil(cmp) * idim).min(bk.len());
+            let mut b = DeviceBuffer::<f32>::zeroed(&self.ctx, nb.max(1))?;
+            b.copy_range_from_async(0, bk, 0, nb, &self.stream)?;
+            kv.push(d);
+            bkeys.push(b);
+        }
+        self.stream.synchronize()?;
+        Ok(Parked { ck, kv, bkeys })
+    }
+
+    /// Q4-22: back to a parked state (see [`Session::park`]); the checkpoints taken on this session before are void after it
+    /// (their QSA rows are gone) except `also`, a checkpoint of the parked run below its boundary, which is valid again.
+    pub fn unpark(&mut self, p: &Parked, also: Option<&mut Checkpoint>) -> Result<()> {
+        if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
+            return Err(bad("unpark: an open step, an MTP draft or a looped plan".into()));
+        }
+        let n = p.ck.pos as usize;
+        if n > self.capacity as usize
+            || p.kv.len() != self.qsa.len()
+            || p.ck.gdn.len() != self.gdn.len()
+            || p.ck.ple_conv.len() != self.ple_conv.len()
+            || p.ck.draft.is_empty() != self.draft.is_none()
+        {
+            return Err(bad(format!("unpark at {n}: not this session's state")));
+        }
+        let q = &self.w.spec.qsa;
+        let (kvh, hd) = (q.kv_heads as usize, q.head_dim as usize);
+        // A failure part-way leaves the session poisoned (reset() clears it).
+        self.poisoned = true;
+        for (m, (d, b)) in self.qsa.iter_mut().zip(p.kv.iter().zip(&p.bkeys)) {
+            let MixState::Qsa { kv, bkeys, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            kv.copy_rows(d, 0, 0, n, kvh, hd, &self.stream)?;
+            let nb = b.len().min(bkeys.len());
+            bkeys.copy_range_from_async(0, b, 0, nb, &self.stream)?;
+        }
+        self.poisoned = false;
+        self.load_checkpoint(&p.ck)?;
+        self.resets += 1;
+        if let Some(c) = also {
+            if c.pos > p.ck.pos {
+                return Err(bad(format!("unpark: a checkpoint at {} past the parked boundary {}", c.pos, p.ck.pos)));
+            }
+            c.resets = self.resets;
+        }
         Ok(())
     }
 

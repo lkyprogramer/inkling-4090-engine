@@ -343,6 +343,16 @@ fn shown(text: &str, stops: &[String]) -> (usize, bool) {
     }
 }
 
+/// The output budget a request runs with: the one asked for (cut to `room` when `clamp`; an error past it otherwise, worded as a
+/// context overflow so that clients compact and retry), else the room (chat) or 16 (completions).
+fn fit_budget(asked: Option<usize>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
+    match asked {
+        Some(m) if m > room && !clamp => Err(format!("max_tokens {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
+        Some(m) => Ok(m.min(room)),
+        None => Ok(if chat_req { room } else { 16.min(room) }),
+    }
+}
+
 /// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
 fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
     for k in ["max_completion_tokens", "max_tokens"] {
@@ -388,16 +398,18 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
-        return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
+        return http::respond_error(stream, 400, &format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len()));
     }
     let asked = match budget(body) {
         Ok(m) => m,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
-    if asked.is_some_and(|m| m > room) {
-        return http::respond_error(stream, 400, &format!("max_tokens {} exceeds the room left in the context ({room} after a {}-token prompt)", asked.unwrap_or(0), prompt.len()));
-    }
-    let max_tokens = asked.unwrap_or(if chat_req { room } else { 16.min(room) });
+    // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
+    let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
+    let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
+        Ok(m) => m,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -845,6 +857,12 @@ mod tests {
         assert_eq!(budget(&json!({})), Ok(None));
         assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
         assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
+        // Q4-22: past the room, an overflow error clients recognise, or the room with the clamp.
+        assert!(fit_budget(Some(10), 9, true, false, 100).unwrap_err().contains("exceeds the context window"));
+        assert_eq!(fit_budget(Some(10), 9, true, true, 100), Ok(9));
+        assert_eq!(fit_budget(Some(5), 9, true, false, 100), Ok(5));
+        assert_eq!(fit_budget(None, 9, true, false, 100), Ok(9));
+        assert_eq!(fit_budget(None, 40, false, false, 100), Ok(16));
         for bad in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
             assert!(budget(&json!({ "max_tokens": bad })).is_err(), "{bad}");
             assert!(budget(&json!({ "max_completion_tokens": bad, "max_tokens": 7 })).is_err(), "{bad}");

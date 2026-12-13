@@ -9,7 +9,7 @@
 use crate::engine::{Engine, Event, Job};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::draft_ref::DraftSpec;
-use astral_model::qwen4::session::{PrefixCache, Session, Weights, END_MARKS};
+use astral_model::qwen4::session::{Chain, Parked, PrefixCache, Session, Weights, END_MARKS};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -47,6 +47,97 @@ struct Backend {
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE_LEAD=<n>`, default 4): plain steps before the speculative rounds of a sampled request, so that its
     /// first visible text (after the opening tokens a client does not show) is not held for a round (HX16).
     spec_lead: usize,
+    /// Q4-22 (`ASTRAL_Q4_PARK=<MiB>`, with REUSE): other conversations' states parked on the device.
+    park: Option<Park>,
+    /// `ASTRAL_REQUEST_LOG_TOKENS=0`: the request log leaves out the generated token ids.
+    log_tokens: bool,
+}
+
+/// Q4-22: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
+/// subagent's, or a subagent's after another's) continues it instead of a cold prefill.
+struct Park {
+    lanes: Vec<Lane>,
+    /// Device bytes the parked states may take (`ASTRAL_Q4_PARK`, MiB).
+    budget: usize,
+    /// A conversation is parked when a request would leave at least this many of its tokens (`ASTRAL_Q4_PARK_MIN`, default 8192).
+    min: usize,
+    clock: u64,
+}
+
+struct Lane {
+    chain: Chain,
+    state: Parked,
+    used: u64,
+}
+
+impl Lane {
+    fn bytes(&self) -> usize {
+        self.state.bytes() + self.chain.bytes()
+    }
+}
+
+/// A parked conversation unused for this many requests goes first when room is needed.
+const PARK_STALE: u64 = 64;
+
+impl Park {
+    fn bytes(&self) -> usize {
+        self.lanes.iter().map(Lane::bytes).sum()
+    }
+
+    /// Drops parked states until `need` more bytes fit: stale ones first, then the shortest (cheapest to prefill again).
+    fn make_room(&mut self, need: usize) -> usize {
+        let mut gone = 0;
+        while !self.lanes.is_empty() && self.bytes() + need > self.budget {
+            let clock = self.clock;
+            let i = (0..self.lanes.len()).min_by_key(|&i| (clock.saturating_sub(self.lanes[i].used) <= PARK_STALE, self.lanes[i].chain.held())).expect("not empty");
+            self.lanes.remove(i);
+            gone += 1;
+        }
+        gone
+    }
+}
+
+/// Q4-22: before `prompt`'s prefix lookup. Unparks the parked conversation that `prompt` continues (when it skips more than the
+/// session's own state would), and first parks the session's conversation when the request would leave at least `min` of its
+/// tokens. Returns what it did ("" for nothing).
+fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]) -> Result<&'static str> {
+    park.clock += 1;
+    let here = pc.hit(prompt);
+    let best = park.lanes.iter().enumerate().map(|(i, l)| (l.chain.hit_of(prompt), i)).filter(|&(h, _)| h > here).max();
+    let held = pc.parkable(s);
+    let lose = held.map_or(0, |n| n.saturating_sub(here));
+    let keep = held.is_some() && lose >= park.min && (best.is_some() || here < park.min);
+    if best.is_none() && !keep {
+        return Ok("");
+    }
+    let target = best.map(|(_, i)| park.lanes.remove(i));
+    let mut did = "";
+    if keep && let Some(n) = held {
+        let need = s.park_bytes(n);
+        park.make_room(need);
+        if park.bytes() + need <= park.budget {
+            match s.park() {
+                Ok(state) => {
+                    let chain = pc.take_chain()?;
+                    park.lanes.push(Lane { chain, state, used: park.clock });
+                    did = "parked";
+                }
+                Err(e) => eprintln!("astral: park of {n} tokens failed ({e}); the conversation is dropped"),
+            }
+        }
+    }
+    if let Some(mut l) = target {
+        // The session's own conversation (if not parked) is overwritten from here.
+        drop(pc.take_chain()?);
+        if let Err(e) = s.unpark(&l.state, l.chain.checkpoint_mut()) {
+            s.reset()?;
+            eprintln!("astral: unpark failed ({e}); cold start");
+            return Ok("unpark-failed");
+        }
+        pc.put_chain(l.chain)?;
+        did = if did.is_empty() { "unparked" } else { "switched" };
+    }
+    Ok(did)
 }
 
 /// Loads the model on a new engine thread and returns once it is ready to serve.
@@ -167,7 +258,24 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         None => 4,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
     };
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead })
+    // Q4-22 (ASTRAL_Q4_PARK=<MiB>, with REUSE; ASTRAL_Q4_PARK_MIN=<tokens>): parked conversations on the device.
+    let park = match std::env::var("ASTRAL_Q4_PARK").ok() {
+        None => None,
+        Some(v) => {
+            let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PARK={v}: MiB")))?;
+            if pc.is_none() {
+                return Err(AstralError::Invalid("ASTRAL_Q4_PARK takes ASTRAL_Q4_REUSE=1".into()));
+            }
+            let min = match std::env::var("ASTRAL_Q4_PARK_MIN").ok() {
+                None => 8192,
+                Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PARK_MIN={m}: tokens")))?,
+            };
+            eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
+            (mib > 0).then(|| Park { lanes: Vec::new(), budget: mib << 20, min, clock: 0 })
+        }
+    };
+    let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens })
 }
 
 /// What a request did, for its receipt.
@@ -193,9 +301,14 @@ struct Stats {
     t_start: Option<Instant>,
     begin_ms: f64,
     first_ms: f64,
+    /// Q4-22 (ASTRAL_Q4_PARK): what the request's switch did, its time, and the parked conversations and their bytes after it.
+    park: &'static str,
+    park_ms: f64,
+    lanes: (usize, usize),
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
+    let log_tokens = b.log_tokens;
     let end = |finish: &str, st: &Stats, committed: u64| {
         if let Some(trace) = &job.trace {
             trace.record(
@@ -203,8 +316,8 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 json!({
                     "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                     "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                    "rounds": st.rounds, "accepted": st.accepted, "tokens": st.tokens, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
-                    "begin_ms": st.begin_ms, "first_ms": st.first_ms,
+                    "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
+                    "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes,
                 }),
             );
         }
@@ -222,6 +335,12 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     let result = (|| {
         let start = match b.pc.as_mut() {
             Some(pc) => {
+                if let Some(park) = b.park.as_mut() {
+                    let t = Instant::now();
+                    st.park = switch(&mut b.s, pc, park, &job.prompt)?;
+                    st.park_ms = t.elapsed().as_secs_f64() * 1e3;
+                    st.lanes = (park.lanes.len(), park.bytes());
+                }
                 let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
                 (st.reuse, st.reused) = (how, n);
                 st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
