@@ -75,6 +75,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_moe_sort_cases(ctx, &mut out)?;
     q4_p1_cases(ctx, &mut out)?;
     q4_iq_cases(ctx, &mut out)?;
+    q4_iq_group_cases(ctx, &mut out)?;
     q4_iq_mma_cases(ctx, &mut out)?;
     q4_iq_s8_cases(ctx, &mut out)?;
     q4_iq_lb_cases(ctx, &mut out)?;
@@ -2973,7 +2974,7 @@ fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
             let error = err_vs_l1(&got, &want, &l1);
             out.push(CaseResult { kernel: "astral_gemv_iq (ids)", case: format!("{ty:?} n{n} k{k}"), error, tolerance: 4e-6, pass: error.max_scaled <= 4e-6, info: None });
-            // Grouped entry (falls back for IQ) and one-slot launches: the same bits.
+            // Grouped entry (astral_gemv_<iq>_grouped at 6 slots; wider launches in q4_iq_group_cases) and one-slot launches: the same bits.
             let dids = DeviceBuffer::from_slice(ctx, &ids)?;
             let mut dg = DeviceBuffer::<f32>::zeroed(ctx, ids.len() * n)?;
             gemv.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut dg, &dids)?;
@@ -2993,6 +2994,45 @@ fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             let (g, so) = (dg.to_vec()?, ds.to_vec()?);
             let same = got.iter().zip(&g).chain(got.iter().zip(&one)).chain(got.iter().zip(&so)).all(|(a, b)| a.to_bits() == b.to_bits());
             out.push(exact("astral_gemv_iq launch-invariant", format!("{ty:?} n{n} k{k}: grouped + sorted + 1-slot == ids"), same, None));
+        }
+    }
+    Ok(())
+}
+
+/// Q4-17Q H2b (v3.0.413 coverage): `astral_gemv_<iq>_grouped` at verify widths of 4, 5 and 8 tokens (32, 40 and 64 slots, top 8
+/// distinct per token): one expert in every token (4, 5 or 8 slots: one or two passes of the kernel's 4-slot loop), slots 31 / 32
+/// on either side of the two ballots and slot 63. Bits of `launch_ids` (checked against the CPU reference in [`q4_iq_cases`]).
+fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_moe_group(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A4);
+    let mats = 16usize;
+    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S];
+    // Token t, slot j: expert 0 at j = 0, then 7 distinct others shifted by t.
+    let verify = |t: usize| -> Vec<i32> { (0..t * 8).map(|s| if s % 8 == 0 { 0 } else { 1 + ((s % 8 - 1 + s / 8) % (mats - 1)) as i32 }).collect() };
+    for ty in types {
+        for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
+            let raw = random_ggml(&mut rng, ty, mats, n, k);
+            let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.125 * e as f32).collect();
+            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], Some(&scales))?;
+            for t in [4usize, 5, 8] {
+                let ids = verify(t);
+                let slots = ids.len();
+                let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+                let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+                let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+                g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &dids)?;
+                g.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y1, &dids)?;
+                stream.synchronize()?;
+                let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+                let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+                let nonzero = b.iter().filter(|v| **v != 0.0).count();
+                let info = Some(format!("{nonzero} of {} outputs nonzero; grouping {}", b.len(), g.moe_group()));
+                let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots, expert 0 x{t}): vs launch_ids, bit for bit");
+                out.push(exact("astral_gemv_iq grouped", case, same && g.moe_group() && nonzero > b.len() / 2, info));
+            }
         }
     }
     Ok(())
