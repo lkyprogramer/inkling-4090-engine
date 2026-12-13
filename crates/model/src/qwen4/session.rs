@@ -944,12 +944,42 @@ struct Scratch {
     route_log: Option<DeviceBuffer<i32>>,
     /// The visit layer_forward runs (set by the visit loop; ROUTE_LOG_VISITS outside it): its slot of `route_log`.
     route_visit: usize,
+    /// L1 (`ASTRAL_Q4_PAR=1`): the second lane of [`layer_forward`] for launches of at most 8 tokens.
+    par: Option<Par>,
 }
 
 struct Ops {
     gemv: Gemv,
     qw: QwenOps,
     q4: Qwen4Ops,
+}
+
+/// L1 (`ASTRAL_Q4_PAR=1`, launches of at most 8 tokens): independent work of a layer on a second lane, forked from and
+/// joined back into the launch's stream with events (parallel branches inside a graph capture): the MoE's shared expert beside
+/// the router and the routed experts, the GDN's `wab` beside `wqkvz`, the QSA's `attn_prep` beside the indexer. The same
+/// kernels on the same inputs into disjoint buffers, so the same bits.
+struct Par {
+    lane: Stream,
+    fork: Event,
+    join: Event,
+}
+
+impl Par {
+    fn new(ctx: &Arc<Context>) -> Result<Self> {
+        Ok(Self { lane: Stream::new(ctx)?, fork: Event::new_untimed(ctx)?, join: Event::new_untimed(ctx)? })
+    }
+
+    /// `lane` waits for the work queued on `st` so far.
+    fn fork(&self, st: &Stream) -> Result<()> {
+        self.fork.record(st)?;
+        self.lane.wait_event(&self.fork)
+    }
+
+    /// `st` waits for the work queued on `lane` so far.
+    fn join(&self, st: &Stream) -> Result<()> {
+        self.join.record(&self.lane)?;
+        st.wait_event(&self.join)
+    }
 }
 
 /// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>` for one-token
@@ -2232,6 +2262,7 @@ impl Session {
                 false => None,
             },
             route_visit: ROUTE_LOG_VISITS,
+            par: if flag("ASTRAL_Q4_PAR")? { Some(Par::new(ctx)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -4068,11 +4099,20 @@ fn layer_forward(
             let qkvw = shape.qkv_width() as usize;
             let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
             let row = qkvw + zw;
+            // L1 (ASTRAL_Q4_PAR=1): wab on the second lane beside wqkvz.
+            let par = s.par.as_ref().filter(|_| t <= 8);
+            if let Some(p) = par {
+                p.fork(st)?;
+                mm(ops, &p.lane, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
+            }
             match s.mixq_fill.take() {
                 Some(f) => ops.gemv.launch_s8_filled(st, wqkvz, nt, &mut s.qkvz, f)?,
                 None => mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?,
             }
-            mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
+            match par {
+                Some(p) => p.join(st)?,
+                None => mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?,
+            }
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates. Copied here, in the
             // GDN phase: under ASTRAL_Q4_SCRATCH_ALIAS=1 the MoE phase reuses this memory.
             if let Some((q, ab)) = gdn_rec {
@@ -4105,14 +4145,26 @@ fn layer_forward(
                 Some(f) => ops.gemv.launch_s8_filled(st, wqkvi, nt, &mut s.qkvi, f)?,
                 None => mm(ops, st, wqkvi, &s.inp, &mut s.qkvi, t, &s.zero_ids)?,
             }
+            // L1 (ASTRAL_Q4_PAR=1): the attention prep (queries, gate, K / V store) on the second lane beside the indexer.
+            let par = s.par.as_ref().filter(|_| t <= 8);
+            let pst = match par {
+                Some(p) => {
+                    p.fork(st)?;
+                    &p.lane
+                }
+                None => st,
+            };
             match kv {
-                QsaKv::F16 { kc, vc } => ops.qw.attn_prep(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?,
+                QsaKv::F16 { kc, vc } => ops.qw.attn_prep(pst, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?,
                 QsaKv::Fp8 { kc, vc, ks, vs } => {
-                    ops.q4.attn_prep8(st, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, ks, vs, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?
+                    ops.q4.attn_prep8(pst, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, ks, vs, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?
                 }
             }
             ops.q4.idx_prep(st, &s.qkvi, row, off, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
             ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
+            if let Some(p) = par {
+                p.join(st)?;
+            }
             // M4-A2: the reader in launches of at most SPARSE_ROWS rows, so its split workspace is sized for SPARSE_ROWS
             // rows. A row's work reads only its own query, kept blocks, count and position (pos + row), so the outputs
             // are bit for bit those of one launch over all rows.
@@ -4144,6 +4196,15 @@ fn layer_forward(
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
+        let sgw = (2 * si + 1) as usize;
+        // L1 (ASTRAL_Q4_PAR=1): the shared expert on the second lane beside the router and the routed experts (at most 8 tokens:
+        // no P1, no sort, no QX_SHARE and no deferred combine).
+        if let Some(p) = s.par.as_ref().filter(|_| t <= 8) {
+            p.fork(st)?;
+            mm(ops, &p.lane, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+            ops.q4.swiglu(&p.lane, &s.sgu, sgw, si, &mut s.sact, nt)?;
+            mm(ops, &p.lane, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
+        }
         // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input; Q4-21
         // (ASTRAL_Q4_P1_ROUTER=1) moves a prefill's router onto the tensor cores too.
         if s.p1_router && t > 16 {
@@ -4242,15 +4303,18 @@ fn layer_forward(
         // Q4-21 (ASTRAL_Q4_QX_SHARE=1): where mm would take the per-32 int8 GEMM (it quantises inp with Gemv::quantize first), the
         // routed experts' activations already hold those int8 rows and scales (norep: quantize(inp), t rows): the same bits.
         let qx_share = s.qx_share && norep && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(&l.moe.shared_gu, nt);
-        if qx_share {
-            let q = s.p1.as_ref().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
-            ops.gemv.launch_q8_s8_l(st, &l.moe.shared_gu, &q.qx, nt, &mut s.sgu)?;
+        if let Some(p) = s.par.as_ref().filter(|_| t <= 8) {
+            p.join(st)?;
         } else {
-            mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+            if qx_share {
+                let q = s.p1.as_ref().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
+                ops.gemv.launch_q8_s8_l(st, &l.moe.shared_gu, &q.qx, nt, &mut s.sgu)?;
+            } else {
+                mm(ops, st, &l.moe.shared_gu, &s.inp, &mut s.sgu, t, &s.zero_ids)?;
+            }
+            ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
+            mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
         }
-        let sgw = (2 * si + 1) as usize;
-        ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
-        mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
         // Q4-21 (ASTRAL_Q4_COMB_INJ=1): hc_step combines (in its lazy inject where that runs, else before injecting).
         if s.comb_inj && nt > 16 {
             s.comb_defer = Some((k, 2 * si as usize, sgw));
