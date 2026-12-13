@@ -190,6 +190,9 @@ pub struct Qwen4Ops {
     gated_norm_q8: Function,
     mul_sigmoid_q8: Function,
     hc_mix_s4r256: Function,
+    /// L1 (v3.0.421, `ASTRAL_Q4_HC_MIX_MT=1`, with fast_small): `astral_q4_hc_mix_s4r256_mt`, up to 8 tokens a block (the same bits).
+    hc_mix_s4r256_mt: Function,
+    hc_mix_mt: bool,
     router_r: [Function; 3],
     fast_small: bool,
 }
@@ -302,6 +305,8 @@ impl Qwen4Ops {
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
+            hc_mix_s4r256_mt: f("astral_q4_hc_mix_s4r256_mt")?,
+            hc_mix_mt: matches!(std::env::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
         };
@@ -684,6 +689,10 @@ impl Qwen4Ops {
             let cfg = Self::cfg((hidden / 16, ntok.div_ceil(HC_TT), 1), 256, 4 * HC_TT * lowrank);
             return Self::go(&self.hc_mix_tiled, s, cfg, &mut p);
         }
+        if self.fast_small && self.hc_mix_mt && streams == 4 && lowrank == 256 && ntok > 1 {
+            // L1: up to 8 tokens a block, each warp's up values loaded once (the same bits as the per-token launch).
+            return Self::go(&self.hc_mix_s4r256_mt, s, Self::cfg((hidden / 8, ntok.div_ceil(8), 1), 256, 4 * lowrank * 8), &mut p);
+        }
         let f = if self.fast_small && streams == 4 && lowrank == 256 { &self.hc_mix_s4r256 } else { &self.hc_mix };
         Self::go(f, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
     }
@@ -845,6 +854,12 @@ impl Qwen4Ops {
         let mut p = [param(&mut px), param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
         Self::go(&self.moe_combine_inject_inv_2048, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
+    }
+
+    /// L1 (v3.0.421): with `on` (and fast_small) [`Qwen4Ops::hc_mix`] of 2 or more tokens at 4 streams, rank 256 runs
+    /// `astral_q4_hc_mix_s4r256_mt` (`ASTRAL_Q4_HC_MIX_MT=1`): the same bits.
+    pub fn set_hc_mix_mt(&mut self, on: bool) {
+        self.hc_mix_mt = on;
     }
 
     /// Q4-21: whether the 2048-wide RMS kernels (and their fused forms) are on (`ASTRAL_Q4_FAST_SMALL`).

@@ -3397,6 +3397,49 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const 
     if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
 }
 
+// L1 (v3.0.421, ASTRAL_Q4_HC_MIX_MT=1): astral_q4_hc_mix_s4r256 for up to 8 tokens a block, grid (H / 8, ceil(T / 8)): each
+// warp's 32 up values are loaded once for all of the block's tokens (the per-token launch re-reads them per token); per token
+// the SiLU table, the dot products, sums and the mix of astral_q4_hc_mix_s4r256, so the same bits. 8 R floats of shared memory.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_mt(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
+                                                                             const u16* __restrict__ up, unsigned R, float* __restrict__ in,
+                                                                             float* __restrict__ inj, unsigned S, unsigned H, unsigned T) { PDL_WAIT();
+    extern __shared__ float a[];   // [8][R]
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned i = blockIdx.x * 8u + warp;
+    const unsigned t0 = blockIdx.y * 8u, nt = min(8u, T - t0);
+    unsigned short wv[4][8];
+    if (i < H) {
+#pragma unroll
+        for (unsigned k = 0; k < 4u; ++k) {
+            const u16* row = up + ((u64)k * H + i) * 256u;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) wv[k][j] = __ldg(row + lane + 32u * j);
+        }
+    }
+    const float inv_s = 1.0f / (float)S;
+    for (unsigned tt = 0; tt < nt; ++tt) {
+        const float* d = dz + (u64)(t0 + tt) * dz_stride;
+        for (unsigned r = threadIdx.x; r < R; r += blockDim.x) a[tt * R + r] = silu(d[r] * inv_s);
+        if (inj && blockIdx.x == 0 && threadIdx.x < S) inj[(u64)(t0 + tt) * S + threadIdx.x] = 2.0f * sigm(d[R + threadIdx.x] * inv_s);
+    }
+    __syncthreads();
+    if (i >= H) return;
+    for (unsigned tt = 0; tt < nt; ++tt) {
+        const unsigned t = t0 + tt;
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < 4u; ++k) {
+            const float nv = n[((u64)t * 4u + k) * H + i];
+            float dot = 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) dot = fmaf(bf16f(wv[k][j]), a[tt * R + lane + 32u * j], dot);
+            dot = warp_sum(dot);
+            acc = fmaf(sigm(dot), nv, acc);
+        }
+        if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
+    }
+}
+
 // astral_q4_router for E == 32 J: each lane's J logits (e = lane + 32 j) are loaded once into registers; the max, the
 // sum, the k picks (same ties) and the weights are those of astral_q4_router.
 template <unsigned J>
