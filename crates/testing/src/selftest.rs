@@ -3028,14 +3028,15 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
                 let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
                 let dids = DeviceBuffer::from_slice(ctx, &ids)?;
                 let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
-                let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+                let (mut y2, mut y3) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
                 g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &dids)?;
                 g.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y1, &dids)?;
                 gm.launch_ids_grouped(&stream, &m, &dx, k as u32, &mut y2, &dids)?;
+                gm.launch_ids(&stream, &m, &dx, k as u32, &mut y3, &dids)?;
                 stream.synchronize()?;
-                let (a, b, c) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?);
+                let (a, b, c, d) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?, y3.to_vec()?);
                 let same = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
-                let same_mrx = a.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits());
+                let same_mrx = a.iter().zip(&c).chain(a.iter().zip(&d)).all(|(p, q)| p.to_bits() == q.to_bits());
                 let nonzero = b.iter().filter(|v| **v != 0.0).count();
                 let info = Some(format!("{nonzero} of {} outputs nonzero; grouping {}", b.len(), g.moe_group()));
                 let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots, expert 0 x{t}): vs launch_ids, bit for bit");
