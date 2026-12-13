@@ -939,6 +939,11 @@ struct Scratch {
     /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]) and their per-row
     /// spans, allocated at first use.
     cand: Option<(DeviceBuffer<u32>, DeviceBuffer<f32>)>,
+    /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`, diagnostics, default off): `[ROUTE_LOG_VISITS][lmax][top_k]`, each visit's routed ids of
+    /// the last launch of at most lmax rows, copied after the router ([`Session::route_distinct`]).
+    route_log: Option<DeviceBuffer<i32>>,
+    /// The visit layer_forward runs (set by the visit loop; ROUTE_LOG_VISITS outside it): its slot of `route_log`.
+    route_visit: usize,
 }
 
 struct Ops {
@@ -1084,6 +1089,8 @@ impl Ahead {
 /// Q4-20: the largest launch replayed as a graph (verify steps: a DFlash2 block is 8). Scoring launches of up to lmax with
 /// logits for every token stay eager: each length would hold a graph of its own.
 const GRAPH_MAX_TOKENS: usize = 16;
+/// L0 (`ASTRAL_Q4_ROUTE_LOG=1`): the visits whose routed ids the log keeps.
+const ROUTE_LOG_VISITS: usize = 64;
 
 /// Q4-20 (default off): with `ASTRAL_Q4_GRAPH=1` the first one-token launch with logits and nothing traced (no trace,
 /// teacher, dump, MTP or loop) is captured as a CUDA graph and later ones replay it; with 2 also each shape of up to
@@ -2220,6 +2227,11 @@ impl Session {
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
             choice_part: DeviceBuffer::zeroed(ctx, (lmax.min(astral_kernels::qwen4::ARGMAX_MB_ROWS as usize) * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2).max(1))?,
             cand: None,
+            route_log: match flag("ASTRAL_Q4_ROUTE_LOG")? {
+                true => Some(DeviceBuffer::zeroed(ctx, ROUTE_LOG_VISITS * lmax * s.moe.top_k as usize)?),
+                false => None,
+            },
+            route_visit: ROUTE_LOG_VISITS,
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
@@ -2314,6 +2326,31 @@ impl Session {
     /// The plan this session executes.
     pub fn plan(&self) -> &ExecutionPlan {
         &self.plan
+    }
+
+    /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`): per visit, the distinct routed experts of the last launch of `rows` rows (at most lmax);
+    /// None without the log.
+    pub fn route_distinct(&self, rows: usize) -> Result<Option<Vec<usize>>> {
+        let Some(rl) = self.s.route_log.as_ref() else {
+            return Ok(None);
+        };
+        let (lm, k) = (self.s.lmax, self.w.spec.moe.top_k as usize);
+        if rows == 0 || rows > lm {
+            return Err(bad(format!("route_distinct: {rows} rows (lmax {lm})")));
+        }
+        self.stream.synchronize()?;
+        let v = rl.to_vec()?;
+        let n = self.plan.visits.len().min(ROUTE_LOG_VISITS);
+        Ok(Some(
+            (0..n)
+                .map(|i| {
+                    let mut e = v[i * lm * k..i * lm * k + rows * k].to_vec();
+                    e.sort_unstable();
+                    e.dedup();
+                    e.len()
+                })
+                .collect(),
+        ))
     }
 
     /// Q4-18: copies the in-place state at the committed boundary into `ck` (its buffers allocated on first use).
@@ -3077,6 +3114,7 @@ impl Session {
         mm(ops, stream, &m.w.fc_h, &s.n, &mut s.x, t * stn as usize, &m.zids)?;
         ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
         s.n_ready = false;
+        s.route_visit = ROUTE_LOG_VISITS;
         layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None, None)?;
         m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
         if head {
@@ -3526,7 +3564,9 @@ impl Session {
                 }
                 _ => (None, None),
             };
+            s.route_visit = vi;
             layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst)?;
+            s.route_visit = ROUTE_LOG_VISITS;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
                 stream.synchronize()?;
@@ -4105,6 +4145,13 @@ fn layer_forward(
             ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
         }
         ops.q4.router(st, &s.rl, ex, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt)?;
+        // L0 (ASTRAL_Q4_ROUTE_LOG=1): the routed ids of a launch of at most lmax rows into this visit's slot.
+        if t <= s.lmax && s.route_visit < ROUTE_LOG_VISITS {
+            let off = s.route_visit * s.lmax * k as usize;
+            if let Some(rl) = s.route_log.as_mut() {
+                rl.copy_range_from_async(off, &s.ids, 0, tk, st)?;
+            }
+        }
         let ids = s.ids.view(0, tk)?;
         // Q4-14b / Q4-14c: a launch of more than one token shares each routed expert's weight loads between its slots,
         // up to 8 tokens through the in-kernel grouping and longer launches (prefill) through a sort by expert.

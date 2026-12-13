@@ -922,7 +922,9 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// speculative step allocates the snapshot buffers. Writes `<out>.json`: the phases in order (name, rows per launch, launches, tokens, wall ms),
 /// the memory marks and the host's resident set (VmHWM / VmRSS).
 /// L0a: `ASTRAL_PROF_PHASES=decode,verify_8,..` runs the named phases inside `cuProfilerStart` / `cuProfilerStop`, for a
-/// profiler whose capture starts off (`ncu --profile-from-start off`, `nsys --capture-range=cudaProfilerApi`).
+/// profiler whose capture starts off (`ncu --profile-from-start off`, `nsys --capture-range=cudaProfilerApi`); a verify
+/// width's range starts after its first repetition. With `ASTRAL_Q4_ROUTE_LOG=1` each verify phase reports the distinct
+/// routed experts of its last launch per visit (`experts`; the log's copies add graph nodes, so time without it).
 fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{LoopWeights, Session, Weights};
     use serde_json::json;
@@ -1045,14 +1047,21 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         let toks = step_of(anchor, k);
         let name = format!("verify_{k}");
         gap();
-        range(&name, true)?;
         let t = Instant::now();
-        for _ in 0..reps {
+        for r in 0..reps {
+            // The profiler range starts after the first repetition (the width's graph is captured then).
+            if r == usize::from(reps > 1) {
+                range(&name, true)?;
+            }
             sess.verify(&toks)?;
             sess.rollback()?;
         }
         phases.push(json!({"name": name, "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": ms(t)}));
         range(&name, false)?;
+        // L0 (ASTRAL_Q4_ROUTE_LOG=1): the distinct routed experts of the width's last verify, per visit.
+        if let Some(d) = sess.route_distinct(k)? {
+            phases.last_mut().expect("just pushed")["experts"] = json!({"sum": d.iter().sum::<usize>(), "per_visit": d});
+        }
     }
     let j = kmax / 2;
     let replay = j + 1 < kmax;
@@ -1569,6 +1578,8 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 let tv = Instant::now();
                 let choice = sess.verify_greedy(&step)?;
                 let verify_ms = ms(tv);
+                // L0 (ASTRAL_Q4_ROUTE_LOG=1): the verify's distinct routed experts, summed over the visits.
+                let experts = sess.route_distinct(step.len())?.map(|d| d.iter().sum::<usize>());
                 let mut acc = 0;
                 while acc < drafts.len() && choice[acc] == drafts[acc] {
                     acc += 1;
@@ -1586,6 +1597,9 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                                    "draft_ms": draft_ms, "verify_ms": verify_ms, "commit_ms": commit_ms}));
                 if want_chance {
                     rounds.last_mut().expect("just pushed")["chance"] = json!(det.chance);
+                }
+                if let Some(e) = experts {
+                    rounds.last_mut().expect("just pushed")["experts"] = json!(e);
                 }
                 anchor = bonus;
             }
