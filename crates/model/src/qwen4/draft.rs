@@ -536,12 +536,7 @@ impl GpuDraft {
     /// L1 (v3.0.428, `ASTRAL_Q4_HEAD_DRAFT=q8`): [`GpuDraft::set_vocab`] with the rows already gathered: `m` holds the LM head
     /// rows of `ids` (strictly increasing token ids) in that order.
     pub fn set_vocab_rows(&mut self, ctx: &Arc<Context>, m: GemvMatrix, ids: &[u32]) -> Result<()> {
-        if ids.len() < DF2_TOPK as usize
-            || m.n as usize != ids.len()
-            || m.n_mats != 1
-            || !ids.windows(2).all(|w| w[0] < w[1])
-            || ids.last().is_some_and(|&t| t as usize >= self.spec.vocab)
-        {
+        if ids.len() < DF2_TOPK as usize || m.n as usize != ids.len() || m.n_mats != 1 || !ids.windows(2).all(|w| w[0] < w[1]) || ids.last().is_some_and(|&t| t as usize >= self.spec.vocab) {
             return Err(bad(format!("draft vocabulary rows: {} rows for {} ids (largest {:?})", m.n, ids.len(), ids.last())));
         }
         let map: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
