@@ -2040,7 +2040,7 @@ fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
 /// L4 (v3.0.435, ASTRAL_Q4_DENSE_Q6): a six-bit dense matrix (values in -31..=31, as ASTRAL_Q4_DENSE_LOW_MAX=31 makes them) packed
 /// by `pack_q6_rows` against the same values in Q8_0, bit for bit: `launch_ids` of 1 to 8 tokens (the one-slot kernel, then the
 /// shared-matrix kernels, 2 / 4 / 8 slots, with 1 and with 4 rows per warp as ASTRAL_Q8_WARP_ROWS sets them), and `launch_tf32`
-/// of 40 tokens (the f16 / tf32 GEMMs on the unpacked copy) and 300 tokens (the int8 GEMM on the unpacked copy).
+/// of 12, 40 and 200 tokens (tf32 on the unpacked copy; f16 on the packed rows) and 300 tokens (the int8 GEMM on the unpacked copy).
 fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut g = Gemv::new(&reg)?;
@@ -2082,18 +2082,21 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     }
     g.set_dense_s8(true);
     g.reserve_s8_workspace(ctx, k as u32, 512)?;
-    for t in [40usize, 300] {
-        let run = |m: &GemvMatrix| -> Result<Vec<f32>> {
-            let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
-            g.launch_tf32(&stream, m, &dx, k as u32, &mut y, t as u32)?;
-            stream.synchronize()?;
-            y.to_vec()
-        };
-        let (a, b) = (run(&m8)?, run(&m6)?);
-        let d = bits(&a, &b);
-        bad += d;
-        if d > 0 || a.iter().all(|v| *v == 0.0) {
-            notes.push(format!("gemm t {t}: {d} (zero {})", a.iter().all(|v| *v == 0.0)));
+    for f16 in [false, true] {
+        g.set_q8_f16(f16);
+        for t in [12usize, 40, 200, 300] {
+            let run = |m: &GemvMatrix| -> Result<Vec<f32>> {
+                let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
+                g.launch_tf32(&stream, m, &dx, k as u32, &mut y, t as u32)?;
+                stream.synchronize()?;
+                y.to_vec()
+            };
+            let (a, b) = (run(&m8)?, run(&m6)?);
+            let d = bits(&a, &b);
+            bad += d;
+            if d > 0 || a.iter().all(|v| *v == 0.0) {
+                notes.push(format!("gemm f16 {f16} t {t}: {d} (zero {})", a.iter().all(|v| *v == 0.0)));
+            }
         }
     }
     out.push(exact(

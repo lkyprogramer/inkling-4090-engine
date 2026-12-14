@@ -4530,7 +4530,7 @@ __device__ __forceinline__ unsigned i8x2_f16x2(unsigned v) {
     const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&x), __float2half2_rn(1152.0f));
     return *reinterpret_cast<const unsigned*>(&h);
 }
-template <unsigned MI, unsigned NJ>
+template <unsigned MI, unsigned NJ, bool Q6 = false>
 __device__ __forceinline__ void gemm_q8_f16(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
                                             float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned T,
                                             const float* __restrict__ mat_scale) {
@@ -4552,7 +4552,22 @@ __device__ __forceinline__ void gemm_q8_f16(const u8* __restrict__ qs, const u8*
         for (unsigned c = tid; c < BN * 2u; c += blockDim.x) {   // BN rows x 2 chunks of 16 int8
             const unsigned r = c >> 1, col = (c & 1u) * 16u;
             const bool ok = n0 + r < N;
-            tf_cp16(&wq[buf][r][col], qs + (u64)(ok ? n0 + r : 0u) * K + k0 + col, ok);
+            if constexpr (Q6) {
+                // L4: two six-bit groups (8 bytes of nibbles, 4 of bit pairs) unpacked to the 16 int8 a Q8_0 row holds there,
+                // stored directly (zeros past N, as tf_cp16 fills); wq[buf] is free, as for the cp.async form.
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    const u8* row = qs + (u64)(n0 + r) * (3u * (K >> 2));
+                    const unsigned i2 = (k0 + col) >> 4;   // pair of groups
+                    const uint2 lo = __ldg(reinterpret_cast<const uint2*>(row) + i2);
+                    const unsigned hi = __ldg(reinterpret_cast<const unsigned*>(row + (K >> 1)) + i2);
+                    const uint2 a = q6_unpack8(lo.x, hi & 0xffffu), b = q6_unpack8(lo.y, hi >> 16);
+                    v = make_uint4(a.x, a.y, b.x, b.y);
+                }
+                *reinterpret_cast<uint4*>(&wq[buf][r][col]) = v;
+            } else {
+                tf_cp16(&wq[buf][r][col], qs + (u64)(ok ? n0 + r : 0u) * K + k0 + col, ok);
+            }
         }
         // The previous reader of wd[buf] finished before the loop's trailing __syncthreads.
         for (unsigned r = tid; r < BN; r += blockDim.x)
@@ -4642,6 +4657,17 @@ __device__ __forceinline__ void gemm_q8_f16(const u8* __restrict__ qs, const u8*
     }
 GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16, 2, 4)
 GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16_s, 1, 2)
+// L4 (v3.0.435): the same on six-bit dense rows (unpacked into the weight tile; the same sums).
+#define GEMM_Q6_F16_ENTRY(NAME, MI, NJ)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,      \
+                                                           const float* __restrict__ x, float* __restrict__ y,         \
+                                                           unsigned N, unsigned K, unsigned x_stride, unsigned T,      \
+                                                           const float* __restrict__ mat_scale) {                      \
+        PDL_WAIT();                                                                                                    \
+        gemm_q8_f16<MI, NJ, true>(qs, aux, x, y, N, K, x_stride, T, mat_scale);                                        \
+    }
+GEMM_Q6_F16_ENTRY(astral_gemm_q6_f16, 2, 4)
+GEMM_Q6_F16_ENTRY(astral_gemm_q6_f16_s, 1, 2)
 
 // Q4-21 (opt-in ASTRAL_Q4_GEMM_L=1, launches of at least 256 rows): gemm_q8_f16 in 128 x 128 tiles of 8 warps (64 x 32
 // each). A stage's activations are rounded to f16 and its int8 weights widened to f16 once, when they are stored to shared

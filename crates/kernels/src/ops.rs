@@ -685,6 +685,7 @@ pub struct Gemv {
     shared_q6_r: [[Function; 3]; 2],
     q6_to_q8: Function,
     q6_ws: std::sync::Mutex<Vec<(usize, DeviceBuffer<u8>)>>,
+    q6_cap: std::sync::atomic::AtomicUsize,
     q8_rows: u32,
     q8_rows_min_n: u32,
     /// Q4-19: warps per block of the one-warp-per-row launches that would fill fewer than 128 blocks
@@ -726,6 +727,8 @@ pub struct Gemv {
     /// ([`Gemv::set_q8_f16`]).
     f16q: Function,
     f16q_s: Function,
+    /// L4 (v3.0.435): `astral_gemm_q6_f16{,_s}`, the f16 GEMMs on six-bit rows (no unpacked copy).
+    f16q6: [Function; 2],
     q8_f16: bool,
     /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
@@ -1122,6 +1125,7 @@ impl Gemv {
             shared_q6_r: [[f("astral_gemv_q6_x2r2")?, f("astral_gemv_q6_x4r2")?, f("astral_gemv_q6_x8r2")?], [f("astral_gemv_q6_x2r4")?, f("astral_gemv_q6_x4r4")?, f("astral_gemv_q6_x8r4")?]],
             q6_to_q8: f("astral_q6_to_q8")?,
             q6_ws: std::sync::Mutex::new(Vec::new()),
+            q6_cap: std::sync::atomic::AtomicUsize::new(0),
             q8_rows: match std::env::var("ASTRAL_Q8_WARP_ROWS").as_deref() {
                 Ok("2") => 2,
                 Ok("4") => 4,
@@ -1179,6 +1183,7 @@ impl Gemv {
             tf32q_s: f("astral_gemm_q8_0_tf32_s")?,
             f16q: f("astral_gemm_q8_0_f16")?,
             f16q_s: f("astral_gemm_q8_0_f16_s")?,
+            f16q6: [f("astral_gemm_q6_f16")?, f("astral_gemm_q6_f16_s")?],
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1608,9 +1613,17 @@ impl Gemv {
                     return self.launch_q8_s8_l(stream, m, qa, rows, y);
                 }
             }
-            // L4: a six-bit matrix off the int8 path reads its Q8_0 copy (the int8 path unpacks in launch_q8_s8_l).
-            pq = self.q6_planes(stream, m)?;
             let large = self.q8_f16 && self.q8_l && rows >= 256;
+            if m.q6 && self.q8_f16 && !large {
+                let f = &self.f16q6[if big { 0 } else { 1 }];
+                let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
+                // SAFETY: params match GEMM_Q6_F16_ENTRY in gemv.cu (GEMM_Q8_F16_ENTRY's list); upload_q6 sized the packed rows
+                // (n of 3 k / 4 bytes, k % 32 == 0, so every 8- and 4-byte load is aligned and inside its row) and the scales;
+                // x / y as for the Q8_0 entries.
+                return unsafe { f.launch(cfg, stream, &mut params) };
+            }
+            // L4: a six-bit matrix on the other paths reads its Q8_0 copy (the int8 path unpacks in launch_q8_s8_l).
+            pq = self.q6_planes(stream, m)?;
             if large {
                 cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
             }
@@ -1783,6 +1796,12 @@ impl Gemv {
         Ok(())
     }
 
+    /// L4 (v3.0.435): the bytes each stream's six-bit unpack workspace starts with (the largest six-bit matrix's n k), so that a
+    /// first prefill does not grow it (a growth waits for the stream to drain).
+    pub fn reserve_q6_workspace(&self, bytes: usize) {
+        self.q6_cap.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// L4 (v3.0.435): the Q8_0 values plane of `m` for the prefill GEMMs: `m.qs` itself, or for a six-bit matrix
     /// ([`GemvMatrix::q6`]) a copy unpacked on `stream` into that stream's workspace (stream order keeps each copy until the
     /// GEMM after it has read it; a workspace grows only after the stream has drained, so no queued GEMM loses its copy).
@@ -1796,7 +1815,8 @@ impl Gemv {
         let i = match ws.iter().position(|(s, _)| *s == id) {
             Some(i) => i,
             None => {
-                ws.push((id, DeviceBuffer::zeroed(stream.context(), need)?));
+                let cap = need.max(self.q6_cap.load(std::sync::atomic::Ordering::Relaxed));
+                ws.push((id, DeviceBuffer::zeroed(stream.context(), cap)?));
                 ws.len() - 1
             }
         };

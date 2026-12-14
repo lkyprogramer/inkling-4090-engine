@@ -107,6 +107,8 @@ struct Load<'a> {
     dense_low_max: u8,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6=1`): the `dense_low` groups (max ≤ 31) held packed in six bits ([`GemvMatrix::upload_q6`]).
     dense_q6: bool,
+    /// The largest six-bit matrix's n k (0 without one): [`Weights::q6_max`].
+    q6_max: usize,
     /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
     experts_gguf: Option<Gguf>,
     /// C1: the trunk's HC mixers' down / inject stacks in Q8_0 (`ASTRAL_Q4_HC_Q8=1`, a numeric change).
@@ -323,6 +325,7 @@ impl Load<'_> {
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
         let m = if self.dense_q6 {
             let packed = astral_quant::pack_q6_rows(&qs, n as usize, k as usize)?;
+            self.q6_max = self.q6_max.max(n as usize * k as usize);
             GemvMatrix::upload_q6(self.ctx, n as u32, k as u32, &packed, &sc)?
         } else {
             GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
@@ -687,6 +690,9 @@ pub struct Weights {
     pub arena: Option<(usize, usize)>,
     /// Q4-17Q: the routed experts' formats, "nvfp4" (the checkpoint) or "gguf" with the per-layer type counts.
     pub experts: String,
+    /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6=1`): the largest six-bit matrix's n k (0 without one), the size of each stream's
+    /// prefill unpack workspace ([`Gemv::reserve_q6_workspace`]), so that no first prefill grows one.
+    q6_max: usize,
 }
 
 impl Weights {
@@ -808,8 +814,22 @@ impl Weights {
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
         let overlay = std::env::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
-        let mut l =
-            Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, dense_low, dense_low_max, dense_q6, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
+        let mut l = Load {
+            set: &set,
+            ctx,
+            bytes: 0,
+            dense_q8,
+            dense_b128,
+            dense_keep,
+            dense_low,
+            dense_low_max,
+            dense_q6,
+            q6_max: 0,
+            experts_gguf,
+            hc_q8,
+            overlay: overlay.as_ref(),
+            overlaid: Default::default(),
+        };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -960,7 +980,7 @@ impl Weights {
             None => "nvfp4".to_string(),
             Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
         };
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena, experts })
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena, experts, q6_max: l.q6_max })
     }
 }
 
@@ -2308,6 +2328,7 @@ impl Session {
             let kmax = s.hidden.max(s.qsa.heads * s.qsa.head_dim).max(s.gdn.value_heads * s.gdn.value_dim);
             gemv.reserve_s8_workspace(ctx, kmax, tmax as u32)?;
         }
+        gemv.reserve_q6_workspace(w.q6_max);
         let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
@@ -3333,6 +3354,7 @@ impl Session {
             dense_low: Vec::new(),
             dense_low_max: 31,
             dense_q6: false,
+            q6_max: 0,
             experts_gguf: None,
             hc_q8: false,
             overlay: None,
