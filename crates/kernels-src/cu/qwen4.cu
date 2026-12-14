@@ -875,6 +875,210 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const flo
     topk3_row(scores + (u64)t * nbmax, nb, K, kept + (u64)tq * K, nkept + tq);
 }
 
+// L4 (opt-in ASTRAL_Q4_TOPK4=1, with TOPK3): astral_q4_idx_topk3's output (the same kept blocks in the same order, the same counts)
+// from fewer reads of the row. topk3's first pass bins the keys' top byte, which for scores >= 0 is the exponent's top 7 bits: at
+// 204,800 nearly every score of a row falls into two or three bins, so its next passes read the whole row again before the keys
+// fit its shared memory (five reads in all). topk4 bins the top 13 bits (exponent and 4 mantissa bits) in its first read, then
+// copies the keys at or above the selected bin with their indexes, in index order, into shared memory (K plus that bin's keys,
+// at most TOPK4_CAP), resolves the low 19 bits there (10 + 9) and writes the kept blocks from the copy: two reads of the row. A row
+// whose copy would not fit resolves them and writes over the row (four reads). The K-th largest key and the ties taken among the
+// keys equal to it are topk3's, and the kept blocks are written in index order: the same output. grid = group size, 1024 threads,
+// TOPK4_SMEM bytes of dynamic shared memory (one block per SM, as topk3).
+#define TOPK4_BINS 8192u
+#define TOPK4_CAP 8192u
+// Inclusive scan of v over the block (1024 threads); *total = the block's sum. Ends with a barrier (wsum may be reused).
+__device__ __forceinline__ unsigned topk4_scan(unsigned v, unsigned* wsum, unsigned lane, unsigned warp, unsigned* total) {
+    unsigned x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= (unsigned)o) x += u;
+    }
+    if (lane == 31u) wsum[warp] = x;
+    __syncthreads();
+    const unsigned wv = wsum[lane];
+    unsigned y = wv;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, y, o);
+        if (lane >= (unsigned)o) y += u;
+    }
+    *total = __shfl_sync(0xffffffffu, y, 31);
+    const unsigned wex = __shfl_sync(0xffffffffu, y - wv, warp);
+    __syncthreads();
+    return wex + x;
+}
+// The bin of the remaining-th largest key counted in hist[0, nbins), as topk3 picks it (bins descending, the first where the keys
+// above it plus its own reach `remaining`, else bin 0): sel = {bin, keys in higher bins, keys in the bin}. All 1024 threads; ends
+// with a barrier.
+__device__ __forceinline__ void topk4_select(const unsigned* hist, unsigned nbins, unsigned remaining, unsigned* wsum, unsigned* sel,
+                                             unsigned tid, unsigned lane, unsigned warp) {
+    const unsigned w = (nbins + 1023u) / 1024u;
+    unsigned s = 0u;
+    for (unsigned j = 0; j < w; ++j) {
+        const unsigned r = w * tid + j;
+        if (r < nbins) s += hist[nbins - 1u - r];
+    }
+    unsigned tot;
+    const unsigned incl = topk4_scan(s, wsum, lane, warp, &tot);
+    unsigned above = incl - s;
+    const bool owner = (above < remaining && remaining <= incl) || (tot < remaining && w * tid < nbins && w * (tid + 1u) >= nbins);
+    if (owner) {
+        for (unsigned j = 0; j < w; ++j) {
+            const unsigned r = w * tid + j;
+            if (r >= nbins) break;
+            const unsigned b = nbins - 1u - r, h = hist[b];
+            if (b == 0u || above + h >= remaining) {
+                sel[0] = b;
+                sel[1] = above;
+                sel[2] = h;
+                break;
+            }
+            above += h;
+        }
+    }
+    __syncthreads();
+}
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
+                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
+                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+    extern __shared__ __align__(16) unsigned topk4_sm[];
+    unsigned* hist = topk4_sm;                 // TOPK4_BINS
+    unsigned* ckey = hist + TOPK4_BINS;        // TOPK4_CAP
+    unsigned* cidx = ckey + TOPK4_CAP;         // TOPK4_CAP
+    __shared__ unsigned wsum[32];
+    __shared__ unsigned sel[3];
+    const unsigned t = blockIdx.x, tq = t0 + t;
+    const unsigned nb = min(((unsigned)pos_p[0] + tq + 1u) / c, nbmax);
+    const float* __restrict__ sc = scores + (u64)t * nbmax;
+    int* __restrict__ out = kept + (u64)tq * K;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    if (nb <= K) {
+        for (unsigned b = tid; b < nb; b += blockDim.x) out[b] = (int)b;
+        if (tid == 0) nkept[tq] = (int)nb;
+        return;
+    }
+    const unsigned lt = (1u << lane) - 1u;
+    const bool v4 = (reinterpret_cast<size_t>(sc) & 15u) == 0u;
+    auto load4 = [&](unsigned b0, unsigned* u) {
+        if (v4 && b0 + 3u < nb) {
+            const float4 f = *reinterpret_cast<const float4*>(sc + b0);
+            u[0] = score_key(f.x); u[1] = score_key(f.y); u[2] = score_key(f.z); u[3] = score_key(f.w);
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) u[j] = b0 + j < nb ? score_key(sc[b0 + j]) : 0u;
+        }
+    };
+    auto hadd = [&](bool in, unsigned bin) {   // all 32 lanes
+        const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 0xffffffffu);
+        if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
+    };
+    // First read: the top 13 bits.
+    for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+    __syncthreads();
+    for (unsigned base = 0; base < nb; base += 8192u) {
+        unsigned u[8];
+        load4(base + 4u * tid, u);
+        load4(base + 4096u + 4u * tid, u + 4);
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) hadd(base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19);
+    }
+    __syncthreads();
+    topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
+    const unsigned b1 = sel[0];
+    unsigned prefix = b1 << 19, mask = 0xfff80000u, remaining = K - sel[1];
+    const bool fit = sel[1] + sel[2] <= TOPK4_CAP;
+    unsigned nc = 0u;
+    if (fit) {   // second read: the keys at or above bin b1 and their indexes, in index order
+        for (unsigned base = 0; base < nb; base += 4096u) {
+            const unsigned b0 = base + 4u * tid;
+            unsigned u[4], m = 0u;
+            load4(b0, u);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j)
+                if (b0 + j < nb && (u[j] >> 19) >= b1) m |= 1u << j;
+            unsigned tot;
+            unsigned at = nc + topk4_scan((unsigned)__popc(m), wsum, lane, warp, &tot) - (unsigned)__popc(m);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j)
+                if (m & (1u << j)) {
+                    ckey[at] = u[j];
+                    cidx[at] = b0 + j;
+                    ++at;
+                }
+            nc += tot;
+        }
+    }
+    // The low 19 bits: 10, then 9.
+#pragma unroll
+    for (unsigned lvl = 0; lvl < 2u; ++lvl) {
+        const unsigned d = lvl == 0u ? 9u : 0u, nbin = lvl == 0u ? 1024u : 512u, bm = nbin - 1u;
+        for (unsigned i = tid; i < nbin; i += 1024u) hist[i] = 0u;
+        __syncthreads();
+        if (fit) {
+            for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
+                const unsigned i = i0 + tid;
+                const unsigned u = i < nc ? ckey[i] : 0u;
+                hadd(i < nc && (u & mask) == prefix, (u >> d) & bm);
+            }
+        } else {
+            for (unsigned base = 0; base < nb; base += 4096u) {
+                const unsigned b0 = base + 4u * tid;
+                unsigned u[4];
+                load4(b0, u);
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) hadd(b0 + j < nb && (u[j] & mask) == prefix, (u[j] >> d) & bm);
+            }
+        }
+        __syncthreads();
+        topk4_select(hist, nbin, remaining, wsum, sel, tid, lane, warp);
+        prefix |= sel[0] << d;
+        mask |= bm << d;
+        remaining -= sel[1];
+    }
+    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept. Element positions as topk3: the taken
+    // greater keys before it plus min(equal keys before it, remaining), over the copy (index order) or the row.
+    const unsigned n_src = fit ? nc : nb;
+    unsigned gcar = 0u, ecar = 0u;
+    for (unsigned base = 0; base < n_src; base += 4096u) {
+        const unsigned i0 = base + 4u * tid;
+        unsigned u[4], ix[4], gm = 0u, em = 0u;
+        if (fit) {
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                u[j] = i0 + j < nc ? ckey[i0 + j] : 0u;
+                ix[j] = i0 + j < nc ? cidx[i0 + j] : 0u;
+            }
+        } else {
+            load4(i0, u);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) ix[j] = i0 + j;
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (i0 + j < n_src && u[j] > prefix) gm |= 1u << j;
+            if (i0 + j < n_src && u[j] == prefix) em |= 1u << j;
+        }
+        const unsigned cnt = (unsigned)__popc(gm) | ((unsigned)__popc(em) << 16);
+        unsigned tot;
+        const unsigned ex = topk4_scan(cnt, wsum, lane, warp, &tot) - cnt;
+        unsigned G = gcar + (ex & 0xffffu), E = ecar + (ex >> 16);
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (gm & (1u << j)) {
+                out[G + min(E, remaining)] = (int)ix[j];
+                ++G;
+            } else if (em & (1u << j)) {
+                if (E < remaining) out[G + E] = (int)ix[j];
+                ++E;
+            }
+        }
+        gcar += tot & 0xffffu;
+        ecar += tot >> 16;
+    }
+    if (tid == 0) nkept[tq] = (int)K;
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_TOPK_SEG=1, with TOPK3; small groups: decode and verify): the kept blocks of a row in two launches
 // instead of one block over the whole row. astral_q4_idx_topk_seg: block (p, t) keeps the top K of segment p (S scores) of row t
 // by topk3_row into ws_i[t][p][..] (segment-local indexes, ascending) and its count into ws_n[t][p]. astral_q4_idx_topk_merge:
@@ -2995,6 +3199,85 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const 
 #pragma unroll
             for (unsigned n = 0; n < 8u; ++n) {
                 const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
+                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
+            }
+        }
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
+    }
+    const float scale = sqrtf((float)idim);
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+        for (unsigned e = 0; e < 4u; ++e) {
+            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
+            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
+        }
+}
+
+// L4 (opt-in ASTRAL_Q4_IDX_MMA3=1, with IDX_MMA): astral_q4_idx_score_mma with each warp's query fragments loaded from global memory
+// straight into registers (each value rounded to f16 as there, in the same fragment slot), so only the block keys go through shared
+// memory: no barrier between the heads (each warp takes its 16 rows through the heads on its own) and half the shared memory per
+// block (ncu7: 2 blocks per SM, stalled on the query loads between the barriers). The same products in the same order: the same
+// bits. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma3(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                                                           float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                           unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                           unsigned t0, unsigned rows) { PDL_WAIT();
+    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
+    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
+    if (r0 >= rows) return;
+    const unsigned rn = min(64u, rows - r0);
+    const unsigned p0 = (unsigned)pos_p[0] + t0;
+    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
+    {
+        float4 v[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            v[i] = b0 + key < nbmax ? *reinterpret_cast<const float4*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
+            d[0] = __floats2half2_rn(v[i].x, v[i].y);
+            d[1] = __floats2half2_rn(v[i].z, v[i].w);
+        }
+    }
+    __syncthreads();
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
+    const unsigned ra = warp * 16u + gq, rb = ra + 8u;
+    if (warp * 16u >= rn) return;   // all of this warp's rows are past the tile (their scores are not stored)
+    float sum[8][4];
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
+    auto h2u = [](float2 f) {
+        const __half2 h = __floats2half2_rn(f.x, f.y);
+        return *reinterpret_cast<const unsigned*>(&h);
+    };
+    for (unsigned h = 0; h < ih; ++h) {
+        // Fragment slots of astral_q4_idx_score_mma: a[0] row ra, columns k0 + 2 t4 (+1); a[1] row rb; a[2] / a[3] 8 columns on.
+        const float* qa = qi + ((u64)(t0 + r0 + ra) * ih + h) * 128u + 2u * t4;
+        const float* qb = qi + ((u64)(t0 + r0 + rb) * ih + h) * 128u + 2u * t4;
+        const bool va = ra < rn, vb = rb < rn;
+        float2 fa[16], fb[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            fa[i] = va ? *reinterpret_cast<const float2*>(qa + 8u * i) : make_float2(0.f, 0.f);
+            fb[i] = vb ? *reinterpret_cast<const float2*>(qb + 8u * i) : make_float2(0.f, 0.f);
+        }
+        float acc[8][4];
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+#pragma unroll
+        for (unsigned ks = 0; ks < 8u; ++ks) {
+            const unsigned a[4] = {h2u(fa[2u * ks]), h2u(fb[2u * ks]), h2u(fa[2u * ks + 1u]), h2u(fb[2u * ks + 1u])};
+#pragma unroll
+            for (unsigned n = 0; n < 8u; ++n) {
+                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + ks * 16u + t4 * 2u;
                 q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
             }
         }

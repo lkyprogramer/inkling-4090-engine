@@ -64,6 +64,9 @@ pub const ARGMAX_MB_P: u32 = 128;
 pub const ARGMAX_MB_ROWS: u32 = 64;
 const TOPK_SEG_CAP: u32 = 8192;
 const TOPK_SEG_ROWS: u32 = 16;
+/// L4 (`ASTRAL_Q4_TOPK4`): dynamic shared memory of `astral_q4_idx_topk4`: 8,192 histogram bins and 8,192 candidate keys and
+/// indexes (u32 each).
+const TOPK4_SMEM: u32 = (8192 + 2 * 8192) * 4;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,11 @@ pub struct Qwen4Ops {
     /// `idx_select` scores through it in place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_PF=1`, opt-in; [`Qwen4Ops::set_idx_pf`]).
     idx_score_mma_pf: Function,
     idx_pf: bool,
+    /// L4: `astral_q4_idx_score_mma3` (each warp's query fragments in registers, no barrier between the heads, the same bits) and
+    /// whether `idx_select` scores through it in place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_MMA3=1`, opt-in;
+    /// [`Qwen4Ops::set_idx_mma3`]).
+    idx_score_mma3: Function,
+    idx_mma3: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
@@ -128,6 +136,10 @@ pub struct Qwen4Ops {
     /// two passes) and whether `idx_select` uses it (`ASTRAL_Q4_TOPK3=1`, opt-in, before topk2; [`Qwen4Ops::set_topk3`]).
     idx_topk3: Function,
     topk3: bool,
+    /// L4: `astral_q4_idx_topk4` (the same output from two reads of the row when the selected 13-bit bin fits shared memory) and
+    /// whether `idx_select` uses it in place of topk3 (`ASTRAL_Q4_TOPK4=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk4`]).
+    idx_topk4: Function,
+    topk4: bool,
     /// Q4-21 (`ASTRAL_Q4_TOPK_SEG=1`, with TOPK3): `astral_q4_idx_topk_seg` + `_merge`, the kept blocks of small groups (decode,
     /// verify) from per-segment top K and a merge (the same output); [`Qwen4Ops::set_topk_seg`].
     idx_topk_seg: Function,
@@ -280,6 +292,8 @@ impl Qwen4Ops {
             },
             idx_mma2: false,
             idx_score_mma_pf: f("astral_q4_idx_score_mma_pf")?,
+            idx_score_mma3: f("astral_q4_idx_score_mma3")?,
+            idx_mma3: false,
             idx_pf: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
@@ -287,6 +301,12 @@ impl Qwen4Ops {
             topk2: false,
             idx_topk3: f("astral_q4_idx_topk3")?,
             topk3: false,
+            idx_topk4: {
+                let x = f("astral_q4_idx_topk4")?;
+                x.set_max_dynamic_shared(TOPK4_SMEM)?;
+                x
+            },
+            topk4: false,
             idx_topk_seg: f("astral_q4_idx_topk_seg")?,
             idx_topk_merge: {
                 let x = f("astral_q4_idx_topk_merge")?;
@@ -428,12 +448,26 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.idx_pf = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_PF={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // L4 (default off): ASTRAL_Q4_IDX_MMA3=1 scores with the query fragments in registers (the same bits).
+        match std::env::var_os("ASTRAL_Q4_IDX_MMA3") {
+            None => {}
+            Some(v) if v == "1" => q.idx_mma3 = true,
+            Some(v) if v == "0" => q.idx_mma3 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA3={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
             Some(v) if v == "1" => q.topk3 = true,
             Some(v) if v == "0" => q.topk3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
+        }
+        // L4 (default off): ASTRAL_Q4_TOPK4=1 (with TOPK3) selects them with astral_q4_idx_topk4 (the same output).
+        match std::env::var_os("ASTRAL_Q4_TOPK4") {
+            None => {}
+            Some(v) if v == "1" => q.topk4 = true,
+            Some(v) if v == "0" => q.topk4 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK4={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_ARGMAX_MB=1 picks the greedy choice over many blocks per row (the same choice).
         match std::env::var_os("ASTRAL_Q4_ARGMAX_MB") {
@@ -518,6 +552,12 @@ impl Qwen4Ops {
         self.topk3 = on;
     }
 
+    /// L4: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk4` (the same kept blocks and counts)
+    /// where it would take `astral_q4_idx_topk3`.
+    pub fn set_topk4(&mut self, on: bool) {
+        self.topk4 = on;
+    }
+
     /// Q4-21: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects the kept blocks of groups of up to `TOPK_SEG_ROWS` queries
     /// by `astral_q4_idx_topk_seg` and `_merge` (the same kept blocks and counts).
     pub fn set_topk_seg(&mut self, on: bool) {
@@ -533,6 +573,11 @@ impl Qwen4Ops {
     /// `astral_q4_idx_score_mma_pf`.
     pub fn set_idx_pf(&mut self, on: bool) {
         self.idx_pf = on;
+    }
+
+    /// L4: with `on` (and [`Qwen4Ops::set_idx_mma`], not mma2) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma3`.
+    pub fn set_idx_mma3(&mut self, on: bool) {
+        self.idx_mma3 = on;
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -1284,7 +1329,13 @@ impl Qwen4Ops {
                 if self.idx_mma2 {
                     Self::go(&self.idx_score_mma2, s, Self::cfg((nbmax.div_ceil(128), g.div_ceil(64), 1), 256, IDXM2_SMEM), &mut p)?;
                 } else {
-                    let k = if self.idx_pf { &self.idx_score_mma_pf } else { &self.idx_score_mma };
+                    let k = if self.idx_mma3 {
+                        &self.idx_score_mma3
+                    } else if self.idx_pf {
+                        &self.idx_score_mma_pf
+                    } else {
+                        &self.idx_score_mma
+                    };
                     Self::go(k, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
                 }
             } else if rt > 0 {
@@ -1325,14 +1376,16 @@ impl Qwen4Ops {
                 t0 += g;
                 continue;
             }
-            let sel = if self.topk3 {
-                &self.idx_topk3
+            let (sel, smem) = if self.topk3 && self.topk4 {
+                (&self.idx_topk4, TOPK4_SMEM)
+            } else if self.topk3 {
+                (&self.idx_topk3, 0)
             } else if self.topk2 {
-                &self.idx_topk2
+                (&self.idx_topk2, 0)
             } else {
-                &self.idx_topk
+                (&self.idx_topk, 0)
             };
-            Self::go(sel, s, Self::cfg((g, 1, 1), 1024, 0), &mut p)?;
+            Self::go(sel, s, Self::cfg((g, 1, 1), 1024, smem), &mut p)?;
             t0 += g;
         }
         Ok(())
