@@ -933,6 +933,11 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let (mut capacity, mut decode, mut reps, mut gap_ms) = (0u32, 32usize, 8usize, 300u64);
     let (mut tmax, mut append) = (128usize, 0usize);
     let mut widths = vec![1usize, 2, 4, 8];
+    let greedy_verify = match std::env::var("ASTRAL_PROF_VERIFY").as_deref() {
+        Err(_) | Ok("logits") => false,
+        Ok("greedy") => true,
+        Ok(v) => return Err(bad(format!("ASTRAL_PROF_VERIFY={v}: logits or greedy"))),
+    };
     let (mut loop_dir, mut passes, mut draft_dir, mut i) = (None::<String>, None::<u32>, None::<String>, 0usize);
     while i < args.len() && args[i].starts_with("--") {
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
@@ -1048,15 +1053,28 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         let name = format!("verify_{k}");
         gap();
         let t = Instant::now();
+        let mut first = 0.0;
         for r in 0..reps {
             // The profiler range starts after the first repetition (the width's graph is captured then).
             if r == usize::from(reps > 1) {
                 range(&name, true)?;
             }
-            sess.verify(&toks)?;
+            // L1 (v3.0.428): ASTRAL_PROF_VERIFY=greedy times the HTTP path's verify (each row's argmax on the GPU) instead
+            // of the full logits copied to the host.
+            if greedy_verify {
+                sess.verify_greedy(&toks)?;
+            } else {
+                sess.verify(&toks)?;
+            }
             sess.rollback()?;
+            if r == 0 {
+                first = ms(t);
+            }
         }
-        phases.push(json!({"name": name, "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": ms(t)}));
+        let wall = ms(t);
+        phases.push(json!({"name": name, "rows": k, "launches": reps, "tokens": k * reps, "wall_ms": wall, "first_rep_wall_ms": first,
+                           "steady_wall_ms": wall - first, "steady_reps": reps - 1,
+                           "timing_scope": if greedy_verify { "verify_greedy_plus_rollback" } else { "verify_full_logits_plus_rollback" }}));
         range(&name, false)?;
         // L0 (ASTRAL_Q4_ROUTE_LOG=1): the distinct routed experts of the width's last verify, per visit.
         if let Some(d) = sess.route_distinct(k)? {
@@ -1088,7 +1106,11 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     if !ledger_ok {
         return Err(bad("the state ledger differs from the session's buffers (see the json)".into()));
     }
-    eprintln!("qwen4-prof: {} phases, decode {:.2} ms/token", phases.len(), phases[1]["wall_ms"].as_f64().unwrap_or(0.0) / decode as f64);
+    // L1 (v3.0.428): the decode phase by name (with --append the second phase is the append).
+    match phases.iter().find(|p| p["name"] == "decode").and_then(|p| p["wall_ms"].as_f64()) {
+        Some(w) => eprintln!("qwen4-prof: {} phases, decode {:.2} ms/token", phases.len(), w / decode as f64),
+        None => eprintln!("qwen4-prof: {} phases", phases.len()),
+    }
     Ok(true)
 }
 
@@ -1549,6 +1571,15 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         let plain_toks = plain.as_ref().map(|p| p["tokens"].clone()).unwrap_or_default();
         let mut runs = Vec::with_capacity(nc);
         let want_chance = std::env::var_os("ASTRAL_SPEC_CHANCE").is_some_and(|v| v == "1");
+        // L1 (v3.0.428, experimental): ASTRAL_Q4_DRAFT_TAIL=one reselects the last fresh proposal's later rows once after its
+        // commit (Session::propose_tail; an empty reselection verifies the anchor alone), =fb proposes afresh instead of an
+        // empty reselection.
+        let tail_mode = match std::env::var("ASTRAL_Q4_DRAFT_TAIL").as_deref() {
+            Err(_) | Ok("off") => 0u8,
+            Ok("one") if !mtp => 1,
+            Ok("fb") if !mtp => 2,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_TAIL={v}: off, one or fb (DFlash2 only)"))),
+        };
         for (ci, &(hn, d)) in configs.iter().enumerate() {
             // The plain run left the session reset.
             if ci > 0 {
@@ -1571,7 +1602,13 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                 let ta = Instant::now();
                 // Q4-17T: ASTRAL_SPEC_CHANCE=1 keeps the DFlash2 selector's chance of each draft in the round.
                 let mut det = astral_model::qwen4::draft::ProposalDetail::default();
-                let drafts = if mtp { sess.propose_mtp(anchor, d, keep.then_some(&mut lg))? } else { sess.propose(anchor, want_chance.then_some(&mut det))? };
+                let tail = if tail_mode > 0 { sess.propose_tail(anchor)? } else { None };
+                let (drafts, source) = match tail {
+                    Some(t) if !t.is_empty() || tail_mode == 1 => (t, "tail"),
+                    Some(_) => (sess.propose(anchor, want_chance.then_some(&mut det))?, "fallback"),
+                    None if mtp => (sess.propose_mtp(anchor, d, keep.then_some(&mut lg))?, "mtp"),
+                    None => (sess.propose(anchor, want_chance.then_some(&mut det))?, "fresh"),
+                };
                 let draft_ms = ms(ta);
                 let mut step = vec![anchor];
                 step.extend_from_slice(&drafts);
@@ -1597,6 +1634,9 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
                                    "draft_ms": draft_ms, "verify_ms": verify_ms, "commit_ms": commit_ms}));
                 if want_chance {
                     rounds.last_mut().expect("just pushed")["chance"] = json!(det.chance);
+                }
+                if tail_mode > 0 {
+                    rounds.last_mut().expect("just pushed")["source"] = json!(source);
                 }
                 if let Some(e) = experts {
                     rounds.last_mut().expect("just pushed")["experts"] = json!(e);
@@ -1624,6 +1664,9 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
             let equal = plain_toks == json!(toks);
             eprintln!("qwen4-spec: {hn:?} depth {d}: {} rounds, {produced} tokens, equal to plain greedy: {equal}", rounds.len());
             let mut run = json!({"tokens": toks, "produced": produced, "prefill_ms": prefill_ms, "decode_ms": decode_ms, "rounds": rounds, "equal_to_plain": equal});
+            if tail_mode > 0 {
+                run["tail_mode"] = json!(["off", "one", "fb"][tail_mode as usize]);
+            }
             if mtp {
                 run["hnorm"] = json!(hn.name());
                 run["depth"] = json!(d);

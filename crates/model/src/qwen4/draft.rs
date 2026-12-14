@@ -131,6 +131,9 @@ pub struct GpuDraft {
     vocab_sub: Option<(GemvMatrix, DeviceBuffer<i32>)>,
     /// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`, Q8_0 draft): the int8 activations of the layers' GEMVs ([`DraftS8`]).
     s8: Option<DraftS8>,
+    /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`, experimental): the position of the last complete proposal, whose candidate rows
+    /// [`GpuDraft::propose_tail`] may reselect once.
+    bank: Option<u32>,
 }
 
 /// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`): a proposal's layer GEMVs (aproj, wqkv, wo, mproj, wgu, wdown) on the int8 tensor cores
@@ -290,6 +293,7 @@ impl GpuDraft {
             ops: DsparkOps::new(reg)?,
             q4,
             vocab_sub: None,
+            bank: None,
             s8: match q8 && std::env::var("ASTRAL_Q4_DRAFT_S8").is_ok_and(|v| v == "1") {
                 true if [h, qw, s.inter].iter().all(|d| d % 128 == 0) => Some(DraftS8 {
                     hn: QAct::new(ctx, h as u32, nb as u32)?,
@@ -545,6 +549,7 @@ impl GpuDraft {
     /// L1 (v3.0.428, `ASTRAL_Q4_HEAD_DRAFT=q8`): [`GpuDraft::set_vocab`] with the rows already gathered: `m` holds the LM head
     /// rows of `ids` (strictly increasing token ids) in that order.
     pub fn set_vocab_rows(&mut self, ctx: &Arc<Context>, m: GemvMatrix, ids: &[u32]) -> Result<()> {
+        self.bank = None;
         if ids.len() < DF2_TOPK as usize || m.n as usize != ids.len() || m.n_mats != 1 || !ids.windows(2).all(|w| w[0] < w[1]) || ids.last().is_some_and(|&t| t as usize >= self.spec.vocab) {
             return Err(bad(format!("draft vocabulary rows: {} rows for {} ids (largest {:?})", m.n, ids.len(), ids.last())));
         }
@@ -570,6 +575,7 @@ impl GpuDraft {
         if anchor_row.len() != h || lm_head.k as usize != h {
             return Err(bad(format!("anchor row of {} / LM head of width {} for hidden {h}", anchor_row.len(), lm_head.k)));
         }
+        self.bank = None;
         // Host uploads: the stream is idle (every call ends synchronised).
         let mut x = Vec::with_capacity(nb * h);
         x.extend_from_slice(anchor_row);
@@ -589,6 +595,7 @@ impl GpuDraft {
             None => self.propose_kernels(gemv, st, lm_head)?,
         }
         st.synchronize()?;
+        self.bank = Some(pos);
         if let Some(d) = detail {
             d.cand_ids = self.cand_i.to_vec()?;
             d.cand_logits = self.cand_v.to_vec()?;
@@ -596,8 +603,14 @@ impl GpuDraft {
             d.chance = self.chance.to_vec()?;
         }
         let mut drafts: Vec<u32> = self.token.to_vec()?[1..].iter().map(|&t| t as u32).collect();
+        self.cut_floor(&mut drafts)?;
+        Ok(drafts)
+    }
+
+    /// Q4-17T: drops the drafts after the product of the selector's chances falls below the floor (when one is set).
+    fn cut_floor(&self, drafts: &mut Vec<u32>) -> Result<()> {
         if let Some(f) = self.floor {
-            let chance = self.chance.to_vec()?;
+            let chance = self.chance.to_vec_range(0, drafts.len())?;
             let (mut p, mut k) = (1f32, 0usize);
             while k < drafts.len().min(chance.len()) {
                 p *= chance[k];
@@ -608,7 +621,37 @@ impl GpuDraft {
             }
             drafts.truncate(k);
         }
-        Ok(drafts)
+        Ok(())
+    }
+
+    /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`, experimental): after a commit moved the boundary to `pos` with the target's
+    /// `anchor`, the last proposal's candidate rows that predict `pos + 1..` (from row `pos - P` on, P that proposal's
+    /// position; a commit does not touch the candidates or the gates) through the same selector with `anchor` as their
+    /// first predecessor, the floor from a product of 1. Each proposal once; None when there is none or no row is left.
+    pub fn propose_tail(&mut self, st: &Stream, anchor: u32, pos: u32) -> Result<Option<Vec<u32>>> {
+        let Some(p0) = self.bank.take() else {
+            return Ok(None);
+        };
+        let nd = self.spec.block - 1;
+        let off = match pos.checked_sub(p0).map(|o| o as usize) {
+            Some(o) if o >= 1 && o < nd => o,
+            _ => return Ok(None),
+        };
+        let (n, k, rank) = (nd - off, DF2_TOPK as usize, self.spec.selector_rank);
+        let mut tok = vec![0i32; nd + 1];
+        tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
+        self.token.copy_from_slice(&tok)?;
+        let (ci, cv, gt) = (self.cand_i.view(off * k, n * k)?, self.cand_v.view(off * k, n * k)?, self.gate.view(off * rank, n * rank)?);
+        self.ops.df2_select(st, &ci, &cv, &gt, &self.pred, &self.succ, rank as u32, self.spec.vocab as u32, &self.token, n as u32, 0.0, &mut self.chance, None)?;
+        st.synchronize()?;
+        let mut drafts: Vec<u32> = self.token.to_vec_range(1, n)?.iter().map(|&t| t as u32).collect();
+        self.cut_floor(&mut drafts)?;
+        Ok(Some(drafts))
+    }
+
+    /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`): forgets the last proposal (the context it came from is gone).
+    pub fn drop_bank(&mut self) {
+        self.bank = None;
     }
 }
 

@@ -2632,6 +2632,9 @@ impl Session {
     /// Q4-18 / Q4-23: the in-place state of `ck` loaded (the caller checked that the QSA rows below its boundary are its run's).
     fn load_checkpoint(&mut self, ck: &Checkpoint) -> Result<()> {
         self.poisoned = true;
+        if let Some(d) = self.draft.as_mut() {
+            d.drop_bank();
+        }
         for (m, (c2, s2)) in self.gdn.iter_mut().zip(&ck.gdn) {
             let MixState::Gdn { conv, ssm } = m else {
                 return Err(bad("a QSA state among the GDN slots".into()));
@@ -2760,6 +2763,9 @@ impl Session {
     /// Forget the request: zero every state, reset the PLE token history and the position.
     pub fn reset(&mut self) -> Result<()> {
         self.resets += 1;
+        if let Some(d) = self.draft.as_mut() {
+            d.drop_bank();
+        }
         for mix in self.gdn.iter_mut().chain(self.qsa.iter_mut()) {
             match mix {
                 MixState::Gdn { conv, ssm } => {
@@ -3402,6 +3408,16 @@ impl Session {
         let row = self.embed_row(anchor)?;
         let d = self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?;
         d.propose(&self.ops.gemv, &self.stream, &self.w.lm_head, &row, anchor, self.pos, detail)
+    }
+
+    /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`, experimental): [`GpuDraft::propose_tail`] at the committed boundary.
+    pub fn propose_tail(&mut self, anchor: u32) -> Result<Option<Vec<u32>>> {
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("propose inside a speculative step".into()));
+        }
+        let d = self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?;
+        d.propose_tail(&self.stream, anchor, self.pos)
     }
 
     /// Drops the open step: the state returns to the snapshot, the boundary stays.
