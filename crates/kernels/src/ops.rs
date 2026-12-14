@@ -2946,8 +2946,7 @@ impl Gemv {
             let (mut px, mut py) = (x + u64::from(s0) * u64::from(x_stride) * 4, y + u64::from(s0) * u64::from(m.n) * 4);
             let (mut n, mut k, mut xs, mut ns) = (m.n, m.k, x_stride, sl);
             let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-            let mut params =
-                [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut ns), param(&mut psc)];
+            let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut ns), param(&mut psc)];
             // SAFETY: params match astral_gemv_nvfp4_tc in gemv.cu; the tile planes were sized by upload_head_tc for n and k,
             // x / y by the callers via `check` (slots rows of x_stride and of n), and each launch covers slots s0 .. s0 + sl.
             unsafe { self.head_tc.launch(cfg, stream, &mut params)? };
