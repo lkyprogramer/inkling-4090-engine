@@ -510,14 +510,25 @@ impl GpuDraft {
             return Err(bad(format!("draft vocabulary of {} ids (largest {:?}) for a {:?} LM head of {} rows", ids.len(), ids.last(), lm_head.ty, lm_head.n)));
         }
         let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
-        let (qs, aux) = (lm_head.qs.to_vec()?, lm_head.aux.to_vec()?);
+        // L1 (v3.0.427): a tensor-core NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives its rows back from the tiles, and the subset
+        // is tiled again with the same matrix factor.
+        let (qs, aux, head_scale) = match lm_head.tc_head {
+            true => {
+                let (q, a, s) = lm_head.head_tc_planes()?;
+                (q, a, Some(s))
+            }
+            false => (lm_head.qs.to_vec()?, lm_head.aux.to_vec()?, None),
+        };
         let (mut sq, mut sa) = (Vec::with_capacity(ids.len() * rq), Vec::with_capacity(ids.len() * ra));
         for &t in &ids {
             let t = t as usize;
             sq.extend_from_slice(&qs[t * rq..(t + 1) * rq]);
             sa.extend_from_slice(&aux[t * ra..(t + 1) * ra]);
         }
-        let mut m = GemvMatrix::upload(ctx, lm_head.ty, ids.len() as u32, lm_head.k, 1, &sq, &sa, None)?;
+        let mut m = match head_scale {
+            Some(s) => GemvMatrix::upload_head_tc(ctx, ids.len() as u32, lm_head.k, &sq, &sa, s)?,
+            None => GemvMatrix::upload(ctx, lm_head.ty, ids.len() as u32, lm_head.k, 1, &sq, &sa, None)?,
+        };
         m.b128 = lm_head.b128;
         let map: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
         self.weight_bytes += (m.bytes() + 4 * map.len()) as u64;

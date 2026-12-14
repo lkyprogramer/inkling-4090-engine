@@ -1133,6 +1133,116 @@ GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x2, 2)
 GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x4, 4)
 GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x8, 8)
 
+// L1 (v3.0.427, ASTRAL_Q4_HEAD=nvfp4, B class): the NVFP4 LM head on tensor cores for launches of 1 to 8 tokens (Gemv loops
+// over groups of 8). The weights in mma.m16n8k16 A-fragment order (astral_quant::nvfp4_head_tiles): per 16-row tile and 64-value
+// group, lane (g = lane / 4, t4 = lane % 4) reads one uint4 holding, per block of the group, bytes 2 t4 and 2 t4 + 1 of row g and
+// of row g + 8 (an NVFP4 byte j holds values j and j + 8: the fragment's k = 2 t4, 2 t4 + 1, 2 t4 + 8, 2 t4 + 9), and per row one
+// u32 of the group's four UE4M3 block scales. E2M1 codes (doubled: 0 1 2 3 4 6 8 12, exact in f16) become f16 pairs through one
+// prmt on a byte table; the activations go in as an f16 hi + lo pair (two mma, about 22 bits); per block c = W x in the tensor
+// core (f32), acc = fmaf(d, c, acc) in block order, times mat_scale at the end. Token j is mma column j, so its bits do not depend
+// on the other tokens of the launch (a verify row equals the decode row). A warp takes 4 tiles (64 rows); grid = ceil(N / 16 / 32).
+// l1_head_nv_bench: 295 us at 248320 x 2048 for 1 to 8 tokens (970 GB/s) against 574 to 613 us for the Q8_0 head.
+__device__ __forceinline__ void hq_mma(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// f16 pair of the low (HI false) or high nibbles of the two bytes of w (the low half from byte 0), doubled E2M1 values.
+template <bool HI>
+__device__ __forceinline__ unsigned hq_e2m1x2(unsigned w) {
+    const unsigned L0 = 0x42403C00u, L1 = 0x4A484644u;   // high bytes of f16 0, 1, 2, 3 | 4, 6, 8, 12
+    unsigned d;
+    if (HI) {
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(L0), "r"(L1), "r"(w & 0x7070u));
+        return d | ((w & 0x80u) << 8) | ((w & 0x8000u) << 16);
+    }
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(L0), "r"(L1), "r"((w & 0x707u) << 4));
+    return d | ((w & 0x8u) << 12) | ((w & 0x800u) << 20);
+}
+__device__ __forceinline__ void hq_split(float a, float b, unsigned& hi, unsigned& lo) {
+    const __half ha = __float2half_rn(a), hb = __float2half_rn(b);
+    const __half la = __float2half_rn(a - __half2float(ha)), lb = __float2half_rn(b - __half2float(hb));
+    hi = (unsigned)__half_as_ushort(ha) | ((unsigned)__half_as_ushort(hb) << 16);
+    lo = (unsigned)__half_as_ushort(la) | ((unsigned)__half_as_ushort(lb) << 16);
+}
+template <unsigned MT>
+__device__ __forceinline__ void gemv_nvfp4_tc(const uint4* __restrict__ tq, const unsigned* __restrict__ ts, const float* __restrict__ x,
+                                              float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned slots,
+                                              const float* __restrict__ mat_scale) {
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned mtn = (N + 15u) >> 4, mt0 = (blockIdx.x * (blockDim.x >> 5) + warp) * MT;
+    if (mt0 >= mtn) return;
+    const unsigned kgn = K >> 6;
+    const bool live = g < slots;
+    const float* xg = x + (u64)min(g, slots - 1u) * x_stride + 2u * t4;
+    float acc[MT][4];
+#pragma unroll
+    for (unsigned m = 0; m < MT; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.0f;
+    const uint4* tw[MT];
+    const unsigned* tsc[MT];
+#pragma unroll
+    for (unsigned m = 0; m < MT; ++m) {
+        const unsigned mt = min(mt0 + m, mtn - 1u);
+        tw[m] = tq + (u64)mt * kgn * 32u + lane;
+        tsc[m] = ts + (u64)mt * kgn * 16u + g;
+    }
+#pragma unroll 2
+    for (unsigned kg = 0; kg < kgn; ++kg) {
+        uint4 wv[MT];
+        unsigned s0[MT], s1[MT];
+#pragma unroll
+        for (unsigned m = 0; m < MT; ++m) {
+            wv[m] = __ldcs(tw[m] + kg * 32u);
+            s0[m] = __ldcs(tsc[m] + kg * 16u);
+            s1[m] = __ldcs(tsc[m] + kg * 16u + 8u);
+        }
+#pragma unroll
+        for (unsigned blk = 0; blk < 4u; ++blk) {
+            const unsigned kbase = (kg * 4u + blk) * 16u;
+            float2 xa = make_float2(0.f, 0.f), xb = make_float2(0.f, 0.f);
+            if (live) {
+                xa = __ldg(reinterpret_cast<const float2*>(xg + kbase));
+                xb = __ldg(reinterpret_cast<const float2*>(xg + kbase + 8u));
+            }
+            unsigned bh0, bl0, bh1, bl1;
+            hq_split(xa.x, xa.y, bh0, bl0);
+            hq_split(xb.x, xb.y, bh1, bl1);
+#pragma unroll
+            for (unsigned m = 0; m < MT; ++m) {
+                const unsigned w = blk == 0u ? wv[m].x : blk == 1u ? wv[m].y : blk == 2u ? wv[m].z : wv[m].w;
+                const unsigned a0 = hq_e2m1x2<false>(w & 0xffffu), a1 = hq_e2m1x2<false>(w >> 16);
+                const unsigned a2 = hq_e2m1x2<true>(w & 0xffffu), a3 = hq_e2m1x2<true>(w >> 16);
+                float c[4] = {0.f, 0.f, 0.f, 0.f};
+                hq_mma(c, a0, a1, a2, a3, bh0, bh1);
+                hq_mma(c, a0, a1, a2, a3, bl0, bl1);
+                const float d0 = ue4m3_half((s0[m] >> (8u * blk)) & 0xffu), d1 = ue4m3_half((s1[m] >> (8u * blk)) & 0xffu);
+                acc[m][0] = fmaf(d0, c[0], acc[m][0]);
+                acc[m][1] = fmaf(d0, c[1], acc[m][1]);
+                acc[m][2] = fmaf(d1, c[2], acc[m][2]);
+                acc[m][3] = fmaf(d1, c[3], acc[m][3]);
+            }
+        }
+    }
+    const float ms = mat_scale ? mat_scale[0] : 1.0f;
+#pragma unroll
+    for (unsigned m = 0; m < MT; ++m) {
+        if (mt0 + m >= mtn) break;
+        const unsigned r0 = (mt0 + m) * 16u + g, r1 = r0 + 8u, c0 = 2u * t4;
+#pragma unroll
+        for (unsigned j = 0; j < 2u; ++j) {
+            if (c0 + j >= slots) continue;
+            if (r0 < N) y[(u64)(c0 + j) * N + r0] = acc[m][j] * ms;
+            if (r1 < N) y[(u64)(c0 + j) * N + r1] = acc[m][2u + j] * ms;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemv_nvfp4_tc(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                       const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                                       unsigned K, unsigned x_stride, unsigned slots,
+                                                                       const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemv_nvfp4_tc<4>(reinterpret_cast<const uint4*>(qs), reinterpret_cast<const unsigned*>(aux), x, y, N, K, x_stride, slots, mat_scale);
+}
+
 // Q4-17V: gemv_q8_0_shared with R rows per warp: a lane's activation loads serve R rows, so the L1 traffic per weight
 // byte drops R-fold (the x8 kernel loads 512 activation bytes per 8 weight bytes). Each row's sum keeps the same lanes,
 // the same i order and the same fmaf chain, so its bits equal gemv_q8_0_shared's (and the one-slot kernel's).

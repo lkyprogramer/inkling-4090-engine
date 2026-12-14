@@ -63,6 +63,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     iq_t256_cases(ctx, &mut out)?;
     comb_inj_cases(ctx, &mut out)?;
     router_fused_cases(ctx, &mut out)?;
+    head_tc_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
     pinned_cases(ctx, &mut out)?;
@@ -1592,6 +1593,93 @@ fn router_fused_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<(
             ));
         }
     }
+    Ok(())
+}
+
+/// L1 (v3.0.427, ASTRAL_Q4_HEAD=nvfp4): `astral_gemv_nvfp4_tc` against the f64 product of the dequantised NVFP4 planes, every slot of
+/// 1- to 8-token launches bit for bit the 11-token launch's (two launches of 8 and 3), the planes independent of the quantiser's
+/// threads and the tiles' round trip; with the GPU time of the 248,320-row shape against the Q8_0 GEMV.
+fn head_tc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    const TOL: f64 = 1e-4;
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4EAD);
+    let bf16 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect() };
+    for &(n, k) in &[(1000usize, 2048usize), (4096, 1024)] {
+        let w = bf16(&rng.vec_f32(n * k, 0.05));
+        let (p, p1) = (astral_quant::quantize_bf16_nvfp4(&w, n, k, 4)?, astral_quant::quantize_bf16_nvfp4(&w, n, k, 1)?);
+        let threads = p.qs == p1.qs && p.aux == p1.aux && p.mat_scale.to_bits() == p1.mat_scale.to_bits();
+        let m = GemvMatrix::upload_head_tc(ctx, n as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
+        let (bq, ba, bs) = m.head_tc_planes()?;
+        let round = bq == p.qs && ba == p.aux && bs.to_bits() == p.mat_scale.to_bits();
+        // Value j of a 16-value block: byte j % 8, low nibble for j < 8; E2M1 x E4M3 block scale x matrix factor.
+        let deq: Vec<f64> = (0..n * k)
+            .map(|i| {
+                let (r, c) = (i / k, i % k);
+                let byte = p.qs[r * k / 2 + c / 16 * 8 + c % 8];
+                let nib = if c % 16 < 8 { byte & 0xf } else { byte >> 4 };
+                f64::from(astral_quant::e2m1_value(nib)) * f64::from(astral_quant::e4m3fn_value(p.aux[r * k / 16 + c / 16])) * f64::from(p.mat_scale)
+            })
+            .collect();
+        let slots = 11usize;
+        let xs = rng.vec_f32(slots * k, 1.0);
+        let dx = DeviceBuffer::from_slice(ctx, &xs)?;
+        let run = |t: usize| -> Result<Vec<f32>> {
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
+            let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+            g.launch_ids(&stream, &m, &dx, k as u32, &mut y, &z)?;
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let all = run(slots)?;
+        let want: Vec<f32> = (0..slots * n)
+            .map(|i| {
+                let (s, r) = (i / n, i % n);
+                (0..k).map(|c| deq[r * k + c] * f64::from(xs[s * k + c])).sum::<f64>() as f32
+            })
+            .collect();
+        let error = compare(&all, &want);
+        let mut inv = true;
+        for t in [1usize, 2, 3, 5, 8] {
+            inv &= run(t)?.iter().zip(&all).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        out.push(CaseResult {
+            kernel: "astral_gemv_nvfp4_tc",
+            case: format!("NVFP4 head n{n} k{k}, 1 to 11 tokens: f64 reference, launch invariant, tiles round trip"),
+            pass: threads && round && inv && error.max_scaled < TOL,
+            error,
+            tolerance: TOL,
+            info: Some(format!("quantiser threads {threads}, tiles round trip {round}, launch invariant {inv}")),
+        });
+    }
+    // The LM head's shape: GPU time of 4 launches each, 1 and 4 tokens, against the Q8_0 GEMV of a matrix of that shape
+    // (patterned bytes: the time does not depend on the values).
+    let (n, k) = (248_320usize, 2048usize);
+    let pat = |len: usize, lo: usize, span: usize| -> Vec<u8> { (0..len).map(|i| (lo + (i * 131 + i / 7) % span) as u8).collect() };
+    let m = GemvMatrix::upload_head_tc(ctx, n as u32, k as u32, &pat(n * k / 2, 0, 256), &pat(n * k / 16, 0x28, 0x20), 0.01)?;
+    let q8_aux: Vec<u8> = (0..n * k / 32).flat_map(|i| (0x2000u16 + (i % 0x400) as u16).to_le_bytes()).collect();
+    let q8 = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &pat(n * k, 0, 256), &q8_aux, None)?;
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(4 * k, 1.0))?;
+    let mut y = DeviceBuffer::<f32>::zeroed(ctx, 4 * n)?;
+    let mut times = Vec::new();
+    for t in [1usize, 4] {
+        let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+        let mut time = |mm: &GemvMatrix| -> Result<f64> {
+            g.launch_ids(&stream, mm, &dx, k as u32, &mut y, &z)?;
+            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+            e0.record(&stream)?;
+            for _ in 0..4 {
+                g.launch_ids(&stream, mm, &dx, k as u32, &mut y, &z)?;
+            }
+            e1.record(&stream)?;
+            stream.synchronize()?;
+            Ok(f64::from(e0.elapsed_ms(&e1)?) * 250.0)
+        };
+        let (tn, tq) = (time(&m)?, time(&q8)?);
+        times.push(format!("{t} tokens {tn:.0} us (Q8_0 {tq:.0} us)"));
+    }
+    out.push(exact("astral_gemv_nvfp4_tc", format!("NVFP4 head n{n} k{k}: GPU time"), true, Some(times.join(", "))));
     Ok(())
 }
 

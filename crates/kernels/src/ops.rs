@@ -370,6 +370,9 @@ pub struct GemvMatrix {
     /// Q4-21 (`ASTRAL_Q4_DENSE=q8b`): a Q8_0 matrix whose four block scales in every 128 values of k are equal, so the int8
     /// dense GEMM may add four blocks in int32 before scaling ([`Gemv::launch_q8_s8_l`]).
     pub b128: bool,
+    /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): an NVFP4 matrix whose `qs` / `aux` hold the tensor-core tiles of
+    /// [`astral_quant::nvfp4_head_tiles`]; [`Gemv::launch`] and [`Gemv::launch_ids`] run gemv.cu `astral_gemv_nvfp4_tc`.
+    pub tc_head: bool,
 }
 
 impl GemvMatrix {
@@ -404,7 +407,40 @@ impl GemvMatrix {
             frag: None,
             mx_scale: None,
             b128: false,
+            tc_head: false,
         })
+    }
+
+    /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): NVFP4 planes (`qs` [n][k / 2], `aux` [n][k / 16] as [`GemvMatrix::upload`] takes
+    /// them, k % 64 == 0) uploaded as the tensor-core tiles of [`astral_quant::nvfp4_head_tiles`], with matrix factor `mat_scale`.
+    pub fn upload_head_tc(ctx: &std::sync::Arc<astral_gpu::Context>, n: u32, k: u32, qs: &[u8], aux: &[u8], mat_scale: f32) -> Result<Self> {
+        if n == 0 || !k.is_multiple_of(64) {
+            return Err(invalid(format!("gemv nvfp4 tc matrix: n {n} k {k} (k a positive multiple of 64)")));
+        }
+        let (tq, ts) = astral_quant::nvfp4_head_tiles(qs, aux, n as usize, k as usize)?;
+        Ok(Self {
+            ty: GemvType::Nvfp4,
+            n,
+            k,
+            n_mats: 1,
+            qs: DeviceBuffer::from_slice(ctx, &tq)?,
+            aux: DeviceBuffer::from_slice(ctx, &ts)?,
+            mat_scale: Some(DeviceBuffer::from_slice(ctx, &[mat_scale])?),
+            frag: None,
+            mx_scale: None,
+            b128: false,
+            tc_head: true,
+        })
+    }
+
+    /// L1 (v3.0.427): the row-major NVFP4 planes and the matrix factor of a [`GemvMatrix::upload_head_tc`] matrix.
+    pub fn head_tc_planes(&self) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+        if !self.tc_head {
+            return Err(invalid(format!("head_tc_planes: a {:?} matrix without tensor-core tiles", self.ty)));
+        }
+        let (qs, aux) = astral_quant::nvfp4_head_untile(&self.qs.to_vec()?, &self.aux.to_vec()?, self.n as usize, self.k as usize)?;
+        let s = self.mat_scale.as_ref().map(|b| b.to_vec()).transpose()?.and_then(|v| v.first().copied()).unwrap_or(1.0);
+        Ok((qs, aux, s))
     }
 
     pub fn bytes(&self) -> usize {
@@ -455,6 +491,8 @@ fn s8_g_smem(kg: u32) -> u32 {
 pub struct Gemv {
     /// [`GemvType`]'s order: f32, bf16, q8_0, nvfp4, then the six IQ types (Q4-17Q H2a).
     f: [Function; 10],
+    /// L1 (v3.0.427): `astral_gemv_nvfp4_tc` for [`GemvMatrix::tc_head`] matrices.
+    head_tc: Function,
     /// int8-activation (dp4a) kernels for Q8_0 and NVFP4, and the activation quantiser.
     fq: [Function; 2],
     fq_r1: Function,
@@ -841,6 +879,7 @@ impl Gemv {
             fq_s: [f("astral_gemv_nvfp4_s1")?, f("astral_gemv_nvfp4_s2")?, f("astral_gemv_nvfp4_s4")?],
             fq_long: [f("astral_gemv_nvfp4_s1u12")?, f("astral_gemv_nvfp4_s1u9")?],
             fq_mx: f("astral_gemv_mx4_s1")?,
+            head_tc: f("astral_gemv_nvfp4_tc")?,
             fq_mx_w: [f("astral_gemv_mx4_w2")?, f("astral_gemv_mx4_w4")?],
             quant: f("astral_quantize_x_q8")?,
             rb: [f("astral_gemv_f32_rowblock")?, f("astral_gemv_bf16_rowblock")?],
@@ -2842,6 +2881,9 @@ impl Gemv {
     }
 
     fn raw(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32, ids: DevicePtr) -> Result<()> {
+        if m.tc_head {
+            return self.raw_head_tc(stream, m, x, x_stride, y, slots);
+        }
         let (rq, ra) = m.ty.row_bytes(m.k);
         let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x, y);
         let (mut n, mut k) = (m.n, m.k);
@@ -2888,6 +2930,30 @@ impl Gemv {
         // validated at upload and x/y sizes by the callers via `check`; device ids are clamped
         // to n_mats - 1 inside the kernel.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// L1 (v3.0.427): `astral_gemv_nvfp4_tc` over `slots` slots, 8 a launch (one mma column each, so a slot's bits do not
+    /// depend on the grouping).
+    fn raw_head_tc(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32) -> Result<()> {
+        if !x_stride.is_multiple_of(2) || !x.is_multiple_of(8) {
+            return Err(invalid(format!("gemv nvfp4 tc: activations at {x:#x}, stride {x_stride} (float pairs, 8-byte aligned)")));
+        }
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(16).div_ceil(32), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut s0 = 0u32;
+        while s0 < slots {
+            let sl = (slots - s0).min(8);
+            let (mut pq, mut pa) = (m.qs.device_ptr(), m.aux.device_ptr());
+            let (mut px, mut py) = (x + u64::from(s0) * u64::from(x_stride) * 4, y + u64::from(s0) * u64::from(m.n) * 4);
+            let (mut n, mut k, mut xs, mut ns) = (m.n, m.k, x_stride, sl);
+            let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+            let mut params =
+                [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut ns), param(&mut psc)];
+            // SAFETY: params match astral_gemv_nvfp4_tc in gemv.cu; the tile planes were sized by upload_head_tc for n and k,
+            // x / y by the callers via `check` (slots rows of x_stride and of n), and each launch covers slots s0 .. s0 + sl.
+            unsafe { self.head_tc.launch(cfg, stream, &mut params)? };
+            s0 += sl;
+        }
+        Ok(())
     }
 
     /// The shared-matrix kernel (gemv.cu `astral_gemv_bf16_x{2,4,8}`, Q4-17a2 `astral_gemv_q8_0_x{2,4,8}`): B =

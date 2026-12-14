@@ -1031,6 +1031,175 @@ pub fn quantize_modelopt_nvfp4(x: &[f32], n: usize, k: usize, s2: f32) -> Result
     Ok((w, s))
 }
 
+/// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): a BF16 matrix `[n][k]` (little-endian bytes, k % 16 == 0) quantised the ModelOpt NVFP4
+/// way ([`quantize_modelopt_nvfp4`] with the factor [`modelopt_nvfp4_scale2`] of the whole matrix's largest magnitude) into
+/// [`Nvfp4Planes`], on `threads` workers over row ranges. The planes do not depend on `threads`.
+pub fn quantize_bf16_nvfp4(b: &[u8], n: usize, k: usize, threads: usize) -> Result<Nvfp4Planes> {
+    if !k.is_multiple_of(16) || b.len() != n * k * 2 {
+        return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: {} bytes for [{n}][{k}]", b.len())));
+    }
+    let bf = |i: usize| f32::from_bits(u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])) << 16);
+    let rows = n.div_ceil(threads.clamp(1, 64)).max(1);
+    let lost = || AstralError::Invalid("bf16 nvfp4 quantise: a worker panicked".into());
+    let amax = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..n).step_by(rows).map(|r0| s.spawn(move || (r0 * k..(r0 + rows).min(n) * k).fold(0f32, |m, i| m.max(bf(i).abs())))).collect();
+        hs.into_iter().try_fold(0f32, |m, h| h.join().map(|v| if v.is_nan() || m.is_nan() { f32::NAN } else { m.max(v) }).map_err(|_| lost()))
+    })?;
+    if !amax.is_finite() {
+        return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: largest magnitude {amax}")));
+    }
+    let s2 = modelopt_nvfp4_scale2(amax);
+    // Each worker quantises its rows 256 at a time (2 MB of f32 at k = 2048).
+    let parts: Vec<Result<Nvfp4Planes>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..n)
+            .step_by(rows)
+            .map(|r0| {
+                s.spawn(move || -> Result<Nvfp4Planes> {
+                    let r1 = (r0 + rows).min(n);
+                    let (mut qs, mut aux) = (Vec::with_capacity((r1 - r0) * k / 2), Vec::with_capacity((r1 - r0) * k / 16));
+                    for c0 in (r0..r1).step_by(256) {
+                        let c1 = (c0 + 256).min(r1);
+                        let x: Vec<f32> = (c0 * k..c1 * k).map(bf).collect();
+                        let (w, sc) = quantize_modelopt_nvfp4(&x, c1 - c0, k, s2)?;
+                        let p = modelopt_nvfp4_to_planes(&w, &sc, s2, c1 - c0, k)?;
+                        qs.extend_from_slice(&p.qs);
+                        aux.extend_from_slice(&p.aux);
+                    }
+                    Ok(Nvfp4Planes { qs, aux, mat_scale: s2 })
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
+    });
+    let (mut qs, mut aux) = (Vec::with_capacity(n * k / 2), Vec::with_capacity(n * k / 16));
+    for p in parts {
+        let p = p?;
+        qs.extend_from_slice(&p.qs);
+        aux.extend_from_slice(&p.aux);
+    }
+    Ok(Nvfp4Planes { qs, aux, mat_scale: s2 })
+}
+
+/// L1 (v3.0.427): [`Nvfp4Planes`] `qs` / `aux` of `[n][k]` (k % 64 == 0) in the order of gemv.cu `astral_gemv_nvfp4_tc`: per
+/// 16-row tile (rows past n zero) and 64-value group (four 16-value blocks), lane (g = lane / 4, t4 = lane % 4) holds 16
+/// bytes, per block bytes 2 t4 and 2 t4 + 1 of row g, then of row g + 8 (an NVFP4 byte j holds values j and j + 8, so these
+/// are the mma.m16n8k16 A fragment's k = 2 t4, 2 t4 + 1, 2 t4 + 8 and 2 t4 + 9); the scales as the group's four block bytes
+/// per row of the tile. Returns (values, scales) of n.div_ceil(16) * 16 * k / 2 and n.div_ceil(16) * 16 * k / 16 bytes.
+pub fn nvfp4_head_tiles(qs: &[u8], aux: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !k.is_multiple_of(64) || qs.len() != n * k / 2 || aux.len() != n * k / 16 {
+        return Err(AstralError::Invalid(format!("nvfp4 head tiles: n {n} k {k}: {} value / {} scale bytes", qs.len(), aux.len())));
+    }
+    let (mtn, kgn, rb, kb) = (n.div_ceil(16), k / 64, k / 2, k / 16);
+    let (mut tq, mut ts) = (vec![0u8; mtn * 16 * rb], vec![0u8; mtn * 16 * kb]);
+    for mt in 0..mtn {
+        for kg in 0..kgn {
+            let tile = mt * kgn + kg;
+            for lane in 0..32 {
+                let (g, t4) = (lane / 4, lane % 4);
+                for blk in 0..4 {
+                    for (h, r) in [mt * 16 + g, mt * 16 + g + 8].into_iter().enumerate() {
+                        if r < n {
+                            let (src, dst) = (r * rb + (kg * 4 + blk) * 8 + 2 * t4, (tile * 32 + lane) * 16 + blk * 4 + 2 * h);
+                            tq[dst..dst + 2].copy_from_slice(&qs[src..src + 2]);
+                        }
+                    }
+                }
+            }
+            for row in 0..16 {
+                let r = mt * 16 + row;
+                if r < n {
+                    let (src, dst) = (r * kb + kg * 4, (tile * 16 + row) * 4);
+                    ts[dst..dst + 4].copy_from_slice(&aux[src..src + 4]);
+                }
+            }
+        }
+    }
+    Ok((tq, ts))
+}
+
+/// L1 (v3.0.427): the row-major planes back from [`nvfp4_head_tiles`] (the padding rows dropped).
+pub fn nvfp4_head_untile(tq: &[u8], ts: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (mtn, rb, kb) = (n.div_ceil(16), k / 2, k / 16);
+    if !k.is_multiple_of(64) || tq.len() != mtn * 16 * rb || ts.len() != mtn * 16 * kb {
+        return Err(AstralError::Invalid(format!("nvfp4 head untile: n {n} k {k}: {} value / {} scale bytes", tq.len(), ts.len())));
+    }
+    let kgn = k / 64;
+    let (mut qs, mut aux) = (vec![0u8; n * rb], vec![0u8; n * kb]);
+    for mt in 0..mtn {
+        for kg in 0..kgn {
+            let tile = mt * kgn + kg;
+            for lane in 0..32 {
+                let (g, t4) = (lane / 4, lane % 4);
+                for blk in 0..4 {
+                    for (h, r) in [mt * 16 + g, mt * 16 + g + 8].into_iter().enumerate() {
+                        if r < n {
+                            let (dst, src) = (r * rb + (kg * 4 + blk) * 8 + 2 * t4, (tile * 32 + lane) * 16 + blk * 4 + 2 * h);
+                            qs[dst..dst + 2].copy_from_slice(&tq[src..src + 2]);
+                        }
+                    }
+                }
+            }
+            for row in 0..16 {
+                let r = mt * 16 + row;
+                if r < n {
+                    let (dst, src) = (r * kb + kg * 4, (tile * 16 + row) * 4);
+                    aux[dst..dst + 4].copy_from_slice(&ts[src..src + 4]);
+                }
+            }
+        }
+    }
+    Ok((qs, aux))
+}
+
+#[cfg(test)]
+mod head_tile_tests {
+    use super::*;
+
+    #[test]
+    fn tiles_place_fragments_and_round_trip() {
+        let (n, k) = (37usize, 128usize);
+        let qs: Vec<u8> = (0..n * k / 2).map(|i| (i * 131 % 251) as u8).collect();
+        let aux: Vec<u8> = (0..n * k / 16).map(|i| (i * 7 % 0x7e) as u8).collect();
+        let (tq, ts) = nvfp4_head_tiles(&qs, &aux, n, k).unwrap();
+        assert_eq!((tq.len(), ts.len()), (48 * k / 2, 48 * k / 16));
+        // Tile 0, group 1, lane (g 1, t4 2), block 3: bytes 4 and 5 of block 7 of row 1, then of row 9.
+        let (g, t4, kg, blk) = (1usize, 2usize, 1usize, 3usize);
+        let at = (kg * 32 + g * 4 + t4) * 16 + blk * 4;
+        let b = |r: usize, j: usize| qs[r * k / 2 + (kg * 4 + blk) * 8 + 2 * t4 + j];
+        assert_eq!(&tq[at..at + 4], &[b(g, 0), b(g, 1), b(g + 8, 0), b(g + 8, 1)]);
+        // Row 5's scales of group 1 in tile 0.
+        assert_eq!(&ts[(kg * 16 + 5) * 4..(kg * 16 + 5) * 4 + 4], &aux[5 * k / 16 + 4..5 * k / 16 + 8]);
+        // Rows 37..48 of the last tile are zero.
+        let last = 2 * (k / 64);
+        for kg in 0..k / 64 {
+            for lane in 0..32 {
+                let (g, at) = (lane / 4, ((last + kg) * 32 + lane) * 16);
+                for blk in 0..4 {
+                    let o = at + blk * 4;
+                    assert_eq!(&tq[o + 2..o + 4], &[0, 0]);
+                    if 32 + g >= n {
+                        assert_eq!(&tq[o..o + 2], &[0, 0]);
+                    }
+                }
+            }
+        }
+        assert_eq!(nvfp4_head_untile(&tq, &ts, n, k).unwrap(), (qs, aux));
+    }
+
+    #[test]
+    fn bf16_quantise_does_not_depend_on_threads() {
+        let (n, k) = (300usize, 64usize);
+        let b: Vec<u8> = (0..n * k)
+            .flat_map(|i| {
+                let v = ((i * 7919 % 2000) as f32 - 1000.0) * 1e-3;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let (a, c) = (quantize_bf16_nvfp4(&b, n, k, 1).unwrap(), quantize_bf16_nvfp4(&b, n, k, 7).unwrap());
+        assert_eq!((a.qs, a.aux, a.mat_scale.to_bits()), (c.qs, c.aux, c.mat_scale.to_bits()));
+    }
+}
+
 /// Q4-13M: the ModelOpt matrix factor for values whose largest magnitude is `amax`: `amax / (6 * 448)`, or 1
 /// for an all-zero matrix (its blocks then all quantise to zero).
 pub fn modelopt_nvfp4_scale2(amax: f32) -> f32 {

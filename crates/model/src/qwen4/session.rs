@@ -244,6 +244,22 @@ impl Load<'_> {
         self.q8(names)
     }
 
+    /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`, B class): the BF16 matrix `name` quantised to NVFP4 at load
+    /// ([`astral_quant::quantize_bf16_nvfp4`]) and uploaded as tensor-core tiles ([`GemvMatrix::upload_head_tc`]).
+    fn head_nvfp4(&mut self, name: &str) -> Result<GemvMatrix> {
+        let (dtype, shape, b) = self.read(name)?;
+        let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
+        if dtype != "BF16" || !cols.is_multiple_of(64) || b.len() as u64 != rows * cols * 2 {
+            return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with a multiple of 64 columns)", b.len())));
+        }
+        let (n, k) = (*rows as usize, *cols as usize);
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let p = astral_quant::quantize_bf16_nvfp4(&b, n, k, threads)?;
+        let m = GemvMatrix::upload_head_tc(self.ctx, n as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
+        self.bytes += m.bytes();
+        Ok(m)
+    }
+
     /// The BF16 stack `names` as one Q8_0 matrix (see [`Self::dense`]).
     fn q8(&mut self, names: &[String]) -> Result<GemvMatrix> {
         let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
@@ -716,7 +732,14 @@ impl Weights {
             progress(li);
         }
         let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
-        let lm_head = l.dense("lm_head", &["lm_head.weight".to_string()])?;
+        // L1 (v3.0.427, B class): ASTRAL_Q4_HEAD=nvfp4 quantises the LM head to NVFP4 at load and runs it on tensor cores
+        // (gemv.cu astral_gemv_nvfp4_tc: half the bytes of the Q8_0 head, the same bits for any number of tokens a launch).
+        let head_nv = match std::env::var("ASTRAL_Q4_HEAD").as_deref() {
+            Err(_) | Ok("" | "dense") => false,
+            Ok("nvfp4") => true,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD={v} (dense or nvfp4)"))),
+        };
+        let lm_head = if head_nv { l.head_nvfp4("lm_head.weight")? } else { l.dense("lm_head", &["lm_head.weight".to_string()])? };
         let bytes = l.bytes;
         let dense = match &overlay {
             None => dense,
@@ -729,6 +752,7 @@ impl Weights {
                 format!("{dense} + overlay {}", used.len())
             }
         };
+        let dense = if head_nv { format!("{dense} + head nvfp4") } else { dense };
         let arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
         let experts = match &l.experts_gguf {
             None => "nvfp4".to_string(),
