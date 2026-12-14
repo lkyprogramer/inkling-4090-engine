@@ -752,6 +752,8 @@ pub struct Gemv {
     /// Q4-21 (`ASTRAL_Q4_S8_LW=1` / `2` / `4`): `astral_gemm_q8_0_s8_lw` / `_lw2` (128 registers) / `_lw4` (128-byte runs,
     /// dynamic shared memory), s8_lc with 64- or 128-byte row runs per stage (same bits; K % 256); 0 = off.
     s8_lw_fn: [Function; 3],
+    /// L4 (v3.0.435): `astral_gemm_q6_s8_lw`, `s8_lw_fn[0]` on six-bit rows (no unpacked copy).
+    s8_lw_q6: Function,
     /// Q4-21 (`ASTRAL_Q4_S8_LW=5` / `6`): `astral_gemm_q8_0_s8_lwn`, s8_lw on 128 x 256 tiles (the same bits), for n >= 2048 (5) or every n (6).
     s8_lwn_fn: Function,
     s8_lw: u8,
@@ -1228,6 +1230,7 @@ impl Gemv {
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             s8_lc_fn: f("astral_gemm_q8_0_s8_lc")?,
             // Two 47 KB blocks per SM need the largest shared-memory carveout.
+            s8_lw_q6: f("astral_gemm_q6_s8_lw")?,
             s8_lw_fn: {
                 let a = [f("astral_gemm_q8_0_s8_lw")?, f("astral_gemm_q8_0_s8_lw2")?, f("astral_gemm_q8_0_s8_lw4")?];
                 a.iter().try_for_each(|x| x.set_carveout(100))?;
@@ -1845,7 +1848,7 @@ impl Gemv {
             return Err(invalid(format!("gemm s8: y holds {}, need {} x {}", y.dlen(), rows, m.n)));
         }
         let (pq8, pd) = x.planes();
-        let (mut pq, mut pa, mut px, mut pxd, mut py) = (self.q6_planes(stream, m)?, m.aux.device_ptr(), pq8, pd, y.dptr());
+        let (mut pq, mut pa, mut px, mut pxd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), pq8, pd, y.dptr());
         let (mut n, mut k, mut t) = (m.n, m.k, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
         let ks = self.s8_ks;
@@ -1866,6 +1869,13 @@ impl Gemv {
             (&self.s8_lc_fn, 0)
         } else {
             (&self.s8_l_fn, 0)
+        };
+        // L4: a six-bit matrix runs s8_lw's six-bit form on its packed rows, or another kernel on its unpacked Q8_0 copy.
+        let f = if m.q6 && std::ptr::eq(f, &self.s8_lw_fn[0]) {
+            &self.s8_lw_q6
+        } else {
+            pq = self.q6_planes(stream, m)?;
+            f
         };
         let bn = if lwn && !(m.b128 && m.k.is_multiple_of(128)) && !(ks > 1 && (m.k / 32).is_multiple_of(ks)) { 256 } else { 128 };
         let cfg = LaunchConfig { grid: (m.n.div_ceil(bn), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: smem };

@@ -4974,6 +4974,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lc(const u
 // A chunk's buffer is rewritten by the issue of stage 2c + 4 (at iteration 2c + 3) after every thread passed the barrier ending
 // iteration 2c + 1, its last reader. 47 KB of static shared memory: two blocks per SM.
 #define S8W_LD 80   // int8 smem row: 64 + 16 pad (16-byte aligned; 8 rows of an ldmatrix phase hit distinct banks)
+template <bool Q6 = false>
 __device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
                                                 const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, unsigned T,
                                                 const float* __restrict__ mat_scale) {
@@ -4990,16 +4991,34 @@ __device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const
     const unsigned lr = tid >> 2, lc = (tid & 3u) * 16u, sr = tid & 127u;   // rows lr and lr + 64, bytes lc .. lc + 15 of the stage
     const signed char* ga0 = xq + (u64)min(m0 + lr, T - 1u) * K + lc;
     const signed char* ga1 = xq + (u64)min(m0 + lr + 64u, T - 1u) * K + lc;
-    const u8* gb0 = qs + (u64)min(n0 + lr, N - 1u) * K + lc;
-    const u8* gb1 = qs + (u64)min(n0 + lr + 64u, N - 1u) * K + lc;
+    const u64 rb = Q6 ? 3u * (K >> 2) : K;   // L4: a six-bit row is 3 K / 4 bytes (nibbles, then bit pairs)
+    const u8* gb0 = qs + (u64)min(n0 + lr, N - 1u) * rb + (Q6 ? 0u : lc);
+    const u8* gb1 = qs + (u64)min(n0 + lr + 64u, N - 1u) * rb + (Q6 ? 0u : lc);
+    // L4 (Q6): the 16 values lc .. lc + 15 of stage s of rows lr and lr + 64: 8 bytes of nibbles, 4 of bit pairs each, loaded
+    // into registers one stage ahead and stored unpacked (the int8 bytes cp.async brings for Q8_0) after the stage before it.
+    uint2 l0 = make_uint2(0u, 0u), l1 = make_uint2(0u, 0u);
+    unsigned h0 = 0u, h1 = 0u;
+    auto load6 = [&](unsigned s) {
+        const unsigned lo = s * 32u + (lc >> 1), hi = (K >> 1) + s * 16u + (lc >> 2);
+        l0 = __ldg(reinterpret_cast<const uint2*>(gb0 + lo)); h0 = __ldg(reinterpret_cast<const unsigned*>(gb0 + hi));
+        l1 = __ldg(reinterpret_cast<const uint2*>(gb1 + lo)); h1 = __ldg(reinterpret_cast<const unsigned*>(gb1 + hi));
+    };
+    auto store6 = [&](unsigned buf) {
+        uint2 a = q6_unpack8(l0.x, h0 & 0xffffu), b = q6_unpack8(l0.y, h0 >> 16);
+        *reinterpret_cast<uint4*>(&bs[buf][lr][lc]) = make_uint4(a.x, a.y, b.x, b.y);
+        a = q6_unpack8(l1.x, h1 & 0xffffu); b = q6_unpack8(l1.y, h1 >> 16);
+        *reinterpret_cast<uint4*>(&bs[buf][lr + 64u][lc]) = make_uint4(a.x, a.y, b.x, b.y);
+    };
     const float* gx = xd + (u64)min(m0 + sr, T - 1u) * kb;
     const u16* gw = sc + (u64)min(n0 + sr, N - 1u) * kb;
     auto issue = [&](unsigned buf, unsigned s) {
         const u64 o = (u64)s * 64u;
         cp_async16(&as[buf][lr][lc], ga0 + o);
         cp_async16(&as[buf][lr + 64u][lc], ga1 + o);
-        cp_async16(&bs[buf][lr][lc], gb0 + o);
-        cp_async16(&bs[buf][lr + 64u][lc], gb1 + o);
+        if constexpr (!Q6) {
+            cp_async16(&bs[buf][lr][lc], gb0 + o);
+            cp_async16(&bs[buf][lr + 64u][lc], gb1 + o);
+        }
         if ((s & 1u) == 0u) {   // blocks 2s .. 2s + 3: chunk s / 2
             const unsigned cb = (s >> 1) & 1u, k = 2u * s;
             if (tid < 128u) cp_async16(&xs[cb][sr][0], gx + k);
@@ -5013,10 +5032,15 @@ __device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
     issue(0u, 0u);
+    if constexpr (Q6) {
+        load6(0u);
+        store6(0u);
+    }
     for (unsigned st = 0; st < ns; ++st) {
         const unsigned buf = st & 1u, cb = (st >> 1) & 1u;
         if (st + 1u < ns) {
             issue(buf ^ 1u, st + 1u);
+            if constexpr (Q6) load6(st + 1u);
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();
@@ -5049,6 +5073,10 @@ __device__ __forceinline__ void gemm_q8_0_s8_lw(const u8* __restrict__ qs, const
                 }
             }
         }
+        // bs[buf ^ 1] was last read in iteration st - 1, which every thread finished at its closing barrier.
+        if constexpr (Q6) {
+            if (st + 1u < ns) store6(buf ^ 1u);
+        }
         __syncthreads();
     }
     const float ms = mat_scale ? mat_scale[0] : 1.0f;
@@ -5075,6 +5103,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_s8_lw(const u
                                                                         float* __restrict__ y, unsigned N, unsigned K, unsigned T,
                                                                         const float* __restrict__ mat_scale) { PDL_WAIT();
     gemm_q8_0_s8_lw(qs, aux, xq, xd, y, N, K, T, mat_scale);
+}
+// L4 (v3.0.435): the same on six-bit dense rows (unpacked into the weight tile; the same bits).
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_q6_s8_lw(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                      const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                                                      float* __restrict__ y, unsigned N, unsigned K, unsigned T,
+                                                                      const float* __restrict__ mat_scale) { PDL_WAIT();
+    gemm_q8_0_s8_lw<true>(qs, aux, xq, xd, y, N, K, T, mat_scale);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_S8_LWN=1): astral_gemm_q8_0_s8_lw on 128-token x 256-row tiles (warp tiles 64 x 64), so each block's token

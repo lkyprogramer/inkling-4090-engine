@@ -2040,7 +2040,8 @@ fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
 /// L4 (v3.0.435, ASTRAL_Q4_DENSE_Q6): a six-bit dense matrix (values in -31..=31, as ASTRAL_Q4_DENSE_LOW_MAX=31 makes them) packed
 /// by `pack_q6_rows` against the same values in Q8_0, bit for bit: `launch_ids` of 1 to 8 tokens (the one-slot kernel, then the
 /// shared-matrix kernels, 2 / 4 / 8 slots, with 1 and with 4 rows per warp as ASTRAL_Q8_WARP_ROWS sets them), and `launch_tf32`
-/// of 12, 40 and 200 tokens (tf32 on the unpacked copy; f16 on the packed rows) and 300 tokens (the int8 GEMM on the unpacked copy).
+/// of 12, 40 and 200 tokens (tf32 on the unpacked copy; f16 on the packed rows) and 300 tokens (the int8 GEMM s8_l on the unpacked
+/// copy, s8_lw on the packed rows).
 fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut g = Gemv::new(&reg)?;
@@ -2082,8 +2083,9 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     }
     g.set_dense_s8(true);
     g.reserve_s8_workspace(ctx, k as u32, 512)?;
-    for f16 in [false, true] {
+    for (f16, lw) in [(false, 0u8), (true, 1)] {
         g.set_q8_f16(f16);
+        g.set_s8_lw(lw);
         for t in [12usize, 40, 200, 300] {
             let run = |m: &GemvMatrix| -> Result<Vec<f32>> {
                 let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
@@ -2095,13 +2097,17 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             let d = bits(&a, &b);
             bad += d;
             if d > 0 || a.iter().all(|v| *v == 0.0) {
-                notes.push(format!("gemm f16 {f16} t {t}: {d} (zero {})", a.iter().all(|v| *v == 0.0)));
+                notes.push(format!("gemm f16 {f16} lw {lw} t {t}: {d} (zero {})", a.iter().all(|v| *v == 0.0)));
             }
         }
     }
     out.push(exact(
         "astral_gemv_q6",
-        format!("six-bit dense n{n} k{k}: 1 to 8 tokens (one-slot and shared kernels) and 40 / 300-token GEMMs bit for bit Q8_0 ({} vs {} bytes)", m6.qs.bytes(), m8.qs.bytes()),
+        format!(
+            "six-bit dense n{n} k{k}: 1 to 8 tokens (one-slot and shared kernels) and 12 to 300-token GEMMs (tf32 / f16 / s8_l / s8_lw) bit for bit Q8_0 ({} vs {} bytes)",
+            m6.qs.bytes(),
+            m8.qs.bytes()
+        ),
         bad == 0 && notes.is_empty(),
         Some(if notes.is_empty() { "all equal".to_string() } else { notes.join("; ") }),
     ));
