@@ -990,7 +990,8 @@ impl Par {
 /// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>` for one-token
 /// launches, off by default; `ASTRAL_Q4_AHEAD_V=<blocks>` for verify launches of 2 to 8 tokens, default the same;
 /// `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads; L1 v3.0.426: `ASTRAL_Q4_AHEAD_VMAX=<t>`, default 8, limits
-/// the verify read-ahead to launches of at most t tokens: it helps at 2 tokens and costs from 4). At a visit's start a
+/// the verify read-ahead to launches of at most t tokens: it helps at 2 tokens and costs from 4; `ASTRAL_Q4_AHEAD_VHC=<blocks>`,
+/// default 0, reads only the HC matrices (dz and up) ahead for the wider verify launches). At a visit's start a
 /// side lane reads the rest of the visit's dense weights (the mixer's output projection, the MoE
 /// gated residual, the router and the shared expert), then the next visit's first (its gated residual
 /// and the mixer's input projections), while the kernels before them leave bandwidth unused. Reads
@@ -1006,6 +1007,7 @@ struct Ahead {
     grid: u32,
     grid_v: u32,
     vmax: usize,
+    grid_hc: u32,
     budget: usize,
     /// Q4-19b: also read the HC mixers' BF16 up matrices (`ASTRAL_Q4_AHEAD_UP=1`).
     up: bool,
@@ -1025,6 +1027,10 @@ impl Ahead {
             Err(_) => 8,
             Ok(v) => v.parse::<usize>().ok().filter(|t| (1..=16).contains(t)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VMAX={v} (1 to 16 tokens)")))?,
         };
+        let grid_hc = match std::env::var("ASTRAL_Q4_AHEAD_VHC").as_deref() {
+            Err(_) => 0,
+            Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VHC={v} (0 to 1024 blocks)")))?,
+        };
         let mb = match std::env::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
             Err(_) => 64,
             Ok(v) => v.parse::<usize>().ok().filter(|m| (1..=1024).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_MB={v} (1 to 1024)")))?,
@@ -1040,6 +1046,7 @@ impl Ahead {
             grid,
             grid_v,
             vmax,
+            grid_hc,
             budget: mb << 20,
             up: match std::env::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
                 Err(_) | Ok("0") => false,
@@ -1052,12 +1059,12 @@ impl Ahead {
     /// Queues the read of `tail` (the rest of this visit's layer) then `head` (the next visit's) on a lane
     /// forked from `stream`, up to the byte budget.
     fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, t: usize, tail: &Layer, head: Option<&Layer>) -> Result<()> {
-        let grid = if t == 1 {
-            self.grid
+        let (grid, hc_only) = if t == 1 {
+            (self.grid, false)
         } else if t <= self.vmax {
-            self.grid_v
+            (self.grid_v, false)
         } else {
-            0
+            (self.grid_hc, true)
         };
         if grid == 0 {
             return Ok(());
@@ -1069,28 +1076,37 @@ impl Ahead {
                 p.push((m.aux.device_ptr(), m.aux.bytes()));
             }
         };
-        match &tail.mixer {
-            Mixer::Gdn { out, .. } => mat(out, &mut parts),
-            Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
-        }
-        mat(&tail.mlp_hc.dz, &mut parts);
-        if self.up {
+        if hc_only {
+            mat(&tail.mlp_hc.dz, &mut parts);
             parts.push((tail.mlp_hc.up.device_ptr(), tail.mlp_hc.up.bytes()));
-        }
-        mat(&tail.moe.router, &mut parts);
-        mat(&tail.moe.shared_gu, &mut parts);
-        mat(&tail.moe.shared_down, &mut parts);
-        if let Some(n) = head {
-            mat(&n.attn_hc.dz, &mut parts);
-            if self.up {
+            if let Some(n) = head {
+                mat(&n.attn_hc.dz, &mut parts);
                 parts.push((n.attn_hc.up.device_ptr(), n.attn_hc.up.bytes()));
             }
-            match &n.mixer {
-                Mixer::Gdn { wqkvz, wab, .. } => {
-                    mat(wqkvz, &mut parts);
-                    mat(wab, &mut parts);
+        } else {
+            match &tail.mixer {
+                Mixer::Gdn { out, .. } => mat(out, &mut parts),
+                Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
+            }
+            mat(&tail.mlp_hc.dz, &mut parts);
+            if self.up {
+                parts.push((tail.mlp_hc.up.device_ptr(), tail.mlp_hc.up.bytes()));
+            }
+            mat(&tail.moe.router, &mut parts);
+            mat(&tail.moe.shared_gu, &mut parts);
+            mat(&tail.moe.shared_down, &mut parts);
+            if let Some(n) = head {
+                mat(&n.attn_hc.dz, &mut parts);
+                if self.up {
+                    parts.push((n.attn_hc.up.device_ptr(), n.attn_hc.up.bytes()));
                 }
-                Mixer::Qsa { wqkvi, .. } => mat(wqkvi, &mut parts),
+                match &n.mixer {
+                    Mixer::Gdn { wqkvz, wab, .. } => {
+                        mat(wqkvz, &mut parts);
+                        mat(wab, &mut parts);
+                    }
+                    Mixer::Qsa { wqkvi, .. } => mat(wqkvi, &mut parts),
+                }
             }
         }
         let mut s = AheadSpans::default();
