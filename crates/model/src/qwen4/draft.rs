@@ -656,17 +656,24 @@ impl GpuDraft {
 }
 
 impl GpuDraft {
-    /// Q4-18: copies the context ring (every layer's K, then every layer's V) into `dst`, allocated on first use.
+    /// Q4-18: copies the context ring (every layer's K, then every layer's V) into `dst`, allocated on first use. Every copy is
+    /// allocated before `dst` takes any, and a `dst` of another shape is replaced, so a failed allocation leaves `dst` empty (the
+    /// next save allocates again; [`GpuDraft::load_ring`] refuses it) and never a short ring that later saves would copy into.
     pub fn save_ring(&self, ctx: &std::sync::Arc<Context>, st: &Stream, dst: &mut Vec<DeviceBuffer<f32>>) -> Result<()> {
-        if dst.is_empty() {
-            for b in self.kc.iter().chain(&self.vc) {
-                dst.push(DeviceBuffer::<f32>::zeroed(ctx, b.len())?);
-            }
+        let whole = dst.len() == self.kc.len() + self.vc.len() && dst.iter().zip(self.kc.iter().chain(&self.vc)).all(|(d, s)| d.len() == s.len());
+        if !whole {
+            dst.clear();
+            *dst = self.kc.iter().chain(&self.vc).map(|b| DeviceBuffer::<f32>::zeroed(ctx, b.len())).collect::<Result<Vec<_>>>()?;
         }
         for (d, s) in dst.iter_mut().zip(self.kc.iter().chain(&self.vc)) {
             d.copy_from_device_async(s, st)?;
         }
         Ok(())
+    }
+
+    /// Device bytes of a [`GpuDraft::save_ring`] copy.
+    pub fn ring_bytes(&self) -> usize {
+        self.kc.iter().chain(&self.vc).map(DeviceBuffer::bytes).sum()
     }
 
     /// Q4-18: the context ring back from a [`GpuDraft::save_ring`] copy.

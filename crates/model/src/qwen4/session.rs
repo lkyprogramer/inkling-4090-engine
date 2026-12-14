@@ -2687,7 +2687,7 @@ impl Session {
     }
 
     /// Q4-23: device bytes [`Session::park`] takes for `n` tokens and the prompt-end checkpoint a parked conversation keeps
-    /// beside it (an estimate: the draft's ring counted at 64 MiB per copy).
+    /// beside it (the draft's ring at its own size, [`GpuDraft::ring_bytes`]).
     pub fn park_bytes(&self, n: usize) -> usize {
         let q = &self.w.spec.qsa;
         let (cmp, idim) = (q.compress as usize, q.index_head_dim as usize);
@@ -2710,8 +2710,13 @@ impl Session {
             .sum::<usize>()
             + self.ple_conv.iter().map(DeviceBuffer::bytes).sum::<usize>()
             + self.qsa.len() * 4 * (cmp - 1) * idim
-            + if self.draft.is_some() { 64 << 20 } else { 0 };
+            + self.draft.as_ref().map_or(0, GpuDraft::ring_bytes);
         rows + 2 * fixed
+    }
+
+    /// Device bytes free now (`cuMemGetInfo`), for [`Session::park`]'s admission.
+    pub fn device_free(&self) -> Result<usize> {
+        Ok(self.ctx.mem_info()?.0)
     }
 
     /// Q4-23 (`ASTRAL_Q4_PARK`): the state at the committed boundary copied to device buffers of its own: the QSA K / V rows and

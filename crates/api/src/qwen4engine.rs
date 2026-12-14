@@ -79,6 +79,9 @@ impl Lane {
 /// A parked conversation unused for this many requests goes first when room is needed.
 const PARK_STALE: u64 = 64;
 
+/// Device bytes left free beside a new parked state (the next prompt-end checkpoint and other small allocations).
+const PARK_SLACK: usize = 256 << 20;
+
 impl Park {
     fn bytes(&self) -> usize {
         self.lanes.iter().map(Lane::bytes).sum()
@@ -87,13 +90,20 @@ impl Park {
     /// Drops parked states until `need` more bytes fit: stale ones first, then the shortest (cheapest to prefill again).
     fn make_room(&mut self, need: usize) -> usize {
         let mut gone = 0;
-        while !self.lanes.is_empty() && self.bytes() + need > self.budget {
-            let clock = self.clock;
-            let i = (0..self.lanes.len()).min_by_key(|&i| (clock.saturating_sub(self.lanes[i].used) <= PARK_STALE, self.lanes[i].chain.held())).expect("not empty");
-            self.lanes.remove(i);
+        while self.bytes() + need > self.budget && self.drop_one() {
             gone += 1;
         }
         gone
+    }
+
+    /// Drops the parked state [`Park::make_room`] would drop first; false when there is none.
+    fn drop_one(&mut self) -> bool {
+        let clock = self.clock;
+        let Some(i) = (0..self.lanes.len()).min_by_key(|&i| (clock.saturating_sub(self.lanes[i].used) <= PARK_STALE, self.lanes[i].chain.held())) else {
+            return false;
+        };
+        self.lanes.remove(i);
+        true
     }
 }
 
@@ -113,9 +123,15 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     let target = best.map(|(_, i)| park.lanes.remove(i));
     let mut did = "";
     if keep && let Some(n) = held {
+        // The budget counts the lanes without the target (its buffers go once it is unparked below), but until then they are still
+        // on the device: the copy must also fit in what the device has free now, with PARK_SLACK to spare. Lanes are dropped only
+        // when that lets it fit (the budget first, then the free memory).
         let need = s.park_bytes(n);
-        park.make_room(need);
-        if park.bytes() + need <= park.budget {
+        if need <= park.budget && s.device_free()? + park.bytes() >= need + PARK_SLACK {
+            park.make_room(need);
+            while s.device_free()? < need + PARK_SLACK && park.drop_one() {}
+        }
+        if park.bytes() + need <= park.budget && s.device_free()? >= need + PARK_SLACK {
             match s.park() {
                 Ok(state) => {
                     let chain = pc.take_chain()?;
