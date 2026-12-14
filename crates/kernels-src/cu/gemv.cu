@@ -69,6 +69,32 @@ __device__ __forceinline__ float ue4m3_half(unsigned x) {
                    : __uint_as_float(((e + 119u) << 23) | (m << 20)); // (1 + m/8) * 2^(e-7) * 0.5
 }
 
+// L4 (v3.0.435, ASTRAL_Q4_DENSE_Q6): a six-bit dense row of K values is K / 2 bytes of low nibbles (byte b: value 2 b in the
+// low nibble, 2 b + 1 in the high one) then K / 4 bytes of high bit pairs (u16 i: value 8 i + j in bits 2 j, 2 j + 1); a value is
+// the six-bit two's complement (u6 ^ 32) - 32. Its block scales are the Q8_0 plane. q6_unpack8 gives the eight values of group i
+// (lo = the group's u32 of nibbles, hi = its u16 of bit pairs) as the eight int8 bytes a Q8_0 row holds there, so every kernel
+// that reads them sums exactly what it sums for the same values in Q8_0.
+__device__ __forceinline__ uint2 q6_unpack8(unsigned lo, unsigned hi) {
+    const unsigned e = lo & 0x0f0f0f0fu, o = (lo >> 4) & 0x0f0f0f0fu;
+    unsigned h0 = hi & 0xffu, h1 = (hi >> 8) & 0xffu;
+    h0 = (h0 | (h0 << 12)) & 0x000f000fu;
+    h0 = (h0 | (h0 << 6)) & 0x03030303u;
+    h1 = (h1 | (h1 << 12)) & 0x000f000fu;
+    h1 = (h1 | (h1 << 6)) & 0x03030303u;
+    uint2 r;
+    r.x = __vsub4((__byte_perm(e, o, 0x5140u) | (h0 << 4)) ^ 0x20202020u, 0x20202020u);
+    r.y = __vsub4((__byte_perm(e, o, 0x7362u) | (h1 << 4)) ^ 0x20202020u, 0x20202020u);
+    return r;
+}
+// Group i of the six-bit row at `row` (K values), through the read-only (__ldg) or L2-only (__ldcg) path.
+template <bool CG>
+__device__ __forceinline__ uint2 q6_load8(const u8* __restrict__ row, unsigned K, unsigned i) {
+    const unsigned* lo = reinterpret_cast<const unsigned*>(row);
+    const u16* hi = reinterpret_cast<const u16*>(row + (K >> 1));
+    if constexpr (CG) return q6_unpack8(__ldcg(lo + i), __ldcg(hi + i));
+    else return q6_unpack8(__ldg(lo + i), __ldg(hi + i));
+}
+
 template <int WT, bool ILP = false>
 __device__ __forceinline__ void gemv(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
                                      float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux, unsigned x_stride,
@@ -152,6 +178,21 @@ __device__ __forceinline__ void gemv(const u8* __restrict__ qs, const u8* __rest
             p = fmaf((float)(signed char)(q.y >> 16), b1.z, p); p = fmaf((float)(signed char)(q.y >> 24), b1.w, p);
             acc = fmaf(d, p, acc);
         }
+    } else if constexpr (WT == 4) {  // L4: six-bit dense (n_mats 1, K % 32 == 0), summed exactly as the Q8_0 branch above
+        const u8* wq = qs + (u64)n * (3u * (K >> 2));
+        const u16* wd = reinterpret_cast<const u16*>(aux) + (u64)n * (K >> 5);
+        for (unsigned i = lane; i < (K >> 3); i += 32u) {
+            const uint2 q = q6_load8<false>(wq, K, i);
+            const float d = __half2float(__ushort_as_half(__ldg(wd + (i >> 2))));
+            const float4 b0 = __ldg(reinterpret_cast<const float4*>(xs) + 2 * i);
+            const float4 b1 = __ldg(reinterpret_cast<const float4*>(xs) + 2 * i + 1);
+            float p = 0.0f;
+            p = fmaf((float)(signed char)(q.x), b0.x, p);       p = fmaf((float)(signed char)(q.x >> 8), b0.y, p);
+            p = fmaf((float)(signed char)(q.x >> 16), b0.z, p); p = fmaf((float)(signed char)(q.x >> 24), b0.w, p);
+            p = fmaf((float)(signed char)(q.y), b1.x, p);       p = fmaf((float)(signed char)(q.y >> 8), b1.y, p);
+            p = fmaf((float)(signed char)(q.y >> 16), b1.z, p); p = fmaf((float)(signed char)(q.y >> 24), b1.w, p);
+            acc = fmaf(d, p, acc);
+        }
     } else {  // NVFP4, K % 64 == 0: each lane takes one 16-element sub-block (8 bytes + 1 scale)
         const u8* wq = qs + e * mat_qs + (u64)n * (K >> 1);
         const u8* wd = aux + e * mat_aux + (u64)n * (K >> 4);
@@ -191,6 +232,18 @@ GEMV_ENTRY(astral_gemv_f32, 0)
 GEMV_ENTRY(astral_gemv_bf16, 1)
 GEMV_ENTRY(astral_gemv_q8_0, 2)
 GEMV_ENTRY(astral_gemv_nvfp4, 3)
+GEMV_ENTRY(astral_gemv_q6, 4)
+// L4 (v3.0.435): a six-bit dense matrix (N rows of K) unpacked to the Q8_0 values plane [N][K] (for the prefill GEMMs, which then
+// read it with the matrix's own scales). One thread per group of 8 values; grid = ceil(N K / 8 / 256).
+extern "C" __global__ void __launch_bounds__(256) astral_q6_to_q8(const u8* __restrict__ qs6, u8* __restrict__ qs8, unsigned N, unsigned K) {
+    PDL_WAIT();
+    const unsigned gpr = K >> 3;
+    const u64 g = (u64)blockIdx.x * 256u + threadIdx.x;
+    if (g >= (u64)N * gpr) return;
+    const u64 n = g / gpr;
+    const unsigned i = (unsigned)(g - n * gpr);
+    reinterpret_cast<uint2*>(qs8 + n * K)[i] = q6_load8<true>(qs6 + n * (3u * (K >> 2)), K, i);
+}
 // Q4-21 (ASTRAL_Q4_GEMV_ST=1): the BF16 GEMV with every block's rows (2 per block, 4 warps) copied whole into shared memory by
 // cp.async before any product, so a row's loads are all in flight at once instead of one 256-byte stride per loop step (ncu9: the
 // decode HC dz GEMV at 39% DRAM, occupancy 16%, latency bound). Warp w < 2 then sums row w exactly as gemv<1> (lane strides of 4
@@ -1100,7 +1153,7 @@ GEMV_SHARED_ENTRY(astral_gemv_bf16_x8, 8)
 // runs in exactly gemv<2>'s order (the 8-term fmaf chain p, acc = fmaf(d, p, acc) over i = lane, lane + 32, ...,
 // then the xor tree), so its bits equal the one-slot kernel's for any B and any grouping of the slots.
 // grid = (ceil(N / 8), ceil(slots / B)); mirrored by Gemv::raw_shared in crates/kernels/src/ops.rs.
-template <unsigned B>
+template <unsigned B, bool Q6 = false>
 __device__ __forceinline__ void gemv_q8_0_shared(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
                                                  float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned slots,
                                                  const float* __restrict__ mat_scale) {
@@ -1109,14 +1162,16 @@ __device__ __forceinline__ void gemv_q8_0_shared(const u8* __restrict__ qs, cons
     if (n >= N) return;
     const unsigned s0 = blockIdx.y * B;
     const unsigned nb = min(B, slots - s0);
-    const u8* wq = qs + (u64)n * K;
+    const u8* wq = qs + (u64)n * (Q6 ? 3u * (K >> 2) : K);
     const u16* wd = reinterpret_cast<const u16*>(aux) + (u64)n * (K >> 5);
     const float* xs = x + (u64)s0 * x_stride;
     float acc[B];
 #pragma unroll
     for (unsigned b = 0; b < B; ++b) acc[b] = 0.0f;
     for (unsigned i = lane; i < (K >> 3); i += 32u) {
-        const uint2 q = __ldcg(reinterpret_cast<const uint2*>(wq) + i);
+        uint2 q;
+        if constexpr (Q6) q = q6_load8<true>(wq, K, i);
+        else q = __ldcg(reinterpret_cast<const uint2*>(wq) + i);
         const float d = __half2float(__ushort_as_half(__ldcg(wd + (i >> 2))));
         const float w0 = (float)(signed char)(q.x), w1 = (float)(signed char)(q.x >> 8), w2 = (float)(signed char)(q.x >> 16),
                     w3 = (float)(signed char)(q.x >> 24), w4 = (float)(signed char)(q.y), w5 = (float)(signed char)(q.y >> 8),
@@ -1150,6 +1205,16 @@ __device__ __forceinline__ void gemv_q8_0_shared(const u8* __restrict__ qs, cons
 GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x2, 2)
 GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x4, 4)
 GEMV_Q8_SHARED_ENTRY(astral_gemv_q8_0_x8, 8)
+// L4 (v3.0.435): the same for six-bit dense rows (q6_load8), the same sums.
+#define GEMV_Q6_SHARED_ENTRY(NAME, B)                                                                          \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, \
+        unsigned N, unsigned K, unsigned x_stride, unsigned slots, const float* __restrict__ mat_scale) { PDL_WAIT(); \
+        gemv_q8_0_shared<B, true>(qs, aux, x, y, N, K, x_stride, slots, mat_scale);                            \
+    }
+GEMV_Q6_SHARED_ENTRY(astral_gemv_q6_x2, 2)
+GEMV_Q6_SHARED_ENTRY(astral_gemv_q6_x4, 4)
+GEMV_Q6_SHARED_ENTRY(astral_gemv_q6_x8, 8)
 
 // L1 (v3.0.427, ASTRAL_Q4_HEAD=nvfp4, B class): the NVFP4 LM head on tensor cores for launches of 1 to 8 tokens (Gemv loops
 // over groups of 8). The weights in mma.m16n8k16 A-fragment order (astral_quant::nvfp4_head_tiles): per 16-row tile and 64-value
@@ -1278,7 +1343,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemv_head_scatter(const
 // byte drops R-fold (the x8 kernel loads 512 activation bytes per 8 weight bytes). Each row's sum keeps the same lanes,
 // the same i order and the same fmaf chain, so its bits equal gemv_q8_0_shared's (and the one-slot kernel's).
 // grid = (ceil(N / (8 R)), ceil(slots / B)); mirrored by Gemv::raw_shared in crates/kernels/src/ops.rs.
-template <unsigned B, unsigned R>
+template <unsigned B, unsigned R, bool Q6 = false>
 __device__ __forceinline__ void gemv_q8_0_shared_r(const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x,
                                                    float* __restrict__ y, unsigned N, unsigned K, unsigned x_stride, unsigned slots,
                                                    const float* __restrict__ mat_scale) {
@@ -1293,7 +1358,7 @@ __device__ __forceinline__ void gemv_q8_0_shared_r(const u8* __restrict__ qs, co
 #pragma unroll
     for (unsigned r = 0; r < R; ++r) {
         const unsigned n = min(n0 + r, N - 1u);  // rows past N repeat the last row; their sums are not stored
-        wq[r] = qs + (u64)n * K;
+        wq[r] = qs + (u64)n * (Q6 ? 3u * (K >> 2) : K);
         wd[r] = reinterpret_cast<const u16*>(aux) + (u64)n * (K >> 5);
     }
     float acc[R][B];
@@ -1305,7 +1370,9 @@ __device__ __forceinline__ void gemv_q8_0_shared_r(const u8* __restrict__ qs, co
         float w[R][8], d[R];
 #pragma unroll
         for (unsigned r = 0; r < R; ++r) {
-            const uint2 q = __ldcg(reinterpret_cast<const uint2*>(wq[r]) + i);
+            uint2 q;
+            if constexpr (Q6) q = q6_load8<true>(wq[r], K, i);
+            else q = __ldcg(reinterpret_cast<const uint2*>(wq[r]) + i);
             d[r] = __half2float(__ushort_as_half(__ldcg(wd[r] + (i >> 2))));
             w[r][0] = (float)(signed char)(q.x); w[r][1] = (float)(signed char)(q.x >> 8);
             w[r][2] = (float)(signed char)(q.x >> 16); w[r][3] = (float)(signed char)(q.x >> 24);
@@ -1349,6 +1416,19 @@ GEMV_Q8_SHARED_R_ENTRY(astral_gemv_q8_0_x8r2, 8, 2)
 GEMV_Q8_SHARED_R_ENTRY(astral_gemv_q8_0_x2r4, 2, 4)
 GEMV_Q8_SHARED_R_ENTRY(astral_gemv_q8_0_x4r4, 4, 4)
 GEMV_Q8_SHARED_R_ENTRY(astral_gemv_q8_0_x8r4, 8, 4)
+// L4 (v3.0.435): the same for six-bit dense rows.
+#define GEMV_Q6_SHARED_R_ENTRY(NAME, B, R)                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                    \
+        const u8* __restrict__ qs, const u8* __restrict__ aux, const float* __restrict__ x, float* __restrict__ y, \
+        unsigned N, unsigned K, unsigned x_stride, unsigned slots, const float* __restrict__ mat_scale) { PDL_WAIT(); \
+        gemv_q8_0_shared_r<B, R, true>(qs, aux, x, y, N, K, x_stride, slots, mat_scale);                       \
+    }
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x2r2, 2, 2)
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x4r2, 4, 2)
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x8r2, 8, 2)
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x2r4, 2, 4)
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x4r4, 4, 4)
+GEMV_Q6_SHARED_R_ENTRY(astral_gemv_q6_x8r4, 8, 4)
 
 // =============================================================================================
 // Several Q8_0 GEMVs with the same K in one launch (int8 activations): an attention layer's

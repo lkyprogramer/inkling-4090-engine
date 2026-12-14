@@ -65,6 +65,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     router_fused_cases(ctx, &mut out)?;
     head_tc_cases(ctx, &mut out)?;
     head_split_cases(ctx, &mut out)?;
+    q6_dense_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
     pf_bf16s_cases(ctx, &mut out)?;
@@ -2032,6 +2033,74 @@ fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         format!("split head n{n} k{k} ({} Q8_0 rows), 1 to 11 tokens: the dense Q8_0 head's rows and the NVFP4 rows' own matrix", rows.len()),
         bad_q8 == 0 && bad_nv == 0,
         Some(format!("Q8_0 values differing {bad_q8}, NVFP4 values differing {bad_nv}")),
+    ));
+    Ok(())
+}
+
+/// L4 (v3.0.435, ASTRAL_Q4_DENSE_Q6): a six-bit dense matrix (values in -31..=31, as ASTRAL_Q4_DENSE_LOW_MAX=31 makes them) packed
+/// by `pack_q6_rows` against the same values in Q8_0, bit for bit: `launch_ids` of 1 to 8 tokens (the one-slot kernel, then the
+/// shared-matrix kernels, 2 / 4 / 8 slots, with 1 and with 4 rows per warp as ASTRAL_Q8_WARP_ROWS sets them), and `launch_tf32`
+/// of 40 tokens (the f16 / tf32 GEMMs on the unpacked copy) and 300 tokens (the int8 GEMM on the unpacked copy).
+fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x0A66);
+    let (n, k) = (4160usize, 2048usize);
+    let w = rng.vec_f32(n * k, 0.05);
+    let mut blocks = vec![0u8; n * k / 32 * 34];
+    for (r, b) in w.chunks_exact(k).zip(blocks.chunks_exact_mut(k / 32 * 34)) {
+        astral_quant::quantize_q8_0_into(r, b)?;
+    }
+    let (mut qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+    for v in qs.iter_mut() {
+        *v = ((*v as i8) / 4).clamp(-31, 31) as u8; // six-bit values in the Q8_0 plane
+    }
+    let m8 = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
+    let m6 = GemvMatrix::upload_q6(ctx, n as u32, k as u32, &astral_quant::pack_q6_rows(&qs, n, k)?, &sc)?;
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(300 * k, 1.0))?;
+    let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let mut notes = Vec::new();
+    let mut bad = 0usize;
+    for shared in [1u32, 8] {
+        g.set_shared_rows(shared, 0)?;
+        for t in [1usize, 2, 3, 4, 5, 8] {
+            let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+            let run = |m: &GemvMatrix| -> Result<Vec<f32>> {
+                let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
+                g.launch_ids(&stream, m, &dx, k as u32, &mut y, &z)?;
+                stream.synchronize()?;
+                y.to_vec()
+            };
+            let (a, b) = (run(&m8)?, run(&m6)?);
+            let d = bits(&a, &b);
+            bad += d;
+            if d > 0 {
+                notes.push(format!("shared {shared} t {t}: {d}"));
+            }
+        }
+    }
+    g.set_dense_s8(true);
+    g.reserve_s8_workspace(ctx, k as u32, 512)?;
+    for t in [40usize, 300] {
+        let run = |m: &GemvMatrix| -> Result<Vec<f32>> {
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
+            g.launch_tf32(&stream, m, &dx, k as u32, &mut y, t as u32)?;
+            stream.synchronize()?;
+            y.to_vec()
+        };
+        let (a, b) = (run(&m8)?, run(&m6)?);
+        let d = bits(&a, &b);
+        bad += d;
+        if d > 0 || a.iter().all(|v| *v == 0.0) {
+            notes.push(format!("gemm t {t}: {d} (zero {})", a.iter().all(|v| *v == 0.0)));
+        }
+    }
+    out.push(exact(
+        "astral_gemv_q6",
+        format!("six-bit dense n{n} k{k}: 1 to 8 tokens (one-slot and shared kernels) and 40 / 300-token GEMMs bit for bit Q8_0 ({} vs {} bytes)", m6.qs.bytes(), m8.qs.bytes()),
+        bad == 0 && notes.is_empty(),
+        Some(if notes.is_empty() { "all equal".to_string() } else { notes.join("; ") }),
     ));
     Ok(())
 }

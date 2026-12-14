@@ -1408,6 +1408,34 @@ pub fn quantize_q8_0_into(x: &[f32], out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// L4 (v3.0.435): Astral's repacked Q8_0 values plane (`qs` [n][k] int8, every value in -32..=31) as six-bit rows of
+/// `3 k / 4` bytes: `k / 2` bytes of low nibbles (byte b: value 2 b low, 2 b + 1 high) then `k / 4` bytes of high bit pairs
+/// (u16 i, little-endian: value 8 i + j in bits 2 j and 2 j + 1); a value is its six-bit two's complement. k % 32 == 0.
+pub fn pack_q6_rows(qs: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
+    if k == 0 || !k.is_multiple_of(32) || qs.len() != n * k {
+        return Err(AstralError::Invalid(format!("q6 pack: {} bytes are not {n} rows of {k} (a multiple of 32)", qs.len())));
+    }
+    let rb = 3 * k / 4;
+    let mut out = vec![0u8; n * rb];
+    for (r, (src, dst)) in qs.chunks_exact(k).zip(out.chunks_exact_mut(rb)).enumerate() {
+        let (lo, hi) = dst.split_at_mut(k / 2);
+        for (i, g) in src.chunks_exact(8).enumerate() {
+            let mut h = 0u16;
+            for (j, &b) in g.iter().enumerate() {
+                let v = b as i8;
+                if !(-32..=31).contains(&v) {
+                    return Err(AstralError::Invalid(format!("q6 pack: value {v} at row {r}, column {}", 8 * i + j)));
+                }
+                let u = (v as u8) & 0x3f;
+                lo[4 * i + j / 2] |= (u & 0xf) << (4 * (j % 2));
+                h |= u16::from(u >> 4) << (2 * j);
+            }
+            hi[2 * i..2 * i + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 /// Quantises f32 rows (`n` x `k`, k % 32 == 0) to Q8_0 in Astral's repacked layout (int8 values
 /// [n][k], f16 block scales [n][k/32]; `d = amax / 127`, round to nearest), for a GEMV.
 pub fn quantize_q8_0_rows(x: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1452,6 +1480,29 @@ mod nvfp4_encode_tests {
         assert_eq!(b[2] as i8, -127);
         assert!(quantize_q8_0(&x[..40]).is_err());
         assert_eq!(quantize_q8_0(&[0.0; 32]).unwrap(), vec![0u8; 34]);
+    }
+
+    #[test]
+    fn q6_pack_round_trips_every_value() {
+        // Two rows of 64 covering -32..=31 twice in different orders; unpacked as gemv.cu q6_unpack8 reads them.
+        let (n, k) = (2usize, 64usize);
+        let qs: Vec<u8> = (0..n * k).map(|i| (((i * 37 + i / k * 11) % 64) as i32 - 32) as i8 as u8).collect();
+        let p = pack_q6_rows(&qs, n, k).unwrap();
+        assert_eq!(p.len(), n * 3 * k / 4);
+        for r in 0..n {
+            let row = &p[r * 3 * k / 4..(r + 1) * 3 * k / 4];
+            for c in 0..k {
+                let (i, j) = (c / 8, c % 8);
+                let lo = (row[4 * i + j / 2] >> (4 * (j % 2))) & 0xf;
+                let h = u16::from_le_bytes([row[k / 2 + 2 * i], row[k / 2 + 2 * i + 1]]);
+                let u = lo | ((((h >> (2 * j)) & 3) as u8) << 4);
+                assert_eq!(((u ^ 32) as i32 - 32) as i8, qs[r * k + c] as i8, "row {r} column {c}");
+            }
+        }
+        let mut bad = qs.clone();
+        bad[70] = 32;
+        assert!(pack_q6_rows(&bad, n, k).unwrap_err().to_string().contains("value 32 at row 1, column 6"));
+        assert!(pack_q6_rows(&qs[..100], n, k).is_err());
     }
 
     #[test]

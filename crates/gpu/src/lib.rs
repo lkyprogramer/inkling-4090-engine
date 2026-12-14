@@ -805,6 +805,11 @@ impl Stream {
         &self.ctx
     }
 
+    /// The stream's handle as a number, to key per-stream state (it identifies the stream while it lives).
+    pub fn id(&self) -> usize {
+        self.raw as usize
+    }
+
     /// Work queued on this stream after the call waits for `event`'s last record.
     pub fn wait_event(&self, event: &Event) -> Result<()> {
         self.ctx.bind()?;

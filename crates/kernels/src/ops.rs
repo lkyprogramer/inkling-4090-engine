@@ -385,6 +385,10 @@ pub struct GemvMatrix {
     /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): an LM head held in two parts ([`GemvMatrix::upload_head_split`]); `qs` / `aux`
     /// are then empty placeholders and [`Gemv::launch`] / [`Gemv::launch_ids`] run both parts and scatter them.
     pub split: Option<Box<SplitHead>>,
+    /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6`): a Q8_0 matrix (`n_mats` 1) whose values are six-bit and `qs` holds them packed
+    /// ([`GemvMatrix::upload_q6`]; gemv.cu `q6_unpack8`): decode reads the packed rows, the prefill GEMMs a Q8_0 copy unpacked
+    /// into a per-stream workspace ([`Gemv::q6_planes`]). Every product sums what it sums for the same values in Q8_0.
+    pub q6: bool,
 }
 
 /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): the rows `rows` (strictly increasing token ids) of an LM head in Q8_0 (`q8`) and
@@ -434,8 +438,33 @@ impl GemvMatrix {
             frag: None,
             mx_scale: None,
             b128: false,
+            q6: false,
             tc_head: false,
             split: None,
+        })
+    }
+
+    /// L4 (v3.0.435): a six-bit dense matrix: `packed` [n][3 k / 4] as [`astral_quant::pack_q6_rows`] writes it, `aux` the Q8_0
+    /// block scales [n][k / 32] (f16); k % 32 == 0.
+    pub fn upload_q6(ctx: &std::sync::Arc<astral_gpu::Context>, n: u32, k: u32, packed: &[u8], aux: &[u8]) -> Result<Self> {
+        let (rows, kk) = (n as usize, k as usize);
+        if n == 0 || k == 0 || !k.is_multiple_of(32) || packed.len() != rows * (3 * kk / 4) || aux.len() != rows * (kk / 32 * 2) {
+            return Err(invalid(format!("gemv q6 matrix n{n} k{k}: planes {} / {} bytes", packed.len(), aux.len())));
+        }
+        Ok(Self {
+            ty: GemvType::Q8_0,
+            n,
+            k,
+            n_mats: 1,
+            qs: DeviceBuffer::from_slice(ctx, packed)?,
+            aux: DeviceBuffer::from_slice(ctx, aux)?,
+            mat_scale: None,
+            frag: None,
+            mx_scale: None,
+            b128: false,
+            tc_head: false,
+            split: None,
+            q6: true,
         })
     }
 
@@ -457,6 +486,7 @@ impl GemvMatrix {
             frag: None,
             mx_scale: None,
             b128: false,
+            q6: false,
             tc_head: true,
             split: None,
         })
@@ -495,6 +525,7 @@ impl GemvMatrix {
             frag: None,
             mx_scale: None,
             b128: false,
+            q6: false,
             tc_head: false,
             split: Some(Box::new(split)),
         })
@@ -647,6 +678,13 @@ pub struct Gemv {
     /// Q4-17V: `astral_gemv_q8_0_x{2,4,8}r{2,4}` (2 and 4 rows per warp), used for matrices of at least `q8_rows_min_n`
     /// rows when `q8_rows` is 2 or 4 (`ASTRAL_Q8_WARP_ROWS`, default 1; `ASTRAL_Q8_WARP_ROWS_MIN_N`, default 4096).
     shared_q8_r: [[Function; 3]; 2],
+    /// L4 (v3.0.435): the six-bit forms of `f[2]`, `shared_q8` and `shared_q8_r` (`astral_gemv_q6{,_x*,_x*r*}`), the unpack
+    /// `astral_q6_to_q8`, and the per-stream Q8_0 workspaces of [`Gemv::q6_planes`].
+    f_q6: Function,
+    shared_q6: [Function; 3],
+    shared_q6_r: [[Function; 3]; 2],
+    q6_to_q8: Function,
+    q6_ws: std::sync::Mutex<Vec<(usize, DeviceBuffer<u8>)>>,
     q8_rows: u32,
     q8_rows_min_n: u32,
     /// Q4-19: warps per block of the one-warp-per-row launches that would fill fewer than 128 blocks
@@ -1079,6 +1117,11 @@ impl Gemv {
                 [f("astral_gemv_q8_0_x2r2")?, f("astral_gemv_q8_0_x4r2")?, f("astral_gemv_q8_0_x8r2")?],
                 [f("astral_gemv_q8_0_x2r4")?, f("astral_gemv_q8_0_x4r4")?, f("astral_gemv_q8_0_x8r4")?],
             ],
+            f_q6: f("astral_gemv_q6")?,
+            shared_q6: [f("astral_gemv_q6_x2")?, f("astral_gemv_q6_x4")?, f("astral_gemv_q6_x8")?],
+            shared_q6_r: [[f("astral_gemv_q6_x2r2")?, f("astral_gemv_q6_x4r2")?, f("astral_gemv_q6_x8r2")?], [f("astral_gemv_q6_x2r4")?, f("astral_gemv_q6_x4r4")?, f("astral_gemv_q6_x8r4")?]],
+            q6_to_q8: f("astral_q6_to_q8")?,
+            q6_ws: std::sync::Mutex::new(Vec::new()),
             q8_rows: match std::env::var("ASTRAL_Q8_WARP_ROWS").as_deref() {
                 Ok("2") => 2,
                 Ok("4") => 4,
@@ -1565,6 +1608,8 @@ impl Gemv {
                     return self.launch_q8_s8_l(stream, m, qa, rows, y);
                 }
             }
+            // L4: a six-bit matrix off the int8 path reads its Q8_0 copy (the int8 path unpacks in launch_q8_s8_l).
+            pq = self.q6_planes(stream, m)?;
             let large = self.q8_f16 && self.q8_l && rows >= 256;
             if large {
                 cfg = LaunchConfig { grid: (m.n.div_ceil(128), rows.div_ceil(128), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
@@ -1738,6 +1783,37 @@ impl Gemv {
         Ok(())
     }
 
+    /// L4 (v3.0.435): the Q8_0 values plane of `m` for the prefill GEMMs: `m.qs` itself, or for a six-bit matrix
+    /// ([`GemvMatrix::q6`]) a copy unpacked on `stream` into that stream's workspace (stream order keeps each copy until the
+    /// GEMM after it has read it; a workspace grows only after the stream has drained, so no queued GEMM loses its copy).
+    pub fn q6_planes(&self, stream: &Stream, m: &GemvMatrix) -> Result<DevicePtr> {
+        if !m.q6 {
+            return Ok(m.qs.device_ptr());
+        }
+        let need = m.n as usize * m.k as usize;
+        let mut ws = self.q6_ws.lock().map_err(|_| invalid("gemm q6: workspace lock poisoned".into()))?;
+        let id = stream.id();
+        let i = match ws.iter().position(|(s, _)| *s == id) {
+            Some(i) => i,
+            None => {
+                ws.push((id, DeviceBuffer::zeroed(stream.context(), need)?));
+                ws.len() - 1
+            }
+        };
+        if ws[i].1.len() < need {
+            stream.synchronize()?;
+            ws[i].1 = DeviceBuffer::zeroed(stream.context(), need)?;
+        }
+        let (mut p6, mut p8, mut n, mut k) = (m.qs.device_ptr(), ws[i].1.device_ptr(), m.n, m.k);
+        let groups = (need / 8) as u64;
+        let cfg = LaunchConfig { grid: (u32::try_from(groups.div_ceil(256)).map_err(|_| invalid(format!("gemm q6: {groups} groups")))?, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut params = [param(&mut p6), param(&mut p8), param(&mut n), param(&mut k)];
+        // SAFETY: params match astral_q6_to_q8 in gemv.cu: upload_q6 sized the packed rows (n of 3 k / 4 bytes, k % 32 == 0) and the
+        // workspace holds n k bytes; the kernel writes group g < n k / 8 only.
+        unsafe { self.q6_to_q8.launch(cfg, stream, &mut params)? };
+        Ok(p8)
+    }
+
     /// Q4-21: `y[t] = W x[t]` for `t < rows` of a Q8_0 matrix on int8 mma (`astral_gemm_q8_0_s8_l`) from activations
     /// quantised by [`Gemv::quantize`] (`x.k == m.k`); the outputs are bit for bit [`Gemv::launch_items`]'s. A b128 matrix
     /// ([`GemvMatrix::b128`]) takes `astral_gemm_q8_0_s8_g{2,4}` instead (activations from [`Gemv::quantize_b128`]; P1).
@@ -1749,7 +1825,7 @@ impl Gemv {
             return Err(invalid(format!("gemm s8: y holds {}, need {} x {}", y.dlen(), rows, m.n)));
         }
         let (pq8, pd) = x.planes();
-        let (mut pq, mut pa, mut px, mut pxd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), pq8, pd, y.dptr());
+        let (mut pq, mut pa, mut px, mut pxd, mut py) = (self.q6_planes(stream, m)?, m.aux.device_ptr(), pq8, pd, y.dptr());
         let (mut n, mut k, mut t) = (m.n, m.k, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
         let ks = self.s8_ks;
@@ -2145,8 +2221,8 @@ impl Gemv {
         items: &DeviceBuffer<u32>,
         n_items: u32,
     ) -> Result<()> {
-        if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots {
-            return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix", x.k, m.k)));
+        if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots || m.q6 {
+            return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix (six-bit {})", x.k, m.k, m.q6)));
         }
         if items.len() < n_items as usize * QItem::WORDS || y.dlen() < y_rows as usize * m.n as usize {
             return Err(invalid("launch_items: items or y too small".into()));
@@ -2341,6 +2417,9 @@ impl Gemv {
             t if t.iq_block_bytes().is_some() => 2 + t.idx() - GemvType::Iq1M.idx(),
             t => return Err(invalid(format!("launch_mma: {t:?} has no tensor-core kernel"))),
         };
+        if m.q6 {
+            return Err(invalid("launch_mma: a six-bit matrix".into()));
+        }
         if fi >= 2 && (x.h.is_none() || !m.n.is_multiple_of(64)) {
             return Err(invalid(format!("launch_mma: {:?} needs f16 activations and n % 64 == 0 (n {})", m.ty, m.n)));
         }
@@ -2858,7 +2937,7 @@ impl Gemv {
         let ok = (1..=8).contains(&ntok)
             && (1..=8).contains(&items.len())
             && k.is_multiple_of(128)
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok);
+            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok);
         if !ok {
             return Err(invalid(format!("launch_q_multi_mma: {} products for {ntok} tokens do not qualify", items.len())));
         }
@@ -2902,7 +2981,7 @@ impl Gemv {
     /// `y_i[t] = W_i x_i[t]` (activation rows 0..ntok of each `x_i`, outputs token-major
     /// `[ntok][n_i]`). Each weight row is read once for all tokens. Check [`Gemv::multi_t_ok`].
     pub fn launch_q_multi_t(&self, stream: &Stream, items: &mut [MultiItem], ntok: u32) -> Result<()> {
-        if !Self::multi_t_ok(items, ntok) {
+        if !Self::multi_t_ok(items, ntok) || items.iter().any(|it| it.m.q6) {
             return Err(invalid(format!("launch_q_multi_t: {} products for {ntok} tokens do not qualify", items.len())));
         }
         let k = items[0].m.k;
@@ -2935,7 +3014,8 @@ impl Gemv {
 
     pub fn launch_q_multi(&self, stream: &Stream, items: &mut [MultiItem]) -> Result<()> {
         let k = items.first().map_or(0, |it| it.m.k);
-        let fused = (1..=8).contains(&items.len()) && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots == 1);
+        let fused = (1..=8).contains(&items.len())
+            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots == 1);
         if !fused {
             for it in items.iter_mut() {
                 self.launch_q(stream, it.m, it.x, &mut *it.y, None)?;
@@ -2970,6 +3050,9 @@ impl Gemv {
     /// ids are given (one slot per id), else `s` over all `n_mats`. A `QAct` holding one vector
     /// is shared by every slot.
     pub fn launch_q(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, y: &mut (impl DevMut<f32> + ?Sized), ids: Option<&dyn Dev<i32>>) -> Result<()> {
+        if m.q6 {
+            return Err(invalid("launch_q: a six-bit matrix (only launch, launch_ids, launch_tf32 and the int8 GEMM read it)".into()));
+        }
         let fi = match m.ty {
             GemvType::Q8_0 => 0,
             GemvType::Nvfp4 => 1,
@@ -3116,6 +3199,7 @@ impl Gemv {
             let w =
                 if self.narrow > 0 && matches!(m.ty, GemvType::F32 | GemvType::Bf16 | GemvType::Q8_0) && m.n.div_ceil(Self::ROWS_PER_BLOCK) * slots < 128 { self.narrow } else { Self::ROWS_PER_BLOCK };
             let f = match m.ty {
+                GemvType::Q8_0 if m.q6 => &self.f_q6,
                 GemvType::Bf16 if self.ilp => &self.f_ilp[0],
                 GemvType::Q8_0 if self.ilp => &self.f_ilp[1],
                 _ => &self.f[m.ty.idx()],
@@ -3190,13 +3274,15 @@ impl Gemv {
             if self.q8_rows > 1 && m.n >= self.q8_rows_min_n {
                 let r = self.q8_rows;
                 let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK * r), slots.div_ceil(b), 1), ..cfg };
-                // SAFETY: params match GEMV_Q8_SHARED_R_ENTRY (the same list as GEMV_Q8_SHARED_ENTRY); rows past n are
-                // clamped and not stored by the kernel.
-                return unsafe { self.shared_q8_r[(r / 4) as usize][i].launch(cfg, stream, &mut params) };
+                let fr = if m.q6 { &self.shared_q6_r[(r / 4) as usize][i] } else { &self.shared_q8_r[(r / 4) as usize][i] };
+                // SAFETY: params match GEMV_Q8_SHARED_R_ENTRY (the same list as GEMV_Q8_SHARED_ENTRY; GEMV_Q6_SHARED_R_ENTRY for a
+                // six-bit matrix, whose packed rows upload_q6 sized); rows past n are clamped and not stored by the kernel.
+                return unsafe { fr.launch(cfg, stream, &mut params) };
             }
-            // SAFETY: params match GEMV_Q8_SHARED_ENTRY in gemv.cu; plane sizes validated at upload, x / y by the
-            // callers via `check`; n_mats == 1, so every slot reads matrix 0 (as the clamped ids of `raw` would).
-            return unsafe { self.shared_q8[i].launch(cfg, stream, &mut params) };
+            let fs = if m.q6 { &self.shared_q6[i] } else { &self.shared_q8[i] };
+            // SAFETY: params match GEMV_Q8_SHARED_ENTRY in gemv.cu (GEMV_Q6_SHARED_ENTRY for a six-bit matrix); plane sizes
+            // validated at upload, x / y by the callers via `check`; n_mats == 1, so every slot reads matrix 0.
+            return unsafe { fs.launch(cfg, stream, &mut params) };
         }
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut sl), param(&mut psc)];
         // SAFETY: params match GEMV_SHARED_ENTRY in gemv.cu; the plane sizes were validated at upload and x / y by

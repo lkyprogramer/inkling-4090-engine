@@ -105,6 +105,8 @@ struct Load<'a> {
     /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`bf16_rows_q8_0_max`]).
     dense_low: Vec<String>,
     dense_low_max: u8,
+    /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6=1`): the `dense_low` groups (max ≤ 31) held packed in six bits ([`GemvMatrix::upload_q6`]).
+    dense_q6: bool,
     /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
     experts_gguf: Option<Gguf>,
     /// C1: the trunk's HC mixers' down / inject stacks in Q8_0 (`ASTRAL_Q4_HC_Q8=1`, a numeric change).
@@ -319,7 +321,12 @@ impl Load<'_> {
             bf16_rows_q8_0_max(&b, k as usize, max, &mut blocks)?;
         }
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
+        let m = if self.dense_q6 {
+            let packed = astral_quant::pack_q6_rows(&qs, n as usize, k as usize)?;
+            GemvMatrix::upload_q6(self.ctx, n as u32, k as u32, &packed, &sc)?
+        } else {
+            GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
+        };
         self.bytes += m.bytes();
         Ok(m)
     }
@@ -759,6 +766,16 @@ impl Weights {
             Ok(v) => v.parse::<u8>().ok().filter(|m| (1..=127).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_DENSE_LOW_MAX={v:?}: want 1..=127")))?,
             Err(e) => return Err(bad(format!("ASTRAL_Q4_DENSE_LOW_MAX: {e}"))),
         };
+        // L4 (v3.0.435, default 0): ASTRAL_Q4_DENSE_Q6=1 holds the ASTRAL_Q4_DENSE_LOW groups packed in six bits (the same values,
+        // so the same outputs; decode reads about a quarter fewer bytes of them). Needs ASTRAL_Q4_DENSE_LOW_MAX <= 31.
+        let dense_q6 = match std::env::var("ASTRAL_Q4_DENSE_Q6").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_DENSE_Q6={v:?}: want 0 or 1"))),
+        };
+        if dense_q6 && (dense_low.is_empty() || dense_low_max > 31) {
+            return Err(bad("ASTRAL_Q4_DENSE_Q6=1 needs ASTRAL_Q4_DENSE_LOW and ASTRAL_Q4_DENSE_LOW_MAX <= 31".into()));
+        }
         let dense = if !dense_q8 {
             "bf16".to_string()
         } else if dense_keep.is_empty() {
@@ -766,7 +783,7 @@ impl Weights {
         } else {
             format!("q8 keep {}", dense_keep.join(","))
         };
-        let dense = if dense_low.is_empty() { dense } else { format!("{dense} low {} max {dense_low_max}", dense_low.join(",")) };
+        let dense = if dense_low.is_empty() { dense } else { format!("{dense} low {} max {dense_low_max}{}", dense_low.join(","), if dense_q6 { " packed q6" } else { "" }) };
         // Q4-17e (default 0): ASTRAL_Q4_ARENA=1 carves every weight allocation from one reserved VMM range instead of
         // one cuMemAlloc per tensor plane, so planes share their 2 MiB granules. The values are the same bits; only
         // the addresses (256-byte aligned, as cuMemAlloc) and the rounding change. Nothing else is allocated while
@@ -791,7 +808,8 @@ impl Weights {
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
         let overlay = std::env::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, dense_low, dense_low_max, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
+        let mut l =
+            Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, dense_low, dense_low_max, dense_q6, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -3314,6 +3332,7 @@ impl Session {
             dense_keep: Vec::new(),
             dense_low: Vec::new(),
             dense_low_max: 31,
+            dense_q6: false,
             experts_gguf: None,
             hc_q8: false,
             overlay: None,
