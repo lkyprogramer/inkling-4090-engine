@@ -989,7 +989,8 @@ impl Par {
 
 /// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>` for one-token
 /// launches, off by default; `ASTRAL_Q4_AHEAD_V=<blocks>` for verify launches of 2 to 8 tokens, default the same;
-/// `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads). At a visit's start a
+/// `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads; L1 v3.0.426: `ASTRAL_Q4_AHEAD_VMAX=<t>`, default 8, limits
+/// the verify read-ahead to launches of at most t tokens: it helps at 2 tokens and costs from 4). At a visit's start a
 /// side lane reads the rest of the visit's dense weights (the mixer's output projection, the MoE
 /// gated residual, the router and the shared expert), then the next visit's first (its gated residual
 /// and the mixer's input projections), while the kernels before them leave bandwidth unused. Reads
@@ -1004,6 +1005,7 @@ struct Ahead {
     launches: u32,
     grid: u32,
     grid_v: u32,
+    vmax: usize,
     budget: usize,
     /// Q4-19b: also read the HC mixers' BF16 up matrices (`ASTRAL_Q4_AHEAD_UP=1`).
     up: bool,
@@ -1019,6 +1021,10 @@ impl Ahead {
             Err(_) => grid,
             Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_V={v} (0 to 1024 blocks)")))?,
         };
+        let vmax = match std::env::var("ASTRAL_Q4_AHEAD_VMAX").as_deref() {
+            Err(_) => 8,
+            Ok(v) => v.parse::<usize>().ok().filter(|t| (1..=16).contains(t)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VMAX={v} (1 to 16 tokens)")))?,
+        };
         let mb = match std::env::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
             Err(_) => 64,
             Ok(v) => v.parse::<usize>().ok().filter(|m| (1..=1024).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_MB={v} (1 to 1024)")))?,
@@ -1033,6 +1039,7 @@ impl Ahead {
             launches: 0,
             grid,
             grid_v,
+            vmax,
             budget: mb << 20,
             up: match std::env::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
                 Err(_) | Ok("0") => false,
@@ -1045,7 +1052,13 @@ impl Ahead {
     /// Queues the read of `tail` (the rest of this visit's layer) then `head` (the next visit's) on a lane
     /// forked from `stream`, up to the byte budget.
     fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, t: usize, tail: &Layer, head: Option<&Layer>) -> Result<()> {
-        let grid = if t == 1 { self.grid } else { self.grid_v };
+        let grid = if t == 1 {
+            self.grid
+        } else if t <= self.vmax {
+            self.grid_v
+        } else {
+            0
+        };
         if grid == 0 {
             return Ok(());
         }
