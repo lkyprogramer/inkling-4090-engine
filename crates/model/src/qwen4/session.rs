@@ -561,6 +561,36 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD_DRAFT=q8`): the LM head rows `ids` in Q8_0, quantised from the checkpoint's BF16 rows as
+    /// [`Load::q8`] quantises the Q8_0 head's (each row on its own, so the same bits as those rows of that head).
+    fn head_rows_q8(&self, ctx: &Arc<Context>, ids: &[u32]) -> Result<GemvMatrix> {
+        let t = self.set.tensor("lm_head.weight").ok_or_else(|| bad("missing tensor lm_head.weight".into()))?;
+        let [rows, cols] = t.shape.as_slice() else { return Err(bad(format!("lm_head.weight: shape {:?}", t.shape))) };
+        let (n, k) = (*rows as usize, *cols as usize);
+        if t.dtype != "BF16" || !k.is_multiple_of(32) || ids.iter().any(|&i| i as usize >= n) {
+            return Err(bad(format!("lm_head.weight: {} {:?} for {} rows", t.dtype, t.shape, ids.len())));
+        }
+        let b = self.set.read("lm_head.weight", 4 << 30)?;
+        if b.len() != n * k * 2 {
+            return Err(bad(format!("lm_head.weight: {} bytes", b.len())));
+        }
+        let mut sub = Vec::with_capacity(ids.len() * k * 2);
+        for &i in ids {
+            sub.extend_from_slice(&b[i as usize * k * 2..(i as usize + 1) * k * 2]);
+        }
+        let b128 = self.dense.starts_with("q8b") && k.is_multiple_of(128);
+        let mut blocks = Vec::new();
+        if b128 {
+            bf16_rows_q8_0_b128(&sub, k, &mut blocks)?;
+        } else {
+            bf16_rows_q8_0(&sub, k, &mut blocks)?;
+        }
+        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+        let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
+        m.b128 = b128;
+        Ok(m)
+    }
+
     /// Loads the release checkpoint in `dir`; `progress(layer)` after each layer.
     pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
         let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
@@ -3011,10 +3041,28 @@ impl Session {
         let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
         let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
         // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
+        // L1 (v3.0.428, default same): ASTRAL_Q4_HEAD_DRAFT=q8 with the NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives the draft its
+        // vocabulary rows in Q8_0, quantised from the checkpoint's BF16 rows as the Q8_0 head's rows are (only the drafts change).
+        let head_draft_q8 = match std::env::var("ASTRAL_Q4_HEAD_DRAFT").as_deref() {
+            Err(_) | Ok("" | "same") => false,
+            Ok("q8") => true,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD_DRAFT={v} (same or q8)"))),
+        };
+        if head_draft_q8 && std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB").is_none() {
+            return Err(bad("ASTRAL_Q4_HEAD_DRAFT=q8 needs ASTRAL_Q4_DRAFT_VOCAB".into()));
+        }
         if let Some(p) = std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB") {
             let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
             let ids = txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>()?;
-            d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
+            if head_draft_q8 && self.w.lm_head.tc_head {
+                let mut ids = ids;
+                ids.sort_unstable();
+                ids.dedup();
+                let m = self.w.head_rows_q8(&self.ctx, &ids)?;
+                d.set_vocab_rows(&self.ctx, m, &ids)?;
+            } else {
+                d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
+            }
             eprintln!("qwen4 draft: proposing from {} of {} LM head rows", d.vocab_rows().unwrap_or(0), self.w.lm_head.n);
         }
         if self.s.lmax < d.spec.block {
