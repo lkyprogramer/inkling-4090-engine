@@ -2580,9 +2580,14 @@ impl Session {
             Some("0") => false,
             Some(v) => return Err(bad(format!("ASTRAL_GPU_GREEDY={v} (0 or 1)"))),
         };
+        let stream = Stream::new(ctx)?;
+        // L4 (ASTRAL_Q4_DENSE_Q6=1): the main stream's six-bit unpack workspace now, not in the first prefill.
+        if w.q6_max > 0 {
+            ops.gemv.reserve_q6_stream(&stream)?;
+        }
         Ok(Self {
             w,
-            stream: Stream::new(ctx)?,
+            stream,
             ops,
             reg,
             plan,

@@ -565,6 +565,8 @@ impl GemvMatrix {
 /// `astral_gemv_bf16_st`: the most dynamic shared memory it takes (2 rows of K <= 24,576 BF16 values).
 const BF16_ST_MAX_SMEM: u32 = 2 * 24_576 * 2;
 const S8W4_SMEM: u32 = 2 * 256 * 144 + 2 * 128 * 16 + 2 * 128 * 8;
+/// L4 (v3.0.435): the most rows a six-bit int8 GEMM runs on the packed rows ([`Gemv::launch_q8_s8_l`]); larger ones unpack first.
+const Q6_S8_FUSED_ROWS: u32 = 1024;
 /// Q4-21: dynamic shared memory of `astral_gemm_q8_0_s8_lwn`: two stages of 128 activation and 256 weight rows of 80 bytes, 128 x 4 f32
 /// and 256 x 4 f16 scales per chunk buffer.
 const S8LWN_SMEM: u32 = 2 * 128 * 80 + 2 * 256 * 80 + 2 * 128 * 16 + 2 * 256 * 8;
@@ -1805,6 +1807,16 @@ impl Gemv {
         self.q6_cap.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// L4 (v3.0.435): allocates `stream`'s six-bit unpack workspace ([`Gemv::reserve_q6_workspace`] bytes) if it has none.
+    pub fn reserve_q6_stream(&self, stream: &Stream) -> Result<()> {
+        let mut ws = self.q6_ws.lock().map_err(|_| invalid("gemm q6: workspace lock poisoned".into()))?;
+        let cap = self.q6_cap.load(std::sync::atomic::Ordering::Relaxed);
+        if cap > 0 && !ws.iter().any(|(s, _)| *s == stream.id()) {
+            ws.push((stream.id(), DeviceBuffer::zeroed(stream.context(), cap)?));
+        }
+        Ok(())
+    }
+
     /// L4 (v3.0.435): the Q8_0 values plane of `m` for the prefill GEMMs: `m.qs` itself, or for a six-bit matrix
     /// ([`GemvMatrix::q6`]) a copy unpacked on `stream` into that stream's workspace (stream order keeps each copy until the
     /// GEMM after it has read it; a workspace grows only after the stream has drained, so no queued GEMM loses its copy).
@@ -1870,8 +1882,10 @@ impl Gemv {
         } else {
             (&self.s8_l_fn, 0)
         };
-        // L4: a six-bit matrix runs s8_lw's six-bit form on its packed rows, or another kernel on its unpacked Q8_0 copy.
-        let f = if m.q6 && std::ptr::eq(f, &self.s8_lw_fn[0]) {
+        // L4: a six-bit matrix of at most Q6_S8_FUSED_ROWS rows runs s8_lw's six-bit form on its packed rows (it unpacks every
+        // weight tile once per 128-token tile: window 36 found it 2% slower than one unpack at 4096 rows); otherwise the kernel
+        // runs on the matrix's unpacked Q8_0 copy.
+        let f = if m.q6 && rows <= Q6_S8_FUSED_ROWS && std::ptr::eq(f, &self.s8_lw_fn[0]) {
             &self.s8_lw_q6
         } else {
             pq = self.q6_planes(stream, m)?;
