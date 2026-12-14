@@ -373,7 +373,25 @@ pub struct GemvMatrix {
     /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): an NVFP4 matrix whose `qs` / `aux` hold the tensor-core tiles of
     /// [`astral_quant::nvfp4_head_tiles`]; [`Gemv::launch`] and [`Gemv::launch_ids`] run gemv.cu `astral_gemv_nvfp4_tc`.
     pub tc_head: bool,
+    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): an LM head held in two parts ([`GemvMatrix::upload_head_split`]); `qs` / `aux`
+    /// are then empty placeholders and [`Gemv::launch`] / [`Gemv::launch_ids`] run both parts and scatter them.
+    pub split: Option<Box<SplitHead>>,
 }
+
+/// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): the rows `rows` (strictly increasing token ids) of an LM head in Q8_0 (`q8`) and
+/// every other row, in increasing order, in tensor-core NVFP4 (`nv`). A launch of up to 8 tokens runs `q8` into `ya` and `nv`
+/// into `yb`, then gemv.cu `astral_gemv_head_scatter` writes both to the token order (`map`: `rows`, then the others).
+pub struct SplitHead {
+    pub q8: GemvMatrix,
+    pub nv: GemvMatrix,
+    pub rows: Vec<u32>,
+    map: DeviceBuffer<i32>,
+    ya: DeviceBuffer<f32>,
+    yb: DeviceBuffer<f32>,
+}
+
+/// Tokens a [`SplitHead`] launch holds in its buffers (more run in groups of this many).
+const SPLIT_SLOTS: u32 = 8;
 
 impl GemvMatrix {
     /// Uploads repacked planes. `qs`/`aux` hold all `n_mats` matrices back to back.
@@ -408,6 +426,7 @@ impl GemvMatrix {
             mx_scale: None,
             b128: false,
             tc_head: false,
+            split: None,
         })
     }
 
@@ -430,6 +449,52 @@ impl GemvMatrix {
             mx_scale: None,
             b128: false,
             tc_head: true,
+            split: None,
+        })
+    }
+
+    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): an LM head of `vocab` rows from its two parts: `q8` holds the rows `rows`
+    /// (strictly increasing), `nv` (an [`GemvMatrix::upload_head_tc`] matrix) every other row in increasing order.
+    pub fn upload_head_split(ctx: &std::sync::Arc<astral_gpu::Context>, vocab: u32, q8: GemvMatrix, nv: GemvMatrix, rows: Vec<u32>) -> Result<Self> {
+        let k = q8.k;
+        if q8.ty != GemvType::Q8_0
+            || q8.n_mats != 1
+            || !nv.tc_head
+            || nv.k != k
+            || q8.n as usize != rows.len()
+            || q8.n + nv.n != vocab
+            || !rows.windows(2).all(|w| w[0] < w[1])
+            || rows.last().is_some_and(|&r| r >= vocab)
+        {
+            return Err(invalid(format!("split head: {} Q8_0 rows ({} ids) and {} NVFP4 rows of k {} / {} for {vocab} rows", q8.n, rows.len(), nv.n, k, nv.k)));
+        }
+        let mut in_q8 = vec![false; vocab as usize];
+        for &r in &rows {
+            in_q8[r as usize] = true;
+        }
+        let map: Vec<i32> = rows.iter().map(|&r| r as i32).chain((0..vocab).filter(|&r| !in_q8[r as usize]).map(|r| r as i32)).collect();
+        let s = SPLIT_SLOTS as usize;
+        let split = SplitHead {
+            map: DeviceBuffer::from_slice(ctx, &map)?,
+            ya: DeviceBuffer::zeroed(ctx, s * q8.n as usize)?,
+            yb: DeviceBuffer::zeroed(ctx, s * nv.n as usize)?,
+            q8,
+            nv,
+            rows,
+        };
+        Ok(Self {
+            ty: GemvType::Q8_0,
+            n: vocab,
+            k,
+            n_mats: 1,
+            qs: DeviceBuffer::zeroed(ctx, 1)?,
+            aux: DeviceBuffer::zeroed(ctx, 1)?,
+            mat_scale: None,
+            frag: None,
+            mx_scale: None,
+            b128: false,
+            tc_head: false,
+            split: Some(Box::new(split)),
         })
     }
 
@@ -444,7 +509,8 @@ impl GemvMatrix {
     }
 
     pub fn bytes(&self) -> usize {
-        self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes())
+        let split = self.split.as_ref().map_or(0, |s| s.q8.bytes() + s.nv.bytes() + s.map.bytes() + s.ya.bytes() + s.yb.bytes());
+        self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes()) + split
     }
 
     /// Adds the prefill fragment layout of an NVFP4 matrix from its host planes (`qs`, `aux` as
@@ -493,6 +559,7 @@ pub struct Gemv {
     f: [Function; 10],
     /// L1 (v3.0.427): `astral_gemv_nvfp4_tc` for [`GemvMatrix::tc_head`] matrices.
     head_tc: Function,
+    head_scatter: Function,
     /// int8-activation (dp4a) kernels for Q8_0 and NVFP4, and the activation quantiser.
     fq: [Function; 2],
     fq_r1: Function,
@@ -880,6 +947,7 @@ impl Gemv {
             fq_long: [f("astral_gemv_nvfp4_s1u12")?, f("astral_gemv_nvfp4_s1u9")?],
             fq_mx: f("astral_gemv_mx4_s1")?,
             head_tc: f("astral_gemv_nvfp4_tc")?,
+            head_scatter: f("astral_gemv_head_scatter")?,
             fq_mx_w: [f("astral_gemv_mx4_w2")?, f("astral_gemv_mx4_w4")?],
             quant: f("astral_quantize_x_q8")?,
             rb: [f("astral_gemv_f32_rowblock")?, f("astral_gemv_bf16_rowblock")?],
@@ -2881,6 +2949,9 @@ impl Gemv {
     }
 
     fn raw(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32, ids: DevicePtr) -> Result<()> {
+        if let Some(sp) = &m.split {
+            return self.raw_split(stream, m, sp, x, x_stride, y, slots, ids);
+        }
         if m.tc_head {
             return self.raw_head_tc(stream, m, x, x_stride, y, slots);
         }
@@ -2950,6 +3021,30 @@ impl Gemv {
             // SAFETY: params match astral_gemv_nvfp4_tc in gemv.cu; the tile planes were sized by upload_head_tc for n and k,
             // x / y by the callers via `check` (slots rows of x_stride and of n), and each launch covers slots s0 .. s0 + sl.
             unsafe { self.head_tc.launch(cfg, stream, &mut params)? };
+            s0 += sl;
+        }
+        Ok(())
+    }
+
+    /// L1 (v3.0.428): a [`SplitHead`] launch, groups of up to 8 tokens: the Q8_0 rows and the NVFP4 rows each through
+    /// [`Gemv::raw`] (the kernels any Q8_0 or tensor-core NVFP4 matrix of those rows runs), then the scatter to the token order.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_split(&self, stream: &Stream, m: &GemvMatrix, sp: &SplitHead, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32, ids: DevicePtr) -> Result<()> {
+        let (na, nb) = (sp.q8.n, sp.nv.n);
+        let mut s0 = 0u32;
+        while s0 < slots {
+            let sl = (slots - s0).min(SPLIT_SLOTS);
+            let px = x + u64::from(s0) * u64::from(x_stride) * 4;
+            let pid = if ids == 0 { 0 } else { ids + u64::from(s0) * 4 };
+            self.raw(stream, &sp.q8, px, x_stride, sp.ya.device_ptr(), sl, pid)?;
+            self.raw(stream, &sp.nv, px, x_stride, sp.yb.device_ptr(), sl, pid)?;
+            let cfg = LaunchConfig { grid: ((na + nb).div_ceil(256), sl, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+            let (mut pa, mut pb, mut pm, mut py) = (sp.ya.device_ptr(), sp.yb.device_ptr(), sp.map.device_ptr(), y + u64::from(s0) * u64::from(m.n) * 4);
+            let (mut a, mut b, mut v) = (na, nb, m.n);
+            let mut params = [param(&mut pa), param(&mut a), param(&mut pb), param(&mut b), param(&mut pm), param(&mut py), param(&mut v)];
+            // SAFETY: params match astral_gemv_head_scatter in gemv.cu: ya / yb hold SPLIT_SLOTS rows of na / nb (sl <= SPLIT_SLOTS),
+            // map na + nb token ids below m.n (upload_head_split), y the callers' sl rows of m.n from slot s0 (`check`).
+            unsafe { self.head_scatter.launch(cfg, stream, &mut params)? };
             s0 += sl;
         }
         Ok(())

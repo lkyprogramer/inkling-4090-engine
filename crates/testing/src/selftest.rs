@@ -64,6 +64,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     comb_inj_cases(ctx, &mut out)?;
     router_fused_cases(ctx, &mut out)?;
     head_tc_cases(ctx, &mut out)?;
+    head_split_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
     pinned_cases(ctx, &mut out)?;
@@ -1680,6 +1681,61 @@ fn head_tc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         times.push(format!("{t} tokens {tn:.0} us (Q8_0 {tq:.0} us)"));
     }
     out.push(exact("astral_gemv_nvfp4_tc", format!("NVFP4 head n{n} k{k}: GPU time"), true, Some(times.join(", "))));
+    Ok(())
+}
+
+/// L1 (v3.0.428, ASTRAL_Q4_HEAD=hybrid): a split head against its parts, launches of 1, 2, 3, 5, 8 and 11 tokens (two groups):
+/// its Q8_0 rows bit for bit those rows of the Q8_0 matrix of all rows (the dense head), its other rows bit for bit the
+/// tensor-core NVFP4 matrix of those rows alone (`astral_gemv_head_scatter` puts each value at its token id).
+fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x5B17);
+    let (n, k) = (3000usize, 1024usize);
+    let w: Vec<f32> = rng.vec_f32(n * k, 0.05).iter().map(|x| f32::from_bits(x.to_bits() & 0xffff_0000)).collect();
+    let rb = k / 32 * 34;
+    let q8 = |set: &[u32]| -> Result<GemvMatrix> {
+        let mut blocks = vec![0u8; set.len() * rb];
+        for (i, &r) in set.iter().enumerate() {
+            astral_quant::quantize_q8_0_into(&w[r as usize * k..(r as usize + 1) * k], &mut blocks[i * rb..(i + 1) * rb])?;
+        }
+        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+        GemvMatrix::upload(ctx, GemvType::Q8_0, set.len() as u32, k as u32, 1, &qs, &sc, None)
+    };
+    let nv = |set: &[u32]| -> Result<GemvMatrix> {
+        let b: Vec<u8> = set.iter().flat_map(|&r| w[r as usize * k..(r as usize + 1) * k].iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())).collect();
+        let p = astral_quant::quantize_bf16_nvfp4(&b, set.len(), k, 4)?;
+        GemvMatrix::upload_head_tc(ctx, set.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)
+    };
+    let pick = |r: u32| r % 3 == 1 || r % 7 == 0;
+    let all: Vec<u32> = (0..n as u32).collect();
+    let rows: Vec<u32> = all.iter().copied().filter(|&r| pick(r)).collect();
+    let rest: Vec<u32> = all.iter().copied().filter(|&r| !pick(r)).collect();
+    let (dense, alone) = (q8(&all)?, nv(&rest)?);
+    let split = GemvMatrix::upload_head_split(ctx, n as u32, q8(&rows)?, nv(&rest)?, rows.clone())?;
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(11 * k, 1.0))?;
+    let run = |m: &GemvMatrix, t: usize| -> Result<Vec<f32>> {
+        let mut y = DeviceBuffer::<f32>::zeroed(ctx, t * m.n as usize)?;
+        let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+        g.launch_ids(&stream, m, &dx, k as u32, &mut y, &z)?;
+        stream.synchronize()?;
+        y.to_vec()
+    };
+    let (mut bad_q8, mut bad_nv) = (0usize, 0usize);
+    for t in [1usize, 2, 3, 5, 8, 11] {
+        let (ys, yd, yn) = (run(&split, t)?, run(&dense, t)?, run(&alone, t)?);
+        for s in 0..t {
+            bad_q8 += rows.iter().filter(|&&r| ys[s * n + r as usize].to_bits() != yd[s * n + r as usize].to_bits()).count();
+            bad_nv += rest.iter().enumerate().filter(|&(i, &r)| ys[s * n + r as usize].to_bits() != yn[s * rest.len() + i].to_bits()).count();
+        }
+    }
+    out.push(exact(
+        "astral_gemv_head_scatter",
+        format!("split head n{n} k{k} ({} Q8_0 rows), 1 to 11 tokens: the dense Q8_0 head's rows and the NVFP4 rows' own matrix", rows.len()),
+        bad_q8 == 0 && bad_nv == 0,
+        Some(format!("Q8_0 values differing {bad_q8}, NVFP4 values differing {bad_nv}")),
+    ));
     Ok(())
 }
 

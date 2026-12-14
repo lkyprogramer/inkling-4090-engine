@@ -164,6 +164,24 @@ pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> R
     Ok(())
 }
 
+/// L1 (v3.0.422 / v3.0.428): the token ids of `ASTRAL_Q4_DRAFT_VOCAB` (a file of whitespace-separated ids), if set.
+fn draft_vocab_ids() -> Result<Option<Vec<u32>>> {
+    let Some(p) = std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB") else { return Ok(None) };
+    let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
+    txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>().map(Some)
+}
+
+/// L1 (v3.0.427 / v3.0.428, `ASTRAL_Q4_HEAD`): the LM head's format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadKind {
+    /// As the dense trunk matrices (`ASTRAL_Q4_DENSE`).
+    Dense,
+    /// Every row NVFP4 on tensor cores (B class).
+    Nvfp4,
+    /// The `ASTRAL_Q4_DRAFT_VOCAB` rows as the Q8_0 head's, every other row NVFP4 on tensor cores (B class).
+    Hybrid,
+}
+
 impl Load<'_> {
     fn full(name: &str) -> String {
         if name == "lm_head.weight" || name.starts_with("mtp.") {
@@ -256,6 +274,48 @@ impl Load<'_> {
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let p = astral_quant::quantize_bf16_nvfp4(&b, n, k, threads)?;
         let m = GemvMatrix::upload_head_tc(self.ctx, n as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
+        self.bytes += m.bytes();
+        Ok(m)
+    }
+
+    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`, B class): the BF16 matrix `name` split by rows: the rows `ids` in Q8_0, quantised as
+    /// [`Self::q8`] quantises them (the same bits as those rows of the Q8_0 head), every other row NVFP4 as [`Self::head_nvfp4`]
+    /// (its matrix factor from those rows' largest value), as one [`GemvMatrix::upload_head_split`] matrix.
+    fn head_hybrid(&mut self, name: &str, ids: &[u32]) -> Result<GemvMatrix> {
+        let (dtype, shape, b) = self.read(name)?;
+        let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
+        let (n, k) = (*rows as usize, *cols as usize);
+        if dtype != "BF16" || !k.is_multiple_of(64) || b.len() != n * k * 2 {
+            return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with a multiple of 64 columns)", b.len())));
+        }
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() || ids.len() >= n || ids.last().is_some_and(|&t| t as usize >= n) {
+            return Err(bad(format!("{name}: {} Q8_0 rows (largest {:?}) of {n}", ids.len(), ids.last())));
+        }
+        let mut in_q8 = vec![false; n];
+        for &t in &ids {
+            in_q8[t as usize] = true;
+        }
+        let rest: Vec<u32> = (0..n as u32).filter(|&t| !in_q8[t as usize]).collect();
+        let gather = |set: &[u32]| -> Vec<u8> { set.iter().flat_map(|&t| b[t as usize * k * 2..(t as usize + 1) * k * 2].iter().copied()).collect() };
+        let (ba, bb) = (gather(&ids), gather(&rest));
+        drop(b);
+        let b128 = self.dense_b128 && k.is_multiple_of(128);
+        let mut blocks = Vec::new();
+        if b128 {
+            bf16_rows_q8_0_b128(&ba, k, &mut blocks)?;
+        } else {
+            bf16_rows_q8_0(&ba, k, &mut blocks)?;
+        }
+        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+        let mut q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
+        q8.b128 = b128;
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let p = astral_quant::quantize_bf16_nvfp4(&bb, rest.len(), k, threads)?;
+        let nv = GemvMatrix::upload_head_tc(self.ctx, rest.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
+        let m = GemvMatrix::upload_head_split(self.ctx, n as u32, q8, nv, ids)?;
         self.bytes += m.bytes();
         Ok(m)
     }
@@ -764,12 +824,22 @@ impl Weights {
         let final_hc = hc(&mut l, "hyper_connection_mixer", false)?;
         // L1 (v3.0.427, B class): ASTRAL_Q4_HEAD=nvfp4 quantises the LM head to NVFP4 at load and runs it on tensor cores
         // (gemv.cu astral_gemv_nvfp4_tc: half the bytes of the Q8_0 head, the same bits for any number of tokens a launch).
-        let head_nv = match std::env::var("ASTRAL_Q4_HEAD").as_deref() {
-            Err(_) | Ok("" | "dense") => false,
-            Ok("nvfp4") => true,
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD={v} (dense or nvfp4)"))),
+        // L1 (v3.0.428, B class): ASTRAL_Q4_HEAD=hybrid keeps the ASTRAL_Q4_DRAFT_VOCAB rows as the Q8_0 head's and runs the others
+        // in NVFP4 on tensor cores (HX35: the all-NVFP4 head moved the target's top token often enough to cost 3-4% of the drafts).
+        let head = match std::env::var("ASTRAL_Q4_HEAD").as_deref() {
+            Err(_) | Ok("" | "dense") => HeadKind::Dense,
+            Ok("nvfp4") => HeadKind::Nvfp4,
+            Ok("hybrid") => HeadKind::Hybrid,
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD={v} (dense, nvfp4 or hybrid)"))),
         };
-        let lm_head = if head_nv { l.head_nvfp4("lm_head.weight")? } else { l.dense("lm_head", &["lm_head.weight".to_string()])? };
+        let lm_head = match head {
+            HeadKind::Dense => l.dense("lm_head", &["lm_head.weight".to_string()])?,
+            HeadKind::Nvfp4 => l.head_nvfp4("lm_head.weight")?,
+            HeadKind::Hybrid => {
+                let ids = draft_vocab_ids()?.ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (its rows stay Q8_0)".into()))?;
+                l.head_hybrid("lm_head.weight", &ids)?
+            }
+        };
         let bytes = l.bytes;
         let dense = match &overlay {
             None => dense,
@@ -782,7 +852,11 @@ impl Weights {
                 format!("{dense} + overlay {}", used.len())
             }
         };
-        let dense = if head_nv { format!("{dense} + head nvfp4") } else { dense };
+        let dense = match head {
+            HeadKind::Dense => dense,
+            HeadKind::Nvfp4 => format!("{dense} + head nvfp4"),
+            HeadKind::Hybrid => format!("{dense} + head hybrid"),
+        };
         let arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
         let experts = match &l.experts_gguf {
             None => "nvfp4".to_string(),
@@ -3051,9 +3125,7 @@ impl Session {
         if head_draft_q8 && std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB").is_none() {
             return Err(bad("ASTRAL_Q4_HEAD_DRAFT=q8 needs ASTRAL_Q4_DRAFT_VOCAB".into()));
         }
-        if let Some(p) = std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB") {
-            let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
-            let ids = txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>()?;
+        if let Some(ids) = draft_vocab_ids()? {
             if head_draft_q8 && self.w.lm_head.tc_head {
                 let mut ids = ids;
                 ids.sort_unstable();

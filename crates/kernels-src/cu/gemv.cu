@@ -1243,6 +1243,19 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemv_nvfp4_tc(const u8*
     gemv_nvfp4_tc<4>(reinterpret_cast<const uint4*>(qs), reinterpret_cast<const unsigned*>(aux), x, y, N, K, x_stride, slots, mat_scale);
 }
 
+// L1 (v3.0.428, ASTRAL_Q4_HEAD=hybrid): a split LM head's two outputs, ya [slots][na] (its Q8_0 rows) and yb [slots][nb] (its
+// NVFP4 rows), written to y [slots][vocab] at the token ids map[0 .. na + nb) (the Q8_0 rows' ids, then the NVFP4 rows').
+// grid = (ceil((na + nb) / 256), slots), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_gemv_head_scatter(const float* __restrict__ ya, unsigned na, const float* __restrict__ yb,
+                                                                         unsigned nb, const int* __restrict__ map, float* __restrict__ y,
+                                                                         unsigned vocab) {
+    PDL_WAIT();
+    const unsigned s = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= na + nb) return;
+    const float v = i < na ? ya[(u64)s * na + i] : yb[(u64)s * nb + (i - na)];
+    y[(u64)s * vocab + (unsigned)map[i]] = v;
+}
+
 // Q4-17V: gemv_q8_0_shared with R rows per warp: a lane's activation loads serve R rows, so the L1 traffic per weight
 // byte drops R-fold (the x8 kernel loads 512 activation bytes per 8 weight bytes). Each row's sum keeps the same lanes,
 // the same i order and the same fmaf chain, so its bits equal gemv_q8_0_shared's (and the one-slot kernel's).

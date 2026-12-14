@@ -509,6 +509,15 @@ impl GpuDraft {
         {
             return Err(bad(format!("draft vocabulary of {} ids (largest {:?}) for a {:?} LM head of {} rows", ids.len(), ids.last(), lm_head.ty, lm_head.n)));
         }
+        // L1 (v3.0.428): a split head (ASTRAL_Q4_HEAD=hybrid) holds exactly these rows in Q8_0; the draft takes a copy of them.
+        if let Some(sp) = &lm_head.split {
+            if sp.rows != ids {
+                return Err(bad(format!("draft vocabulary of {} ids is not the split head's {} Q8_0 rows", ids.len(), sp.rows.len())));
+            }
+            let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &sp.q8.qs.to_vec()?, &sp.q8.aux.to_vec()?, None)?;
+            m.b128 = sp.q8.b128;
+            return self.set_vocab_rows(ctx, m, &ids);
+        }
         let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
         // L1 (v3.0.427): a tensor-core NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives its rows back from the tiles, and the subset
         // is tiled again with the same matrix factor.
