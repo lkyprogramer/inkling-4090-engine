@@ -3990,33 +3990,51 @@ extern "C" __global__ void astral_q4_div_u32(const unsigned* __restrict__ in, un
 }
 
 // ---------------------------------------------------------------------------------------------
-// L4 (opt-in ASTRAL_Q4_PF_BF16S=1, B class): prefill launches on the lazy HC path keep the four residual streams x in BF16 instead
-// of f32. A kernel that reads x widens each value exactly; one that updates it computes in f32 as its f32 form does and stores the
-// value rounded to nearest even, and the 1 / rms it leaves (inv) sums the squares of the stored values, so the consumers normalise
-// the streams they read. Decode and verify launches keep f32 streams (the streams do not outlive a launch).
+// L4 (opt-in ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1, B class): prefill launches on the lazy HC path keep the four residual streams x
+// in 16 bits (BF16 or f16) instead of f32. A kernel that reads x widens each value exactly; one that updates it computes in f32 as its
+// f32 form does and stores the value rounded to nearest even (f16: saturated at +-65504, window 26 measured |x| <= 2475; NaN kept),
+// and the 1 / rms it leaves (inv) sums the squares of the stored values, so the consumers normalise the streams they read. Decode and
+// verify launches keep f32 streams (the streams do not outlive a launch). Entry points: _b (BF16) and _h (f16).
 __device__ __forceinline__ u16 bf16_rn(float f) {
     const unsigned u = __float_as_uint(f);
     if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x40u);   // NaN stays a (quiet) NaN
     return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
+struct SBf16 {
+    static __device__ __forceinline__ float ld(u16 v) { return bf16f(v); }
+    static __device__ __forceinline__ u16 st(float f) { return bf16_rn(f); }
+};
+struct SF16 {
+    static __device__ __forceinline__ float ld(u16 v) { return __half2float(__ushort_as_half(v)); }
+    static __device__ __forceinline__ u16 st(float f) { return __half_as_ushort(__float2half_rn(f != f ? f : fminf(fmaxf(f, -65504.0f), 65504.0f))); }
+};
+#define S16_ENTRIES(NAME, PARAMS, ARGS)                                                                       \
+    extern "C" __global__ void NAME##_b PARAMS { PDL_WAIT(); NAME##_s<SBf16> ARGS; }                         \
+    extern "C" __global__ void NAME##_h PARAMS { PDL_WAIT(); NAME##_s<SF16> ARGS; }
+#define S16_ENTRIES_LB(NAME, PARAMS, ARGS)                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) NAME##_b PARAMS { PDL_WAIT(); NAME##_s<SBf16> ARGS; }  \
+    extern "C" __global__ void __launch_bounds__(256) NAME##_h PARAMS { PDL_WAIT(); NAME##_s<SF16> ARGS; }
 
-// astral_q4_embed_streams into BF16 streams (the rows are BF16: a copy, the values the f32 form stores).
-extern "C" __global__ void astral_q4_embed_streams_b(const u16* __restrict__ e, u16* __restrict__ x, unsigned hidden, unsigned streams) { PDL_WAIT();
+// astral_q4_embed_streams into 16-bit streams (BF16: a copy of the rows).
+template <class SF>
+__device__ __forceinline__ void astral_q4_embed_streams_s(const u16* __restrict__ e, u16* __restrict__ x, unsigned hidden, unsigned streams) {
     const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hidden) return;
-    const u16 v = e[(u64)t * hidden + i];
+    const u16 v = SF::st(bf16f(e[(u64)t * hidden + i]));
     for (unsigned s = 0; s < streams; ++s) x[((u64)t * streams + s) * hidden + i] = v;
 }
+S16_ENTRIES(astral_q4_embed_streams, (const u16* __restrict__ e, u16* __restrict__ x, unsigned hidden, unsigned streams), (e, x, hidden, streams))
 
-// astral_q4_rms_groups_2048 of BF16 streams (x_stride in values).
-extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048_b(const u16* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
-                                                                            unsigned w_period, float* __restrict__ y, unsigned y_stride,
-                                                                            unsigned group, float eps) { PDL_WAIT();
+// astral_q4_rms_groups_2048 of 16-bit streams (x_stride in values).
+template <class SF>
+__device__ __forceinline__ void astral_q4_rms_groups_2048_s(const u16* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
+                                                            unsigned w_period, float* __restrict__ y, unsigned y_stride, unsigned group,
+                                                            float eps) {
     const unsigned g = blockIdx.x, t = blockIdx.y;
     const u16* xr = x + (u64)t * x_stride + (u64)g * group;
     float v[8], wv[8];
 #pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) v[j] = bf16f(xr[threadIdx.x + 256u * j]);
+    for (unsigned j = 0; j < 8u; ++j) v[j] = SF::ld(xr[threadIdx.x + 256u * j]);
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) wv[j] = w[((u64)g * group + threadIdx.x + 256u * j) % w_period];
     float ss = 0.0f;
@@ -4027,13 +4045,14 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048_b(co
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) yr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
 }
+S16_ENTRIES_LB(astral_q4_rms_groups_2048, (const u16* __restrict__ x, unsigned x_stride, const float* __restrict__ w, unsigned w_period, float* __restrict__ y, unsigned y_stride, unsigned group, float eps),
+               (x, x_stride, w, w_period, y, y_stride, group, eps))
 
-// astral_q4_ple_gate reading BF16 streams.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate_b(const float* __restrict__ key, const u16* __restrict__ x,
-                                                                     const float* __restrict__ value, const float* __restrict__ nk,
-                                                                     const float* __restrict__ nq, const float* __restrict__ nc,
-                                                                     float* __restrict__ gated, float* __restrict__ line,
-                                                                     unsigned S, unsigned H, float eps) { PDL_WAIT();
+// astral_q4_ple_gate reading 16-bit streams.
+template <class SF>
+__device__ __forceinline__ void astral_q4_ple_gate_s(const float* __restrict__ key, const u16* __restrict__ x, const float* __restrict__ value,
+                                                     const float* __restrict__ nk, const float* __restrict__ nq, const float* __restrict__ nc,
+                                                     float* __restrict__ gated, float* __restrict__ line, unsigned S, unsigned H, float eps) {
     const unsigned k = blockIdx.x, t = blockIdx.y;
     const u64 base = ((u64)t * S + k) * H;
     const float* kr = key + base;
@@ -4042,13 +4061,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate_b(const flo
     float sk = 0.0f, sq = 0.0f, sv = 0.0f;
     for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
         sk = fmaf(kr[i], kr[i], sk);
-        sq = fmaf(bf16f(xr[i]), bf16f(xr[i]), sq);
+        sq = fmaf(SF::ld(xr[i]), SF::ld(xr[i]), sq);
         sv = fmaf(vr[i], vr[i], sv);
     }
     const float ik = rsqrtf(block_sum(sk) / (float)H + eps), iq = rsqrtf(block_sum(sq) / (float)H + eps);
     const float mv = block_sum(sv) / (float)H;
     float dot = 0.0f;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) dot = fmaf(kr[i] * ik * nk[(u64)k * H + i], bf16f(xr[i]) * iq * nq[(u64)k * H + i], dot);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) dot = fmaf(kr[i] * ik * nk[(u64)k * H + i], SF::ld(xr[i]) * iq * nq[(u64)k * H + i], dot);
     dot = block_sum(dot) / sqrtf((float)H);
     const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);   // torch.sign(0) = 0
     const float g = sigm(sqrtf(fmaxf(fabsf(dot), 1e-6f)) * sign);
@@ -4059,24 +4078,30 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate_b(const flo
         line[base + i] = v * ig * nc[(u64)k * H + i];
     }
 }
+S16_ENTRIES_LB(astral_q4_ple_gate, (const float* __restrict__ key, const u16* __restrict__ x, const float* __restrict__ value, const float* __restrict__ nk, const float* __restrict__ nq, const float* __restrict__ nc, float* __restrict__ gated, float* __restrict__ line, unsigned S, unsigned H, float eps),
+               (key, x, value, nk, nq, nc, gated, line, S, H, eps))
 
-// astral_q4_add into BF16 streams: x = bf16(x + y).
-extern "C" __global__ void astral_q4_add_b(u16* __restrict__ x, const float* __restrict__ y, u64 n) { PDL_WAIT();
-    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] = bf16_rn(bf16f(x[i]) + y[i]);
+// astral_q4_add into 16-bit streams: x = x + y, rounded.
+template <class SF>
+__device__ __forceinline__ void astral_q4_add_s(u16* __restrict__ x, const float* __restrict__ y, u64 n) {
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] = SF::st(SF::ld(x[i]) + y[i]);
 }
+S16_ENTRIES(astral_q4_add, (u16* __restrict__ x, const float* __restrict__ y, u64 n), (x, y, n))
 
-// astral_q4_hc_inject into BF16 streams. grid = (ceil(S H / 256), T).
-extern "C" __global__ void astral_q4_hc_inject_b(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
+// astral_q4_hc_inject into 16-bit streams. grid = (ceil(S H / 256), T).
+template <class SF>
+__device__ __forceinline__ void astral_q4_hc_inject_s(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) {
     const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= S * H) return;
     u16* xc = x + (u64)t * S * H + c;
-    *xc = bf16_rn(fmaf(y[(u64)t * H + c % H], inj[(u64)t * S + c / H], bf16f(*xc)));
+    *xc = SF::st(fmaf(y[(u64)t * H + c % H], inj[(u64)t * S + c / H], SF::ld(*xc)));
 }
+S16_ENTRIES(astral_q4_hc_inject, (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H), (x, y, inj, S, H))
 
-// astral_q4_hc_inject_inv_2048 on BF16 streams. grid = (S, T), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048_b(u16* __restrict__ x, const float* __restrict__ y,
-                                                                                 const float* __restrict__ inj, float* __restrict__ inv,
-                                                                                 unsigned S, float eps) { PDL_WAIT();
+// astral_q4_hc_inject_inv_2048 on 16-bit streams. grid = (S, T), 256 threads.
+template <class SF>
+__device__ __forceinline__ void astral_q4_hc_inject_inv_2048_s(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj,
+                                                               float* __restrict__ inv, unsigned S, float eps) {
     const unsigned g = blockIdx.x, t = blockIdx.y;
     u16* xr = x + ((u64)t * S + g) * 2048u;
     const float* yr = y + (u64)t * 2048u;
@@ -4084,9 +4109,9 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048_b
     float v[8];
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) {
-        const u16 b = bf16_rn(fmaf(yr[threadIdx.x + 256u * j], sj, bf16f(xr[threadIdx.x + 256u * j])));
+        const u16 b = SF::st(fmaf(yr[threadIdx.x + 256u * j], sj, SF::ld(xr[threadIdx.x + 256u * j])));
         xr[threadIdx.x + 256u * j] = b;
-        v[j] = bf16f(b);
+        v[j] = SF::ld(b);
     }
     float ss = 0.0f;
 #pragma unroll
@@ -4094,11 +4119,15 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048_b
     const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
     if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
 }
+S16_ENTRIES_LB(astral_q4_hc_inject_inv_2048, (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
+               (x, y, inj, inv, S, eps))
 
-// astral_q4_moe_combine_inject_inv_2048 on BF16 streams. grid = T, 256 threads.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048_b(
-    u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
-    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
+// astral_q4_moe_combine_inject_inv_2048 on 16-bit streams. grid = T, 256 threads.
+template <class SF>
+__device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w,
+                                                                        unsigned k, const float* __restrict__ sy, const float* __restrict__ sg,
+                                                                        unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv,
+                                                                        unsigned S, float eps) {
     const unsigned t = blockIdx.x;
     float o[8];
 #pragma unroll
@@ -4119,9 +4148,9 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_i
         float v[8];
 #pragma unroll
         for (unsigned j = 0; j < 8u; ++j) {
-            const u16 b = bf16_rn(fmaf(o[j], sj, bf16f(xr[threadIdx.x + 256u * j])));
+            const u16 b = SF::st(fmaf(o[j], sj, SF::ld(xr[threadIdx.x + 256u * j])));
             xr[threadIdx.x + 256u * j] = b;
-            v[j] = bf16f(b);
+            v[j] = SF::ld(b);
         }
         float ss = 0.0f;
 #pragma unroll
@@ -4130,4 +4159,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_i
         if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
     }
 }
-
+S16_ENTRIES_LB(astral_q4_moe_combine_inject_inv_2048,
+               (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy, const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
+               (x, y, w, k, sy, sg, sg_stride, inj, inv, S, eps))

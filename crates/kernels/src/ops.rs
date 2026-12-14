@@ -748,13 +748,15 @@ pub struct Gemv {
     /// cp.async weights), bf16_mn with 32 rows x every output (n <= 320) per block (same bits); 0 = off.
     bf16_mw_fn: [Function; 4],
     bf16_mw: u8,
-    /// L4 (`ASTRAL_Q4_PF_BF16S`): on BF16 residual streams, `astral_gemm_bf16_f16_mnb` / `_mwb` / `_mwrb` and the lazy mixes
-    /// `astral_q4_hc_mix_mma_nb` / `_mma2nb`, `_mma_nqb` / `_mma2nqb` and `_mma64nqb`.
-    bf16_mnb_fn: Function,
-    bf16_mwb_fn: [Function; 2],
-    hc_mix_mma_nb: [Function; 2],
-    hc_mix_mma_nqb: [Function; 2],
-    hc_mix_mma64nqb: Function,
+    /// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): on 16-bit residual streams, `astral_gemm_bf16_f16_mnb` / `_mwb` / `_mwrb` and the
+    /// lazy mixes `astral_q4_hc_mix_mma_nb` / `_mma2nb`, `_mma_nqb` / `_mma2nqb` and `_mma64nqb` (BF16), the `h` forms (f16) at
+    /// index 1 of the outer arrays ([`Gemv::set_stream_f16`]).
+    bf16_mnb_fn: [Function; 2],
+    bf16_mwb_fn: [[Function; 2]; 2],
+    hc_mix_mma_nb: [[Function; 2]; 2],
+    hc_mix_mma_nqb: [[Function; 2]; 2],
+    hc_mix_mma64nqb: [Function; 2],
+    stream_f16: bool,
     mma_items: Function,
     p1_dense: bool,
     p1_moe: bool,
@@ -1148,16 +1150,18 @@ impl Gemv {
             hc_mix2: matches!(std::env::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
             hc_mix64: matches!(std::env::var("ASTRAL_Q4_HC_MIX64").as_deref(), Ok("1")),
             hc_mix_mma64q: [f("astral_q4_hc_mix_mma64q")?, f("astral_q4_hc_mix_mma64nq")?],
-            bf16_mnb_fn: f("astral_gemm_bf16_f16_mnb")?,
+            bf16_mnb_fn: [f("astral_gemm_bf16_f16_mnb")?, f("astral_gemm_bf16_f16_mnh")?],
             bf16_mwb_fn: {
-                let a = [f("astral_gemm_bf16_f16_mwb")?, f("astral_gemm_bf16_f16_mwrb")?];
-                a[0].set_max_dynamic_shared(BF16_MW_SMEM)?;
-                a[1].set_max_dynamic_shared(BF16_MW_SMEM)?;
+                let a = [[f("astral_gemm_bf16_f16_mwb")?, f("astral_gemm_bf16_f16_mwrb")?], [f("astral_gemm_bf16_f16_mwh")?, f("astral_gemm_bf16_f16_mwrh")?]];
+                for g in a.iter().flatten() {
+                    g.set_max_dynamic_shared(BF16_MW_SMEM)?;
+                }
                 a
             },
-            hc_mix_mma_nb: [f("astral_q4_hc_mix_mma_nb")?, f("astral_q4_hc_mix_mma2nb")?],
-            hc_mix_mma_nqb: [f("astral_q4_hc_mix_mma_nqb")?, f("astral_q4_hc_mix_mma2nqb")?],
-            hc_mix_mma64nqb: f("astral_q4_hc_mix_mma64nqb")?,
+            hc_mix_mma_nb: [[f("astral_q4_hc_mix_mma_nb")?, f("astral_q4_hc_mix_mma2nb")?], [f("astral_q4_hc_mix_mma_nh")?, f("astral_q4_hc_mix_mma2nh")?]],
+            hc_mix_mma_nqb: [[f("astral_q4_hc_mix_mma_nqb")?, f("astral_q4_hc_mix_mma2nqb")?], [f("astral_q4_hc_mix_mma_nqh")?, f("astral_q4_hc_mix_mma2nqh")?]],
+            hc_mix_mma64nqb: [f("astral_q4_hc_mix_mma64nqb")?, f("astral_q4_hc_mix_mma64nqh")?],
+            stream_f16: matches!(std::env::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
@@ -1362,7 +1366,8 @@ impl Gemv {
     /// on) on streams normalised as they are read: x row t holds k / 2048 streams of 2048, taken as `x inv[t][stream] w[i % w.len()]`,
     /// the product `rms_groups` / `hc_inject_rms` would have stored. The same bits as `launch_tf32` on those stored values.
     #[allow(clippy::too_many_arguments)]
-    /// L4 (`ASTRAL_Q4_PF_BF16S`): `x` BF16 streams when it holds u16 (`_mwb` / `_mwrb` where `_mw` / `_mwr` would run, else `_mnb`).
+    /// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): `x` 16-bit streams when it holds u16 (`_mwb` / `_mwrb` where `_mw` / `_mwr` would
+    /// run, else `_mnb`; the `h` forms for f16).
     pub fn launch_bf16_norm<T: DeviceCopy>(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<T>, inv: &impl Dev<f32>, w: &impl Dev<f32>, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
         let xb = bf16_streams::<T>("gemm bf16 norm")?;
         let wl = w.dlen();
@@ -1401,13 +1406,13 @@ impl Gemv {
         };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc), param(&mut pi), param(&mut pw), param(&mut wp)];
         // SAFETY: params match astral_gemm_bf16_f16_mn, _mw, _mwr, _mw3 and _mw16 (the last four taken only with n <= 320, the outputs of its block)
-        // and, x BF16, _mnb / _mwb / _mwrb (the same element counts, 8-byte reads at multiples of 4 values); plane validated
+        // and, x 16-bit, _mnb / _mwb / _mwrb / _mnh / _mwh / _mwrh (the same element counts, 8-byte reads at multiples of 4 values); plane validated
         // at upload, x / y by `check` (x stride k), inv holds k / 2048 values per row and the weight's length divides k and is a
         // multiple of 4 (every 16-byte read in bounds and aligned).
         unsafe {
             match (wide, xb) {
-                (Some(_), true) => self.bf16_mwb_fn[usize::from(self.bf16_mw == 2)].launch(cfg, stream, &mut params),
-                (None, true) => self.bf16_mnb_fn.launch(cfg, stream, &mut params),
+                (Some(_), true) => self.bf16_mwb_fn[usize::from(self.stream_f16)][usize::from(self.bf16_mw == 2)].launch(cfg, stream, &mut params),
+                (None, true) => self.bf16_mnb_fn[usize::from(self.stream_f16)].launch(cfg, stream, &mut params),
                 (Some((i, _)), false) => self.bf16_mw_fn[i].launch(cfg, stream, &mut params),
                 (None, false) => self.bf16_mn_fn.launch(cfg, stream, &mut params),
             }
@@ -1776,6 +1781,11 @@ impl Gemv {
         self.hc_mix64 = on;
     }
 
+    /// L4: whether u16 residual streams hold f16 (`ASTRAL_Q4_PF_F16S=1`) rather than BF16 values.
+    pub fn set_stream_f16(&mut self, on: bool) {
+        self.stream_f16 = on;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn hc_mix_mma(&self, stream: &Stream, up: &impl Dev<u16>, a: &impl Dev<f32>, n: &impl Dev<f32>, out: &mut impl DevMut<f32>, h: u32, k: u32, rows: u32) -> Result<()> {
         self.hc_mix_mma_any(stream, up, a, n, None, out, h, k, rows)
@@ -1879,13 +1889,14 @@ impl Gemv {
         let bm = if self.hc_mix64 { 64 } else { 128 };
         let cfg = LaunchConfig { grid: (h / 32, rows.div_ceil(bm), 1), block: (256, 1, 1), shared_mem_bytes: 0 };
         let fi = 2 * usize::from(norm.is_some()) + usize::from(self.hc_mix2);
-        // L4: BF16 streams only on the lazy (normalised as read) forms.
+        // L4: 16-bit streams only on the lazy (normalised as read) forms.
         if bf16_streams::<T>("hc_mix_mma_q")? {
             if norm.is_none() {
-                return Err(invalid("hc_mix_mma_q: BF16 streams without their 1 / rms".into()));
+                return Err(invalid("hc_mix_mma_q: 16-bit streams without their 1 / rms".into()));
             }
-            let f = if self.hc_mix64 { &self.hc_mix_mma64nqb } else { &self.hc_mix_mma_nqb[usize::from(self.hc_mix2)] };
-            // SAFETY: as below; _mma_nqb / _mma2nqb / _mma64nqb take the same params with x as BF16 (the same element counts, 4-byte
+            let sf = usize::from(self.stream_f16);
+            let f = if self.hc_mix64 { &self.hc_mix_mma64nqb[sf] } else { &self.hc_mix_mma_nqb[sf][usize::from(self.hc_mix2)] };
+            // SAFETY: as below; _mma_nqb / _mma2nqb / _mma64nqb (and the _nqh forms) take the same params with x 16-bit (the same element counts, 4-byte
             // reads at even offsets).
             return unsafe { f.launch(cfg, stream, &mut params) };
         }
@@ -1924,12 +1935,12 @@ impl Gemv {
         let mix2 = usize::from(self.hc_mix2);
         let xb = bf16_streams::<T>("hc_mix_mma")?;
         if xb && norm.is_none() {
-            return Err(invalid("hc_mix_mma: BF16 streams without their 1 / rms".into()));
+            return Err(invalid("hc_mix_mma: 16-bit streams without their 1 / rms".into()));
         }
         if let Some((mut pi, mut pw, mut wp)) = norm {
             let mut params = [param(&mut pu), param(&mut pa), param(&mut pn), param(&mut po), param(&mut h_), param(&mut k_), param(&mut t), param(&mut pi), param(&mut pw), param(&mut wp)];
-            let f = if xb { &self.hc_mix_mma_nb[mix2] } else { &self.hc_mix_mma_n[mix2] };
-            // SAFETY: params match astral_q4_hc_mix_mma_n / _mma2n (and _nb / _2nb, x BF16: the same element counts, 4-byte reads at even
+            let f = if xb { &self.hc_mix_mma_nb[usize::from(self.stream_f16)][mix2] } else { &self.hc_mix_mma_n[mix2] };
+            // SAFETY: params match astral_q4_hc_mix_mma_n / _mma2n (and _nb / _2nb / _nh / _2nh, x 16-bit: the same element counts, 4-byte reads at even
             // offsets); the buffers were size-checked as for hc_mix_mma, inv holds 4 values per row and the weight's length divides
             // 4 x 2048 and is a multiple of 4 (every 8-byte read of it in bounds and aligned).
             return unsafe { f.launch(cfg, stream, &mut params) };

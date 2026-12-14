@@ -1489,23 +1489,39 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 /// values widened; writers (embed_streams, add, hc_inject, hc_inject_inv_2048, moe_combine_inject_inv_2048) store the f32 kernels'
 /// results rounded to nearest even, and the inject 1 / rms within 4e-6 of the f64 value over the stored streams.
 fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    pf_s16_cases(ctx, out, false)?;
+    pf_s16_cases(ctx, out, true)
+}
+
+/// L4: the 16-bit residual-stream kernels, BF16 (`ASTRAL_Q4_PF_BF16S`) or f16 (`ASTRAL_Q4_PF_F16S`, saturated at +-65504).
+fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Result<()> {
     use astral_kernels::qwen4::Qwen4Ops;
     let reg = KernelRegistry::load(ctx)?;
     let mut q4 = Qwen4Ops::new(&reg)?;
     q4.set_fast_small(true);
+    q4.set_stream_f16(f16);
+    let fmt = if f16 { "f16" } else { "BF16" };
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0xB16F);
     let (s, h, r, nd, k) = (4usize, 2048usize, 256usize, 320usize, 8usize);
     let (c, eps) = (s * h, 1e-6f32);
     let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-    let rn = |f: f32| -> u16 {
+    let rnb = |f: f32| -> u16 {
         let u = f.to_bits();
         if u & 0x7fff_ffff > 0x7f80_0000 {
             return ((u >> 16) | 0x40) as u16;
         }
         ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16
     };
-    let wide = |b: &[u16]| b.iter().map(|v| f32::from_bits(u32::from(*v) << 16)).collect::<Vec<f32>>();
+    // The stream format's rounding and widening.
+    let rn = |f: f32| -> u16 {
+        if f16 {
+            astral_quant::f32_to_f16(f.clamp(-65504.0, 65504.0))
+        } else {
+            rnb(f)
+        }
+    };
+    let wide = |b: &[u16]| b.iter().map(|v| if f16 { astral_quant::f16_to_f32(*v) } else { f32::from_bits(u32::from(*v) << 16) }).collect::<Vec<f32>>();
     let raw: Vec<u8> = rng.vec_f32(nd * c, 0.05).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
     let dzm = GemvMatrix::upload(ctx, GemvType::Bf16, nd as u32, c as u32, 1, &raw, &[], None)?;
     let up: Vec<u16> = rng.vec_f32(c * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
@@ -1534,6 +1550,7 @@ fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         q4.ple_gate(&stream, &key, &dxb, &val, &nk, &nq, &nc, &mut gb, &mut lb, s as u32, h as u32, eps, nt as u32)?;
         let mut g = Gemv::new(&reg)?;
         g.set_bf16_l(true, true);
+        g.set_stream_f16(f16);
         let mut dz_ok = Vec::new();
         for mw in [0u8, 1, 2] {
             g.set_bf16_mw(mw);
@@ -1568,13 +1585,13 @@ fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let (na, nb, ga, gb, la, lb) = (na.to_vec()?, nb.to_vec()?, ga.to_vec()?, gb.to_vec()?, la.to_vec()?, lb.to_vec()?);
         let readers = bits(&na, &nb) && bits(&ga, &gb) && bits(&la, &lb) && nb.iter().filter(|v| **v != 0.0).count() > nb.len() / 2;
         out.push(exact(
-            "astral_q4_rms_groups_2048_b",
-            format!("{nt} rows: rms_groups, ple_gate, dz GEMM (mn / mw / mwr) and lazy mixes (mix1 / mix2 / mix64, plain and into) on BF16 streams bit for bit the f32 kernels on the widened values"),
+            if f16 { "astral_q4_rms_groups_2048_h" } else { "astral_q4_rms_groups_2048_b" },
+            format!("{nt} rows: rms_groups, ple_gate, dz GEMM (mn / mw / mwr) and lazy mixes (mix1 / mix2 / mix64, plain and into) on {fmt} streams bit for bit the f32 kernels on the widened values"),
             readers && dz_ok.iter().all(|v| *v) && mix_ok.iter().all(|v| *v),
             Some(format!("rms+ple {readers}, dz {dz_ok:?}, mix {mix_ok:?}")),
         ));
         // Writers.
-        let e: Vec<u16> = rng.vec_f32(nt * h, 1.0).iter().map(|v| rn(*v)).collect();
+        let e: Vec<u16> = rng.vec_f32(nt * h, 1.0).iter().map(|v| rnb(*v)).collect();
         let de = DeviceBuffer::from_slice(ctx, &e)?;
         let mut eb = DeviceBuffer::<u16>::zeroed(ctx, nt * c)?;
         q4.embed_streams(&stream, &de, &mut eb, h as u32, s as u32, nt as u32)?;
@@ -1598,7 +1615,8 @@ fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let lb2 = q4.moe_combine_inject_inv(&stream, &mut cb, &dyk, &dwk, k as u32, &dsy, &dsg, sgw, &dinj, &mut icb, s as u32, h as u32, eps, nt as u32)?;
         stream.synchronize()?;
         let rounded = |a: &[f32], b: &[u16]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rn(*x) == *y);
-        let emb = eb.to_vec()? == (0..nt * c).map(|i| e[(i / c) * h + i % h]).collect::<Vec<u16>>();
+        // The BF16 embedding rows in the stream format (BF16: copied).
+        let emb = eb.to_vec()? == (0..nt * c).map(|i| rn(f32::from_bits(u32::from(e[(i / c) * h + i % h]) << 16))).collect::<Vec<u16>>();
         let add = rounded(&aa.to_vec()?, &ab.to_vec()?);
         let inj = rounded(&ha.to_vec()?, &hb.to_vec()?);
         let vb = vb.to_vec()?;
@@ -1606,8 +1624,8 @@ fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let cb = cb.to_vec()?;
         let inv2 = la2 && lb2 && rounded(&ca.to_vec()?, &cb) && close(&icb.to_vec()?, &rms_ref(&wide(&cb), nt));
         out.push(exact(
-            "astral_q4_hc_inject_inv_2048_b",
-            format!("{nt} rows: embed_streams, add, hc_inject, hc_inject_inv and moe_combine_inject_inv on BF16 streams store the f32 results rounded to nearest even, 1 / rms of the stored streams"),
+            if f16 { "astral_q4_hc_inject_inv_2048_h" } else { "astral_q4_hc_inject_inv_2048_b" },
+            format!("{nt} rows: embed_streams, add, hc_inject, hc_inject_inv and moe_combine_inject_inv on {fmt} streams store the f32 results rounded to nearest even, 1 / rms of the stored streams"),
             emb && add && inj && inv1 && inv2,
             Some(format!("embed {emb}, add {add}, inject {inj}, inject_inv {inv1}, combine_inject_inv {inv2}")),
         ));

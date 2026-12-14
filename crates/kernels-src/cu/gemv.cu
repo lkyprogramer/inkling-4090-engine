@@ -34,7 +34,8 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 
 __device__ __forceinline__ float bf16f(unsigned b) { return __uint_as_float(b << 16); }
-// L4 (ASTRAL_Q4_PF_BF16S): residual-stream values from f32 or BF16 storage, widened exactly (BF16 element 0 in the low half).
+// L4 (ASTRAL_Q4_PF_BF16S / ASTRAL_Q4_PF_F16S): residual-stream values from f32, BF16 (u16) or f16 (__half) storage, widened exactly
+// (element 0 in the low half).
 __device__ __forceinline__ float4 ldx4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 __device__ __forceinline__ float4 ldx4(const u16* p) {
     const uint2 v = *reinterpret_cast<const uint2*>(p);
@@ -45,6 +46,12 @@ __device__ __forceinline__ float2 ldx2(const u16* p) {
     const unsigned v = *reinterpret_cast<const unsigned*>(p);
     return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
 }
+__device__ __forceinline__ float4 ldx4(const __half* p) {
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&v.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+__device__ __forceinline__ float2 ldx2(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
 
 __device__ __forceinline__ float e2m1_doubled(unsigned q) {
     // 0 1 2 3 4 6 8 12 from a nibble table, made a float without I2F (2^23 + v as bits minus 2^23 is v exactly) and the sign
@@ -5876,6 +5883,28 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwrb(c
                                                                               const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
     gemm_bf16_f16_mw_t<true, u16>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
 }
+// L4 (opt-in ASTRAL_Q4_PF_F16S=1): the same on f16 residual streams.
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mnh(const u8* __restrict__ qs, const __half* __restrict__ x,
+                                                                          float* __restrict__ y, unsigned N, unsigned K,
+                                                                          unsigned x_stride, unsigned T,
+                                                                          const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                          const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_t<64u, 64u, true, __half>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwh(const u8* __restrict__ qs, const __half* __restrict__ x,
+                                                                             float* __restrict__ y, unsigned N, unsigned K,
+                                                                             unsigned x_stride, unsigned T,
+                                                                             const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<false, __half>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwrh(const u8* __restrict__ qs, const __half* __restrict__ x,
+                                                                              float* __restrict__ y, unsigned N, unsigned K,
+                                                                              unsigned x_stride, unsigned T,
+                                                                              const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                              const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<true, __half>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
 
 // Q4-21 (opt-in ASTRAL_Q4_BF16_MW=4): astral_gemm_bf16_f16_mw with 16 warps (512 threads): warp w makes rows 16 (w / 8) .. + 15 of the
 // block's 32 x outputs 40 (w % 8) .. + 39 (ncu10: _mw at 8 warps per SM, 53% DRAM, latency bound). The block's tiles, their staging
@@ -6295,3 +6324,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2nb(con
 HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma_nqb, HC_MIX_LB1, GL_BM)
 HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma2nqb, HC_MIX_LB2, GL_BM)
 HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma64nqb, __launch_bounds__(256, 3), 64u)
+// L4 (opt-in ASTRAL_Q4_PF_F16S=1): the same on f16 residual streams.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma_nh(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                          const __half* __restrict__ x, float* __restrict__ out,
+                                                                          unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                          const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true, false, GL_BM, __half>(up, a, x, out, H, K, T, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2nh(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                             const __half* __restrict__ x, float* __restrict__ out,
+                                                                             unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true, false, GL_BM, __half>(up, a, x, out, H, K, T, ninv, nw, nwp);
+}
+#define HC_MIX_QH_ENTRY(NAME, LB, BM)                                                                                            \
+    extern "C" __global__ void LB NAME(const u16* __restrict__ up, const float* __restrict__ a, const __half* __restrict__ x,        \
+                                       float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,\
+                                       const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq,                  \
+                                       float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                             \
+        hc_mix_mma_t<true, true, BM, __half>(up, a, x, out, H, K, T, ninv, nw, nwp, xq, xd, xh);                                    \
+    }
+HC_MIX_QH_ENTRY(astral_q4_hc_mix_mma_nqh, HC_MIX_LB1, GL_BM)
+HC_MIX_QH_ENTRY(astral_q4_hc_mix_mma2nqh, HC_MIX_LB2, GL_BM)
+HC_MIX_QH_ENTRY(astral_q4_hc_mix_mma64nqh, __launch_bounds__(256, 3), 64u)

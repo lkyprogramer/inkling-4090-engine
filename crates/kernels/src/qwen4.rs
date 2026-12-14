@@ -14,7 +14,7 @@ fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
 }
 
-/// L4 (`ASTRAL_Q4_PF_BF16S`): whether residual-stream values of type `T` are BF16 (2 bytes) rather than f32 (4 bytes).
+/// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): whether residual-stream values of type `T` are 16-bit (BF16 or f16) rather than f32.
 fn bf16_streams<T>(what: &str) -> Result<bool> {
     match std::mem::size_of::<T>() {
         4 => Ok(false),
@@ -201,15 +201,17 @@ pub struct Qwen4Ops {
     hc_inject_inv_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): `astral_q4_moe_combine_inject_inv_2048` ([`Qwen4Ops::moe_combine_inject_inv`]).
     moe_combine_inject_inv_2048: Function,
-    /// L4 (`ASTRAL_Q4_PF_BF16S`): the `_b` forms on BF16 residual streams of embed_streams, rms_groups_2048, ple_gate, add, hc_inject,
-    /// hc_inject_inv_2048 and moe_combine_inject_inv_2048 (taken by the wrappers below when the stream buffer holds u16).
-    embed_streams_b: Function,
-    rms_groups_2048_b: Function,
-    ple_gate_b: Function,
-    add_b: Function,
-    hc_inject_b: Function,
-    hc_inject_inv_2048_b: Function,
-    moe_combine_inject_inv_2048_b: Function,
+    /// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): the forms on 16-bit residual streams of embed_streams, rms_groups_2048,
+    /// ple_gate, add, hc_inject, hc_inject_inv_2048 and moe_combine_inject_inv_2048, `[_b (BF16), _h (f16)]` (taken by the wrappers below
+    /// when the stream buffer holds u16, in the format of [`Qwen4Ops::set_stream_f16`]).
+    embed_streams_b: [Function; 2],
+    rms_groups_2048_b: [Function; 2],
+    ple_gate_b: [Function; 2],
+    add_b: [Function; 2],
+    hc_inject_b: [Function; 2],
+    hc_inject_inv_2048_b: [Function; 2],
+    moe_combine_inject_inv_2048_b: [Function; 2],
+    stream_f16: bool,
     /// Q4-21 (`ASTRAL_Q4_PREQ`): `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8`, quantising into the next GEMM's activations.
     gated_norm_q8: Function,
     mul_sigmoid_q8: Function,
@@ -335,13 +337,14 @@ impl Qwen4Ops {
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
             moe_combine_inject_inv_2048: f("astral_q4_moe_combine_inject_inv_2048")?,
-            embed_streams_b: f("astral_q4_embed_streams_b")?,
-            rms_groups_2048_b: f("astral_q4_rms_groups_2048_b")?,
-            ple_gate_b: f("astral_q4_ple_gate_b")?,
-            add_b: f("astral_q4_add_b")?,
-            hc_inject_b: f("astral_q4_hc_inject_b")?,
-            hc_inject_inv_2048_b: f("astral_q4_hc_inject_inv_2048_b")?,
-            moe_combine_inject_inv_2048_b: f("astral_q4_moe_combine_inject_inv_2048_b")?,
+            embed_streams_b: [f("astral_q4_embed_streams_b")?, f("astral_q4_embed_streams_h")?],
+            rms_groups_2048_b: [f("astral_q4_rms_groups_2048_b")?, f("astral_q4_rms_groups_2048_h")?],
+            ple_gate_b: [f("astral_q4_ple_gate_b")?, f("astral_q4_ple_gate_h")?],
+            add_b: [f("astral_q4_add_b")?, f("astral_q4_add_h")?],
+            hc_inject_b: [f("astral_q4_hc_inject_b")?, f("astral_q4_hc_inject_h")?],
+            hc_inject_inv_2048_b: [f("astral_q4_hc_inject_inv_2048_b")?, f("astral_q4_hc_inject_inv_2048_h")?],
+            moe_combine_inject_inv_2048_b: [f("astral_q4_moe_combine_inject_inv_2048_b")?, f("astral_q4_moe_combine_inject_inv_2048_h")?],
+            stream_f16: matches!(std::env::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
@@ -573,14 +576,14 @@ impl Qwen4Ops {
         Self::go(&self.read_ahead, stream, Self::cfg((grid, 1, 1), 128, 0), &mut p)
     }
 
-    /// `x += y` over `n` floats (L4: `x` BF16 streams, rounded to nearest even, when it holds u16).
+    /// `x += y` over `n` floats (L4: `x` 16-bit streams, rounded to nearest even, when it holds u16).
     pub fn add<T: DeviceCopy>(&self, s: &Stream, x: &mut impl DevMut<T>, y: &impl Dev<f32>, n: usize) -> Result<()> {
         let xb = bf16_streams::<T>("add")?;
         need("add x", x.dlen(), n)?;
         need("add y", y.dlen(), n)?;
         let (mut px, mut py, mut nn) = (x.dptr(), y.dptr(), n as u64);
         let mut p = [param(&mut px), param(&mut py), param(&mut nn)];
-        Self::go(if xb { &self.add_b } else { &self.add }, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.add_b[usize::from(self.stream_f16)] } else { &self.add }, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
     }
 
     /// LQ-R01 `rms_match`: each group of `group` values of `u` (rows `u_stride` apart) rescaled to the
@@ -682,19 +685,19 @@ impl Qwen4Ops {
     }
 
     /// BF16 embedding rows `e` (`[t][hidden]`) repeated into `streams` streams of `x`.
-    /// L4: BF16 streams (a copy of the rows) when `x` holds u16.
+    /// L4: 16-bit streams (BF16: a copy of the rows) when `x` holds u16.
     pub fn embed_streams<T: DeviceCopy>(&self, s: &Stream, e: &impl Dev<u16>, x: &mut impl DevMut<T>, hidden: u32, streams: u32, ntok: u32) -> Result<()> {
         let xb = bf16_streams::<T>("embed_streams")?;
         need("embed rows", e.dlen(), (ntok * hidden) as usize)?;
         need("embed streams", x.dlen(), (ntok * streams * hidden) as usize)?;
         let (mut pe, mut px, mut h, mut st) = (e.dptr(), x.dptr(), hidden, streams);
         let mut p = [param(&mut pe), param(&mut px), param(&mut h), param(&mut st)];
-        Self::go(if xb { &self.embed_streams_b } else { &self.embed_streams }, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.embed_streams_b[usize::from(self.stream_f16)] } else { &self.embed_streams }, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
 
     /// RMSNorm of every `group` values of the first `groups * group` of each row (`x_stride`,
     /// `y_stride` apart), scaled by `w[(column) % w.len()]` (`1 + w` already applied).
-    /// L4: `x` BF16 streams when it holds u16 (only the 2048-wide kernel of `fast_small` has that form).
+    /// L4: `x` 16-bit streams when it holds u16 (only the 2048-wide kernel of `fast_small` has that form).
     #[allow(clippy::too_many_arguments)]
     pub fn rms_groups<T: DeviceCopy>(
         &self,
@@ -711,7 +714,7 @@ impl Qwen4Ops {
     ) -> Result<()> {
         let xb = bf16_streams::<T>("rms_groups")?;
         if xb && !(self.fast_small && group == 2048) {
-            return Err(invalid(format!("qwen4 rms_groups: BF16 streams need the 2048-wide kernel (group {group})")));
+            return Err(invalid(format!("qwen4 rms_groups: 16-bit streams need the 2048-wide kernel (group {group})")));
         }
         let width = (group * groups) as usize;
         if ntok == 0 || group == 0 || groups == 0 || x_stride < width || y_stride < width || w.dlen() == 0 || !width.is_multiple_of(w.dlen()) {
@@ -723,7 +726,7 @@ impl Qwen4Ops {
         let (mut px, mut xs, mut pw, mut wp, mut py, mut ys, mut g, mut e) = (x.dptr(), x_stride as u32, w.dptr(), w.dlen() as u32, y.dptr(), y_stride as u32, group, eps);
         let mut p = [param(&mut px), param(&mut xs), param(&mut pw), param(&mut wp), param(&mut py), param(&mut ys), param(&mut g), param(&mut e)];
         let f = if xb {
-            &self.rms_groups_2048_b
+            &self.rms_groups_2048_b[usize::from(self.stream_f16)]
         } else if self.fast_small && group == 2048 {
             &self.rms_groups_2048
         } else {
@@ -897,7 +900,7 @@ impl Qwen4Ops {
         let xb = bf16_streams::<T>("hc_inject_inv")?;
         let (mut px, mut py, mut pj, mut pi, mut st, mut e) = (x.dptr(), y.dptr(), inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
-        Self::go(if xb { &self.hc_inject_inv_2048_b } else { &self.hc_inject_inv_2048 }, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
+        Self::go(if xb { &self.hc_inject_inv_2048_b[usize::from(self.stream_f16)] } else { &self.hc_inject_inv_2048 }, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
         Ok(true)
     }
 
@@ -938,7 +941,7 @@ impl Qwen4Ops {
         let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
         let (mut pj, mut pi, mut st, mut e) = (inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
-        let f = if bf16_streams::<T>("moe_combine_inject_inv")? { &self.moe_combine_inject_inv_2048_b } else { &self.moe_combine_inject_inv_2048 };
+        let f = if bf16_streams::<T>("moe_combine_inject_inv")? { &self.moe_combine_inject_inv_2048_b[usize::from(self.stream_f16)] } else { &self.moe_combine_inject_inv_2048 };
         Self::go(f, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
     }
@@ -959,9 +962,19 @@ impl Qwen4Ops {
         self.fast_small = on;
     }
 
-    /// The [`Qwen4Ops::set_fast_small`] setting (L4: the BF16-stream kernels exist only in its 2048-wide forms).
+    /// The [`Qwen4Ops::set_fast_small`] setting (L4: the 16-bit-stream kernels exist only in its 2048-wide forms).
     pub fn fast_small(&self) -> bool {
         self.fast_small
+    }
+
+    /// L4: whether u16 residual streams hold f16 (`ASTRAL_Q4_PF_F16S=1`) rather than BF16 values.
+    pub fn set_stream_f16(&mut self, on: bool) {
+        self.stream_f16 = on;
+    }
+
+    /// The [`Qwen4Ops::set_stream_f16`] setting.
+    pub fn stream_f16(&self) -> bool {
+        self.stream_f16
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.
@@ -974,7 +987,7 @@ impl Qwen4Ops {
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         let (mut px, mut py, mut pj, mut st, mut h) = (x.dptr(), y.dptr(), inj.dptr(), streams, hidden);
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut st), param(&mut h)];
-        Self::go(if xb { &self.hc_inject_b } else { &self.hc_inject }, s, Self::cfg(((streams * hidden).div_ceil(256), ntok, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.hc_inject_b[usize::from(self.stream_f16)] } else { &self.hc_inject }, s, Self::cfg(((streams * hidden).div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
 
     /// FP8 E4M3 bytes to f32 times `scale` (`n` values).
@@ -1021,7 +1034,7 @@ impl Qwen4Ops {
         let (mut pk, mut px, mut pv, mut pnk, mut pnq, mut pnc, mut pg, mut pl, mut st, mut h, mut e) =
             (key.dptr(), x.dptr(), value.dptr(), nk.dptr(), nq.dptr(), nc.dptr(), gated.dptr(), line.dptr(), streams, hidden, eps);
         let mut p = [param(&mut pk), param(&mut px), param(&mut pv), param(&mut pnk), param(&mut pnq), param(&mut pnc), param(&mut pg), param(&mut pl), param(&mut st), param(&mut h), param(&mut e)];
-        let f = if bf16_streams::<T>("ple_gate")? { &self.ple_gate_b } else { &self.ple_gate };
+        let f = if bf16_streams::<T>("ple_gate")? { &self.ple_gate_b[usize::from(self.stream_f16)] } else { &self.ple_gate };
         Self::go(f, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)
     }
 

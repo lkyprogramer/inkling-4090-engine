@@ -1016,8 +1016,9 @@ struct Scratch {
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
-    /// L4 (`ASTRAL_Q4_PF_BF16S=1`, B class): BF16 residual streams for prefill launches on the lazy HC path; `xbf` says the current
-    /// launch keeps its streams here instead of in `x` (set by launch_kernels).
+    /// L4 (`ASTRAL_Q4_PF_BF16S=1` or `ASTRAL_Q4_PF_F16S=1`, B class): 16-bit residual streams (BF16, or f16 under PF_F16S, the format the
+    /// kernel ops read from the same variables) for prefill launches on the lazy HC path; `xbf` says the current launch keeps its
+    /// streams here instead of in `x` (set by launch_kernels).
     xb: Option<DeviceBuffer<u16>>,
     xbf: bool,
     n: DeviceBuffer<f32>,
@@ -2378,7 +2379,7 @@ impl Session {
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
-            xb: if flag("ASTRAL_Q4_PF_BF16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
+            xb: if flag("ASTRAL_Q4_PF_BF16S")? || flag("ASTRAL_Q4_PF_F16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
             xbf: false,
             n: z(t * sh)?,
             dz: z(t * (r + st))?,
@@ -3716,8 +3717,8 @@ impl Session {
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
         let shw = (h * stn) as usize;
-        // L4 (ASTRAL_Q4_PF_BF16S=1): a prefill launch on the lazy HC path keeps its streams in BF16; nothing may read them on the host
-        // or past the layers (no loop, teacher, dump, trace or MTP), and every kernel on that path has a BF16-stream form.
+        // L4 (ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1): a prefill launch on the lazy HC path keeps its streams in 16 bits; nothing may
+        // read them on the host or past the layers (no loop, teacher, dump, trace or MTP), and every kernel on that path has a 16-bit form.
         s.xbf = s.xb.is_some()
             && t > 16
             && s.hc_lazy
@@ -4182,7 +4183,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let lazy = std::mem::take(&mut s.n_lazy) && ready;
     let want = std::mem::take(&mut s.mixq_want);
     (s.mixq_fill, s.mixq_qx) = (None, false);
-    // L4 (ASTRAL_Q4_PF_BF16S=1): the launch's BF16 streams, where it keeps them.
+    // L4 (ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1): the launch's 16-bit streams, where it keeps them.
     let xbf = s.xbf;
     if !ready {
         match s.xb.as_ref().filter(|_| xbf) {
@@ -4293,7 +4294,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
             return Ok(());
         }
         if xbf {
-            return Err(bad("qwen4 hc_step: BF16 streams (ASTRAL_Q4_PF_BF16S) off the lazy inject".to_string()));
+            return Err(bad("qwen4 hc_step: 16-bit streams (ASTRAL_Q4_PF_BF16S / PF_F16S) off the lazy inject".to_string()));
         }
         if ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)? {
             (s.n_ready, s.n_lazy) = (true, false);
