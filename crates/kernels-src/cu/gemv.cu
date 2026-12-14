@@ -34,6 +34,17 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 
 __device__ __forceinline__ float bf16f(unsigned b) { return __uint_as_float(b << 16); }
+// L4 (ASTRAL_Q4_PF_BF16S): residual-stream values from f32 or BF16 storage, widened exactly (BF16 element 0 in the low half).
+__device__ __forceinline__ float4 ldx4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 ldx4(const u16* p) {
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+}
+__device__ __forceinline__ float2 ldx2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ __forceinline__ float2 ldx2(const u16* p) {
+    const unsigned v = *reinterpret_cast<const unsigned*>(p);
+    return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
+}
 
 __device__ __forceinline__ float e2m1_doubled(unsigned q) {
     // 0 1 2 3 4 6 8 12 from a nibble table, made a float without I2F (2^23 + v as bits minus 2^23 is v exactly) and the sign
@@ -5611,8 +5622,8 @@ extern "C" __global__ void __launch_bounds__(256) astral_quantize_x_q8_b128(cons
 // BM tokens x BN outputs per block of 256 threads: warps of WTM x 32 (WTM = BM / (8 / (BN / 32))).
 // NRM (Q4-21 ASTRAL_Q4_HC_LAZY): x holds un-normalised streams of 2048 and the A operand is (x ninv[t][k / 2048]) nw[k % nwp], the
 // product astral_q4_rms_groups_2048 / hc_inject_rms_2048 would have stored (K % 2048 == 0, x_stride == K, nwp % 4 == 0).
-template <unsigned BM, unsigned BN, bool NRM = false>
-__device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+template <unsigned BM, unsigned BN, bool NRM = false, typename XT = float>
+__device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const XT* __restrict__ x, float* __restrict__ y, unsigned N,
                                                 unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale,
                                                 const float* __restrict__ ninv = nullptr, const float* __restrict__ nw = nullptr,
                                                 unsigned nwp = 0u) {
@@ -5633,7 +5644,7 @@ __device__ __forceinline__ void gemm_bf16_f16_t(const u8* __restrict__ qs, const
 #pragma unroll
         for (unsigned i = 0; i < AL; ++i) {
             const unsigned idx = tid + 256u * i, r = idx >> 3, c = (idx & 7u) * 4u;
-            ra[i] = m0 + r < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            ra[i] = m0 + r < T ? ldx4(x + (u64)(m0 + r) * x_stride + k0 + c) : make_float4(0.f, 0.f, 0.f, 0.f);
             if constexpr (NRM) {   // applied in store, so the loads stay in flight across the mma steps
                 niv[i] = m0 + r < T ? ninv[(u64)(m0 + r) * (K >> 11) + ((k0 + c) >> 11)] : 0.0f;
                 nwv[i] = *reinterpret_cast<const float4*>(nw + (k0 + c) % nwp);
@@ -5747,8 +5758,8 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mn(const 
 // REV (Q4-21 ASTRAL_Q4_BF16_MW=2): blocks take the row tiles from the last one down, so the first blocks read the rows the inject
 // kernel wrote last (still in L2) and the last ones leave the first rows in L2 for hc_mix, which reads from the first row up. Only the
 // order of the blocks changes: the same bits.
-template <bool REV>
-__device__ __forceinline__ void gemm_bf16_f16_mw_t(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
+template <bool REV, typename XT = float>
+__device__ __forceinline__ void gemm_bf16_f16_mw_t(const u8* __restrict__ qs, const XT* __restrict__ x, float* __restrict__ y, unsigned N,
                                                    unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale,
                                                    const float* __restrict__ ninv, const float* __restrict__ nw, unsigned nwp) {
     extern __shared__ __align__(16) unsigned char mw_smem[];
@@ -5764,7 +5775,7 @@ __device__ __forceinline__ void gemm_bf16_f16_mw_t(const u8* __restrict__ qs, co
     float niv;
     uint4 rb[MW_NT];
     auto load = [&](unsigned k0) {
-        ra = m0 + ar < T ? *reinterpret_cast<const float4*>(x + (u64)(m0 + ar) * x_stride + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        ra = m0 + ar < T ? ldx4(x + (u64)(m0 + ar) * x_stride + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
         niv = m0 + ar < T ? ninv[(u64)(m0 + ar) * (K >> 11) + ((k0 + ac) >> 11)] : 0.0f;
         nwv = *reinterpret_cast<const float4*>(nw + (k0 + ac) % nwp);
 #pragma unroll
@@ -5842,6 +5853,28 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwr(co
                                                                              const float* __restrict__ mat_scale, const float* __restrict__ ninv,
                                                                              const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
     gemm_bf16_f16_mw_t<true>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+// L4 (opt-in ASTRAL_Q4_PF_BF16S=1): _mn / _mw / _mwr on BF16 residual streams (each value widened exactly as it is loaded).
+extern "C" __global__ void __launch_bounds__(256) astral_gemm_bf16_f16_mnb(const u8* __restrict__ qs, const u16* __restrict__ x,
+                                                                          float* __restrict__ y, unsigned N, unsigned K,
+                                                                          unsigned x_stride, unsigned T,
+                                                                          const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                          const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_t<64u, 64u, true, u16>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwb(const u8* __restrict__ qs, const u16* __restrict__ x,
+                                                                             float* __restrict__ y, unsigned N, unsigned K,
+                                                                             unsigned x_stride, unsigned T,
+                                                                             const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<false, u16>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mwrb(const u8* __restrict__ qs, const u16* __restrict__ x,
+                                                                              float* __restrict__ y, unsigned N, unsigned K,
+                                                                              unsigned x_stride, unsigned T,
+                                                                              const float* __restrict__ mat_scale, const float* __restrict__ ninv,
+                                                                              const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    gemm_bf16_f16_mw_t<true, u16>(qs, x, y, N, K, x_stride, T, mat_scale, ninv, nw, nwp);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_BF16_MW=4): astral_gemm_bf16_f16_mw with 16 warps (512 threads): warp w makes rows 16 (w / 8) .. + 15 of the
@@ -6037,8 +6070,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) astral_gemm_bf16_f16_mw3(co
 // NRM (Q4-21 ASTRAL_Q4_HC_LAZY, H == 2048): n holds the un-normalised streams and each value is taken as (n ninv[t][k]) nw[(k H + h) % nwp].
 // Q (Q4-21 ASTRAL_Q4_MIX_Q): also each output row's per-32 int8 quantisation into xq / xd (and the f16 copy into xh when non-null), as
 // astral_quantize_x_q8 makes it from the stored values (a block's 32 units are one group): the same bits, without reading out again.
-template <bool NRM, bool Q = false, unsigned BM = GL_BM>
-__device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const float* __restrict__ n,
+template <bool NRM, bool Q = false, unsigned BM = GL_BM, typename XT = float>
+__device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const float* __restrict__ a, const XT* __restrict__ n,
                                              float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
                                              const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq = nullptr,
                                              float* __restrict__ xd = nullptr, __half* __restrict__ xh = nullptr) {
@@ -6119,10 +6152,10 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
                 const unsigned u = h0 + wq * 8u + 2u * t4;
                 float s0 = 0.0f, s1 = 0.0f;
                 if (r < T) {
-                    const float* nr = n + (u64)r * 4u * H + u;
+                    const XT* nr = n + (u64)r * 4u * H + u;
 #pragma unroll
                     for (unsigned j = 0; j < 4u; ++j) {
-                        float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                        float2 nv = ldx2(nr + (u64)j * H);
                         if constexpr (NRM) {
                             const float iv = ninv[(u64)r * 4u + j];
                             const float2 wv = *reinterpret_cast<const float2*>(nw + (j * H + u) % nwp);
@@ -6165,11 +6198,11 @@ __device__ __forceinline__ void hc_mix_mma_t(const u16* __restrict__ up, const f
             const unsigned r = m0 + wm + i * 16u + g + 8u * h;
             if (r >= T) continue;
             const unsigned u = h0 + wq * 8u + 2u * t4;
-            const float* nr = n + (u64)r * 4u * H + u;
+            const XT* nr = n + (u64)r * 4u * H + u;
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j) {
-                float2 nv = *reinterpret_cast<const float2*>(nr + (u64)j * H);
+                float2 nv = ldx2(nr + (u64)j * H);
                 if constexpr (NRM) {
                     const float iv = ninv[(u64)r * 4u + j];
                     const float2 wv = *reinterpret_cast<const float2*>(nw + (j * H + u) % nwp);
@@ -6237,3 +6270,28 @@ HC_MIX_Q_ENTRY(astral_q4_hc_mix_mma2nq, HC_MIX_LB2, true)
     }
 HC_MIX_Q64_ENTRY(astral_q4_hc_mix_mma64q, false)
 HC_MIX_Q64_ENTRY(astral_q4_hc_mix_mma64nq, true)
+
+// L4 (opt-in ASTRAL_Q4_PF_BF16S=1): the lazy (NRM) mixes and the dz GEMMs on BF16 residual streams x, each value widened exactly as it
+// is read; everything else as in their f32 forms.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_mma_nb(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                          const u16* __restrict__ x, float* __restrict__ out,
+                                                                          unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                          const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true, false, GL_BM, u16>(up, a, x, out, H, K, T, ninv, nw, nwp);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) astral_q4_hc_mix_mma2nb(const u16* __restrict__ up, const float* __restrict__ a,
+                                                                             const u16* __restrict__ x, float* __restrict__ out,
+                                                                             unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,
+                                                                             const float* __restrict__ nw, unsigned nwp) { PDL_WAIT();
+    hc_mix_mma_t<true, false, GL_BM, u16>(up, a, x, out, H, K, T, ninv, nw, nwp);
+}
+#define HC_MIX_QB_ENTRY(NAME, LB, BM)                                                                                            \
+    extern "C" __global__ void LB NAME(const u16* __restrict__ up, const float* __restrict__ a, const u16* __restrict__ x,        \
+                                       float* __restrict__ out, unsigned H, unsigned K, unsigned T, const float* __restrict__ ninv,\
+                                       const float* __restrict__ nw, unsigned nwp, signed char* __restrict__ xq,                  \
+                                       float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                             \
+        hc_mix_mma_t<true, true, BM, u16>(up, a, x, out, H, K, T, ninv, nw, nwp, xq, xd, xh);                                    \
+    }
+HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma_nqb, HC_MIX_LB1, GL_BM)
+HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma2nqb, HC_MIX_LB2, GL_BM)
+HC_MIX_QB_ENTRY(astral_q4_hc_mix_mma64nqb, __launch_bounds__(256, 3), 64u)

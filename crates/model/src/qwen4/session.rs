@@ -1016,6 +1016,10 @@ struct Scratch {
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
+    /// L4 (`ASTRAL_Q4_PF_BF16S=1`, B class): BF16 residual streams for prefill launches on the lazy HC path; `xbf` says the current
+    /// launch keeps its streams here instead of in `x` (set by launch_kernels).
+    xb: Option<DeviceBuffer<u16>>,
+    xbf: bool,
     n: DeviceBuffer<f32>,
     dz: DeviceBuffer<f32>,
     inp: DeviceBuffer<f32>,
@@ -2374,6 +2378,8 @@ impl Session {
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
+            xb: if flag("ASTRAL_Q4_PF_BF16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
+            xbf: false,
             n: z(t * sh)?,
             dz: z(t * (r + st))?,
             inp: z(t * h)?,
@@ -3710,7 +3716,29 @@ impl Session {
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
         let shw = (h * stn) as usize;
-        ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?;
+        // L4 (ASTRAL_Q4_PF_BF16S=1): a prefill launch on the lazy HC path keeps its streams in BF16; nothing may read them on the host
+        // or past the layers (no loop, teacher, dump, trace or MTP), and every kernel on that path has a BF16-stream form.
+        s.xbf = s.xb.is_some()
+            && t > 16
+            && s.hc_lazy
+            && s.hc_irms
+            && s.hc_mma
+            && s.hc_fuse
+            && stn == 4
+            && h == 2048
+            && ops.q4.fast_small()
+            && ops.gemv.p1_prefill().0
+            && ops.gemv.bf16_f16()
+            && lw.is_none()
+            && teacher.is_none()
+            && dump.is_none()
+            && trace.is_none()
+            && mtp.is_none();
+        let xbf = s.xbf;
+        match s.xb.as_mut().filter(|_| xbf) {
+            Some(xb) => ops.q4.embed_streams(stream, &s.emb, xb, h, stn, nt)?,
+            None => ops.q4.embed_streams(stream, &s.emb, &mut s.x, h, stn, nt)?,
+        }
         s.n_ready = false;
         let mut ple_slot = 0;
         // LQ-PW05: the record's row widths and its next GDN visit.
@@ -3840,7 +3868,10 @@ impl Session {
         // Final mixer and the LM head for the last nl tokens.
         if nl > 0 {
             let fh = &w.final_hc;
-            ops.q4.rms_groups(stream, &s.x, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+            match s.xb.as_ref().filter(|_| xbf) {
+                Some(xb) => ops.q4.rms_groups(stream, xb, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?,
+                None => ops.q4.rms_groups(stream, &s.x, shw, &fh.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?,
+            }
             mm(ops, stream, &fh.dz, &s.n, &mut s.dz, t, &s.zero_ids)?;
             ops.q4.hc_mix(stream, &s.n, &s.dz, fh.dz.n as usize, &fh.up, sp.hc.lowrank, &mut s.inp, None, stn, h, nt)?;
             let last = s.inp.view((t - nl) * h as usize, nl * h as usize)?;
@@ -4151,11 +4182,19 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let lazy = std::mem::take(&mut s.n_lazy) && ready;
     let want = std::mem::take(&mut s.mixq_want);
     (s.mixq_fill, s.mixq_qx) = (None, false);
+    // L4 (ASTRAL_Q4_PF_BF16S=1): the launch's BF16 streams, where it keeps them.
+    let xbf = s.xbf;
     if !ready {
-        ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?;
+        match s.xb.as_ref().filter(|_| xbf) {
+            Some(xb) => ops.q4.rms_groups(st, xb, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?,
+            None => ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?,
+        }
     }
     if lazy {
-        ops.gemv.launch_bf16_norm(st, &hc.dz, &s.x, &s.hinv, &hc.norm, &mut s.dz, nt)?;
+        match s.xb.as_ref().filter(|_| xbf) {
+            Some(xb) => ops.gemv.launch_bf16_norm(st, &hc.dz, xb, &s.hinv, &hc.norm, &mut s.dz, nt)?,
+            None => ops.gemv.launch_bf16_norm(st, &hc.dz, &s.x, &s.hinv, &hc.norm, &mut s.dz, nt)?,
+        }
     } else {
         mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     }
@@ -4167,21 +4206,26 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
             // Q4-21 (ASTRAL_Q4_MIX_Q=1): quantise inp in the same kernel where layer_forward asked for it.
             match want {
                 Some(MixQ::Ws) => {
-                    let (up, hca, x, hinv, nw, n, inp) = (&hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &s.n, &mut s.inp);
-                    s.mixq_fill = Some(ops.gemv.s8_fill(h, nt, |q| match lazy {
-                        true => ops.gemv.hc_mix_mma_norm_into(st, up, hca, x, hinv, nw, inp, r, nt, q),
-                        false => ops.gemv.hc_mix_mma_into(st, up, hca, n, inp, h, r, nt, q),
+                    let (up, hca, x, xb, hinv, nw, n, inp) = (&hc.up, &s.hca, &s.x, s.xb.as_ref().filter(|_| xbf), &s.hinv, &hc.norm, &s.n, &mut s.inp);
+                    s.mixq_fill = Some(ops.gemv.s8_fill(h, nt, |q| match (lazy, xb) {
+                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, xb, hinv, nw, inp, r, nt, q),
+                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, x, hinv, nw, inp, r, nt, q),
+                        (false, _) => ops.gemv.hc_mix_mma_into(st, up, hca, n, inp, h, r, nt, q),
                     })?);
                 }
                 Some(MixQ::Qx) => {
                     let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
-                    match lazy {
-                        true => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
-                        false => ops.gemv.hc_mix_mma_into(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt, &mut q.qx)?,
+                    match (lazy, s.xb.as_ref().filter(|_| xbf)) {
+                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
+                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
+                        (false, _) => ops.gemv.hc_mix_mma_into(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt, &mut q.qx)?,
                     }
                     s.mixq_qx = true;
                 }
-                None if lazy => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                None if lazy => match s.xb.as_ref().filter(|_| xbf) {
+                    Some(xb) => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                    None => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                },
                 None => ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?,
             }
         } else {
@@ -4225,23 +4269,41 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     // Q4-21 (ASTRAL_Q4_COMB_INJ=1): the MoE's deferred combine, fused into the lazy inject or run here into `o`.
     if let Some((k, off, sgw)) = s.comb_defer.take() {
         let sg = s.sgu.view(off, s.sgu.len() - off)?;
-        if lazy_ok && ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, sp.rms_eps as f32, nt)? {
+        let eps = sp.rms_eps as f32;
+        let fused = lazy_ok
+            && match s.xb.as_mut().filter(|_| xbf) {
+                Some(xb) => ops.q4.moe_combine_inject_inv(st, xb, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+                None => ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+            };
+        if fused {
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
         }
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
     }
     if let Some(nx) = nx {
-        if lazy_ok && ops.q4.hc_inject_inv(st, &mut s.x, &s.o, &s.inj, &mut s.hinv, stn, h, sp.rms_eps as f32, nt)? {
+        let eps = sp.rms_eps as f32;
+        let done = lazy_ok
+            && match s.xb.as_mut().filter(|_| xbf) {
+                Some(xb) => ops.q4.hc_inject_inv(st, xb, &s.o, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+                None => ops.q4.hc_inject_inv(st, &mut s.x, &s.o, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+            };
+        if done {
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
+        }
+        if xbf {
+            return Err(bad("qwen4 hc_step: BF16 streams (ASTRAL_Q4_PF_BF16S) off the lazy inject".to_string()));
         }
         if ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)? {
             (s.n_ready, s.n_lazy) = (true, false);
             return Ok(());
         }
     }
-    ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt)
+    match s.xb.as_mut().filter(|_| xbf) {
+        Some(xb) => ops.q4.hc_inject(st, xb, &s.o, &s.inj, stn, h, nt),
+        None => ops.q4.hc_inject(st, &mut s.x, &s.o, &s.inj, stn, h, nt),
+    }
 }
 
 /// `attn_in`: where the attention input goes (see [`hc_step`]).
@@ -4272,13 +4334,20 @@ fn layer_forward(
         // before reading it, the MoE `y`), so the PLE keeps no buffers of its own besides `value` and `line`.
         mm(ops, st, &p.key, &s.em, &mut s.n, t, &s.zero_ids)?;
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
-        ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?;
+        let xbf = s.xbf;
+        match s.xb.as_ref().filter(|_| xbf) {
+            Some(xb) => ops.q4.ple_gate(st, &s.n, xb, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?,
+            None => ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?,
+        }
         ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         // LQ-PW05: a state-only verify keeps the conv input (in this phase: ASTRAL_Q4_SCRATCH_ALIAS reuses `line` later).
         if let Some(r) = ple_rec {
             r.copy_range_from_async(0, &s.line, 0, t * shw, st)?;
         }
-        ops.q4.add(st, &mut s.x, &s.y, t * shw)?;
+        match s.xb.as_mut().filter(|_| xbf) {
+            Some(xb) => ops.q4.add(st, xb, &s.y, t * shw)?,
+            None => ops.q4.add(st, &mut s.x, &s.y, t * shw)?,
+        }
     }
     // Q4-21 (ASTRAL_Q4_MIX_Q=1): the attention step's mix quantises for the mixer's input projection where mm takes the per-32
     // int8 GEMM (and the step takes the fused mix: hc_step quantises only there).

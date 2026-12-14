@@ -67,6 +67,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     head_split_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
+    pf_bf16s_cases(ctx, &mut out)?;
     pinned_cases(ctx, &mut out)?;
     ctrl_rms_q8_cases(ctx, &mut out)?;
     f16acc_cases(ctx, &mut out)?;
@@ -1478,6 +1479,137 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             format!("{nt} rows, lazy {lazy}, mix2 {mix2}: mix + per-32 int8 (values, scales, f16) bit for bit mix then quantize"),
             nz && bits(&ia, &ib) && same_q && gemm,
             Some(format!("mix {}, q {same_q}, int8 GEMM ({fits}) {gemm}; mix+quantize {t_ref:.1} us vs fused {t_q:.1} us", bits(&ia, &ib))),
+        ));
+    }
+    Ok(())
+}
+
+/// L4 ASTRAL_Q4_PF_BF16S: the BF16-stream kernels against their f32 forms. Readers (rms_groups_2048, ple_gate, the dz GEMM through
+/// _mnb / _mwb / _mwrb, the lazy mixes _nb / _2nb / _nqb / _2nqb / _64nqb) on BF16 streams bit for bit the f32 kernels on the same
+/// values widened; writers (embed_streams, add, hc_inject, hc_inject_inv_2048, moe_combine_inject_inv_2048) store the f32 kernels'
+/// results rounded to nearest even, and the inject 1 / rms within 4e-6 of the f64 value over the stored streams.
+fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0xB16F);
+    let (s, h, r, nd, k) = (4usize, 2048usize, 256usize, 320usize, 8usize);
+    let (c, eps) = (s * h, 1e-6f32);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let rn = |f: f32| -> u16 {
+        let u = f.to_bits();
+        if u & 0x7fff_ffff > 0x7f80_0000 {
+            return ((u >> 16) | 0x40) as u16;
+        }
+        ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16
+    };
+    let wide = |b: &[u16]| b.iter().map(|v| f32::from_bits(u32::from(*v) << 16)).collect::<Vec<f32>>();
+    let raw: Vec<u8> = rng.vec_f32(nd * c, 0.05).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+    let dzm = GemvMatrix::upload(ctx, GemvType::Bf16, nd as u32, c as u32, 1, &raw, &[], None)?;
+    let up: Vec<u16> = rng.vec_f32(c * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let du = DeviceBuffer::from_slice(ctx, &up)?;
+    let rms_ref = |x: &[f32], nt: usize| -> Vec<f64> {
+        (0..nt * s).map(|i| 1.0 / (x[i * h..(i + 1) * h].iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / h as f64 + f64::from(eps)).sqrt()).collect()
+    };
+    let close = |a: &[f32], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| ((f64::from(*x) - y) / y).abs() < 4e-6);
+    for &nt in &[37usize, 1000, 4096] {
+        let xs: Vec<u16> = rng.vec_f32(nt * c, 1.0).iter().map(|v| rn(*v)).collect();
+        let xw = wide(&xs);
+        let (dxb, dxf) = (DeviceBuffer::from_slice(ctx, &xs)?, DeviceBuffer::from_slice(ctx, &xw)?);
+        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(c, 1.0).iter().map(|v| 1.0 + 0.5 * v).collect::<Vec<f32>>())?;
+        let dinv = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<f32>>())?;
+        let da = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * r, 1.0))?;
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
+        // Readers.
+        let (mut na, mut nb) = (z(nt * c)?, z(nt * c)?);
+        q4.rms_groups(&stream, &dxf, c, &dw, &mut na, c, h as u32, s as u32, eps, nt as u32)?;
+        q4.rms_groups(&stream, &dxb, c, &dw, &mut nb, c, h as u32, s as u32, eps, nt as u32)?;
+        let key = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * c, 1.0))?;
+        let val = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?;
+        let (nk, nq, nc) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(c, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(c, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(c, 1.0))?);
+        let (mut ga, mut la, mut gb, mut lb) = (z(nt * c)?, z(nt * c)?, z(nt * c)?, z(nt * c)?);
+        q4.ple_gate(&stream, &key, &dxf, &val, &nk, &nq, &nc, &mut ga, &mut la, s as u32, h as u32, eps, nt as u32)?;
+        q4.ple_gate(&stream, &key, &dxb, &val, &nk, &nq, &nc, &mut gb, &mut lb, s as u32, h as u32, eps, nt as u32)?;
+        let mut g = Gemv::new(&reg)?;
+        g.set_bf16_l(true, true);
+        let mut dz_ok = Vec::new();
+        for mw in [0u8, 1, 2] {
+            g.set_bf16_mw(mw);
+            let (mut ya, mut yb) = (z(nt * nd)?, z(nt * nd)?);
+            g.launch_bf16_norm(&stream, &dzm, &dxf, &dinv, &dw, &mut ya, nt as u32)?;
+            g.launch_bf16_norm(&stream, &dzm, &dxb, &dinv, &dw, &mut yb, nt as u32)?;
+            stream.synchronize()?;
+            let (ya, yb) = (ya.to_vec()?, yb.to_vec()?);
+            dz_ok.push(bits(&ya, &yb) && yb.iter().filter(|v| **v != 0.0).count() > yb.len() / 2);
+        }
+        g.set_bf16_mw(0);
+        let mut mix_ok = Vec::new();
+        for (mix2, mix64) in [(false, false), (true, false), (true, true)] {
+            g.set_hc_mix2(mix2);
+            g.set_hc_mix64(mix64);
+            let (mut ia, mut ib) = (z(nt * h)?, z(nt * h)?);
+            g.hc_mix_mma_norm(&stream, &du, &da, &dxf, &dinv, &dw, &mut ia, r as u32, nt as u32)?;
+            g.hc_mix_mma_norm(&stream, &du, &da, &dxb, &dinv, &dw, &mut ib, r as u32, nt as u32)?;
+            let (mut qa, mut qb) = (QAct::with_f16(ctx, h as u32, nt as u32)?, QAct::with_f16(ctx, h as u32, nt as u32)?);
+            let (mut ja, mut jb) = (z(nt * h)?, z(nt * h)?);
+            g.hc_mix_mma_norm_into(&stream, &du, &da, &dxf, &dinv, &dw, &mut ja, r as u32, nt as u32, &mut qa)?;
+            g.hc_mix_mma_norm_into(&stream, &du, &da, &dxb, &dinv, &dw, &mut jb, r as u32, nt as u32, &mut qb)?;
+            stream.synchronize()?;
+            let (ia, ib, ja, jb) = (ia.to_vec()?, ib.to_vec()?, ja.to_vec()?, jb.to_vec()?);
+            let ((aq, ad), (bq, bd)) = (qa.to_host()?, qb.to_host()?);
+            let same_q = aq == bq && bits(&ad, &bd) && qa.f16_to_host()? == qb.f16_to_host()?;
+            mix_ok.push(bits(&ia, &ib) && bits(&ja, &jb) && same_q && ib.iter().filter(|v| **v != 0.0).count() > ib.len() / 2);
+        }
+        g.set_hc_mix2(false);
+        g.set_hc_mix64(false);
+        stream.synchronize()?;
+        let (na, nb, ga, gb, la, lb) = (na.to_vec()?, nb.to_vec()?, ga.to_vec()?, gb.to_vec()?, la.to_vec()?, lb.to_vec()?);
+        let readers = bits(&na, &nb) && bits(&ga, &gb) && bits(&la, &lb) && nb.iter().filter(|v| **v != 0.0).count() > nb.len() / 2;
+        out.push(exact(
+            "astral_q4_rms_groups_2048_b",
+            format!("{nt} rows: rms_groups, ple_gate, dz GEMM (mn / mw / mwr) and lazy mixes (mix1 / mix2 / mix64, plain and into) on BF16 streams bit for bit the f32 kernels on the widened values"),
+            readers && dz_ok.iter().all(|v| *v) && mix_ok.iter().all(|v| *v),
+            Some(format!("rms+ple {readers}, dz {dz_ok:?}, mix {mix_ok:?}")),
+        ));
+        // Writers.
+        let e: Vec<u16> = rng.vec_f32(nt * h, 1.0).iter().map(|v| rn(*v)).collect();
+        let de = DeviceBuffer::from_slice(ctx, &e)?;
+        let mut eb = DeviceBuffer::<u16>::zeroed(ctx, nt * c)?;
+        q4.embed_streams(&stream, &de, &mut eb, h as u32, s as u32, nt as u32)?;
+        let dy = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * c, 1.0))?;
+        let (mut aa, mut ab) = (DeviceBuffer::from_slice(ctx, &xw)?, DeviceBuffer::from_slice(ctx, &xs)?);
+        q4.add(&stream, &mut aa, &dy, nt * c)?;
+        q4.add(&stream, &mut ab, &dy, nt * c)?;
+        let (dyh, dinj) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5))?);
+        let (mut ha, mut hb) = (DeviceBuffer::from_slice(ctx, &xw)?, DeviceBuffer::from_slice(ctx, &xs)?);
+        q4.hc_inject(&stream, &mut ha, &dyh, &dinj, s as u32, h as u32, nt as u32)?;
+        q4.hc_inject(&stream, &mut hb, &dyh, &dinj, s as u32, h as u32, nt as u32)?;
+        let (mut va, mut vb, mut iva, mut ivb) = (DeviceBuffer::from_slice(ctx, &xw)?, DeviceBuffer::from_slice(ctx, &xs)?, z(nt * s)?, z(nt * s)?);
+        let la1 = q4.hc_inject_inv(&stream, &mut va, &dyh, &dinj, &mut iva, s as u32, h as u32, eps, nt as u32)?;
+        let lb1 = q4.hc_inject_inv(&stream, &mut vb, &dyh, &dinj, &mut ivb, s as u32, h as u32, eps, nt as u32)?;
+        let dyk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k * h, 1.0))?;
+        let dwk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * k, 0.5))?;
+        let (dsy, sgw) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?, 3usize);
+        let dsg = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * sgw, 1.0))?;
+        let (mut ca, mut cb, mut ica, mut icb) = (DeviceBuffer::from_slice(ctx, &xw)?, DeviceBuffer::from_slice(ctx, &xs)?, z(nt * s)?, z(nt * s)?);
+        let la2 = q4.moe_combine_inject_inv(&stream, &mut ca, &dyk, &dwk, k as u32, &dsy, &dsg, sgw, &dinj, &mut ica, s as u32, h as u32, eps, nt as u32)?;
+        let lb2 = q4.moe_combine_inject_inv(&stream, &mut cb, &dyk, &dwk, k as u32, &dsy, &dsg, sgw, &dinj, &mut icb, s as u32, h as u32, eps, nt as u32)?;
+        stream.synchronize()?;
+        let rounded = |a: &[f32], b: &[u16]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rn(*x) == *y);
+        let emb = eb.to_vec()? == (0..nt * c).map(|i| e[(i / c) * h + i % h]).collect::<Vec<u16>>();
+        let add = rounded(&aa.to_vec()?, &ab.to_vec()?);
+        let inj = rounded(&ha.to_vec()?, &hb.to_vec()?);
+        let vb = vb.to_vec()?;
+        let inv1 = la1 && lb1 && rounded(&va.to_vec()?, &vb) && close(&ivb.to_vec()?, &rms_ref(&wide(&vb), nt));
+        let cb = cb.to_vec()?;
+        let inv2 = la2 && lb2 && rounded(&ca.to_vec()?, &cb) && close(&icb.to_vec()?, &rms_ref(&wide(&cb), nt));
+        out.push(exact(
+            "astral_q4_hc_inject_inv_2048_b",
+            format!("{nt} rows: embed_streams, add, hc_inject, hc_inject_inv and moe_combine_inject_inv on BF16 streams store the f32 results rounded to nearest even, 1 / rms of the stored streams"),
+            emb && add && inj && inv1 && inv2,
+            Some(format!("embed {emb}, add {add}, inject {inj}, inject_inv {inv1}, combine_inject_inv {inv2}")),
         ));
     }
     Ok(())

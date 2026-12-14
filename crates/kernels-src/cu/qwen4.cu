@@ -3988,3 +3988,146 @@ extern "C" __global__ void astral_q4_div_u32(const unsigned* __restrict__ in, un
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = in[i] / d;
 }
+
+// ---------------------------------------------------------------------------------------------
+// L4 (opt-in ASTRAL_Q4_PF_BF16S=1, B class): prefill launches on the lazy HC path keep the four residual streams x in BF16 instead
+// of f32. A kernel that reads x widens each value exactly; one that updates it computes in f32 as its f32 form does and stores the
+// value rounded to nearest even, and the 1 / rms it leaves (inv) sums the squares of the stored values, so the consumers normalise
+// the streams they read. Decode and verify launches keep f32 streams (the streams do not outlive a launch).
+__device__ __forceinline__ u16 bf16_rn(float f) {
+    const unsigned u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x40u);   // NaN stays a (quiet) NaN
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// astral_q4_embed_streams into BF16 streams (the rows are BF16: a copy, the values the f32 form stores).
+extern "C" __global__ void astral_q4_embed_streams_b(const u16* __restrict__ e, u16* __restrict__ x, unsigned hidden, unsigned streams) { PDL_WAIT();
+    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const u16 v = e[(u64)t * hidden + i];
+    for (unsigned s = 0; s < streams; ++s) x[((u64)t * streams + s) * hidden + i] = v;
+}
+
+// astral_q4_rms_groups_2048 of BF16 streams (x_stride in values).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048_b(const u16* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
+                                                                            unsigned w_period, float* __restrict__ y, unsigned y_stride,
+                                                                            unsigned group, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    const u16* xr = x + (u64)t * x_stride + (u64)g * group;
+    float v[8], wv[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) v[j] = bf16f(xr[threadIdx.x + 256u * j]);
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) wv[j] = w[((u64)g * group + threadIdx.x + 256u * j) % w_period];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+    const float inv = rsqrtf(block_sum(ss) / (float)group + eps);
+    float* yr = y + (u64)t * y_stride + (u64)g * group;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) yr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
+}
+
+// astral_q4_ple_gate reading BF16 streams.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate_b(const float* __restrict__ key, const u16* __restrict__ x,
+                                                                     const float* __restrict__ value, const float* __restrict__ nk,
+                                                                     const float* __restrict__ nq, const float* __restrict__ nc,
+                                                                     float* __restrict__ gated, float* __restrict__ line,
+                                                                     unsigned S, unsigned H, float eps) { PDL_WAIT();
+    const unsigned k = blockIdx.x, t = blockIdx.y;
+    const u64 base = ((u64)t * S + k) * H;
+    const float* kr = key + base;
+    const u16* xr = x + base;
+    const float* vr = value + (u64)t * H;
+    float sk = 0.0f, sq = 0.0f, sv = 0.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        sk = fmaf(kr[i], kr[i], sk);
+        sq = fmaf(bf16f(xr[i]), bf16f(xr[i]), sq);
+        sv = fmaf(vr[i], vr[i], sv);
+    }
+    const float ik = rsqrtf(block_sum(sk) / (float)H + eps), iq = rsqrtf(block_sum(sq) / (float)H + eps);
+    const float mv = block_sum(sv) / (float)H;
+    float dot = 0.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) dot = fmaf(kr[i] * ik * nk[(u64)k * H + i], bf16f(xr[i]) * iq * nq[(u64)k * H + i], dot);
+    dot = block_sum(dot) / sqrtf((float)H);
+    const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);   // torch.sign(0) = 0
+    const float g = sigm(sqrtf(fmaxf(fabsf(dot), 1e-6f)) * sign);
+    const float ig = rsqrtf(g * g * mv + eps);
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = g * vr[i];
+        gated[base + i] = v;
+        line[base + i] = v * ig * nc[(u64)k * H + i];
+    }
+}
+
+// astral_q4_add into BF16 streams: x = bf16(x + y).
+extern "C" __global__ void astral_q4_add_b(u16* __restrict__ x, const float* __restrict__ y, u64 n) { PDL_WAIT();
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] = bf16_rn(bf16f(x[i]) + y[i]);
+}
+
+// astral_q4_hc_inject into BF16 streams. grid = (ceil(S H / 256), T).
+extern "C" __global__ void astral_q4_hc_inject_b(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
+    const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= S * H) return;
+    u16* xc = x + (u64)t * S * H + c;
+    *xc = bf16_rn(fmaf(y[(u64)t * H + c % H], inj[(u64)t * S + c / H], bf16f(*xc)));
+}
+
+// astral_q4_hc_inject_inv_2048 on BF16 streams. grid = (S, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048_b(u16* __restrict__ x, const float* __restrict__ y,
+                                                                                 const float* __restrict__ inj, float* __restrict__ inv,
+                                                                                 unsigned S, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y;
+    u16* xr = x + ((u64)t * S + g) * 2048u;
+    const float* yr = y + (u64)t * 2048u;
+    const float sj = inj[(u64)t * S + g];
+    float v[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const u16 b = bf16_rn(fmaf(yr[threadIdx.x + 256u * j], sj, bf16f(xr[threadIdx.x + 256u * j])));
+        xr[threadIdx.x + 256u * j] = b;
+        v[j] = bf16f(b);
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+    const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
+    if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
+}
+
+// astral_q4_moe_combine_inject_inv_2048 on BF16 streams. grid = T, 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048_b(
+    u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x;
+    float o[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) o[j] = 0.0f;
+    for (unsigned e = 0; e < k; ++e) {
+        const float we = w[(u64)t * k + e];
+        const float* yr = y + ((u64)t * k + e) * 2048u;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yr[threadIdx.x + 256u * j], o[j]);
+    }
+    const float gs = sigm(sg[(u64)t * sg_stride]);
+    const float* sr = sy + (u64)t * 2048u;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(gs, sr[threadIdx.x + 256u * j], o[j]);
+    for (unsigned g = 0; g < S; ++g) {
+        u16* xr = x + ((u64)t * S + g) * 2048u;
+        const float sj = inj[(u64)t * S + g];
+        float v[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            const u16 b = bf16_rn(fmaf(o[j], sj, bf16f(xr[threadIdx.x + 256u * j])));
+            xr[threadIdx.x + 256u * j] = b;
+            v[j] = bf16f(b);
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
+        const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
+        if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
+    }
+}
+
