@@ -140,6 +140,10 @@ pub struct Qwen4Ops {
     /// whether `idx_select` uses it in place of topk3 (`ASTRAL_Q4_TOPK4=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk4`]).
     idx_topk4: Function,
     topk4: bool,
+    /// L4: `astral_q4_idx_topk5` (topk4 that first bounds the K-th largest key from a sample of the row; the same output) and whether
+    /// `idx_select` uses it in place of topk3 / topk4 (`ASTRAL_Q4_TOPK5=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk5`]).
+    idx_topk5: Function,
+    topk5: bool,
     /// Q4-21 (`ASTRAL_Q4_TOPK_SEG=1`, with TOPK3): `astral_q4_idx_topk_seg` + `_merge`, the kept blocks of small groups (decode,
     /// verify) from per-segment top K and a merge (the same output); [`Qwen4Ops::set_topk_seg`].
     idx_topk_seg: Function,
@@ -307,6 +311,12 @@ impl Qwen4Ops {
                 x
             },
             topk4: false,
+            idx_topk5: {
+                let x = f("astral_q4_idx_topk5")?;
+                x.set_max_dynamic_shared(TOPK4_SMEM)?;
+                x
+            },
+            topk5: false,
             idx_topk_seg: f("astral_q4_idx_topk_seg")?,
             idx_topk_merge: {
                 let x = f("astral_q4_idx_topk_merge")?;
@@ -462,6 +472,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // L4 (default off): ASTRAL_Q4_TOPK5=1 (with TOPK3) selects them with astral_q4_idx_topk5 (the same output).
+        match std::env::var_os("ASTRAL_Q4_TOPK5") {
+            None => {}
+            Some(v) if v == "1" => q.topk5 = true,
+            Some(v) if v == "0" => q.topk5 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK5={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // L4 (default off): ASTRAL_Q4_TOPK4=1 (with TOPK3) selects them with astral_q4_idx_topk4 (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK4") {
             None => {}
@@ -556,6 +573,12 @@ impl Qwen4Ops {
     /// where it would take `astral_q4_idx_topk3`.
     pub fn set_topk4(&mut self, on: bool) {
         self.topk4 = on;
+    }
+
+    /// L4: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk5` (the same kept blocks and counts)
+    /// where it would take `astral_q4_idx_topk3` or topk4.
+    pub fn set_topk5(&mut self, on: bool) {
+        self.topk5 = on;
     }
 
     /// Q4-21: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects the kept blocks of groups of up to `TOPK_SEG_ROWS` queries
@@ -1376,7 +1399,9 @@ impl Qwen4Ops {
                 t0 += g;
                 continue;
             }
-            let (sel, smem) = if self.topk3 && self.topk4 {
+            let (sel, smem) = if self.topk3 && self.topk5 {
+                (&self.idx_topk5, TOPK4_SMEM)
+            } else if self.topk3 && self.topk4 {
                 (&self.idx_topk4, TOPK4_SMEM)
             } else if self.topk3 {
                 (&self.idx_topk3, 0)

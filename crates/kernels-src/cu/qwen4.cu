@@ -939,9 +939,9 @@ __device__ __forceinline__ void topk4_select(const unsigned* hist, unsigned nbin
     }
     __syncthreads();
 }
-extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
-                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
-                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+template <bool SAMPLE>
+__device__ __forceinline__ void topk4_body(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept, int* __restrict__ nkept,
+                                           const int* __restrict__ pos_p, unsigned c, unsigned K, unsigned t0) {
     extern __shared__ __align__(16) unsigned topk4_sm[];
     unsigned* hist = topk4_sm;                 // TOPK4_BINS
     unsigned* ckey = hist + TOPK4_BINS;        // TOPK4_CAP
@@ -973,41 +973,90 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const flo
         const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 0xffffffffu);
         if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
     };
-    // First read: the top 13 bits.
-    for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
-    __syncthreads();
-    for (unsigned base = 0; base < nb; base += 8192u) {
-        unsigned u[8];
-        load4(base + 4u * tid, u);
-        load4(base + 4096u + 4u * tid, u + 4);
-#pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) hadd(base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19);
-    }
-    __syncthreads();
-    topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
-    const unsigned b1 = sel[0];
-    unsigned prefix = b1 << 19, mask = 0xfff80000u, remaining = K - sel[1];
-    const bool fit = sel[1] + sel[2] <= TOPK4_CAP;
-    unsigned nc = 0u;
-    if (fit) {   // second read: the keys at or above bin b1 and their indexes, in index order
+    // The keys at or above bin lo (top 13 bits) and their indexes, in index order, into the copy (the first TOPK4_CAP of them):
+    // returns how many there are.
+    auto copy_from = [&](unsigned lo) {
+        unsigned n = 0u;
         for (unsigned base = 0; base < nb; base += 4096u) {
             const unsigned b0 = base + 4u * tid;
             unsigned u[4], m = 0u;
             load4(b0, u);
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j)
-                if (b0 + j < nb && (u[j] >> 19) >= b1) m |= 1u << j;
+                if (b0 + j < nb && (u[j] >> 19) >= lo) m |= 1u << j;
             unsigned tot;
-            unsigned at = nc + topk4_scan((unsigned)__popc(m), wsum, lane, warp, &tot) - (unsigned)__popc(m);
+            unsigned at = n + topk4_scan((unsigned)__popc(m), wsum, lane, warp, &tot) - (unsigned)__popc(m);
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j)
                 if (m & (1u << j)) {
-                    ckey[at] = u[j];
-                    cidx[at] = b0 + j;
+                    if (at < TOPK4_CAP) {
+                        ckey[at] = u[j];
+                        cidx[at] = b0 + j;
+                    }
                     ++at;
                 }
-            nc += tot;
+            n += tot;
         }
+        return n;
+    };
+    unsigned prefix = 0u, mask = 0u, remaining = K, nc = 0u;
+    bool fit = false;
+    if (SAMPLE) {
+        // topk5: a lower bound from a sample (the first 8 keys of every 64): the bin of the sample's (K / 4)-th largest key. When
+        // the keys at or above it number at least K and fit the copy, the K-th largest key is among them: one read of the row
+        // (the copy) instead of the histogram and the copy; else the topk4 steps below.
+        for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+        __syncthreads();
+        for (unsigned s0 = 0; s0 < nb; s0 += 65536u) {
+            const unsigned b0 = s0 + 64u * tid;
+            unsigned u[8];
+            load4(b0, u);
+            load4(b0 + 4u, u + 4);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) hadd(b0 + j < nb, u[j] >> 19);
+        }
+        __syncthreads();
+        const unsigned ns = (nb / 64u) * 8u + min(8u, nb % 64u), rs = max(1u, K / 4u);
+        if (ns >= rs) {
+            topk4_select(hist, TOPK4_BINS, rs, wsum, sel, tid, lane, warp);
+            nc = copy_from(sel[0]);
+            fit = nc >= K && nc <= TOPK4_CAP;
+            if (fit) {   // the top 13 bits over the copy
+                for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+                __syncthreads();
+                for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
+                    const unsigned i = i0 + tid;
+                    hadd(i < nc, i < nc ? ckey[i] >> 19 : 0u);
+                }
+                __syncthreads();
+                topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
+                prefix = sel[0] << 19;
+                mask = 0xfff80000u;
+                remaining = K - sel[1];
+            } else {
+                nc = 0u;
+            }
+        }
+    }
+    if (!fit) {
+        // First read: the top 13 bits.
+        for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+        __syncthreads();
+        for (unsigned base = 0; base < nb; base += 8192u) {
+            unsigned u[8];
+            load4(base + 4u * tid, u);
+            load4(base + 4096u + 4u * tid, u + 4);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) hadd(base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19);
+        }
+        __syncthreads();
+        topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
+        const unsigned b1 = sel[0];
+        prefix = b1 << 19;
+        mask = 0xfff80000u;
+        remaining = K - sel[1];
+        fit = sel[1] + sel[2] <= TOPK4_CAP;
+        if (fit) nc = copy_from(b1);   // second read
     }
     // The low 19 bits: 10, then 9.
 #pragma unroll
@@ -1077,6 +1126,19 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const flo
         ecar += tot >> 16;
     }
     if (tid == 0) nkept[tq] = (int)K;
+}
+
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
+                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
+                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+    topk4_body<false>(scores, nbmax, kept, nkept, pos_p, c, K, t0);
+}
+// L4 (opt-in ASTRAL_Q4_TOPK5=1, with TOPK3): astral_q4_idx_topk4 that first bounds the K-th largest key from a sample of the row
+// (ncu11: topk4's first read waits on __match_any_sync for every key); the same output. Grid and shared memory as topk4.
+extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk5(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
+                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
+                                                                       unsigned K, unsigned t0) { PDL_WAIT();
+    topk4_body<true>(scores, nbmax, kept, nkept, pos_p, c, K, t0);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_TOPK_SEG=1, with TOPK3; small groups: decode and verify): the kept blocks of a row in two launches

@@ -530,6 +530,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             q4.set_topk3(v >= 3);
             q4.set_topk_seg(v == 4);
             q4.set_topk4(v == 5);
+            q4.set_topk5(v == 6);
             let mut sc = DeviceBuffer::<f32>::zeroed(ctx, srows as usize * nu)?;
             // v 4 (TOPK_SEG): rows past the tokens hold the segments' kept indexes, as the session's kept buffer of tmax rows.
             let rows = if v == 4 { tu + 512 } else { tu };
@@ -540,7 +541,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             Ok((kept.to_vec_range(0, tu * k as usize)?, nk.to_vec()?))
         };
         let a = run(0)?;
-        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3"), (4, "astral_q4_idx_topk_seg"), (5, "astral_q4_idx_topk4")] {
+        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3"), (4, "astral_q4_idx_topk_seg"), (5, "astral_q4_idx_topk4"), (6, "astral_q4_idx_topk5")] {
             let b = run(v)?;
             let full = b.1.iter().filter(|n| **n == k as i32).count();
             let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, {distinct} distinct keys: vs astral_q4_idx_topk, equal");
@@ -551,6 +552,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     q4.set_topk3(false);
     q4.set_topk_seg(false);
     q4.set_topk4(false);
+    q4.set_topk5(false);
     // L4: topk4 against topk3 on the deployed tensor-core scores of 128 queries (one IDX_G group) late in a 204,800 context, and
     // the time of idx_select with each (the scores are the same work).
     q4.set_idx_mma(true);
@@ -566,9 +568,10 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
         let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
         let mut res = Vec::new();
-        for (on, m3) in [(false, false), (true, false), (true, true)] {
+        for (on, m3, t5) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
             q4.set_topk4(on);
             q4.set_idx_mma3(m3);
+            q4.set_topk5(t5);
             q4.idx_select(&stream, &qi, &bk, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
             let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
             e0.record(&stream)?;
@@ -585,9 +588,13 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let same3 = res[2].0 == res[1].0 && res[2].1 == res[1].1;
         let case = format!("K {k} nbmax {nbmax}, {t} queries at {pos}, with topk4: kept blocks vs astral_q4_idx_score_mma, equal");
         out.push(exact("astral_q4_idx_score_mma3", case, same3, Some(format!("idx_select {:.1} us vs {:.1} us (score_mma)", res[2].2, res[1].2))));
+        let same5 = res[3].0 == res[0].0 && res[3].1 == res[0].1;
+        let case = format!("K {k} nbmax {nbmax}, {t} queries at {pos} (tensor-core scores): vs astral_q4_idx_topk3, equal");
+        out.push(exact("astral_q4_idx_topk5", case, same5, Some(format!("idx_select {:.1} us vs {:.1} us (topk4)", res[3].2, res[1].2))));
     }
     q4.set_idx_mma3(false);
     q4.set_topk4(false);
+    q4.set_topk5(false);
     q4.set_topk3(false);
     q4.set_idx_g(false);
     q4.set_idx_mma(false);
