@@ -1490,7 +1490,103 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
 /// results rounded to nearest even, and the inject 1 / rms within 4e-6 of the f64 value over the stored streams.
 fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     pf_s16_cases(ctx, out, false)?;
-    pf_s16_cases(ctx, out, true)
+    pf_s16_cases(ctx, out, true)?;
+    pf_y16_cases(ctx, out)
+}
+
+/// L4 (`ASTRAL_Q4_PF_Y16`): the t128w down GEMM storing y in f16 (`astral_gemm_*_s8_t128wh`) stores the f32 kernel's values rounded
+/// to nearest even (saturated), on the six IQ types at Qwen4's down shape (2048 x 512), 6,000 slots over 16 experts, with timing; and
+/// the combines reading f16 y (`astral_q4_moe_combine_inject_inv_2048_hy` on f16 streams, `astral_q4_moe_combine_y16`) bit for bit
+/// their f32-y forms on the widened values.
+fn pf_y16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::QAct;
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(true);
+    g.set_iq_t128(true);
+    g.set_iq_raw(true);
+    g.set_iq_w8(true);
+    g.set_iq_lb(true);
+    g.set_iq_t256(false);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x7916);
+    let (mats, slots, n, k) = (16usize, 6000usize, 2048usize, 512usize);
+    // Rounded to nearest even, saturated (clamp keeps NaN).
+    let h16 = |f: f32| astral_quant::f32_to_f16(f.clamp(-65504.0, 65504.0));
+    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
+        let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
+        let raw = random_ggml(&mut rng, ty, mats, n, k);
+        let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+        let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+        let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
+        let mut qx = QAct::with_f16(ctx, k as u32, slots as u32)?;
+        g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
+        g.quantize(&stream, &dx, k as u32, slots as u32, &mut qx)?;
+        let tok = g.iq_s8_tok(&m);
+        let max_items = mats + slots.div_ceil(tok as usize);
+        let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+        let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
+        let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+        let mut yh = DeviceBuffer::<u16>::zeroed(ctx, slots * n)?;
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        for _ in 0..10 {
+            g.launch_mma(&stream, &m, &qx, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+        }
+        ev[1].record(&stream)?;
+        let mut ran = true;
+        for _ in 0..10 {
+            ran &= g.launch_mma_y16(&stream, &m, &qx, slots as u32, &mut yh, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+        }
+        ev[2].record(&stream)?;
+        stream.synchronize()?;
+        let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
+        let (y, yh) = (y.to_vec()?, yh.to_vec()?);
+        let nz = y.iter().filter(|v| **v != 0.0).count() > y.len() / 2;
+        let bad = y.iter().zip(&yh).filter(|(a, b)| h16(**a) != **b).count();
+        out.push(exact(
+            "astral_gemm_iq_s8_t128wh",
+            format!("{ty:?} down {n} x {k}, {slots} slots over {mats} experts: f16 y the t128w kernel's f32 values rounded to nearest even"),
+            ran && nz && bad == 0,
+            Some(format!("{bad} differ; {:.1} us vs {:.1} us (f32 y)", us(1)?, us(0)?)),
+        ));
+    }
+    // The combines on f16 y.
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    q4.set_stream_f16(true);
+    let (s, h, kk, sgw, eps) = (4usize, 2048usize, 8usize, 3usize, 1e-6f32);
+    for &nt in &[37usize, 1000] {
+        let yv: Vec<u16> = rng.vec_f32(nt * kk * h, 4.0).iter().map(|v| h16(*v)).collect();
+        let yw: Vec<f32> = yv.iter().map(|v| astral_quant::f16_to_f32(*v)).collect();
+        let (dyh, dyw) = (DeviceBuffer::from_slice(ctx, &yv)?, DeviceBuffer::from_slice(ctx, &yw)?);
+        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * kk, 0.5))?;
+        let dsy = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?;
+        let dsg = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * sgw, 1.0))?;
+        let dinj = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5))?;
+        let xs: Vec<u16> = rng.vec_f32(nt * s * h, 1.0).iter().map(|v| h16(*v)).collect();
+        let (mut xa, mut xb) = (DeviceBuffer::from_slice(ctx, &xs)?, DeviceBuffer::from_slice(ctx, &xs)?);
+        let (mut ia, mut ib) = (DeviceBuffer::<f32>::zeroed(ctx, nt * s)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?);
+        let fa = q4.moe_combine_inject_inv(&stream, &mut xa, &dyw, &dw, kk as u32, &dsy, &dsg, sgw, &dinj, &mut ia, s as u32, h as u32, eps, nt as u32)?;
+        let fb = q4.moe_combine_inject_inv(&stream, &mut xb, &dyh, &dw, kk as u32, &dsy, &dsg, sgw, &dinj, &mut ib, s as u32, h as u32, eps, nt as u32)?;
+        let (mut oa, mut ob) = (DeviceBuffer::<f32>::zeroed(ctx, nt * h)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
+        q4.moe_combine(&stream, &dyw, &dw, kk as u32, &dsy, &dsg, sgw, &mut oa, h as u32, nt as u32)?;
+        q4.moe_combine(&stream, &dyh, &dw, kk as u32, &dsy, &dsg, sgw, &mut ob, h as u32, nt as u32)?;
+        stream.synchronize()?;
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let (oa, ob) = (oa.to_vec()?, ob.to_vec()?);
+        let inj = fa && fb && xa.to_vec()? == xb.to_vec()? && bits(&ia.to_vec()?, &ib.to_vec()?);
+        let comb = bits(&oa, &ob) && ob.iter().filter(|v| **v != 0.0).count() > ob.len() / 2;
+        out.push(exact(
+            "astral_q4_moe_combine_inject_inv_2048_hy",
+            format!("{nt} tokens, top-{kk} + shared, f16 streams: combine_inject_inv and moe_combine on f16 y bit for bit on the widened values"),
+            inj && comb,
+            Some(format!("combine_inject_inv {inj}, moe_combine {comb}")),
+        ));
+    }
+    Ok(())
 }
 
 /// L4: the 16-bit residual-stream kernels, BF16 (`ASTRAL_Q4_PF_BF16S`) or f16 (`ASTRAL_Q4_PF_F16S`, saturated at +-65504).

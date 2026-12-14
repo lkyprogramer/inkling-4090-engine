@@ -4122,9 +4122,13 @@ __device__ __forceinline__ void astral_q4_hc_inject_inv_2048_s(u16* __restrict__
 S16_ENTRIES_LB(astral_q4_hc_inject_inv_2048, (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
                (x, y, inj, inv, S, eps))
 
-// astral_q4_moe_combine_inject_inv_2048 on 16-bit streams. grid = T, 256 threads.
-template <class SF>
-__device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w,
+// L4 (ASTRAL_Q4_PF_Y16=1, with PF_F16S): the routed experts' outputs y in f16 (the IQ t128wh down GEMM's), widened exactly as read.
+__device__ __forceinline__ float yld(float v) { return v; }
+__device__ __forceinline__ float yld(__half v) { return __half2float(v); }
+
+// astral_q4_moe_combine_inject_inv_2048 on 16-bit streams (YT: y's element type). grid = T, 256 threads.
+template <class SF, class YT = float>
+__device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __restrict__ x, const YT* __restrict__ y, const float* __restrict__ w,
                                                                         unsigned k, const float* __restrict__ sy, const float* __restrict__ sg,
                                                                         unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv,
                                                                         unsigned S, float eps) {
@@ -4134,9 +4138,9 @@ __device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __r
     for (unsigned j = 0; j < 8u; ++j) o[j] = 0.0f;
     for (unsigned e = 0; e < k; ++e) {
         const float we = w[(u64)t * k + e];
-        const float* yr = y + ((u64)t * k + e) * 2048u;
+        const YT* yr = y + ((u64)t * k + e) * 2048u;
 #pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yr[threadIdx.x + 256u * j], o[j]);
+        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yld(yr[threadIdx.x + 256u * j]), o[j]);
     }
     const float gs = sigm(sg[(u64)t * sg_stride]);
     const float* sr = sy + (u64)t * 2048u;
@@ -4162,3 +4166,19 @@ __device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __r
 S16_ENTRIES_LB(astral_q4_moe_combine_inject_inv_2048,
                (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy, const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
                (x, y, w, k, sy, sg, sg_stride, inj, inv, S, eps))
+// f16 streams with f16 y (ASTRAL_Q4_PF_F16S=1 + ASTRAL_Q4_PF_Y16=1).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048_hy(
+    u16* __restrict__ x, const __half* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
+    astral_q4_moe_combine_inject_inv_2048_s<SF16, __half>(x, y, w, k, sy, sg, sg_stride, inj, inv, S, eps);
+}
+
+// astral_q4_moe_combine with f16 y (ASTRAL_Q4_PF_Y16=1, where the combine is not fused into the inject).
+extern "C" __global__ void astral_q4_moe_combine_y16(const __half* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+                                                     const float* __restrict__ sg, unsigned sg_stride, float* __restrict__ out, unsigned dim) { PDL_WAIT();
+    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float acc = 0.0f;
+    for (unsigned j = 0; j < k; ++j) acc = fmaf(w[(u64)t * k + j], __half2float(y[((u64)t * k + j) * dim + i]), acc);
+    out[(u64)t * dim + i] = fmaf(sigm(sg[(u64)t * sg_stride]), sy[(u64)t * dim + i], acc);
+}

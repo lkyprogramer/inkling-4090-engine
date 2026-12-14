@@ -732,6 +732,25 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         Ok(DeviceViewMut { ptr: self.range(offset, len)?, len, _b: PhantomData })
     }
 
+    /// The whole buffer's bytes as elements of `U`, no larger than `T` (so the start stays aligned): a view for kernels that store
+    /// a narrower type in scratch sized for `T`.
+    pub fn view_as_mut<U: DeviceCopy>(&mut self) -> Result<DeviceViewMut<'_, U>> {
+        let (t, u) = (size_of::<T>(), size_of::<U>());
+        if u == 0 || u > t {
+            return Err(AstralError::Invalid(format!("view of {t}-byte elements as {u}-byte ones")));
+        }
+        Ok(DeviceViewMut { ptr: self.ptr, len: self.len * t / u, _b: PhantomData })
+    }
+
+    /// [`DeviceBuffer::view_as_mut`], read only.
+    pub fn view_as<U: DeviceCopy>(&self) -> Result<DeviceView<'_, U>> {
+        let (t, u) = (size_of::<T>(), size_of::<U>());
+        if u == 0 || u > t {
+            return Err(AstralError::Invalid(format!("view of {t}-byte elements as {u}-byte ones")));
+        }
+        Ok(DeviceView { ptr: self.ptr, len: self.len * t / u, _b: PhantomData })
+    }
+
     /// Two disjoint mutable views: `[0, mid)` and `[mid, len)`.
     pub fn split_at_mut_views(&mut self, mid: usize) -> Result<(DeviceViewMut<'_, T>, DeviceViewMut<'_, T>)> {
         if mid > self.len {

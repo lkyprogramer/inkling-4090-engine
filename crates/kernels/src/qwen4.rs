@@ -211,6 +211,10 @@ pub struct Qwen4Ops {
     hc_inject_b: [Function; 2],
     hc_inject_inv_2048_b: [Function; 2],
     moe_combine_inject_inv_2048_b: [Function; 2],
+    /// L4 (`ASTRAL_Q4_PF_Y16`): with y in f16 (u16): `astral_q4_moe_combine_inject_inv_2048_hy` (f16 streams) and
+    /// `astral_q4_moe_combine_y16`.
+    moe_combine_inject_inv_2048_hy: Function,
+    moe_combine_y16: Function,
     stream_f16: bool,
     /// Q4-21 (`ASTRAL_Q4_PREQ`): `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8`, quantising into the next GEMM's activations.
     gated_norm_q8: Function,
@@ -344,6 +348,8 @@ impl Qwen4Ops {
             hc_inject_b: [f("astral_q4_hc_inject_b")?, f("astral_q4_hc_inject_h")?],
             hc_inject_inv_2048_b: [f("astral_q4_hc_inject_inv_2048_b")?, f("astral_q4_hc_inject_inv_2048_h")?],
             moe_combine_inject_inv_2048_b: [f("astral_q4_moe_combine_inject_inv_2048_b")?, f("astral_q4_moe_combine_inject_inv_2048_h")?],
+            moe_combine_inject_inv_2048_hy: f("astral_q4_moe_combine_inject_inv_2048_hy")?,
+            moe_combine_y16: f("astral_q4_moe_combine_y16")?,
             stream_f16: matches!(std::env::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
@@ -906,12 +912,13 @@ impl Qwen4Ops {
 
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): [`Qwen4Ops::moe_combine`] into a row that is never stored, then [`Qwen4Ops::hc_inject_inv`] of it,
     /// in one kernel (one block per token): the same bits. Returns false, launching nothing, where `hc_inject_inv` would.
+    /// L4: `y` f16 when it holds u16 (`ASTRAL_Q4_PF_Y16`, with f16 streams only).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine_inject_inv<T: DeviceCopy>(
+    pub fn moe_combine_inject_inv<T: DeviceCopy, Y: DeviceCopy>(
         &self,
         s: &Stream,
         x: &mut impl DevMut<T>,
-        y: &impl Dev<f32>,
+        y: &impl Dev<Y>,
         w: &impl Dev<f32>,
         k: u32,
         sy: &impl Dev<f32>,
@@ -941,7 +948,12 @@ impl Qwen4Ops {
         let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
         let (mut pj, mut pi, mut st, mut e) = (inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
-        let f = if bf16_streams::<T>("moe_combine_inject_inv")? { &self.moe_combine_inject_inv_2048_b[usize::from(self.stream_f16)] } else { &self.moe_combine_inject_inv_2048 };
+        let f = match (bf16_streams::<T>("moe_combine_inject_inv")?, bf16_streams::<Y>("moe_combine_inject_inv y")?) {
+            (true, true) if self.stream_f16 => &self.moe_combine_inject_inv_2048_hy,
+            (_, true) => return Err(invalid("qwen4 moe_combine_inject_inv: f16 y needs f16 streams".into())),
+            (true, false) => &self.moe_combine_inject_inv_2048_b[usize::from(self.stream_f16)],
+            (false, false) => &self.moe_combine_inject_inv_2048,
+        };
         Self::go(f, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
     }
@@ -1732,12 +1744,12 @@ impl Qwen4Ops {
         Self::go(&self.swiglu, s, Self::cfg((n.div_ceil(256), rows, 1), 256, 0), &mut p)
     }
 
-    /// `out[t] = sum_j w[t][j] y[t k + j] + sigmoid(sg[t * sg_stride]) sy[t]`.
+    /// `out[t] = sum_j w[t][j] y[t k + j] + sigmoid(sg[t * sg_stride]) sy[t]` (L4: `y` f16 when it holds u16, `ASTRAL_Q4_PF_Y16`).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine(
+    pub fn moe_combine<Y: DeviceCopy>(
         &self,
         s: &Stream,
-        y: &impl Dev<f32>,
+        y: &impl Dev<Y>,
         w: &impl Dev<f32>,
         k: u32,
         sy: &impl Dev<f32>,
@@ -1758,7 +1770,8 @@ impl Qwen4Ops {
         need("combine out", out.dlen(), nt * dim as usize)?;
         let (mut py, mut pw, mut kk, mut ps, mut pg, mut gs, mut po, mut d) = (y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32, out.dptr(), dim);
         let mut p = [param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut po), param(&mut d)];
-        Self::go(&self.moe_combine, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
+        let f = if bf16_streams::<Y>("moe_combine y")? { &self.moe_combine_y16 } else { &self.moe_combine };
+        Self::go(f, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
     /// Q4-13: copies `width` values of each of `ntok` rows, `src` rows `src_stride` apart to `dst` rows
     /// `dst_stride` apart (a column block of a wider row).

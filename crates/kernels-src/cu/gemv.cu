@@ -2326,9 +2326,15 @@ template <int F> struct IqRawLd { static constexpr unsigned W = ((IqBlock<F>::B 
 // silu(gate) up quantised per 32 (int8, scale, f16 copy: astral_qw_swiglu_q8's values) into oq / od / oh, rows yidx: the same bits as
 // the GEMM, then SwiGLU + quantise, without the f32 gate_up rows.
 __device__ __forceinline__ float iq_silu(float x) { return x / (1.0f + expf(-x)); }   // qwen.cu's silu (same flags: the same bits)
-template <int F, unsigned TOK, bool RAW = false, unsigned NW = 4u, bool SWQ = false>
+// L4 (ASTRAL_Q4_PF_Y16=1): y stored as f16 (saturated at +-65504, NaN kept; no split-K, which adds into y atomically).
+__device__ __forceinline__ void iq_ystore(float* p, float v, bool split) {
+    if (split) atomicAdd(p, v);
+    else *p = v;
+}
+__device__ __forceinline__ void iq_ystore(__half* p, float v, bool) { *p = __float2half_rn(v != v ? v : fminf(fmaxf(v, -65504.0f), 65504.0f)); }
+template <int F, unsigned TOK, bool RAW = false, unsigned NW = 4u, bool SWQ = false, typename YT = float>
 __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
-                                           float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
+                                           YT* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items,
                                            const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx, unsigned idx_len,
                                            unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,
                                            unsigned kt_per_split, unsigned partial, signed char* __restrict__ oq = nullptr,
@@ -2728,14 +2734,14 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         if (nt < ntiles) {
             const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
             if (j0 < count) {
-                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nl][0] * ms); atomicAdd(yr + r_hi, acc[nl][2] * ms); }
-                else { yr[r_lo] = acc[nl][0] * ms; yr[r_hi] = acc[nl][2] * ms; }
+                YT* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
+                iq_ystore(yr + r_lo, acc[nl][0] * ms, split);
+                iq_ystore(yr + r_hi, acc[nl][2] * ms, split);
             }
             if (j1 < count) {
-                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nl][1] * ms); atomicAdd(yr + r_hi, acc[nl][3] * ms); }
-                else { yr[r_lo] = acc[nl][1] * ms; yr[r_hi] = acc[nl][3] * ms; }
+                YT* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
+                iq_ystore(yr + r_lo, acc[nl][1] * ms, split);
+                iq_ystore(yr + r_hi, acc[nl][3] * ms, split);
             }
         }
     }
@@ -2782,6 +2788,22 @@ GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xs_s8_t128w, 6, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_s_s8_t128w, 7, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq1_m_s8_t128w, 4, 128u)
+// L4 (ASTRAL_Q4_PF_Y16=1): the t128w kernels storing y in f16 (no split-K).
+#define GEMM_IQ_S8_ENTRY_WH(NAME, F, TOK)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                                                    \
+        const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, __half* __restrict__ y,     \
+        unsigned N, unsigned K, u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,          \
+        const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,                              \
+        const float* __restrict__ mat_scale, unsigned n_mats, unsigned kt_per_split, unsigned partial) { PDL_WAIT();        \
+        gemm_iq_s8<F, TOK, true, 8u, false, __half>(qs, xq, xd, y, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,      \
+                                                    mat_scale, n_mats, kt_per_split, partial);                                   \
+    }
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq2_xxs_s8_t128wh, 5, 128u)
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq3_xxs_s8_t128wh, 8, 128u)
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq3_s_s8_t128wh, 9, 128u)
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq2_xs_s8_t128wh, 6, 128u)
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq2_s_s8_t128wh, 7, 128u)
+GEMM_IQ_S8_ENTRY_WH(astral_gemm_iq1_m_s8_t128wh, 4, 128u)
 // Q4-21 (ASTRAL_Q4_IQ_SWQ=1, with IQ_W8): the t128w kernels on a gate_up matrix with SwiGLU + per-32 quantisation in the epilogue
 // (see gemm_iq_s8's SWQ): oq / od / oh are the down GEMM's activations (rows y_rows of N / 2); no split K.
 #define GEMM_IQ_S8_ENTRY_S(NAME, F)                                                                                              \
@@ -2790,7 +2812,7 @@ GEMM_IQ_S8_ENTRY_W(astral_gemm_iq1_m_s8_t128w, 4, 128u)
         u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,     \
         unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,              \
         signed char* __restrict__ oq, float* __restrict__ od, __half* __restrict__ oh) { PDL_WAIT();                          \
-        gemm_iq_s8<F, 128u, true, 8u, true>(qs, xq, xd, nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,      \
+        gemm_iq_s8<F, 128u, true, 8u, true>(qs, xq, xd, (float*)nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,      \
                                             mat_scale, n_mats, K / 64u, 0u, oq, od, oh);                                      \
     }
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xxs_s8_t128s, 5)
@@ -2823,7 +2845,7 @@ GEMM_IQ_S8_ENTRY_W16(astral_gemm_iq1_m_s8_t256w, 4)
         u64 mat_qs, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx, const unsigned* __restrict__ yidx,     \
         unsigned idx_len, unsigned x_rows, unsigned y_rows, const float* __restrict__ mat_scale, unsigned n_mats,              \
         signed char* __restrict__ oq, float* __restrict__ od, __half* __restrict__ oh) { PDL_WAIT();                          \
-        gemm_iq_s8<F, 256u, true, 16u, true>(qs, xq, xd, nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,     \
+        gemm_iq_s8<F, 256u, true, 16u, true>(qs, xq, xd, (float*)nullptr, N, K, mat_qs, items, xidx, yidx, idx_len, x_rows, y_rows,     \
                                              mat_scale, n_mats, K / 64u, 0u, oq, od, oh);                                     \
     }
 GEMM_IQ_S8_ENTRY_S16(astral_gemm_iq2_xxs_s8_t256s, 5)

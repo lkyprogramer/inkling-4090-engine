@@ -1021,6 +1021,10 @@ struct Scratch {
     /// streams here instead of in `x` (set by launch_kernels).
     xb: Option<DeviceBuffer<u16>>,
     xbf: bool,
+    /// L4 (`ASTRAL_Q4_PF_Y16=1`, with PF_F16S; B class): in those launches the routed experts' down GEMM stores `y` in f16 (in `y`'s
+    /// memory) where it takes the IQ t128w kernel; `y16_now` says the current MoE did (set by the MoE, taken by its combine).
+    y16: bool,
+    y16_now: bool,
     n: DeviceBuffer<f32>,
     dz: DeviceBuffer<f32>,
     inp: DeviceBuffer<f32>,
@@ -2381,6 +2385,11 @@ impl Session {
             x: z(t * sh)?,
             xb: if flag("ASTRAL_Q4_PF_BF16S")? || flag("ASTRAL_Q4_PF_F16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
             xbf: false,
+            y16: match (flag("ASTRAL_Q4_PF_Y16")?, flag("ASTRAL_Q4_PF_F16S")?) {
+                (true, false) => return Err(bad("ASTRAL_Q4_PF_Y16=1 needs ASTRAL_Q4_PF_F16S=1".to_string())),
+                (y, _) => y,
+            },
+            y16_now: false,
             n: z(t * sh)?,
             dz: z(t * (r + st))?,
             inp: z(t * h)?,
@@ -4271,16 +4280,24 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     if let Some((k, off, sgw)) = s.comb_defer.take() {
         let sg = s.sgu.view(off, s.sgu.len() - off)?;
         let eps = sp.rms_eps as f32;
+        // L4 (ASTRAL_Q4_PF_Y16=1): the MoE stored y in f16.
+        let y16 = std::mem::take(&mut s.y16_now);
         let fused = lazy_ok
-            && match s.xb.as_mut().filter(|_| xbf) {
-                Some(xb) => ops.q4.moe_combine_inject_inv(st, xb, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
-                None => ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+            && match (s.xb.as_mut().filter(|_| xbf), y16) {
+                (Some(xb), true) => ops.q4.moe_combine_inject_inv(st, xb, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+                (Some(xb), false) => ops.q4.moe_combine_inject_inv(st, xb, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+                (None, true) => return Err(bad("qwen4 hc_step: f16 y (ASTRAL_Q4_PF_Y16) without 16-bit streams".to_string())),
+                (None, false) => ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
             };
         if fused {
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
         }
-        ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
+        if y16 {
+            ops.q4.moe_combine(st, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
+        } else {
+            ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
+        }
     }
     if let Some(nx) = nx {
         let eps = sp.rms_eps as f32;
@@ -4563,7 +4580,11 @@ fn layer_forward(
                 ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
                 ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
             }
-            ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
+            // L4 (ASTRAL_Q4_PF_Y16=1): y in f16 where the launch keeps 16-bit streams and the down GEMM takes the t128w kernel.
+            s.y16_now = s.y16 && s.xbf && ops.gemv.launch_mma_y16(st, &l.moe.down, &q.qa, tk as u32, &mut s.y.view_as_mut::<u16>()?, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
+            if !s.y16_now {
+                ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
+            }
         } else {
             if sorted {
                 ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
@@ -4619,6 +4640,9 @@ fn layer_forward(
             return Ok(());
         }
         let sg = s.sgu.view(2 * si as usize, s.sgu.len() - 2 * si as usize)?;
+        if std::mem::take(&mut s.y16_now) {
+            return ops.q4.moe_combine(st, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt);
+        }
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)
     })
 }
