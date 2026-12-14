@@ -101,6 +101,10 @@ struct Load<'a> {
     /// Q4-21 (`ASTRAL_Q4_DENSE=q8b`, P1): with `dense_q8`, one Q8_0 scale per 128 values of k ([`bf16_rows_q8_0_b128`]).
     dense_b128: bool,
     dense_keep: Vec<String>,
+    /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW=g1,g2`, B class): with `dense_q8`, these groups' Q8_0 values are limited to
+    /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`bf16_rows_q8_0_max`]).
+    dense_low: Vec<String>,
+    dense_low_max: u8,
     /// Q4-17Q H-S: routed experts from this GGUF's `blk.L.ffn_{gate,up,down}_exps` (`ASTRAL_Q4_EXPERTS_GGUF`).
     experts_gguf: Option<Gguf>,
     /// C1: the trunk's HC mixers' down / inject stacks in Q8_0 (`ASTRAL_Q4_HC_Q8=1`, a numeric change).
@@ -127,6 +131,42 @@ pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result
         row.extend(src.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)));
         let o = start + r * per_row;
         astral_quant::quantize_q8_0_into(&row, &mut blocks[o..o + per_row])?;
+    }
+    Ok(())
+}
+
+/// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW`): [`bf16_rows_q8_0`] with the values limited to ±`max` (1..=127): per block of 32,
+/// `d = amax / max`, values rounded to nearest (and clamped to ±`max`), `d` stored as f16. `max` 127 is [`bf16_rows_q8_0`]'s
+/// rule; 31 and 15 give the values of a six- and a five-bit format in the Q8_0 layout, so the kernels are unchanged.
+pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u8>) -> Result<()> {
+    if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) || !(1..=127).contains(&max) {
+        return Err(bad(format!("Q8_0 rows (max {max}): {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
+    }
+    let start = blocks.len();
+    blocks.resize(start + b.len() / (2 * k) * (k / 32 * 34), 0u8);
+    let m = f32::from(max);
+    for (bi, (out, src)) in blocks[start..].chunks_exact_mut(34).zip(b.chunks_exact(64)).enumerate() {
+        let mut g = [0f32; 32];
+        for (v, c) in g.iter_mut().zip(src.as_chunks::<2>().0) {
+            *v = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
+        }
+        let mut amax = 0f32;
+        for &v in &g {
+            if !v.is_finite() {
+                return Err(bad(format!("Q8_0 rows (max {max}): non-finite input in block {bi}")));
+            }
+            amax = amax.max(v.abs());
+        }
+        let d = amax / m;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let dh = astral_quant::f32_to_f16(d);
+        if dh == 0x7c00 || !id.is_finite() {
+            return Err(bad(format!("Q8_0 rows (max {max}): non-finite scale or inverse at block {bi}")));
+        }
+        out[..2].copy_from_slice(&dh.to_le_bytes());
+        for (byte, &v) in out[2..].iter_mut().zip(&g) {
+            *byte = ((v * id).round().clamp(-m, m) as i8) as u8;
+        }
     }
     Ok(())
 }
@@ -259,7 +299,29 @@ impl Load<'_> {
         if !self.dense_q8 || self.dense_keep.iter().any(|g| g == group) {
             return self.mat(names);
         }
+        if self.dense_low.iter().any(|g| g == group) {
+            return self.q8_max(names, self.dense_low_max);
+        }
         self.q8(names)
+    }
+
+    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`bf16_rows_q8_0_max`]; `ASTRAL_Q4_DENSE_LOW`).
+    fn q8_max(&mut self, names: &[String], max: u8) -> Result<GemvMatrix> {
+        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+        for name in names {
+            let (dtype, shape, b) = self.read(name)?;
+            let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
+            if dtype != "BF16" || (k != 0 && k != *cols) || !cols.is_multiple_of(32) || b.len() as u64 != rows * cols * 2 {
+                return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with {k} columns, a multiple of 32)", b.len())));
+            }
+            k = *cols;
+            n += rows;
+            bf16_rows_q8_0_max(&b, k as usize, max, &mut blocks)?;
+        }
+        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+        let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
+        self.bytes += m.bytes();
+        Ok(m)
     }
 
     /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`, B class): the BF16 matrix `name` quantised to NVFP4 at load
@@ -680,6 +742,23 @@ impl Weights {
         if !dense_q8 && !dense_keep.is_empty() {
             return Err(bad("ASTRAL_Q4_DENSE_KEEP needs ASTRAL_Q4_DENSE=q8".into()));
         }
+        // L4 (v3.0.435, default unset, B class): ASTRAL_Q4_DENSE_LOW=g1,g2 (with q8) limits those groups' Q8_0 values to
+        // ±ASTRAL_Q4_DENSE_LOW_MAX (default 31) (see bf16_rows_q8_0_max).
+        let dense_low: Vec<String> = match std::env::var("ASTRAL_Q4_DENSE_LOW") {
+            Ok(v) if !v.is_empty() => v.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(g) = dense_low.iter().find(|g| !GROUPS.contains(&g.as_str()) || dense_keep.contains(*g)) {
+            return Err(bad(format!("ASTRAL_Q4_DENSE_LOW: group {g:?} unknown or kept BF16 (want {GROUPS:?})")));
+        }
+        if !dense_low.is_empty() && (!dense_q8 || dense_b128) {
+            return Err(bad("ASTRAL_Q4_DENSE_LOW needs ASTRAL_Q4_DENSE=q8".into()));
+        }
+        let dense_low_max = match std::env::var("ASTRAL_Q4_DENSE_LOW_MAX").as_deref() {
+            Err(std::env::VarError::NotPresent) => 31u8,
+            Ok(v) => v.parse::<u8>().ok().filter(|m| (1..=127).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_DENSE_LOW_MAX={v:?}: want 1..=127")))?,
+            Err(e) => return Err(bad(format!("ASTRAL_Q4_DENSE_LOW_MAX: {e}"))),
+        };
         let dense = if !dense_q8 {
             "bf16".to_string()
         } else if dense_keep.is_empty() {
@@ -687,6 +766,7 @@ impl Weights {
         } else {
             format!("q8 keep {}", dense_keep.join(","))
         };
+        let dense = if dense_low.is_empty() { dense } else { format!("{dense} low {} max {dense_low_max}", dense_low.join(",")) };
         // Q4-17e (default 0): ASTRAL_Q4_ARENA=1 carves every weight allocation from one reserved VMM range instead of
         // one cuMemAlloc per tensor plane, so planes share their 2 MiB granules. The values are the same bits; only
         // the addresses (256-byte aligned, as cuMemAlloc) and the rounding change. Nothing else is allocated while
@@ -711,7 +791,7 @@ impl Weights {
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
         let overlay = std::env::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
-        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
+        let mut l = Load { set: &set, ctx, bytes: 0, dense_q8, dense_b128, dense_keep, dense_low, dense_low_max, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -3232,6 +3312,8 @@ impl Session {
             dense_q8: false,
             dense_b128: false,
             dense_keep: Vec::new(),
+            dense_low: Vec::new(),
+            dense_low_max: 31,
             experts_gguf: None,
             hc_q8: false,
             overlay: None,
@@ -4703,6 +4785,28 @@ mod tests {
             assert!(amax > 0.0);
         }
         assert!(super::bf16_rows_q8_0_b128(&raw, 64, &mut got).is_err());
+    }
+
+    #[test]
+    fn bf16_rows_q8_0_max_limits_values_and_matches_at_127() {
+        let rows: Vec<Vec<f32>> = (0..2).map(|r| (0..96).map(|i| ((i * 11 + r * 5) % 37) as f32 * 0.37 - 6.5).collect()).collect();
+        let raw: Vec<u8> = rows.iter().flat_map(|r| bf16(r)).collect();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        bf16_rows_q8_0(&raw, 96, &mut a).unwrap();
+        super::bf16_rows_q8_0_max(&raw, 96, 127, &mut b).unwrap();
+        assert_eq!(a, b);
+        for max in [31u8, 15] {
+            let mut got = vec![7u8; 3];
+            super::bf16_rows_q8_0_max(&raw, 96, max, &mut got).unwrap();
+            assert_eq!(got.len(), 3 + 2 * 3 * 34);
+            for blk in got[3..].chunks(34) {
+                let q: Vec<i8> = blk[2..].iter().map(|&v| v as i8).collect();
+                assert!(q.iter().all(|&v| i32::from(v).abs() <= i32::from(max)), "max {max}");
+                assert!(q.iter().any(|&v| i32::from(v).abs() == i32::from(max)), "max {max}");
+            }
+        }
+        assert!(super::bf16_rows_q8_0_max(&raw, 96, 0, &mut b).is_err());
+        assert!(super::bf16_rows_q8_0_max(&raw, 96, 128, &mut b).is_err());
     }
 
     #[test]
