@@ -474,14 +474,7 @@ impl GemvMatrix {
         }
         let map: Vec<i32> = rows.iter().map(|&r| r as i32).chain((0..vocab).filter(|&r| !in_q8[r as usize]).map(|r| r as i32)).collect();
         let s = SPLIT_SLOTS as usize;
-        let split = SplitHead {
-            map: DeviceBuffer::from_slice(ctx, &map)?,
-            ya: DeviceBuffer::zeroed(ctx, s * q8.n as usize)?,
-            yb: DeviceBuffer::zeroed(ctx, s * nv.n as usize)?,
-            q8,
-            nv,
-            rows,
-        };
+        let split = SplitHead { map: DeviceBuffer::from_slice(ctx, &map)?, ya: DeviceBuffer::zeroed(ctx, s * q8.n as usize)?, yb: DeviceBuffer::zeroed(ctx, s * nv.n as usize)?, q8, nv, rows };
         Ok(Self {
             ty: GemvType::Q8_0,
             n: vocab,

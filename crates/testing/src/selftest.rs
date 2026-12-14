@@ -1708,7 +1708,7 @@ fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         let p = astral_quant::quantize_bf16_nvfp4(&b, set.len(), k, 4)?;
         GemvMatrix::upload_head_tc(ctx, set.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)
     };
-    let pick = |r: u32| r % 3 == 1 || r % 7 == 0;
+    let pick = |r: u32| r % 3 == 1 || r.is_multiple_of(7);
     let all: Vec<u32> = (0..n as u32).collect();
     let rows: Vec<u32> = all.iter().copied().filter(|&r| pick(r)).collect();
     let rest: Vec<u32> = all.iter().copied().filter(|&r| !pick(r)).collect();
