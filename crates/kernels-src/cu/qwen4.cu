@@ -63,6 +63,16 @@ extern "C" __global__ void astral_q4_add(float* __restrict__ x, const float* __r
     for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] += y[i];
 }
 
+// L4 (ASTRAL_Q4_SNAP_BATCH=1): copies a list of chunks, one per block; desc holds [chunk][dst, src, 16-byte units]. The speculative
+// snapshot / restore of the GDN and PLE state in one launch instead of one cuMemcpyDtoDAsync per buffer (the same bytes).
+extern "C" __global__ void __launch_bounds__(256) astral_q4_copy_chunks(const u64* __restrict__ desc) { PDL_WAIT();
+    const u64 b = blockIdx.x;
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(desc[3 * b]);
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(desc[3 * b + 1]);
+    const unsigned n = (unsigned)desc[3 * b + 2];
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
 // x *= sigmoid(g) over n values (the QSA output gate).
 extern "C" __global__ void astral_q4_mul_sigmoid(float* __restrict__ x, const float* __restrict__ g, u64 n) { PDL_WAIT();
     for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] *= sigm(g[i]);

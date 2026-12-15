@@ -1547,6 +1547,56 @@ struct Snapshot {
     gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     ple_conv: Vec<DeviceBuffer<f32>>,
     ple_history: Vec<i64>,
+    /// L4 (`ASTRAL_Q4_SNAP_BATCH=1`, read when the snapshot is allocated): snapshot and restore as one chunked copy launch each.
+    batch_on: bool,
+    batch: Option<SnapBatch>,
+}
+
+/// L4 (`ASTRAL_Q4_SNAP_BATCH=1`): the chunk lists of [`Qwen4Ops::copy_chunks`] for the snapshot (live to copy) and the restore (copy
+/// to live), built for the buffer addresses in `key` and rebuilt when they change.
+struct SnapBatch {
+    key: Vec<u64>,
+    save: DeviceBuffer<u64>,
+    restore: DeviceBuffer<u64>,
+    n: u32,
+}
+
+/// L4: the (live, copy, bytes) triples of the snapshot in buffer order, flattened, or None when one is not 16-byte aligned.
+fn snap_pairs(gdn: &[MixState], ple_conv: &[DeviceBuffer<f32>], snap: &Snapshot) -> Option<Vec<u64>> {
+    let mut v = Vec::with_capacity(3 * (2 * snap.gdn.len() + snap.ple_conv.len()));
+    let mut push = |a: &DeviceBuffer<f32>, b: &DeviceBuffer<f32>| {
+        let (pa, pb, n) = (a.dptr(), b.dptr(), (a.len() * 4) as u64);
+        v.extend([pa, pb, n]);
+        pa % 16 == 0 && pb % 16 == 0 && n % 16 == 0 && a.len() == b.len()
+    };
+    let mut ok = true;
+    for (m, (c2, s2)) in gdn.iter().zip(&snap.gdn) {
+        let MixState::Gdn { conv, ssm } = m else {
+            return None;
+        };
+        ok &= push(conv, c2);
+        ok &= push(ssm, s2);
+    }
+    for (c, c2) in ple_conv.iter().zip(&snap.ple_conv) {
+        ok &= push(c, c2);
+    }
+    ok.then_some(v)
+}
+
+/// L4: the chunk list (64 KiB chunks) of the triples in `key`, from live to copy (`save`) or back.
+fn snap_chunks(key: &[u64], save: bool) -> Vec<u64> {
+    const CH: u64 = 64 << 10;
+    let mut d = Vec::new();
+    for &[live, copy, n] in key.as_chunks::<3>().0 {
+        let (dst, src) = if save { (copy, live) } else { (live, copy) };
+        let mut off = 0;
+        while off < n {
+            let len = (n - off).min(CH);
+            d.extend([dst + off, src + off, len / 16]);
+            off += len;
+        }
+    }
+    d
 }
 
 /// Q4-18: the in-place state at a committed boundary ([`Session::checkpoint`]), kept apart from the verify snapshot:
@@ -3600,10 +3650,25 @@ impl Session {
                 gdn.push((z(conv)?, z(ssm)?));
             }
             let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
-            self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new() });
+            let batch_on = std::env::var_os("ASTRAL_Q4_SNAP_BATCH").is_some_and(|v| v == "1");
+            self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new(), batch_on, batch: None });
         }
-        let Session { gdn, ple_conv, ple_history, stream, snap, .. } = self;
+        let Session { gdn, ple_conv, ple_history, stream, snap, ops, ctx, .. } = self;
         let snap = snap.as_mut().expect("allocated above");
+        if snap.batch_on {
+            if let Some(key) = snap_pairs(gdn, ple_conv, snap) {
+                if snap.batch.as_ref().is_none_or(|b| b.key != key) {
+                    let (sv, rs) = (snap_chunks(&key, true), snap_chunks(&key, false));
+                    let n = u32::try_from(sv.len() / 3).map_err(|_| bad("snapshot chunks".into()))?;
+                    snap.batch = Some(SnapBatch { key, save: DeviceBuffer::from_slice(ctx, &sv)?, restore: DeviceBuffer::from_slice(ctx, &rs)?, n });
+                }
+                let b = snap.batch.as_ref().expect("built above");
+                ops.q4.copy_chunks(stream, &b.save, b.n)?;
+                snap.ple_history.clone_from(ple_history);
+                return Ok(());
+            }
+            snap.batch = None;
+        }
         for (m, (c2, s2)) in gdn.iter().zip(&mut snap.gdn) {
             let MixState::Gdn { conv, ssm } = m else {
                 return Err(bad("a QSA state among the GDN slots".into()));
@@ -3620,7 +3685,7 @@ impl Session {
 
     /// Back to the snapshot at boundary `start` (the session is poisoned if a copy fails).
     fn restore(&mut self, start: u64) -> Result<()> {
-        let Session { gdn, ple_conv, ple_history, stream, snap, fault, poisoned, pos, plan, .. } = self;
+        let Session { gdn, ple_conv, ple_history, stream, snap, fault, poisoned, pos, plan, ops, .. } = self;
         let snap = snap.as_ref().ok_or_else(|| bad("restore without a snapshot".into()))?;
         // LQ-R02's fault arm: the GDN slots of extra-pass visits, left as the step wrote them.
         let mut extra = vec![false; gdn.len()];
@@ -3632,7 +3697,11 @@ impl Session {
             }
         }
         *poisoned = true;
-        if *fault != TxnFault::SkipGdnRestore {
+        // L4 (ASTRAL_Q4_SNAP_BATCH=1): the chunk list the snapshot used, if the buffers are still those (no fault arm).
+        let batch = snap.batch.as_ref().filter(|b| *fault == TxnFault::None && snap_pairs(gdn, ple_conv, snap).is_some_and(|k| k == b.key));
+        if let Some(b) = batch {
+            ops.q4.copy_chunks(stream, &b.restore, b.n)?;
+        } else if *fault != TxnFault::SkipGdnRestore {
             for ((m, (c2, s2)), _) in gdn.iter_mut().zip(&snap.gdn).zip(&extra).filter(|(_, e)| !**e) {
                 let MixState::Gdn { conv, ssm } = m else {
                     return Err(bad("a QSA state among the GDN slots".into()));
@@ -3641,7 +3710,7 @@ impl Session {
                 ssm.copy_from_device_async(s2, stream)?;
             }
         }
-        if *fault != TxnFault::SkipPleRestore {
+        if batch.is_none() && *fault != TxnFault::SkipPleRestore {
             for (c, c2) in ple_conv.iter_mut().zip(&snap.ple_conv) {
                 c.copy_from_device_async(c2, stream)?;
             }

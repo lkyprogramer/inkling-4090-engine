@@ -87,6 +87,7 @@ pub fn sparse_workspace(ntok: u32, heads: u32, max_splits: u32) -> usize {
 
 pub struct Qwen4Ops {
     add: Function,
+    copy_chunks: Function,
     mul_sigmoid: Function,
     embed_streams: Function,
     rms_groups: Function,
@@ -268,6 +269,7 @@ impl Qwen4Ops {
         let f = |n: &str| reg.function("qwen4", n);
         let mut q = Self {
             add: f("astral_q4_add")?,
+            copy_chunks: f("astral_q4_copy_chunks")?,
             mul_sigmoid: f("astral_q4_mul_sigmoid")?,
             embed_streams: f("astral_q4_embed_streams")?,
             rms_groups: f("astral_q4_rms_groups")?,
@@ -658,6 +660,17 @@ impl Qwen4Ops {
         let (mut px, mut py, mut nn) = (x.dptr(), y.dptr(), n as u64);
         let mut p = [param(&mut px), param(&mut py), param(&mut nn)];
         Self::go(if xb { &self.add_b[usize::from(self.stream_f16)] } else { &self.add }, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+    }
+
+    /// L4 (`ASTRAL_Q4_SNAP_BATCH=1`): the `n` chunks listed in `desc` (`[n][dst, src, 16-byte units]`, 16-byte aligned), one per block.
+    pub fn copy_chunks(&self, s: &Stream, desc: &impl Dev<u64>, n: u32) -> Result<()> {
+        need("copy_chunks desc", desc.dlen(), 3 * n as usize)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut pd = desc.dptr();
+        let mut p = [param(&mut pd)];
+        Self::go(&self.copy_chunks, s, Self::cfg((n, 1, 1), 256, 0), &mut p)
     }
 
     /// LQ-R01 `rms_match`: each group of `group` values of `u` (rows `u_stride` apart) rescaled to the
