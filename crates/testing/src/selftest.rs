@@ -2114,6 +2114,26 @@ fn bf16_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
     }
+    // L4 (v3.0.446): the staged form against astral_gemv_bf16_mma, bit for bit.
+    let mut g = g;
+    let mut st_diff = 0usize;
+    for (n, k) in [(260usize, 8192usize), (40, 4096)] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+        for t in [1usize, 2, 3, 5, 8] {
+            let mut ys = Vec::new();
+            for stage in [false, true] {
+                g.set_mma_stage(stage);
+                let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
+                g.launch_bf16_mma(&stream, &m, &dx, k as u32, &mut y1, t as u32)?;
+                stream.synchronize()?;
+                ys.push(y1.to_vec()?);
+            }
+            st_diff += bits(&ys[0], &ys[1]);
+        }
+    }
+    g.set_mma_stage(false);
+    out.push(exact("astral_gemv_bf16_mma_st", "bf16 n260 k8192 and n40 k4096, 1 to 8 tokens: the staged form bit for bit".to_string(), st_diff == 0, Some(format!("values differing {st_diff}"))));
     out.push(exact(
         "astral_gemv_bf16_mma",
         "bf16 n260 k8192 and n40 k4096, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits".to_string(),
@@ -2192,6 +2212,28 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
                 }
             }
         }
+        // L4 (v3.0.446): the staged form against the 8-warp form, bit for bit.
+        let mut st_diff = 0usize;
+        for (mm6, nn) in [(&m6, n), (&m6t, 1025usize)] {
+            for t in [1usize, 2, 3, 5, 8] {
+                let mut ys = Vec::new();
+                for stage in [false, true] {
+                    g.set_mma_stage(stage);
+                    let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, t * nn)?;
+                    g.launch_q6_mma(&stream, mm6, &dx, k as u32, &mut y1, t as u32)?;
+                    stream.synchronize()?;
+                    ys.push(y1.to_vec()?);
+                }
+                st_diff += bits(&ys[0], &ys[1]);
+            }
+        }
+        g.set_mma_stage(false);
+        out.push(exact(
+            "astral_gemv_q6_mma_st",
+            format!("six-bit n{n} and n1025 k{k}, 1 to 8 tokens: the staged form against astral_gemv_q6_mma bit for bit"),
+            st_diff == 0,
+            Some(format!("values differing {st_diff}")),
+        ));
         out.push(exact(
             "astral_gemv_q6_mma",
             format!("six-bit n{n} and n1025 k{k}, 8 warps and ASTRAL_Q4_Q6MMA_WIDE (16 / 32), 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),

@@ -4911,6 +4911,88 @@ GEMV_Q6_MMA_ENTRY(astral_gemv_q6_mma, 8)
 GEMV_Q6_MMA_ENTRY(astral_gemv_q6_mma16, 16)
 GEMV_Q6_MMA_ENTRY(astral_gemv_q6_mma32, 32)
 
+// L4 (v3.0.446, A class, ASTRAL_Q4_MMA_STAGE=1): astral_gemv_q6_mma with the block's 16 rows staged through shared memory, 8
+// Q8_0 blocks (256 values) a stage, cp.async double buffered: one 16-byte copy a thread a stage (window 55: the per-warp 8-byte
+// reads of 8 rows ran the 12288-row matrix at 27.5 us, the 1-token GEMV at 16.6). Warp w still takes blocks w, w + 8, ... in
+// order with the same fragments, mma and sums: astral_gemv_q6_mma's bits. A staged row: 128 bytes of nibbles, 64 of high pairs,
+// 16 of scales (208 bytes, 52 words: the 8 rows of a fragment read fall in distinct banks). K % 256 == 0.
+#define Q6S_ROW 208u
+extern "C" __global__ void __launch_bounds__(256) astral_gemv_q6_mma_st(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                       const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                                       unsigned K, unsigned x_stride, unsigned T,
+                                                                       const float* __restrict__ mat_scale) {
+    PDL_WAIT();
+    __shared__ __align__(16) u8 stg[2][16u * Q6S_ROW];
+    __shared__ float red[8][16][8];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned n0 = blockIdx.x * 16u, kb = K >> 5, nch = K >> 8, rowb = 3u * (K >> 2);
+    const bool tok = g < T;
+    const float* xr = x + (u64)(tok ? g : 0u) * x_stride;
+    // copy c < 208: row c / 13 (rows past N repeat the last; not written), piece c % 13 (0-7 nibbles, 8-11 high pairs, 12 scales)
+    const unsigned cr = threadIdx.x / 13u, cpc = threadIdx.x % 13u;
+    const unsigned grow = min(n0 + cr, N - 1u);
+    const u8* src0 = cpc < 8u ? qs + (u64)grow * rowb + 16u * cpc
+                   : cpc < 12u ? qs + (u64)grow * rowb + (K >> 1) + 16u * (cpc - 8u)
+                               : aux + (u64)grow * kb * 2u;
+    const unsigned step = cpc < 8u ? 128u : cpc < 12u ? 64u : 16u;   // bytes a stage advances
+    auto stage = [&](unsigned buf, unsigned ch) {
+        if (threadIdx.x < 208u) tf_cp16(&stg[buf][cr * Q6S_ROW + 16u * cpc], src0 + (u64)step * ch, true);
+        cp_async_commit();
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    stage(0u, 0u);
+    for (unsigned ch = 0; ch < nch; ++ch) {
+        const unsigned buf = ch & 1u;
+        if (ch + 1u < nch) {
+            stage(buf ^ 1u, ch + 1u);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        const unsigned b = 8u * ch + warp;
+        const u8* sa = &stg[buf][g * Q6S_ROW];
+        const u8* sb = &stg[buf][(g + 8u) * Q6S_ROW];
+        const uint2 la0 = *reinterpret_cast<const uint2*>(sa + 16u * warp), la1 = *reinterpret_cast<const uint2*>(sa + 16u * warp + 8u);
+        const uint2 lb0 = *reinterpret_cast<const uint2*>(sb + 16u * warp), lb1 = *reinterpret_cast<const uint2*>(sb + 16u * warp + 8u);
+        const uint2 ha = *reinterpret_cast<const uint2*>(sa + 128u + 8u * warp), hb = *reinterpret_cast<const uint2*>(sb + 128u + 8u * warp);
+        const float da = __half2float(*reinterpret_cast<const __half*>(sa + 192u + 2u * warp));
+        const float db = __half2float(*reinterpret_cast<const __half*>(sb + 192u + 2u * warp));
+        const float* xk = xr + 32u * b + 2u * t4;
+        unsigned x0 = 0u, x1 = 0u, x2 = 0u, x3 = 0u;
+        if (tok) {
+            x0 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk)));
+            x1 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 8)));
+            x2 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 16)));
+            x3 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 24)));
+        }
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const unsigned a0[4] = {q6_pair_f16(la0.x, ha.x & 0xffffu, t4), q6_pair_f16(lb0.x, hb.x & 0xffffu, t4),
+                                q6_pair_f16(la0.y, ha.x >> 16, t4), q6_pair_f16(lb0.y, hb.x >> 16, t4)};
+        mma_f16(part, a0, x0, x1);
+        const unsigned a1[4] = {q6_pair_f16(la1.x, ha.y & 0xffffu, t4), q6_pair_f16(lb1.x, hb.y & 0xffffu, t4),
+                                q6_pair_f16(la1.y, ha.y >> 16, t4), q6_pair_f16(lb1.y, hb.y >> 16, t4)};
+        mma_f16(part, a1, x2, x3);
+        acc[0] = __fmaf_rn(part[0], da, acc[0]);
+        acc[1] = __fmaf_rn(part[1], da, acc[1]);
+        acc[2] = __fmaf_rn(part[2], db, acc[2]);
+        acc[3] = __fmaf_rn(part[3], db, acc[3]);
+        __syncthreads();   // buf is staged again two chunks on
+    }
+    red[warp][g][2u * t4] = acc[0];
+    red[warp][g][2u * t4 + 1u] = acc[1];
+    red[warp][g + 8u][2u * t4] = acc[2];
+    red[warp][g + 8u][2u * t4 + 1u] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128u) {
+        const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u;
+        float s = red[0][r][t];
+#pragma unroll
+        for (unsigned w = 1; w < 8u; ++w) s += red[w][r][t];
+        if (n0 + r < N && t < T) y[(u64)t * N + n0 + r] = mat_scale ? s * mat_scale[0] : s;
+    }
+}
+
 // L4 (v3.0.445, B class, ASTRAL_Q4_BF16_TC_MIN): y[t] = W x[t] for t < T <= 8 of a bf16 matrix (N rows of K) on tensor cores
 // (the HC dz projection: 260 rows of 8192). A block takes 16 rows with 32 warps; warp w the 16-column chunks w, w + 32, ... of K.
 // Lane t4 reads the 4 adjacent columns 4 t4 .. 4 t4 + 3 of a chunk (one 8-byte weight read a row, one 16-byte x read) and feeds
@@ -4947,6 +5029,66 @@ extern "C" __global__ void __launch_bounds__(1024) astral_gemv_bf16_mma(const u8
         const unsigned a[4] = {bf16x2_f16x2(wa.x), bf16x2_f16x2(wb.x), bf16x2_f16x2(wa.y), bf16x2_f16x2(wb.y)};
         mma_f16(acc, a, b0, b1);
     }
+    red[warp][g][2u * t4] = acc[0];
+    red[warp][g][2u * t4 + 1u] = acc[1];
+    red[warp][g + 8u][2u * t4] = acc[2];
+    red[warp][g + 8u][2u * t4 + 1u] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128u) {
+        const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u;
+        float s = red[0][r][t];
+#pragma unroll
+        for (unsigned w = 1; w < 32u; ++w) s += red[w][r][t];
+        if (n0 + r < N && t < T) y[(u64)t * N + n0 + r] = mat_scale ? s * mat_scale[0] : s;
+    }
+}
+
+// L4 (v3.0.446, A class, ASTRAL_Q4_MMA_STAGE=1): astral_gemv_bf16_mma with the block's 16 rows staged through shared memory, 512
+// columns a stage (16 rows x 1024 bytes: one 16-byte cp.async a thread), double buffered. Warp w still takes the 16-column chunks
+// w, w + 32, ... in order with the same fragments and sums: astral_gemv_bf16_mma's bits. Rows 1056 bytes apart (264 words: the
+// 4 rows of a half-warp's 8-byte reads fall in distinct banks); the warps' sums reuse the stage buffer. 33792 bytes of dynamic
+// shared memory; K % 512 == 0.
+#define BFS_ROW 1056u
+extern "C" __global__ void __launch_bounds__(1024) astral_gemv_bf16_mma_st(const u8* __restrict__ qs, const float* __restrict__ x,
+                                                                           float* __restrict__ y, unsigned N, unsigned K,
+                                                                           unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) {
+    PDL_WAIT();
+    extern __shared__ __align__(16) u8 bst[];   // [2][16 * BFS_ROW]
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned n0 = blockIdx.x * 16u, nch = K >> 9;
+    const bool tok = g < T;
+    const float* xr = x + (u64)(tok ? g : 0u) * x_stride + 4u * t4;
+    const unsigned cr = threadIdx.x >> 6, cpc = threadIdx.x & 63u;   // copy: row, 16-byte piece
+    const u8* src0 = qs + (u64)min(n0 + cr, N - 1u) * K * 2u + 16u * cpc;   // rows past N repeat the last (not written)
+    auto stage = [&](unsigned buf, unsigned ch) {
+        tf_cp16(bst + buf * 16u * BFS_ROW + cr * BFS_ROW + 16u * cpc, src0 + (u64)1024u * ch, true);
+        cp_async_commit();
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    stage(0u, 0u);
+    for (unsigned ch = 0; ch < nch; ++ch) {
+        const unsigned buf = ch & 1u;
+        if (ch + 1u < nch) {
+            stage(buf ^ 1u, ch + 1u);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        const unsigned c = 32u * ch + warp;
+        const u8* s0 = bst + buf * 16u * BFS_ROW + 32u * warp + 8u * t4;
+        const uint2 wa = *reinterpret_cast<const uint2*>(s0 + g * BFS_ROW), wb = *reinterpret_cast<const uint2*>(s0 + (g + 8u) * BFS_ROW);
+        unsigned b0 = 0u, b1 = 0u;
+        if (tok) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + 16u * c));
+            b0 = f16x2_rn(make_float2(xv.x, xv.y));
+            b1 = f16x2_rn(make_float2(xv.z, xv.w));
+        }
+        const unsigned a[4] = {bf16x2_f16x2(wa.x), bf16x2_f16x2(wb.x), bf16x2_f16x2(wa.y), bf16x2_f16x2(wb.y)};
+        mma_f16(acc, a, b0, b1);
+        __syncthreads();   // buf is staged again two chunks on
+    }
+    float (*red)[16][8] = reinterpret_cast<float (*)[16][8]>(bst);   // [32][16][8], after the last stage's reads
     red[warp][g][2u * t4] = acc[0];
     red[warp][g][2u * t4 + 1u] = acc[1];
     red[warp][g + 8u][2u * t4] = acc[2];

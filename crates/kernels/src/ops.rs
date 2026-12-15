@@ -746,6 +746,11 @@ pub struct Gemv {
     q6_mma_wide: bool,
     /// L4 (v3.0.445, B class): `astral_gemv_bf16_mma`, bf16 rows on tensor cores for launches of at most 8 tokens.
     bf16_mma: Function,
+    /// L4 (v3.0.446, A class, `ASTRAL_Q4_MMA_STAGE=1`): `astral_gemv_q6_mma_st` / `astral_gemv_bf16_mma_st`, the same sums with the
+    /// rows staged through shared memory.
+    q6_mma_st: Function,
+    bf16_mma_st: Function,
+    mma_stage: bool,
     q8_f16: bool,
     /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
@@ -1211,6 +1216,9 @@ impl Gemv {
             q6_mma_w: [f("astral_gemv_q6_mma16")?, f("astral_gemv_q6_mma32")?],
             q6_mma_wide: matches!(std::env::var("ASTRAL_Q4_Q6MMA_WIDE").as_deref(), Ok("1")),
             bf16_mma: f("astral_gemv_bf16_mma")?,
+            q6_mma_st: f("astral_gemv_q6_mma_st")?,
+            bf16_mma_st: f("astral_gemv_bf16_mma_st")?,
+            mma_stage: matches!(std::env::var("ASTRAL_Q4_MMA_STAGE").as_deref(), Ok("1")),
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1722,15 +1730,17 @@ impl Gemv {
             32
         };
         let f = match w {
+            8 if self.mma_stage && m.k.is_multiple_of(256) => &self.q6_mma_st,
             8 => &self.q6_mma,
             16 => &self.q6_mma_w[0],
             _ => &self.q6_mma_w[1],
         };
         let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (32 * w, 1, 1), shared_mem_bytes: 0 };
         let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-        // SAFETY: params match astral_gemv_q6_mma in gemv.cu; upload_q6 sized the packed rows (n of 3 k / 4 bytes: nibble words
-        // then 16-bit high pairs, every 8-byte load aligned since k % 32 == 0) and the scale plane (k / 32 f16 per row); rows past
-        // n read the last row and are not written; x / y were checked by `check` (x 8-byte aligned, stride even, rows <= 8).
+        // SAFETY: params match astral_gemv_q6_mma{,16,32,_st} in gemv.cu; upload_q6 sized the packed rows (n of 3 k / 4 bytes:
+        // nibble words then 16-bit high pairs, every 8-byte load aligned since k % 32 == 0; _st's 16-byte copies aligned since
+        // k % 256 == 0) and the scale plane (k / 32 f16 per row); rows past n read the last row and are not written; x / y were
+        // checked by `check` (x 8-byte aligned, stride even, rows <= 8).
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
@@ -1750,18 +1760,26 @@ impl Gemv {
         let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x.dptr(), y.dptr());
         let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(16), 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 };
+        // L4 (ASTRAL_Q4_MMA_STAGE=1): the staged form, the same sums (two 16 x 1056-byte stages of dynamic shared memory).
+        let (f, smem) = if self.mma_stage { (&self.bf16_mma_st, 2 * 16 * 1056) } else { (&self.bf16_mma, 0) };
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(16), 1, 1), block: (1024, 1, 1), shared_mem_bytes: smem };
         let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-        // SAFETY: params match astral_gemv_bf16_mma in gemv.cu; the plane holds n rows of k bf16 (8-byte reads at multiples of
-        // 4 values, k % 512 == 0), rows past n read the last row and are not written; x / y were checked by `check` (x 16-byte
-        // aligned, stride a multiple of 4, rows <= 8).
-        unsafe { self.bf16_mma.launch(cfg, stream, &mut params) }
+        // SAFETY: params match astral_gemv_bf16_mma and _st in gemv.cu; the plane holds n rows of k bf16 (8-byte reads at multiples
+        // of 4 values, 16-byte copies at multiples of 8, k % 512 == 0), rows past n read the last row and are not written; x / y
+        // were checked by `check` (x 16-byte aligned, stride a multiple of 4, rows <= 8); _st's stages fit its dynamic shared memory.
+        unsafe { f.launch(cfg, stream, &mut params) }
     }
 
     /// L4 (v3.0.443, `ASTRAL_Q4_Q6MMA_WIDE`): 16 / 32 warps per block in [`Gemv::launch_q6_mma`] for matrices of few row blocks
     /// (other sums than the 8-warp form; a row's outputs still independent of the launch width).
     pub fn set_q6_mma_wide(&mut self, on: bool) {
         self.q6_mma_wide = on;
+    }
+
+    /// L4 (v3.0.446, `ASTRAL_Q4_MMA_STAGE`): the staged forms of [`Gemv::launch_q6_mma`] (8 warps, k % 256 == 0) and
+    /// [`Gemv::launch_bf16_mma`] (the same bits).
+    pub fn set_mma_stage(&mut self, on: bool) {
+        self.mma_stage = on;
     }
 
     /// Q4-21: whether large Q8_0 launches of [`Gemv::launch_tf32`] run on int8 mma (`ASTRAL_Q4_DENSE_S8=1`).
