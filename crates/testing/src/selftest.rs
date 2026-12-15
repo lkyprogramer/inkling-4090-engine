@@ -3704,6 +3704,11 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     // L1 (v3.0.425, B class): the int8-activation kernels (IQ3_XXS / IQ3_S).
     let mut gd = Gemv::new(&reg)?;
     gd.set_iq_dq(true);
+    gd.set_iq_dq3(false);
+    // L4 (v3.0.436, A class): astral_gemv_iq3_s_dq3{a,b,c}, bit for bit the dq kernel.
+    let mut gd3 = Gemv::new(&reg)?;
+    gd3.set_iq_dq(true);
+    gd3.set_iq_dq3(true);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
@@ -3739,7 +3744,7 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
             // L1 (v3.0.425, B class): astral_gemv_<iq>_dq takes int8 activations, so it is not bit for bit: relative rms error
             // against launch_ids under 2%, and the quantised token rows read with xdiv 8 give the bits of the replicated rows.
             if gd.iq_dq(&m) {
-                for t in [1usize, 2, 4, 5, 8] {
+                for t in [1usize, 2, 3, 4, 5, 8] {
                     let ids = verify(t);
                     let slots = ids.len();
                     let xt = rng.vec_f32(t * k, 1.0);
@@ -3751,11 +3756,20 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
                     gd.quantize(&stream, &dr, k as u32, slots as u32, &mut qr)?;
                     let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
                     let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+                    let (mut y3, mut y4) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
                     g.launch_ids(&stream, &m, &dr, k as u32, &mut y0, &dids)?;
                     gd.launch_ids_dq(&stream, &m, &qt, 8, &mut y1, &dids)?;
                     gd.launch_ids_dq(&stream, &m, &qr, 1, &mut y2, &dids)?;
+                    gd3.launch_ids_dq(&stream, &m, &qt, 8, &mut y3, &dids)?;
+                    gd3.launch_ids_dq(&stream, &m, &qr, 1, &mut y4, &dids)?;
                     stream.synchronize()?;
                     let (a, b, c) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?);
+                    let (d3, e3) = (y3.to_vec()?, y4.to_vec()?);
+                    let same3 = b.iter().zip(&d3).chain(c.iter().zip(&e3)).all(|(p, q)| p.to_bits() == q.to_bits());
+                    if matches!(ty, GemvType::Iq3S) {
+                        let case3 = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots): dq3 (xdiv 8 and 1) == dq, bit for bit");
+                        out.push(exact("astral_gemv_iq3_s dq3", case3, same3, None));
+                    }
                     let same = b.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits());
                     let (num, den) = a.iter().zip(&b).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
                     let rel = (num / den.max(1e-30)).sqrt();

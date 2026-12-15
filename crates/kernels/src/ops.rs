@@ -717,6 +717,10 @@ pub struct Gemv {
     /// L1 (v3.0.425, B class): `astral_gemv_iq3_xxs_dq` / `_iq3_s_dq` and whether the MoE may use them (`ASTRAL_Q4_IQ_DQ=1`).
     dq_iq: [Function; 2],
     iq_dq: bool,
+    /// L4 (v3.0.436, A class): `astral_gemv_iq3_s_dq3{a,b,c}` (the dq bits, fewer instructions) and whether
+    /// [`Gemv::launch_ids_dq`] uses them for IQ3_S (`ASTRAL_Q4_IQ_DQ3=1`).
+    dq3_iq3s: [Function; 3],
+    iq_dq3: bool,
     sorted_iq: [Function; 6],
     moe_sort: bool,
     /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
@@ -1171,6 +1175,8 @@ impl Gemv {
             iq_mrx: matches!(std::env::var("ASTRAL_Q4_IQ_MRX").as_deref(), Ok("1")),
             dq_iq: [f("astral_gemv_iq3_xxs_dq")?, f("astral_gemv_iq3_s_dq")?],
             iq_dq: matches!(std::env::var("ASTRAL_Q4_IQ_DQ").as_deref(), Ok("1")),
+            dq3_iq3s: [f("astral_gemv_iq3_s_dq3a")?, f("astral_gemv_iq3_s_dq3b")?, f("astral_gemv_iq3_s_dq3c")?],
+            iq_dq3: matches!(std::env::var("ASTRAL_Q4_IQ_DQ3").as_deref(), Ok("1")),
             sorted_iq: [
                 f("astral_gemv_iq1_m_sorted")?,
                 f("astral_gemv_iq2_xxs_sorted")?,
@@ -1393,6 +1399,12 @@ impl Gemv {
     /// L1 (v3.0.425, B class): with `on` [`Gemv::iq_dq`] admits IQ3_XXS / IQ3_S matrices (`ASTRAL_Q4_IQ_DQ=1`).
     pub fn set_iq_dq(&mut self, on: bool) {
         self.iq_dq = on;
+    }
+
+    /// L4 (v3.0.436, A class): with `on` [`Gemv::launch_ids_dq`] takes `astral_gemv_iq3_s_dq3{a,b,c}` for IQ3_S where the shape
+    /// allows (`ASTRAL_Q4_IQ_DQ3=1`); the outputs keep the bits of `astral_gemv_iq3_s_dq`.
+    pub fn set_iq_dq3(&mut self, on: bool) {
+        self.iq_dq3 = on;
     }
 
     /// Whether [`Gemv::launch_ids_dq`] takes `m` (an IQ3_XXS / IQ3_S matrix) under [`Gemv::set_iq_dq`].
@@ -3442,6 +3454,25 @@ impl Gemv {
             param(&mut nm),
             param(&mut sl),
         ];
+        // L4 (v3.0.436): IQ3_S under ASTRAL_Q4_IQ_DQ3, by window 41: gate_up-like (k >= 1024) a at 9..=32 slots, b above, the dq
+        // kernel up to 8; down-like (k < 1024) a at 9..=16 slots, c otherwise. a / b: 16 rows a block, c: 32 (n must divide).
+        let v3 = if fi == 1 && self.iq_dq3 && m.k % 512 == 0 {
+            match (m.k >= 1024, slots) {
+                (true, 0..=8) => None,
+                (true, 9..=32) | (false, 9..=16) => Some((0usize, 16u32)),
+                (true, _) => Some((1, 16)),
+                (false, _) => Some((2, 32)),
+            }
+            .filter(|&(_, rows)| m.n % rows == 0)
+        } else {
+            None
+        };
+        if let Some((vi, rows)) = v3 {
+            let cfg = LaunchConfig { grid: (m.n / rows, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: params match GEMV_IQ3S_DQ3_ENTRY in gemv.cu (the GEMV_IQ_DQ_ENTRY list); as below, and n % rows == 0, k % 512
+            // == 0 (the kernels' grid has no partial blocks and each lane's 32-unit steps cover whole pairs of IQ3_S blocks).
+            return unsafe { self.dq3_iq3s[vi].launch(cfg, stream, &mut params) };
+        }
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK * 2), slots, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: params match GEMV_IQ_DQ_ENTRY in gemv.cu; the weight planes were validated at upload, x holds the rows the
         // slots read ((slots - 1) / xdiv < x.slots, k values and k / 32 scales each) and y slots x n values; slots <= 64 (two
