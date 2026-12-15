@@ -429,6 +429,25 @@ extern "C" __global__ void astral_q4_idx_blocks(const float* __restrict__ raw, f
     bkeys[(u64)b * idim + i] = rope_at(xs, i, rot, b * c, theta);
 }
 
+// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1, B class): astral_q4_idx_blocks storing each block key rounded to f16 (__float2half_rn),
+// half the bytes the decode / verify scores read (window 55: 26.5 MB a layer at 204,800, about 740 GB/s). The prefill scores
+// (astral_q4_idx_score_mma) already round the keys to f16 the same way, so their bits stay.
+extern "C" __global__ void astral_q4_idx_blocks16(const float* __restrict__ raw, __half* __restrict__ bkeys, const float* __restrict__ kn,
+                                                const int* __restrict__ pos_p, unsigned ntok, unsigned c, unsigned idim, unsigned rot,
+                                                float theta, float eps, unsigned ring) { PDL_WAIT();
+    __shared__ float xs[256];
+    const unsigned p0 = (unsigned)pos_p[0], i = threadIdx.x;
+    const unsigned b = p0 / c + blockIdx.x;
+    if ((u64)b * c + c > (u64)p0 + ntok) return;   // not complete yet
+    float m = 0.0f;
+    for (unsigned r = 0; r < c; ++r) m += raw[(u64)((b * c + r) % ring) * idim + i];
+    m /= (float)c;
+    const float inv = rsqrtf(block_sum(m * m) / (float)idim + eps);
+    xs[i] = m * inv * kn[i];
+    __syncthreads();
+    bkeys[(u64)b * idim + i] = __float2half_rn(rope_at(xs, i, rot, b * c, theta));
+}
+
 // scores[t][b] = sum_h relu(qi[t0 + t][h] . bkeys[b]) / sqrt(idim) for the complete blocks b < (p + 1) / c
 // of query t0 + t (p = pos[0] + t0 + t): one group of queries, scores holding the group only
 // (its byte cap is the caller's; every score is computed as without groups).
@@ -494,6 +513,61 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt(const f
     for (unsigned kk = 0; kk < IDX_KW; ++kk)
 #pragma unroll
         for (unsigned i = 0; i < IDX_NJ; ++i) k[kk][i] = b0 + kk < nbmax ? bkeys[(u64)(b0 + kk) * idim + lane + 32u * i] : 0.0f;
+    // After the reduce-scatter lane l holds dot product a = l / 8 (row a / ih of the pass, head a % ih), key b0 + l % 8.
+    const unsigned rg = 4u / ih, la = lane / IDX_KW, kk = lane % IDX_KW, rr = la / ih, h = la - rr * ih, src = rr * ih * IDX_KW + kk;
+    const float scale = sqrtf((float)idim);
+    for (unsigned g0 = 0; g0 < rn; g0 += rg) {
+        // The pass's last row sees the most blocks.
+        if (b0 >= min((p0 + r0 + min(g0 + rg, rn)) / c, nbmax)) continue;
+        float v[32];
+#pragma unroll
+        for (unsigned a = 0; a < 4u; ++a) {   // a = row of the pass x ih + head: query row g0 x ih + a of the tile
+            const bool live = g0 * ih + a < rn * ih;
+            float q[IDX_NJ];
+#pragma unroll
+            for (unsigned i = 0; i < IDX_NJ; ++i) q[i] = live ? qs[(g0 * ih + a) * idim + lane + 32u * i] : 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < IDX_KW; ++j) {
+                float d = 0.0f;
+#pragma unroll
+                for (unsigned i = 0; i < IDX_NJ; ++i) d = fmaf(q[i], k[j][i], d);
+                v[a * IDX_KW + j] = d;
+            }
+        }
+        rs_level<16>(v, lane);
+        rs_level<8>(v, lane);
+        rs_level<4>(v, lane);
+        rs_level<2>(v, lane);
+        rs_level<1>(v, lane);
+        const float m = fmaxf(v[0], 0.0f);
+        float acc = 0.0f;
+        for (unsigned hh = 0; hh < ih; ++hh) acc += __shfl_sync(0xffffffffu, m, src + hh * IDX_KW);
+        const unsigned t = r0 + g0 + rr, b = b0 + kk;
+        if (h == 0u && g0 + rr < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = acc / scale;
+    }
+}
+
+// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1): astral_q4_idx_score_rt over f16 block keys (astral_q4_idx_blocks16), each widened to f32:
+// astral_q4_idx_score_rt's scores on the f16-rounded keys, bit for bit.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt16(const float* __restrict__ qi, const __half* __restrict__ bkeys,
+                                                                         float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                         unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                         unsigned t0, unsigned rows, unsigned rt) { PDL_WAIT();
+    extern __shared__ float qs[];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned r0 = blockIdx.y * rt, rn = min(rt, rows - r0);
+    const unsigned p0 = (unsigned)pos_p[0] + t0;
+    // The tile's last row sees the most blocks: a block of warps past all of them has nothing to score.
+    if (blockIdx.x * 8u * IDX_KW >= min((p0 + r0 + rn) / c, nbmax)) return;
+    const unsigned w = ih * idim;
+    for (unsigned i = threadIdx.x; i < rn * w; i += blockDim.x) qs[i] = qi[(u64)(t0 + r0) * w + i];
+    __syncthreads();
+    const unsigned b0 = (blockIdx.x * 8u + warp) * IDX_KW;
+    float k[IDX_KW][IDX_NJ];
+#pragma unroll
+    for (unsigned kk = 0; kk < IDX_KW; ++kk)
+#pragma unroll
+        for (unsigned i = 0; i < IDX_NJ; ++i) k[kk][i] = b0 + kk < nbmax ? __half2float(bkeys[(u64)(b0 + kk) * idim + lane + 32u * i]) : 0.0f;
     // After the reduce-scatter lane l holds dot product a = l / 8 (row a / ih of the pass, head a % ih), key b0 + l % 8.
     const unsigned rg = 4u / ih, la = lane / IDX_KW, kk = lane % IDX_KW, rr = la / ih, h = la - rr * ih, src = rr * ih * IDX_KW + kk;
     const float scale = sqrtf((float)idim);
@@ -3236,6 +3310,84 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const 
             __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
             d[0] = __floats2half2_rn(v[i].x, v[i].y);
             d[1] = __floats2half2_rn(v[i].z, v[i].w);
+        }
+    }
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
+    float sum[8][4];
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
+    for (unsigned h = 0; h < ih; ++h) {
+        __syncthreads();   // the previous head's queries are consumed
+        {
+            float4 v[16];
+#pragma unroll
+            for (unsigned i = 0; i < 16u; ++i) {
+                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
+                v[i] = row < rn ? *reinterpret_cast<const float4*>(qi + ((u64)(t0 + r0 + row) * ih + h) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 16u; ++i) {
+                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
+                __half2* d = reinterpret_cast<__half2*>(qs + row * IDXM_LD + c4 * 4u);
+                d[0] = __floats2half2_rn(v[i].x, v[i].y);
+                d[1] = __floats2half2_rn(v[i].z, v[i].w);
+            }
+        }
+        __syncthreads();
+        float acc[8][4];
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+#pragma unroll
+        for (unsigned k0 = 0; k0 < 128u; k0 += 16u) {
+            const __half* qa = qs + (warp * 16u + gq) * IDXM_LD + k0 + t4 * 2u;
+            const unsigned a[4] = {*reinterpret_cast<const unsigned*>(qa), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD),
+                                   *reinterpret_cast<const unsigned*>(qa + 8u), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD + 8u)};
+#pragma unroll
+            for (unsigned n = 0; n < 8u; ++n) {
+                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
+                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
+            }
+        }
+#pragma unroll
+        for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
+    }
+    const float scale = sqrtf((float)idim);
+#pragma unroll
+    for (unsigned n = 0; n < 8u; ++n)
+#pragma unroll
+        for (unsigned e = 0; e < 4u; ++e) {
+            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
+            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
+        }
+}
+
+// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1): astral_q4_idx_score_mma over f16 block keys (astral_q4_idx_blocks16): the same f16 key
+// tile, so the same bits as astral_q4_idx_score_mma on the f32 keys they were rounded from.
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma16(const float* __restrict__ qi, const __half* __restrict__ bkeys,
+                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                                          unsigned t0, unsigned rows) { PDL_WAIT();
+    __shared__ __align__(16) __half qs[64 * IDXM_LD];
+    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
+    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
+    if (r0 >= rows) return;
+    const unsigned rn = min(64u, rows - r0);
+    const unsigned p0 = (unsigned)pos_p[0] + t0;
+    // The tile's last row sees the most blocks.
+    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
+    {
+        uint2 v[16];   // 4 f16 keys values each, already rounded as astral_q4_idx_score_mma rounds its f32 keys
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            v[i] = b0 + key < nbmax ? *reinterpret_cast<const uint2*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_uint2(0u, 0u);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            *reinterpret_cast<uint2*>(ksm + key * IDXM_LD + c4 * 4u) = v[i];
         }
     }
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;

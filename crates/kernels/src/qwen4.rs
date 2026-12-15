@@ -128,6 +128,13 @@ pub struct Qwen4Ops {
     /// [`Qwen4Ops::set_idx_mma3`]).
     idx_score_mma3: Function,
     idx_mma3: bool,
+    /// L4 (v3.0.448, B class): block keys stored as f16 (`ASTRAL_Q4_IDX_K16=1`, opt-in; [`Qwen4Ops::set_idx_k16`]) for indexers of
+    /// 128-value keys and 1, 2 or 4 heads: `astral_q4_idx_blocks16` writes them, `astral_q4_idx_score_rt16` / `_mma16` read them.
+    /// The block key buffer keeps its f32 length; the f16 keys take its first half.
+    idx_blocks16: Function,
+    idx_score_rt16: Function,
+    idx_score_mma16: Function,
+    idx_k16: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
@@ -303,6 +310,10 @@ impl Qwen4Ops {
             idx_score_mma_pf: f("astral_q4_idx_score_mma_pf")?,
             idx_score_mma3: f("astral_q4_idx_score_mma3")?,
             idx_mma3: false,
+            idx_blocks16: f("astral_q4_idx_blocks16")?,
+            idx_score_rt16: f("astral_q4_idx_score_rt16")?,
+            idx_score_mma16: f("astral_q4_idx_score_mma16")?,
+            idx_k16: false,
             idx_pf: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
@@ -472,6 +483,13 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.idx_mma3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA3={}: want 0 or 1", v.to_string_lossy()))),
         }
+        // L4 (default off, B class): ASTRAL_Q4_IDX_K16=1 stores the indexer's block keys as f16 (see `idx_k16`).
+        match std::env::var_os("ASTRAL_Q4_IDX_K16") {
+            None => {}
+            Some(v) if v == "1" => q.idx_k16 = true,
+            Some(v) if v == "0" => q.idx_k16 = false,
+            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_K16={}: want 0 or 1", v.to_string_lossy()))),
+        }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
         match std::env::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
@@ -608,6 +626,18 @@ impl Qwen4Ops {
     /// L4: with `on` (and [`Qwen4Ops::set_idx_mma`], not mma2) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma3`.
     pub fn set_idx_mma3(&mut self, on: bool) {
         self.idx_mma3 = on;
+    }
+
+    /// L4 (v3.0.448): with `on` [`Qwen4Ops::idx_prep`] stores block keys as f16 and [`Qwen4Ops::idx_select`] reads them so, for
+    /// 128-value keys and 1, 2 or 4 heads. Set it before a session's first launch: the stored keys follow it.
+    pub fn set_idx_k16(&mut self, on: bool) {
+        self.idx_k16 = on;
+    }
+
+    /// L4 (v3.0.448): whether block keys of this indexer shape are f16 (`ASTRAL_Q4_IDX_K16`); independent of the other score
+    /// switches, so writer and readers always agree.
+    fn k16(&self, ih: u32, idim: u32) -> bool {
+        self.idx_k16 && idim == 128 && matches!(ih, 1 | 2 | 4)
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -1330,7 +1360,9 @@ impl Qwen4Ops {
         Self::go(&self.idx_store, s, Self::cfg((ih + 1, ntok, 1), idim, 0), &mut p)?;
         let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e, mut rg) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps, ring);
         let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e), param(&mut rg)];
-        Self::go(&self.idx_blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
+        // L4 (ASTRAL_Q4_IDX_K16): the f16 block keys (the same keys rounded, in the buffer's first half).
+        let blocks = if self.k16(ih, idim) { &self.idx_blocks16 } else { &self.idx_blocks };
+        Self::go(blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
     }
 
     /// Block scores and the kept blocks of every query (`kept`: `[t][k]`, ascending; `nkept`:
@@ -1369,7 +1401,10 @@ impl Qwen4Ops {
         let rows = if self.idx_g && rows > IDX_G { rows - rows % IDX_G } else { rows };
         // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
         let row_bytes = 4 * ih * idim;
-        let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
+        // L4 (ASTRAL_Q4_IDX_K16): f16 keys are read only by astral_q4_idx_score_rt16 and (IDX_MMA) _mma16, whatever IDX_ROWS / MMA2 /
+        // MMA3 / PF say.
+        let k16 = self.k16(ih, idim);
+        let rt = if (self.idx_rows || k16) && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
@@ -1377,7 +1412,9 @@ impl Qwen4Ops {
             if self.idx_mma && idim == 128 && ntok > 16 {
                 let mut gr = g;
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr)];
-                if self.idx_mma2 {
+                if k16 {
+                    Self::go(&self.idx_score_mma16, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+                } else if self.idx_mma2 {
                     Self::go(&self.idx_score_mma2, s, Self::cfg((nbmax.div_ceil(128), g.div_ceil(64), 1), 256, IDXM2_SMEM), &mut p)?;
                 } else {
                     let k = if self.idx_mma3 {
@@ -1393,7 +1430,8 @@ impl Qwen4Ops {
                 let (mut gr, mut rr) = (g, rt);
                 let mut p =
                     [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
-                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
+                let f = if k16 { &self.idx_score_rt16 } else { &self.idx_score_rt };
+                Self::go(f, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
             } else {
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
                 Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;

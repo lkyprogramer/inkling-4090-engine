@@ -90,6 +90,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_draft_attn2_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
+    q4_idx_k16_cases(ctx, &mut out)?;
     q4_topk2_cases(ctx, &mut out)?;
     q4_idx_g_cases(ctx, &mut out)?;
     q4_idx_mma2_cases(ctx, &mut out)?;
@@ -778,6 +779,98 @@ fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
         out.push(exact("astral_q4_idx_score_rt", case, same && scored > 0, Some(format!("{scored} scores written"))));
     }
     q4.set_idx_rows(true);
+    Ok(())
+}
+
+/// L4 (v3.0.448): `ASTRAL_Q4_IDX_K16`. (1) `Qwen4Ops::idx_prep` with f16 block keys writes `f32_to_f16` of the f32 run's keys
+/// (astral_q4_idx_blocks16 against astral_q4_idx_blocks); (2) `idx_select` on f16 keys (astral_q4_idx_score_rt16, and _mma16
+/// under IDX_MMA) against the f32 kernels on the same keys widened back to f32, bit for bit (scores, kept blocks, counts).
+fn q4_idx_k16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4C);
+    let pack = |h: &[u16]| -> Vec<f32> { h.chunks(2).map(|p| f32::from_bits(u32::from(p[0]) | (u32::from(p[1]) << 16))).collect() };
+    let unpack = |v: &[f32]| -> Vec<u16> {
+        v.iter()
+            .flat_map(|x| {
+                let b = x.to_bits();
+                [(b & 0xffff) as u16, (b >> 16) as u16]
+            })
+            .collect()
+    };
+    // (1) block keys: 4 heads of 128, c 4, rotary 64, capacity 256, 37 tokens at 10 and 5 at 47 (a block finished across launches).
+    {
+        let (ih, d, c, cap) = (4u32, 128u32, 4u32, 256u32);
+        let w = ((ih + 1) * d) as usize;
+        let qn = DeviceBuffer::from_slice(ctx, &rng.vec_f32(d as usize, 1.0))?;
+        let kn = DeviceBuffer::from_slice(ctx, &rng.vec_f32(d as usize, 1.0))?;
+        let launches = [(10i32, 37u32), (47, 5)];
+        let qks: Vec<Vec<f32>> = launches.iter().map(|&(_, t)| rng.vec_f32(t as usize * w, 1.0)).collect();
+        let mut run = |k16: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            q4.set_idx_k16(k16);
+            let mut raw = DeviceBuffer::<f32>::zeroed(ctx, (cap * d) as usize)?;
+            let mut bk = DeviceBuffer::<f32>::zeroed(ctx, (cap / c * d) as usize)?;
+            let mut qis = Vec::new();
+            for (&(pos, t), qk) in launches.iter().zip(&qks) {
+                let qkb = DeviceBuffer::from_slice(ctx, qk)?;
+                let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
+                let mut qi = DeviceBuffer::<f32>::zeroed(ctx, (t * ih * d) as usize)?;
+                q4.idx_prep(&stream, &qkb, w, 0, &qn, &kn, &mut qi, &mut raw, &mut bk, &posb, ih, d, c, 64, 10000.0, 1e-6, cap, t)?;
+                stream.synchronize()?;
+                qis.extend(qi.to_vec()?);
+            }
+            Ok((qis, raw.to_vec()?, bk.to_vec()?))
+        };
+        let (a, b) = (run(false)?, run(true)?);
+        let h = unpack(&b.2);
+        let nz = a.2.iter().filter(|v| **v != 0.0).count();
+        let same = a.0 == b.0 && a.1 == b.1 && a.2.iter().zip(&h).all(|(x, y)| astral_quant::f32_to_f16(*x) == *y);
+        out.push(exact(
+            "astral_q4_idx_blocks16",
+            "4 heads of 128, c 4: 37 tokens at 10 then 5 at 47: f16 keys = f32_to_f16 of the f32 keys".to_string(),
+            same && nz > 0,
+            Some(format!("{nz} key values written")),
+        ));
+    }
+    // (2) scores on f16 keys. (heads, dim, c, K, nbmax, tokens, position, score rows, IDX_MMA)
+    type K16Case = (u32, u32, u32, u32, u32, u32, i32, u32, bool);
+    let cases: [K16Case; 7] = [
+        (4, 128, 4, 16, 300, 9, 1100, 9, true),
+        (4, 128, 4, 512, 600, 1, 2390, 1, true),
+        (4, 128, 4, 64, 517, 200, 1500, 200, true),
+        (4, 128, 4, 64, 517, 200, 1500, 200, false),
+        (4, 128, 4, 16, 300, 70, 1000, 24, true),
+        (2, 128, 4, 8, 133, 50, 300, 17, false),
+        (1, 128, 4, 16, 140, 50, 700, 50, true),
+    ];
+    for (ih, d, c, k, nbmax, t, pos, srows, mma) in cases {
+        let (tu, iu, du, nu) = (t as usize, ih as usize, d as usize, nbmax as usize);
+        let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * iu * du, 1.0))?;
+        let h: Vec<u16> = rng.vec_f32(nu * du, 1.0).iter().map(|&x| astral_quant::f32_to_f16(x)).collect();
+        let bk32 = DeviceBuffer::from_slice(ctx, &h.iter().map(|&u| astral_quant::f16_to_f32(u)).collect::<Vec<f32>>())?;
+        let mut hp = h.clone();
+        hp.resize(2 * nu * du, 0);
+        let bk16 = DeviceBuffer::from_slice(ctx, &pack(&hp))?;
+        let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
+        q4.set_idx_mma(mma);
+        let mut run = |k16: bool| -> Result<(Vec<f32>, Vec<i32>, Vec<i32>)> {
+            q4.set_idx_k16(k16);
+            let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; srows as usize * nu])?;
+            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
+            let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
+            q4.idx_select(&stream, &qi, if k16 { &bk16 } else { &bk32 }, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
+            stream.synchronize()?;
+            Ok((sc.to_vec()?, kept.to_vec()?, nk.to_vec()?))
+        };
+        let (a, b) = (run(false)?, run(true)?);
+        let same = a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits()) && a.1 == b.1 && a.2 == b.2;
+        let scored = b.0.iter().filter(|v| **v != -7.0).count();
+        let case = format!("heads {ih} dim {d} c {c} K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, IDX_MMA {mma}: f16 keys vs the f32 kernels on them, bit for bit");
+        out.push(exact("astral_q4_idx_score_rt16", case, same && scored > 0, Some(format!("{scored} scores written"))));
+    }
+    q4.set_idx_k16(false);
+    q4.set_idx_mma(false);
     Ok(())
 }
 
