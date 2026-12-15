@@ -85,6 +85,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     q4_iq_s8_cases(ctx, &mut out)?;
     q4_iq_lb_cases(ctx, &mut out)?;
     q4_hc_mix_mt_cases(ctx, &mut out)?;
+    q4_hc_mix_tc_cases(ctx, &mut out)?;
     q4_draft_attn2_cases(ctx, &mut out)?;
     q4_hc_tile_cases(ctx, &mut out)?;
     q4_idx_rows_cases(ctx, &mut out)?;
@@ -386,6 +387,51 @@ fn q4_hc_mix_mt_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<(
         let same = nz && bits(&res[0].0, &res[1].0) && bits(&res[0].1, &res[1].1);
         out.push(exact("astral_q4_hc_mix_s4r256_mt", format!("{t} tokens: inputs and inject scales bit for bit s4r256"), same, None));
     }
+    Ok(())
+}
+
+/// L4 (v3.0.444, B class) ASTRAL_Q4_HC_MIX_TC: `astral_q4_hc_mix_s4r256_tc` against the per-token `astral_q4_hc_mix_s4r256` at
+/// 1, 2, 3, 5, 7 and 8 tokens (prefixes of the same 8) on Qwen4's shape: the inject scales bit for bit, the sub-layer inputs within
+/// a relative rms error of 3e-3 (f16 SiLU table), and each token's inputs the same bits at every width.
+fn q4_hc_mix_tc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x1A44);
+    let (s, h, r, ds) = (4usize, 2048usize, 256usize, 260usize);
+    let up: Vec<u16> = rng.vec_f32(s * h * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let du = DeviceBuffer::from_slice(ctx, &up)?;
+    let n = DeviceBuffer::from_slice(ctx, &rng.vec_f32(8 * s * h, 1.0))?;
+    let dz = DeviceBuffer::from_slice(ctx, &rng.vec_f32(8 * ds, 2.0))?;
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (mut worst, mut inj_ok, mut inv_ok) = (0f64, true, true);
+    let mut full: Option<Vec<f32>> = None;
+    for t in [8usize, 1, 2, 3, 5, 7] {
+        let mut res = Vec::new();
+        for m in [8u32, 0] {
+            q4.set_hc_mix_tc_min(m);
+            let (mut inp, mut inj) = (DeviceBuffer::<f32>::zeroed(ctx, t * h)?, DeviceBuffer::<f32>::zeroed(ctx, t * s)?);
+            q4.hc_mix(&stream, &n, &dz, ds, &du, r as u32, &mut inp, Some(&mut inj), s as u32, h as u32, t as u32)?;
+            stream.synchronize()?;
+            res.push((inp.to_vec()?, inj.to_vec()?));
+        }
+        q4.set_hc_mix_tc_min(8);
+        let (num, den) = res[0].0.iter().zip(&res[1].0).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
+        worst = worst.max((num / den.max(1e-30)).sqrt());
+        inj_ok &= bits(&res[0].1, &res[1].1);
+        match &full {
+            None => full = Some(res[1].0.clone()),
+            Some(f8) => inv_ok &= bits(&f8[..t * h], &res[1].0),
+        }
+    }
+    out.push(exact(
+        "astral_q4_hc_mix_s4r256_tc",
+        "1 to 8 tokens s4r256: inject scales bit for bit, inputs relative rms error < 3e-3 vs the per-token kernel, the same bits at every width".to_string(),
+        inj_ok && inv_ok && worst < 3e-3,
+        Some(format!("worst relative rms error {worst:.3e}; inject bit for bit {inj_ok}; width invariant {inv_ok}")),
+    ));
     Ok(())
 }
 

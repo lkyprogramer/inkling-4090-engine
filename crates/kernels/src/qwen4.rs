@@ -239,6 +239,9 @@ pub struct Qwen4Ops {
     hc_mix_s4r256: Function,
     /// L1 (v3.0.421, `ASTRAL_Q4_HC_MIX_MT=1`, with fast_small): `astral_q4_hc_mix_s4r256_mt`, up to 8 tokens a block (the same bits).
     hc_mix_s4r256_mt: Function,
+    /// L4 (v3.0.444, B class, `ASTRAL_Q4_HC_MIX_TC=m`): `astral_q4_hc_mix_s4r256_tc` for more than m and at most 8 tokens.
+    hc_mix_s4r256_tc: Function,
+    hc_mix_tc_min: u32,
     hc_mix_mt: bool,
     router_r: [Function; 3],
     fast_small: bool,
@@ -387,6 +390,8 @@ impl Qwen4Ops {
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
             hc_mix_s4r256_mt: f("astral_q4_hc_mix_s4r256_mt")?,
+            hc_mix_s4r256_tc: f("astral_q4_hc_mix_s4r256_tc")?,
+            hc_mix_tc_min: std::env::var("ASTRAL_Q4_HC_MIX_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
             hc_mix_mt: matches!(std::env::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
@@ -860,6 +865,10 @@ impl Qwen4Ops {
         let (mut pn, mut pd, mut ds, mut pu, mut r, mut pi, mut pj, mut st, mut h) = (n.dptr(), dz.dptr(), dz_stride as u32, up.dptr(), lowrank, input.dptr(), pinj, streams, hidden);
         let mut t = ntok;
         let mut p = [param(&mut pn), param(&mut pd), param(&mut ds), param(&mut pu), param(&mut r), param(&mut pi), param(&mut pj), param(&mut st), param(&mut h), param(&mut t)];
+        if streams == 4 && lowrank == 256 && ntok > self.hc_mix_tc_min && ntok <= 8 && hidden.is_multiple_of(16) {
+            // L4 (B class): the dot products on tensor cores (f16 SiLU table, f32 sums).
+            return Self::go(&self.hc_mix_s4r256_tc, s, Self::cfg((hidden / 16, 1, 1), 256, 0), &mut p);
+        }
         if self.hc_tile && ntok > HC_TILE_MIN_T && lowrank <= HC_TILE_MAX_R && hidden.is_multiple_of(16) {
             let cfg = Self::cfg((hidden / 16, ntok.div_ceil(HC_TT), 1), 256, 4 * HC_TT * lowrank);
             return Self::go(&self.hc_mix_tiled, s, cfg, &mut p);
@@ -1043,6 +1052,12 @@ impl Qwen4Ops {
     /// `astral_q4_hc_mix_s4r256_mt` (`ASTRAL_Q4_HC_MIX_MT=1`): the same bits.
     pub fn set_hc_mix_mt(&mut self, on: bool) {
         self.hc_mix_mt = on;
+    }
+
+    /// L4 (v3.0.444, `ASTRAL_Q4_HC_MIX_TC`): [`Qwen4Ops::hc_mix`] of more than `m` and at most 8 tokens through
+    /// `astral_q4_hc_mix_s4r256_tc` (4 streams, rank 256; 8: never).
+    pub fn set_hc_mix_tc_min(&mut self, m: u32) {
+        self.hc_mix_tc_min = m;
     }
 
     /// L1 (v3.0.422): whether the draft runs its attention as [`Qwen4Ops::draft_attn_split`] (`ASTRAL_Q4_DRAFT_ATTN2=1`).

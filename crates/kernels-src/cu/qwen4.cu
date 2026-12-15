@@ -3795,6 +3795,65 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_mt(con
     }
 }
 
+// L4 (v3.0.444, B class, ASTRAL_Q4_HC_MIX_TC=m): astral_q4_hc_mix_s4r256 for T <= 8 tokens on tensor cores. The dot products
+// up[k H + i] . silu(dz[t][0..256] / 4) are an m16n8k16 GEMM: a block takes 16 rows i of all 4 streams; warp w = 2 k + h multiplies
+// stream k's 16 x 128 slice h of up (bf16, exact in f16) by the f16 SiLU table (8 tokens x 256 in shared memory; zero past T), f32
+// sums. Then per (i, t): dot = half 0 + half 1, in[t][i] = sum over k in order of sigm(dot) n[t][k][i], / 4, as the per-token
+// kernel; the inject scales are its own. A token's outputs do not depend on T. grid (H / 16), 256 threads; H % 16 == 0.
+__device__ __forceinline__ void hc_mma16816(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned hc_bf2h2(unsigned v) {   // two bf16 (low first) to f16x2
+    const __half2 h = __floats2half2_rn(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_tc(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
+                                                                             const u16* __restrict__ up, unsigned R, float* __restrict__ in,
+                                                                             float* __restrict__ inj, unsigned S, unsigned H, unsigned T) { PDL_WAIT();
+    __shared__ __align__(16) __half at[8][264];   // SiLU table, token-major (264: conflict-free fragment reads)
+    __shared__ float dot[2][4][16][8];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned i0 = blockIdx.x * 16u;
+    const float inv_s = 1.0f / (float)S;
+    for (unsigned c = threadIdx.x; c < 8u * 256u; c += 256u) {
+        const unsigned tt = c >> 8, r = c & 255u;
+        at[tt][r] = __float2half_rn(tt < T ? silu(dz[(u64)tt * dz_stride + r] * inv_s) : 0.0f);
+    }
+    if (inj && blockIdx.x == 0 && threadIdx.x < 32u) {
+        const unsigned tt = threadIdx.x >> 2, k = threadIdx.x & 3u;
+        if (tt < T) inj[(u64)tt * S + k] = 2.0f * sigm(dz[(u64)tt * dz_stride + R + k] * inv_s);
+    }
+    __syncthreads();
+    const unsigned k = warp >> 1, h = warp & 1u;
+    const u16* ra = up + ((u64)k * H + i0 + g) * 256u + 128u * h;
+    const u16* rb = ra + 8u * 256u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (unsigned s = 0; s < 8u; ++s) {
+        const unsigned c = 16u * s + 2u * t4, cb = 128u * h + c;
+        const unsigned a[4] = {hc_bf2h2(__ldg(reinterpret_cast<const unsigned*>(ra + c))), hc_bf2h2(__ldg(reinterpret_cast<const unsigned*>(rb + c))),
+                               hc_bf2h2(__ldg(reinterpret_cast<const unsigned*>(ra + c + 8u))), hc_bf2h2(__ldg(reinterpret_cast<const unsigned*>(rb + c + 8u)))};
+        hc_mma16816(acc, a, *reinterpret_cast<const unsigned*>(&at[g][cb]), *reinterpret_cast<const unsigned*>(&at[g][cb + 8u]));
+    }
+    // C fragment: rows g (0, 1) and g + 8 (2, 3), tokens 2 t4 (0, 2) and 2 t4 + 1 (1, 3).
+    dot[h][k][g][2u * t4] = acc[0];
+    dot[h][k][g][2u * t4 + 1u] = acc[1];
+    dot[h][k][g + 8u][2u * t4] = acc[2];
+    dot[h][k][g + 8u][2u * t4 + 1u] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128u) {
+        const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u;
+        if (t < T) {
+            float o = 0.0f;
+#pragma unroll
+            for (unsigned kk = 0; kk < 4u; ++kk) o = fmaf(sigm(dot[0][kk][r][t] + dot[1][kk][r][t]), n[((u64)t * 4u + kk) * H + i0 + r], o);
+            in[(u64)t * H + i0 + r] = o * inv_s;
+        }
+    }
+}
+
 // astral_q4_router for E == 32 J: each lane's J logits (e = lane + 32 j) are loaded once into registers; the max, the
 // sum, the k picks (same ties) and the weights are those of astral_q4_router.
 // Token t in the warp of lane "lane"; CG: the logits are read through L2 (ld.global.cg), for astral_q4_router_fused_r<J>.
