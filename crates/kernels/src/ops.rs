@@ -741,6 +741,9 @@ pub struct Gemv {
     f16q6: [Function; 2],
     /// L4 (v3.0.442, B class): `astral_gemv_q6_mma`, six-bit dense rows on tensor cores for launches of at most 8 tokens.
     q6_mma: Function,
+    /// L4 (v3.0.443, `ASTRAL_Q4_Q6MMA_WIDE=1`): `astral_gemv_q6_mma16` / `_mma32` (16 / 32 warps) for matrices of few row blocks.
+    q6_mma_w: [Function; 2],
+    q6_mma_wide: bool,
     q8_f16: bool,
     /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
@@ -1203,6 +1206,8 @@ impl Gemv {
             f16q_s: f("astral_gemm_q8_0_f16_s")?,
             f16q6: [f("astral_gemm_q6_f16")?, f("astral_gemm_q6_f16_s")?],
             q6_mma: f("astral_gemv_q6_mma")?,
+            q6_mma_w: [f("astral_gemv_q6_mma16")?, f("astral_gemv_q6_mma32")?],
+            q6_mma_wide: matches!(std::env::var("ASTRAL_Q4_Q6MMA_WIDE").as_deref(), Ok("1")),
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1704,12 +1709,32 @@ impl Gemv {
         let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.dptr(), y.dptr());
         let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let cfg = LaunchConfig { grid: (m.n.div_ceil(16), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // Warps per block: 8, or under ASTRAL_Q4_Q6MMA_WIDE 32 below 128 row blocks and 16 below 512 (at most one per Q8_0 block).
+        let blocks = m.n.div_ceil(16);
+        let w = if !self.q6_mma_wide || blocks >= 512 || m.k < 512 {
+            8
+        } else if blocks >= 128 || m.k < 1024 {
+            16
+        } else {
+            32
+        };
+        let f = match w {
+            8 => &self.q6_mma,
+            16 => &self.q6_mma_w[0],
+            _ => &self.q6_mma_w[1],
+        };
+        let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (32 * w, 1, 1), shared_mem_bytes: 0 };
         let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
         // SAFETY: params match astral_gemv_q6_mma in gemv.cu; upload_q6 sized the packed rows (n of 3 k / 4 bytes: nibble words
         // then 16-bit high pairs, every 8-byte load aligned since k % 32 == 0) and the scale plane (k / 32 f16 per row); rows past
         // n read the last row and are not written; x / y were checked by `check` (x 8-byte aligned, stride even, rows <= 8).
-        unsafe { self.q6_mma.launch(cfg, stream, &mut params) }
+        unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// L4 (v3.0.443, `ASTRAL_Q4_Q6MMA_WIDE`): 16 / 32 warps per block in [`Gemv::launch_q6_mma`] for matrices of few row blocks
+    /// (other sums than the 8-warp form; a row's outputs still independent of the launch width).
+    pub fn set_q6_mma_wide(&mut self, on: bool) {
+        self.q6_mma_wide = on;
     }
 
     /// Q4-21: whether large Q8_0 launches of [`Gemv::launch_tf32`] run on int8 mma (`ASTRAL_Q4_DENSE_S8=1`).

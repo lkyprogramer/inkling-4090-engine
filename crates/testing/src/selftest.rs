@@ -2081,14 +2081,15 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
     }
-    // L4 (v3.0.442, B class): astral_gemv_q6_mma against launch_ids at 1 to 8 tokens (relative rms error, f16 activations) and
+    // L4 (v3.0.442 / v3.0.443, B class): astral_gemv_q6_mma (8 warps; 16 / 32 under ASTRAL_Q4_Q6MMA_WIDE) against launch_ids at 1 to 8 tokens (relative rms error, f16 activations) and
     // launch invariance (each token's row the same bits at every width), on the matrix and on its first 1025 rows (a partial
     // block of 16 rows).
     {
         let kb2 = k / 32 * 2;
         let m6t = GemvMatrix::upload_q6(ctx, 1025, k as u32, &astral_quant::pack_q6_rows(&qs[..1025 * k], 1025, k)?, &sc[..1025 * kb2])?;
         let (mut worst, mut var) = (0f64, 0usize);
-        for (mm6, nn) in [(&m6, n), (&m6t, 1025usize)] {
+        for (wide, mm6, nn) in [(false, &m6, n), (false, &m6t, 1025usize), (true, &m6, n), (true, &m6t, 1025usize)] {
+            g.set_q6_mma_wide(wide);
             let mut first: Option<Vec<f32>> = None;
             for t in [8usize, 1, 2, 3, 5] {
                 let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
@@ -2107,10 +2108,11 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         }
         out.push(exact(
             "astral_gemv_q6_mma",
-            format!("six-bit n{n} and n1025 k{k}, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),
+            format!("six-bit n{n} and n1025 k{k}, 8 warps and ASTRAL_Q4_Q6MMA_WIDE (16 / 32), 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),
             worst < 2e-3 && var == 0,
             Some(format!("worst relative rms error {worst:.3e}, values differing across widths {var}")),
         ));
+        g.set_q6_mma_wide(false);
     }
     g.set_dense_s8(true);
     g.reserve_s8_workspace(ctx, k as u32, 1100)?;
