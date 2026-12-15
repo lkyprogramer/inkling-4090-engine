@@ -1096,6 +1096,9 @@ struct Scratch {
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
     hc_mma: bool,
+    /// L4 (`ASTRAL_Q4_HC_MMA_MIN=m`, 1..=16, default 16; B class below 17): the mix takes the tensor-core path above for launches of
+    /// more than `m` tokens, so verifies of `m + 1` to 16 tokens too (their rows then differ from a one-token launch in the last bits).
+    hc_min: u32,
     /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
     hc_fuse: bool,
     /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): an inject also normalises the streams for the next step (a layer's MLP step, or the next
@@ -2483,6 +2486,13 @@ impl Session {
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
+            hc_min: match std::env::var("ASTRAL_Q4_HC_MMA_MIN").ok().as_deref() {
+                None => 16,
+                Some(v) => match v.parse::<u32>() {
+                    Ok(m) if (1..=16).contains(&m) => m,
+                    _ => return Err(bad(format!("ASTRAL_Q4_HC_MMA_MIN={v} (1 to 16)"))),
+                },
+            },
             hc_fuse,
             hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
             n_ready: false,
@@ -4341,8 +4351,8 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     } else {
         mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     }
-    if nt > 16 && s.hc_mma {
-        // Q4-21 (P1): the dot products of the mix on tensor cores.
+    if nt > s.hc_min && s.hc_mma {
+        // Q4-21 (P1): the dot products of the mix on tensor cores (L4: from hc_min + 1 tokens).
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
         if s.hc_fuse && stn == 4 {
