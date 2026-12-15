@@ -1110,6 +1110,9 @@ struct Scratch {
     /// `n_ready`) says `hinv` holds them and `n` holds nothing.
     hc_lazy: bool,
     n_lazy: bool,
+    /// L4 (`ASTRAL_Q4_REC_DIRECT=1`): in a state-only verify the GDN input projections and the PLE gate write their rows straight into
+    /// the record, and the step reads them there, instead of writing scratch and copying (61 device copies per verify on trunk).
+    rec_direct: bool,
     /// Q4-21 (`ASTRAL_Q4_PREQ=1`): the GDN output norm and the QSA output gate quantise straight into the int8 activations of the
     /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
     /// and one f32 round trip fewer.
@@ -2548,6 +2551,7 @@ impl Session {
             n_ready: false,
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
             preq: flag("ASTRAL_Q4_PREQ")?,
+            rec_direct: flag("ASTRAL_Q4_REC_DIRECT")?,
             norep1: flag("ASTRAL_Q4_NOREP1")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
@@ -4565,14 +4569,19 @@ fn layer_forward(
         mm(ops, st, &p.key, &s.em, &mut s.n, t, &s.zero_ids)?;
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
         let xbf = s.xbf;
+        // L4 (ASTRAL_Q4_REC_DIRECT=1): the gate writes the conv input straight into the record.
+        let (line, copy_to): (&mut DeviceBuffer<f32>, Option<&mut DeviceBuffer<f32>>) = match ple_rec {
+            Some(r) if s.rec_direct => (r, None),
+            other => (&mut s.line, other),
+        };
         match s.xb.as_ref().filter(|_| xbf) {
-            Some(xb) => ops.q4.ple_gate(st, &s.n, xb, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?,
-            None => ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut s.line, stn, h, eps, nt)?,
+            Some(xb) => ops.q4.ple_gate(st, &s.n, xb, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut *line, stn, h, eps, nt)?,
+            None => ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut *line, stn, h, eps, nt)?,
         }
-        ops.q4.ple_conv(st, &mut s.y, &s.line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+        ops.q4.ple_conv(st, &mut s.y, &*line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
         // LQ-PW05: a state-only verify keeps the conv input (in this phase: ASTRAL_Q4_SCRATCH_ALIAS reuses `line` later).
-        if let Some(r) = ple_rec {
-            r.copy_range_from_async(0, &s.line, 0, t * shw, st)?;
+        if let Some(r) = copy_to {
+            r.copy_range_from_async(0, &*line, 0, t * shw, st)?;
         }
         match s.xb.as_mut().filter(|_| xbf) {
             Some(xb) => ops.q4.add(st, xb, &s.y, t * shw)?,
@@ -4594,30 +4603,35 @@ fn layer_forward(
             let qkvw = shape.qkv_width() as usize;
             let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
             let row = qkvw + zw;
+            // L4 (ASTRAL_Q4_REC_DIRECT=1): in a state-only verify the projections write the record, and the step reads it there.
+            let (qkvz, abuf, copy_to): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, _) = match gdn_rec {
+                Some((q, ab)) if s.rec_direct => (q, ab, None),
+                other => (&mut s.qkvz, &mut s.ab, other),
+            };
             // L1 (ASTRAL_Q4_PAR=1): wab on the second lane beside wqkvz.
             let par = s.par.as_ref().filter(|_| t <= 8);
             if let Some(p) = par {
                 p.fork(st)?;
-                mm(ops, &p.lane, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?;
+                mm(ops, &p.lane, wab, &s.inp, &mut *abuf, t, &s.zero_ids)?;
             }
             match s.mixq_fill.take() {
-                Some(f) => ops.gemv.launch_s8_filled(st, wqkvz, nt, &mut s.qkvz, f)?,
-                None => mm(ops, st, wqkvz, &s.inp, &mut s.qkvz, t, &s.zero_ids)?,
+                Some(f) => ops.gemv.launch_s8_filled(st, wqkvz, nt, &mut *qkvz, f)?,
+                None => mm(ops, st, wqkvz, &s.inp, &mut *qkvz, t, &s.zero_ids)?,
             }
             match par {
                 Some(p) => p.join(st)?,
-                None => mm(ops, st, wab, &s.inp, &mut s.ab, t, &s.zero_ids)?,
+                None => mm(ops, st, wab, &s.inp, &mut *abuf, t, &s.zero_ids)?,
             }
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates. Copied here, in the
             // GDN phase: under ASTRAL_Q4_SCRATCH_ALIAS=1 the MoE phase reuses this memory.
-            if let Some((q, ab)) = gdn_rec {
-                q.copy_range_from_async(0, &s.qkvz, 0, t * row, st)?;
-                ab.copy_range_from_async(0, &s.ab, 0, t * 2 * vh, st)?;
+            if let Some((q, ab)) = copy_to {
+                q.copy_range_from_async(0, &*qkvz, 0, t * row, st)?;
+                ab.copy_range_from_async(0, &*abuf, 0, t * 2 * vh, st)?;
             }
-            ops.qw.conv_silu(st, &s.qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
-            let (a, b) = (s.ab.view(0, s.ab.len())?, s.ab.view(vh, s.ab.len() - vh)?);
+            ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
+            let (a, b) = (abuf.view(0, abuf.len())?, abuf.view(vh, abuf.len() - vh)?);
             ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
-            let z = s.qkvz.view(qkvw, s.qkvz.len() - qkvw)?;
+            let z = qkvz.view(qkvw, qkvz.len() - qkvw)?;
             let gate = match g.output_gate {
                 GateKind::Sigmoid => NormGate::Sigmoid,
                 GateKind::Silu => NormGate::Silu,
