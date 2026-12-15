@@ -66,6 +66,7 @@ pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
     head_tc_cases(ctx, &mut out)?;
     head_split_cases(ctx, &mut out)?;
     q6_dense_cases(ctx, &mut out)?;
+    bf16_mma_cases(ctx, &mut out)?;
     qx_share_cases(ctx, &mut out)?;
     mix_q_cases(ctx, &mut out)?;
     pf_bf16s_cases(ctx, &mut out)?;
@@ -2079,6 +2080,45 @@ fn head_split_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         format!("split head n{n} k{k} ({} Q8_0 rows), 1 to 11 tokens: the dense Q8_0 head's rows and the NVFP4 rows' own matrix", rows.len()),
         bad_q8 == 0 && bad_nv == 0,
         Some(format!("Q8_0 values differing {bad_q8}, NVFP4 values differing {bad_nv}")),
+    ));
+    Ok(())
+}
+
+/// L4 (v3.0.445, B class): `astral_gemv_bf16_mma` against `launch_ids` (the bf16 GEMV) on the HC dz shape (260 rows of 8192) and
+/// on 40 rows of 4096 (a partial block of 16), 1 to 8 tokens: relative rms error < 2e-3, and each token's outputs the same bits
+/// at every width.
+fn bf16_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x0B45);
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(8 * 8192, 1.0))?;
+    let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let (mut worst, mut var) = (0f64, 0usize);
+    for (n, k) in [(260usize, 8192usize), (40, 4096)] {
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+        let mut first: Option<Vec<f32>> = None;
+        for t in [8usize, 1, 2, 3, 5] {
+            let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+            let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, t * n)?, DeviceBuffer::<f32>::zeroed(ctx, t * n)?);
+            g.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &z)?;
+            g.launch_bf16_mma(&stream, &m, &dx, k as u32, &mut y1, t as u32)?;
+            stream.synchronize()?;
+            let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+            let (num, den) = a.iter().zip(&b).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
+            worst = worst.max((num / den.max(1e-30)).sqrt());
+            match &first {
+                None => first = Some(b),
+                Some(f8) => var += bits(&f8[..t * n], &b),
+            }
+        }
+    }
+    out.push(exact(
+        "astral_gemv_bf16_mma",
+        "bf16 n260 k8192 and n40 k4096, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits".to_string(),
+        worst < 2e-3 && var == 0,
+        Some(format!("worst relative rms error {worst:.3e}, values differing across widths {var}")),
     ));
     Ok(())
 }

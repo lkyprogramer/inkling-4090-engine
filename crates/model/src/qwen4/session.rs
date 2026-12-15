@@ -4398,7 +4398,18 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
     if nt > 1 && nt <= 8 && nt > dense_tc_min() && m.q6 && m.k.is_multiple_of(32) {
         return ops.gemv.launch_q6_mma(st, m, x, m.k, y, nt as u32);
     }
+    // L4 (ASTRAL_Q4_BF16_TC_MIN=m, B class, default 8: off): a verify of more than m (at most 8) tokens runs its bf16 matrices of
+    // at least 4096 columns (the HC dz projections) on tensor cores (astral_gemv_bf16_mma, f16 activations).
+    if nt > 1 && nt <= 8 && nt > bf16_tc_min() && m.k >= 4096 && Gemv::bf16_mma_fits(m, x, m.k) {
+        return ops.gemv.launch_bf16_mma(st, m, x, m.k, y, nt as u32);
+    }
     ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
+}
+
+/// L4: `ASTRAL_Q4_BF16_TC_MIN` (default 8, read once).
+fn bf16_tc_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ASTRAL_Q4_BF16_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
 /// L4: `ASTRAL_Q4_DENSE_TC_MIN` (default 8, read once).

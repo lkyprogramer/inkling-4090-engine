@@ -744,6 +744,8 @@ pub struct Gemv {
     /// L4 (v3.0.443, `ASTRAL_Q4_Q6MMA_WIDE=1`): `astral_gemv_q6_mma16` / `_mma32` (16 / 32 warps) for matrices of few row blocks.
     q6_mma_w: [Function; 2],
     q6_mma_wide: bool,
+    /// L4 (v3.0.445, B class): `astral_gemv_bf16_mma`, bf16 rows on tensor cores for launches of at most 8 tokens.
+    bf16_mma: Function,
     q8_f16: bool,
     /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
@@ -1208,6 +1210,7 @@ impl Gemv {
             q6_mma: f("astral_gemv_q6_mma")?,
             q6_mma_w: [f("astral_gemv_q6_mma16")?, f("astral_gemv_q6_mma32")?],
             q6_mma_wide: matches!(std::env::var("ASTRAL_Q4_Q6MMA_WIDE").as_deref(), Ok("1")),
+            bf16_mma: f("astral_gemv_bf16_mma")?,
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1729,6 +1732,30 @@ impl Gemv {
         // then 16-bit high pairs, every 8-byte load aligned since k % 32 == 0) and the scale plane (k / 32 f16 per row); rows past
         // n read the last row and are not written; x / y were checked by `check` (x 8-byte aligned, stride even, rows <= 8).
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// L4 (v3.0.445, B class, `ASTRAL_Q4_BF16_TC_MIN`): whether [`Gemv::launch_bf16_mma`] takes `m` and `x`.
+    pub fn bf16_mma_fits(m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32) -> bool {
+        m.ty == GemvType::Bf16 && m.n_mats == 1 && m.n > 0 && m.k.is_multiple_of(512) && x_stride.is_multiple_of(4) && x.dptr() % 16 == 0
+    }
+
+    /// L4 (v3.0.445, B class, `ASTRAL_Q4_BF16_TC_MIN`): `y[t] = W x[t]` for `t < rows <= 8` of a bf16 matrix on tensor cores
+    /// (gemv.cu `astral_gemv_bf16_mma`: f16 activations, f32 sums). A row's outputs do not depend on `rows`; they differ from
+    /// [`Gemv::launch_ids`]'s by the activations' f16 rounding and the order of the sums.
+    pub fn launch_bf16_mma(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
+        if !Self::bf16_mma_fits(m, x, x_stride) || !(1..=8).contains(&rows) {
+            return Err(invalid(format!("gemv bf16 mma: {:?} x{} n {} k {}, x stride {x_stride}, {rows} rows", m.ty, m.n_mats, m.n, m.k)));
+        }
+        Self::check(m, x.dlen(), x_stride, y.dlen(), rows)?;
+        let (mut pq, mut px, mut py) = (m.qs.device_ptr(), x.dptr(), y.dptr());
+        let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(16), 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 };
+        let mut params = [param(&mut pq), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
+        // SAFETY: params match astral_gemv_bf16_mma in gemv.cu; the plane holds n rows of k bf16 (8-byte reads at multiples of
+        // 4 values, k % 512 == 0), rows past n read the last row and are not written; x / y were checked by `check` (x 16-byte
+        // aligned, stride a multiple of 4, rows <= 8).
+        unsafe { self.bf16_mma.launch(cfg, stream, &mut params) }
     }
 
     /// L4 (v3.0.443, `ASTRAL_Q4_Q6MMA_WIDE`): 16 / 32 warps per block in [`Gemv::launch_q6_mma`] for matrices of few row blocks
