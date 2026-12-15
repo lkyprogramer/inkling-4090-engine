@@ -4827,6 +4827,77 @@ GEMM_Q8_F16_ENTRY(astral_gemm_q8_0_f16_s, 1, 2)
 GEMM_Q6_F16_ENTRY(astral_gemm_q6_f16, 2, 4)
 GEMM_Q6_F16_ENTRY(astral_gemm_q6_f16_s, 1, 2)
 
+// L4 (v3.0.442, B class, ASTRAL_Q4_DENSE_TC_MIN): y[t] = W x[t] for t < T <= 8 of a six-bit dense matrix (upload_q6) on tensor
+// cores: m16n8k16 with the 16 rows of a block as A (unpacked from the packed row straight into the fragment), the tokens as the
+// 8 columns of B (f16 activations, as the prefill's f16 GEMM), f32 sums. Eight warps split K by Q8_0 block (warp w: blocks w,
+// w + 8, ...); each block's two mma are scaled by the rows' block scales, then the warps' sums add in warp order through shared
+// memory, so a row's outputs depend on neither T nor the other rows. grid (ceil(N / 16)), 256 threads; K % 32 == 0, x_stride
+// even and x 8-byte aligned.
+// The f16 pair of values 2 t4, 2 t4 + 1 of an eight-value group (lo: its nibble word, hi: its 16 bits of high pairs): u6 ^ 32 in
+// the low bits of 0x6400 (1024 + u in f16, exact), minus 1056, is (u6 ^ 32) - 32, the signed six-bit value.
+__device__ __forceinline__ unsigned q6_pair_f16(unsigned lo, unsigned hi, unsigned t4) {
+    const unsigned nb = (lo >> (8u * t4)) & 0xffu, h = (hi >> (4u * t4)) & 0xfu;
+    const unsigned ua = (nb & 0xfu) | (((h & 3u) ^ 2u) << 4), ub = (nb >> 4) | ((((h >> 2) & 3u) ^ 2u) << 4);
+    const unsigned v = (0x6400u | ua) | ((0x6400u | ub) << 16);
+    const __half2 r = __hsub2(*reinterpret_cast<const __half2*>(&v), __float2half2_rn(1056.0f));
+    return *reinterpret_cast<const unsigned*>(&r);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_gemv_q6_mma(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                    const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                                    unsigned K, unsigned x_stride, unsigned T,
+                                                                    const float* __restrict__ mat_scale) {
+    PDL_WAIT();
+    __shared__ float red[8][16][8];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned n0 = blockIdx.x * 16u, kb = K >> 5;
+    const unsigned ra = min(n0 + g, N - 1u), rb = min(n0 + g + 8u, N - 1u);   // rows past N repeat the last (not written)
+    const u8* pa = qs + (u64)ra * (3u * (K >> 2));
+    const u8* pb = qs + (u64)rb * (3u * (K >> 2));
+    const unsigned short* sc = reinterpret_cast<const unsigned short*>(aux);
+    const bool tok = g < T;
+    const float* xr = x + (u64)(tok ? g : 0u) * x_stride;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned b = warp; b < kb; b += 8u) {
+        const uint2 la0 = __ldg(reinterpret_cast<const uint2*>(pa) + 2u * b), la1 = __ldg(reinterpret_cast<const uint2*>(pa) + 2u * b + 1u);
+        const uint2 lb0 = __ldg(reinterpret_cast<const uint2*>(pb) + 2u * b), lb1 = __ldg(reinterpret_cast<const uint2*>(pb) + 2u * b + 1u);
+        const uint2 ha = __ldg(reinterpret_cast<const uint2*>(pa + (K >> 1)) + b), hb = __ldg(reinterpret_cast<const uint2*>(pb + (K >> 1)) + b);
+        const float* xk = xr + 32u * b + 2u * t4;
+        unsigned x0 = 0u, x1 = 0u, x2 = 0u, x3 = 0u;
+        if (tok) {
+            x0 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk)));
+            x1 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 8)));
+            x2 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 16)));
+            x3 = f16x2_rn(__ldg(reinterpret_cast<const float2*>(xk + 24)));
+        }
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const unsigned a0[4] = {q6_pair_f16(la0.x, ha.x & 0xffffu, t4), q6_pair_f16(lb0.x, hb.x & 0xffffu, t4),
+                                q6_pair_f16(la0.y, ha.x >> 16, t4), q6_pair_f16(lb0.y, hb.x >> 16, t4)};
+        mma_f16(part, a0, x0, x1);
+        const unsigned a1[4] = {q6_pair_f16(la1.x, ha.y & 0xffffu, t4), q6_pair_f16(lb1.x, hb.y & 0xffffu, t4),
+                                q6_pair_f16(la1.y, ha.y >> 16, t4), q6_pair_f16(lb1.y, hb.y >> 16, t4)};
+        mma_f16(part, a1, x2, x3);
+        const float da = __half2float(__ushort_as_half(__ldg(sc + (u64)ra * kb + b)));
+        const float db = __half2float(__ushort_as_half(__ldg(sc + (u64)rb * kb + b)));
+        acc[0] = __fmaf_rn(part[0], da, acc[0]);
+        acc[1] = __fmaf_rn(part[1], da, acc[1]);
+        acc[2] = __fmaf_rn(part[2], db, acc[2]);
+        acc[3] = __fmaf_rn(part[3], db, acc[3]);
+    }
+    // C fragment: rows g (0, 1) and g + 8 (2, 3), tokens 2 t4 (0, 2) and 2 t4 + 1 (1, 3).
+    red[warp][g][2u * t4] = acc[0];
+    red[warp][g][2u * t4 + 1u] = acc[1];
+    red[warp][g + 8u][2u * t4] = acc[2];
+    red[warp][g + 8u][2u * t4 + 1u] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128u) {
+        const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u;
+        float s = red[0][r][t];
+#pragma unroll
+        for (unsigned w = 1; w < 8u; ++w) s += red[w][r][t];
+        if (n0 + r < N && t < T) y[(u64)t * N + n0 + r] = mat_scale ? s * mat_scale[0] : s;
+    }
+}
+
 // Q4-21 (opt-in ASTRAL_Q4_GEMM_L=1, launches of at least 256 rows): gemm_q8_f16 in 128 x 128 tiles of 8 warps (64 x 32
 // each). A stage's activations are rounded to f16 and its int8 weights widened to f16 once, when they are stored to shared
 // memory (from registers loaded during the previous stage's mma), and the fragments come by ldmatrix. Every output is the

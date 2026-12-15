@@ -2081,6 +2081,37 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
     }
+    // L4 (v3.0.442, B class): astral_gemv_q6_mma against launch_ids at 1 to 8 tokens (relative rms error, f16 activations) and
+    // launch invariance (each token's row the same bits at every width), on the matrix and on its first 1025 rows (a partial
+    // block of 16 rows).
+    {
+        let kb2 = k / 32 * 2;
+        let m6t = GemvMatrix::upload_q6(ctx, 1025, k as u32, &astral_quant::pack_q6_rows(&qs[..1025 * k], 1025, k)?, &sc[..1025 * kb2])?;
+        let (mut worst, mut var) = (0f64, 0usize);
+        for (mm6, nn) in [(&m6, n), (&m6t, 1025usize)] {
+            let mut first: Option<Vec<f32>> = None;
+            for t in [8usize, 1, 2, 3, 5] {
+                let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
+                let (mut y0, mut y1) = (DeviceBuffer::<f32>::zeroed(ctx, t * nn)?, DeviceBuffer::<f32>::zeroed(ctx, t * nn)?);
+                g.launch_ids(&stream, mm6, &dx, k as u32, &mut y0, &z)?;
+                g.launch_q6_mma(&stream, mm6, &dx, k as u32, &mut y1, t as u32)?;
+                stream.synchronize()?;
+                let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+                let (num, den) = a.iter().zip(&b).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
+                worst = worst.max((num / den.max(1e-30)).sqrt());
+                match &first {
+                    None => first = Some(b),
+                    Some(f8) => var += bits(&f8[..t * nn], &b),
+                }
+            }
+        }
+        out.push(exact(
+            "astral_gemv_q6_mma",
+            format!("six-bit n{n} and n1025 k{k}, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),
+            worst < 2e-3 && var == 0,
+            Some(format!("worst relative rms error {worst:.3e}, values differing across widths {var}")),
+        ));
+    }
     g.set_dense_s8(true);
     g.reserve_s8_workspace(ctx, k as u32, 1100)?;
     for (f16, lw) in [(false, 0u8), (true, 1)] {

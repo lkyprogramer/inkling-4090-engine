@@ -739,6 +739,8 @@ pub struct Gemv {
     f16q_s: Function,
     /// L4 (v3.0.435): `astral_gemm_q6_f16{,_s}`, the f16 GEMMs on six-bit rows (no unpacked copy).
     f16q6: [Function; 2],
+    /// L4 (v3.0.442, B class): `astral_gemv_q6_mma`, six-bit dense rows on tensor cores for launches of at most 8 tokens.
+    q6_mma: Function,
     q8_f16: bool,
     /// Q4-21: `astral_gemm_q8_0_f16_l` (128 x 128 tiles, the same bits as `astral_gemm_q8_0_f16`) and whether f16 launches of at
     /// least 256 rows take it (`ASTRAL_Q4_GEMM_L=1`, opt-in).
@@ -1200,6 +1202,7 @@ impl Gemv {
             f16q: f("astral_gemm_q8_0_f16")?,
             f16q_s: f("astral_gemm_q8_0_f16_s")?,
             f16q6: [f("astral_gemm_q6_f16")?, f("astral_gemm_q6_f16_s")?],
+            q6_mma: f("astral_gemv_q6_mma")?,
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1688,6 +1691,25 @@ impl Gemv {
         // k % 32 == 0, x_stride % 4 == 0 and the 16-byte alignment of x keep every cp.async in bounds and aligned, and
         // rows past `rows` or n are zero-filled, not read.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
+    /// L4 (v3.0.442, B class, `ASTRAL_Q4_DENSE_TC_MIN`): `y[t] = W x[t]` for `t < rows <= 8` of a six-bit dense matrix
+    /// ([`GemvMatrix::q6`]) on tensor cores (gemv.cu `astral_gemv_q6_mma`: f16 activations, f32 sums). A row's outputs do not
+    /// depend on `rows`; they differ from [`Gemv::launch_ids`]'s by the activations' f16 rounding and the order of the sums.
+    pub fn launch_q6_mma(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, rows: u32) -> Result<()> {
+        if !m.q6 || m.n_mats != 1 || m.n == 0 || !(1..=8).contains(&rows) || !m.k.is_multiple_of(32) || !x_stride.is_multiple_of(2) || x.dptr() % 8 != 0 {
+            return Err(invalid(format!("gemv q6 mma: q6 {} x{} n {} k {}, x stride {x_stride}, {rows} rows", m.q6, m.n_mats, m.n, m.k)));
+        }
+        Self::check(m, x.dlen(), x_stride, y.dlen(), rows)?;
+        let (mut pq, mut pa, mut px, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.dptr(), y.dptr());
+        let (mut n, mut k, mut xs, mut t) = (m.n, m.k, x_stride, rows);
+        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let cfg = LaunchConfig { grid: (m.n.div_ceil(16), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
+        // SAFETY: params match astral_gemv_q6_mma in gemv.cu; upload_q6 sized the packed rows (n of 3 k / 4 bytes: nibble words
+        // then 16-bit high pairs, every 8-byte load aligned since k % 32 == 0) and the scale plane (k / 32 f16 per row); rows past
+        // n read the last row and are not written; x / y were checked by `check` (x 8-byte aligned, stride even, rows <= 8).
+        unsafe { self.q6_mma.launch(cfg, stream, &mut params) }
     }
 
     /// Q4-21: whether large Q8_0 launches of [`Gemv::launch_tf32`] run on int8 mma (`ASTRAL_Q4_DENSE_S8=1`).

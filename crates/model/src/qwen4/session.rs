@@ -4392,7 +4392,19 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
     if nt > 8 && ops.gemv.p1_prefill().0 && Gemv::tf32_fits(m, m.k) {
         return ops.gemv.launch_tf32(st, m, x, m.k, y, nt as u32);
     }
+    // L4 (ASTRAL_Q4_DENSE_TC_MIN=m, B class, default 8: off): a verify of more than m (at most 8) tokens runs its six-bit dense
+    // matrices (ASTRAL_Q4_DENSE_Q6) on tensor cores (astral_gemv_q6_mma, f16 activations), so its rows no longer carry plain
+    // decode's bits.
+    if nt > 1 && nt <= 8 && nt > dense_tc_min() && m.q6 && m.k.is_multiple_of(32) {
+        return ops.gemv.launch_q6_mma(st, m, x, m.k, y, nt as u32);
+    }
     ops.gemv.launch_ids(st, m, x, m.k, y, &zero_ids.view(0, nt)?)
+}
+
+/// L4: `ASTRAL_Q4_DENSE_TC_MIN` (default 8, read once).
+fn dense_tc_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ASTRAL_Q4_DENSE_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
 /// One gated-residual step: normalise the streams, mix them into `s.inp` (appended to `tap` when
