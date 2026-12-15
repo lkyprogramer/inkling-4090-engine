@@ -3709,6 +3709,8 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let mut gd3 = Gemv::new(&reg)?;
     gd3.set_iq_dq(true);
     gd3.set_iq_dq3(true);
+    // L4 (v3.0.441, A class): astral_gemv_iq3_xxs_dq3{a,b,c} likewise.
+    gd3.set_iq_dq3x(true);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
@@ -3766,9 +3768,10 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
                     let (a, b, c) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?);
                     let (d3, e3) = (y3.to_vec()?, y4.to_vec()?);
                     let same3 = b.iter().zip(&d3).chain(c.iter().zip(&e3)).all(|(p, q)| p.to_bits() == q.to_bits());
-                    if matches!(ty, GemvType::Iq3S) {
+                    if matches!(ty, GemvType::Iq3S | GemvType::Iq3Xxs) {
                         let case3 = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots): dq3 (xdiv 8 and 1) == dq, bit for bit");
-                        out.push(exact("astral_gemv_iq3_s dq3", case3, same3, None));
+                        let name = if matches!(ty, GemvType::Iq3S) { "astral_gemv_iq3_s dq3" } else { "astral_gemv_iq3_xxs dq3" };
+                        out.push(exact(name, case3, same3, None));
                     }
                     let same = b.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits());
                     let (num, den) = a.iter().zip(&b).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));

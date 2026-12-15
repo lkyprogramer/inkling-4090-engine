@@ -793,9 +793,29 @@ __device__ __forceinline__ float iq3s_unit_h(const u8* p, unsigned ob, unsigned 
     return scale;
 }
 
+// L4 (v3.0.441, A class, ASTRAL_Q4_IQ_DQ3X=1): the same rewrite for IQ3_XXS (iq_unit_q<8>'s bits). The signs byte of weight
+// pair l is ksigns_iq2xs[(a >> 7 l) & 127] (a: the unit's scale-and-signs word); iq3xxs_grid bytes are 4..62, never 0, so the
+// per-byte negation (g ^ 0xff) + 1 leaves no carry, as for IQ3_S.
+__device__ __forceinline__ float iq3xxs_unit_h(const u8* p, unsigned ob, unsigned oa, unsigned oq, unsigned ssh, int* wq) {
+    const unsigned a = iq_u32(p, oa);
+    const float scale = iq_f16(iq_u16(p, ob)) * (0.5f + (float)(a >> 28)) * 0.5f;
+    const unsigned sa = __ldg(ksigns_iq2xs + ((a >> ssh) & 127u)), sb = __ldg(ksigns_iq2xs + ((a >> (ssh + 7u)) & 127u));
+    const unsigned qa = iq_u16(p, oq), qb = iq_u16(p, oq + 2u);
+    const unsigned g1a = __ldg(iq3xxs_grid + (qa & 0xffu)), g2a = __ldg(iq3xxs_grid + (qa >> 8));
+    const unsigned g1b = __ldg(iq3xxs_grid + (qb & 0xffu)), g2b = __ldg(iq3xxs_grid + (qb >> 8));
+    const unsigned ta = sa * 0x01010101u, tb = sb * 0x01010101u;
+    const unsigned la = (((ta & 0x08040201u) + 0x7f7f7f7fu) >> 7) & 0x01010101u, ha = (((ta & 0x80402010u) + 0x7f7f7f7fu) >> 7) & 0x01010101u;
+    const unsigned lb = (((tb & 0x08040201u) + 0x7f7f7f7fu) >> 7) & 0x01010101u, hb = (((tb & 0x80402010u) + 0x7f7f7f7fu) >> 7) & 0x01010101u;
+    wq[0] = (int)((g1a ^ (la * 0xffu)) + la);
+    wq[1] = (int)((g2a ^ (ha * 0xffu)) + ha);
+    wq[2] = (int)((g1b ^ (lb * 0xffu)) + lb);
+    wq[3] = (int)((g2b ^ (hb * 0xffu)) + hb);
+    return scale;
+}
+
 // grid (N / (8 (32 / L) R), slots), 256 threads; N % (8 (32 / L) R) == 0, K % 512 == 0, slots <= 64.
-template <int L, int R, int P>
-__device__ __forceinline__ void iq3s_grouped_dq3(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
+template <int F, int L, int R, int P>
+__device__ __forceinline__ void iq3_grouped_dq3(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                                  float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, unsigned xdiv,
                                                  const int* __restrict__ ids, const float* __restrict__ mat_scale, unsigned n_mats,
                                                  unsigned slots) {
@@ -809,14 +829,18 @@ __device__ __forceinline__ void iq3s_grouped_dq3(const u8* __restrict__ qs, cons
     if ((unsigned)(__ffsll((long long)m) - 1) != s) return;
     const unsigned n0 = (blockIdx.x * (blockDim.x >> 5) + warp) * (unsigned)(G * R) + grp * (unsigned)R;
     const unsigned bpr = K >> 8, kb = K >> 5, nk = bpr >> 1;
-    const u64 rb = (u64)bpr * IqBlock<9>::B;
+    const u64 rb = (u64)bpr * IqBlock<F>::B;
     const u8* row = qs + e * mat_qs + (u64)n0 * rb;
     unsigned ob[T], oq[T], oqh[T], os[T], osc[T], scsh[T], qsh[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const unsigned v = j + (unsigned)(L * t), g = (v >> 1) & 7u, h = v & 1u, base = (v >> 4) * IqBlock<9>::B;
-        ob[t] = base; oq[t] = base + 2u + 8u * g + 4u * h; oqh[t] = base + 66u + g; os[t] = base + 74u + 4u * g + 2u * h;
-        osc[t] = base + 106u + (g >> 1); scsh[t] = (g & 1u) * 4u; qsh[t] = 4u * h;
+        const unsigned v = j + (unsigned)(L * t), g = (v >> 1) & 7u, h = v & 1u, base = (v >> 4) * IqBlock<F>::B;
+        ob[t] = base; oq[t] = base + 2u + 8u * g + 4u * h;
+        if constexpr (F == 9) {
+            oqh[t] = base + 66u + g; os[t] = base + 74u + 4u * g + 2u * h; osc[t] = base + 106u + (g >> 1); scsh[t] = (g & 1u) * 4u; qsh[t] = 4u * h;
+        } else {
+            oqh[t] = base + 66u + 4u * g; qsh[t] = 14u * h; os[t] = 0u; osc[t] = 0u; scsh[t] = 0u;  // oqh: the scale-and-signs word
+        }
     }
     while (m) {
         unsigned sl[P], xr[P], rc = 0u;
@@ -833,7 +857,7 @@ __device__ __forceinline__ void iq3s_grouped_dq3(const u8* __restrict__ qs, cons
 #pragma unroll
                 for (int i = 0; i < P; ++i) acc[t][r][i] = 0.0f;
         for (unsigned k = 0; k < nk; ++k) {
-            const u8* pk = row + (u64)k * (2u * IqBlock<9>::B);
+            const u8* pk = row + (u64)k * (2u * IqBlock<F>::B);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 const unsigned u = j + (unsigned)(L * t) + 32u * k;
@@ -847,7 +871,9 @@ __device__ __forceinline__ void iq3s_grouped_dq3(const u8* __restrict__ qs, cons
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     int wq[4];
-                    const float scale = iq3s_unit_h(pk + r * rb, ob[t], oq[t], oqh[t], os[t], osc[t], scsh[t], qsh[t], wq);
+                    float scale;
+                    if constexpr (F == 9) scale = iq3s_unit_h(pk + r * rb, ob[t], oq[t], oqh[t], os[t], osc[t], scsh[t], qsh[t], wq);
+                    else scale = iq3xxs_unit_h(pk + r * rb, ob[t], oqh[t], oq[t], qsh[t], wq);
 #pragma unroll
                     for (int i = 0; i < P; ++i) {
                         if ((unsigned)i < rc) {
@@ -881,16 +907,19 @@ __device__ __forceinline__ void iq3s_grouped_dq3(const u8* __restrict__ qs, cons
 }
 
 // a: L 32, R 2, P 2 (16 rows a block); b: L 32, R 2, P 3 (16 rows); c: L 8, R 1, P 2 (32 rows). Gemv::launch_ids_dq picks.
-#define GEMV_IQ3S_DQ3_ENTRY(V, L, R, P)                                                                             \
-    extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_iq3_s_dq3##V(                                   \
+#define GEMV_IQ3_DQ3_ENTRY(T, F, V, L, R, P)                                                                         \
+    extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_##T##_dq3##V(                                   \
         const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y, \
         unsigned N, unsigned K, u64 mat_qs, unsigned xdiv, const int* __restrict__ ids, const float* __restrict__ mat_scale, \
         unsigned n_mats, unsigned slots) { PDL_WAIT();                                                             \
-        iq3s_grouped_dq3<L, R, P>(qs, xq, xd, y, N, K, mat_qs, xdiv, ids, mat_scale, n_mats, slots);              \
+        iq3_grouped_dq3<F, L, R, P>(qs, xq, xd, y, N, K, mat_qs, xdiv, ids, mat_scale, n_mats, slots);            \
     }
-GEMV_IQ3S_DQ3_ENTRY(a, 32, 2, 2)
-GEMV_IQ3S_DQ3_ENTRY(b, 32, 2, 3)
-GEMV_IQ3S_DQ3_ENTRY(c, 8, 1, 2)
+GEMV_IQ3_DQ3_ENTRY(iq3_s, 9, a, 32, 2, 2)
+GEMV_IQ3_DQ3_ENTRY(iq3_s, 9, b, 32, 2, 3)
+GEMV_IQ3_DQ3_ENTRY(iq3_s, 9, c, 8, 1, 2)
+GEMV_IQ3_DQ3_ENTRY(iq3_xxs, 8, a, 32, 2, 2)
+GEMV_IQ3_DQ3_ENTRY(iq3_xxs, 8, b, 32, 2, 3)
+GEMV_IQ3_DQ3_ENTRY(iq3_xxs, 8, c, 8, 1, 2)
 
 // Q4-14b / Q4-14c: astral_gemv_nvfp4's arithmetic for r <= 4 slots (sl) of expert e that share each weight load: per
 // slot the same lane split, order and reduction, so each output is that kernel's bit for bit.
