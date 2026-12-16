@@ -5,7 +5,7 @@
 //! Endpoints: `GET /health` (the process is up), `GET /ready` (a request would be queued now),
 //! `GET /v1/models`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
-//! `POST /tokenize`. One engine thread owns the GPU and runs requests one at a time from a
+//! `POST /tokenize`; with ASTRAL_RESPONSES=1 (Qwen4) also `POST /v1/responses` and `GET /v1/codex/models` ([`responses`]). One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
 //!
 //! Decoding is greedy unless the request sets `temperature` above 0; then `top_k` (Qwen4; default off), `top_p` (default 1)
@@ -19,6 +19,7 @@ pub mod engine;
 pub mod http;
 pub mod qwen4chat;
 pub mod qwen4engine;
+mod responses;
 
 use astral_core::{AstralError, Result};
 use chat::{OutputParser, Part, Specials};
@@ -115,6 +116,8 @@ struct App {
     next_id: AtomicU64,
     /// Start time of the server: part of the tool-call ids, so histories that cross a restart do not collide.
     boot: u64,
+    /// `/v1/responses` (ASTRAL_RESPONSES=1, Qwen4).
+    responses: Option<responses::Responses>,
 }
 
 /// Wall-clock nanoseconds at start (truncated to 64 bits).
@@ -128,7 +131,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let sp = Specials::from_tokenizer(&tok).map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
-    let app = App { engine, tok, proto: Proto::Inkling(sp), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() };
+    let app = App { engine, tok, proto: Proto::Inkling(sp), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -147,7 +150,11 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
     let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
     let engine = qwen4engine::start(cfg.engine.clone())?;
     let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
-    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() };
+    let responses = responses::Responses::from_env(&cfg.model_name).map_err(AstralError::Invalid)?;
+    if let Some(r) = &responses {
+        eprintln!("astral: POST /v1/responses on{}", if r.catalog.is_some() { ", Codex model catalog at GET /v1/codex/models" } else { "" });
+    }
+    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -206,6 +213,13 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
             200,
             &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
         ),
+        ("GET", "/v1/codex/models") if app.responses.as_ref().is_some_and(|r| r.catalog.is_some()) => {
+            http::respond(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default())
+        }
+        ("POST", "/v1/responses") if app.responses.is_some() => match serde_json::from_slice::<Value>(&req.body) {
+            Ok(body) => responses::handle(app, &mut stream, &body),
+            Err(e) => http::respond_error(&mut stream, 400, &format!("invalid JSON: {e}")),
+        },
         ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -647,7 +661,7 @@ mod tests {
 
         let sp = super::Specials::from_tokenizer(tok).unwrap();
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
+        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -912,7 +926,7 @@ mod tests {
         let (engine, jobs) = super::Engine::test_engine();
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
         let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0 };
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();

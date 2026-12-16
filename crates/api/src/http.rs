@@ -144,6 +144,12 @@ pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
+/// A named Server-Sent Event: an `event:` line, then the data (one JSON line), in one write.
+pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<()> {
+    stream.write_all(format!("event: {event}\ndata: {data}\n\n").as_bytes())?;
+    stream.flush()
+}
+
 pub fn sse_send(stream: &mut TcpStream, data: &str) -> io::Result<()> {
     stream.write_all(b"data: ")?;
     stream.write_all(data.as_bytes())?;
