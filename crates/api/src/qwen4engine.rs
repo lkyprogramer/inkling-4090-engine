@@ -51,6 +51,9 @@ struct Backend {
     park: Option<Park>,
     /// `ASTRAL_REQUEST_LOG_TOKENS=0`: the request log leaves out the generated token ids.
     log_tokens: bool,
+    /// v3.0.453 (`ASTRAL_REQUEST_LOG_ROUNDS=1`, default off, lab only: the prompt is user content): the request log also records
+    /// the prompt ids, the request's max_tokens and each speculative round ([`RoundRec`]).
+    log_rounds: bool,
 }
 
 /// Q4-23: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
@@ -291,7 +294,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         }
     };
     let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens })
+    let log_rounds = flag("ASTRAL_REQUEST_LOG_ROUNDS");
+    if log_rounds {
+        eprintln!("astral: the request log records prompts and speculative rounds (ASTRAL_REQUEST_LOG_ROUNDS=1, lab only)");
+    }
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds })
 }
 
 /// What a request did, for its receipt.
@@ -321,21 +328,50 @@ struct Stats {
     park: &'static str,
     park_ms: f64,
     lanes: (usize, usize),
+    /// v3.0.453 (ASTRAL_REQUEST_LOG_ROUNDS): the request's speculative rounds; None when the log does not record them.
+    round_log: Option<Vec<RoundRec>>,
+}
+
+/// v3.0.453: one speculative round for the lab request log: the committed position before it, the drafts, how many of them the
+/// target accepted and how many the session kept, and the host time of the propose and of the verify, emit and commit (µs).
+struct RoundRec {
+    c0: u64,
+    drafts: Vec<u32>,
+    acc: usize,
+    kept: usize,
+    propose_us: u64,
+    verify_us: u64,
+}
+
+/// The request log's `round_log`: one `[c0, drafts, accepted, kept, propose_us, verify_us]` array per round.
+fn round_log_json(log: &[RoundRec]) -> serde_json::Value {
+    json!(log.iter().map(|r| json!([r.c0, r.drafts, r.acc, r.kept, r.propose_us, r.verify_us])).collect::<Vec<_>>())
+}
+
+/// Times a speculative round for the lab request log when it records rounds (no clock read otherwise).
+fn log_round(st: &mut Stats, c0: u64, drafts: Vec<u32>, acc: usize, kept: usize, tp: Option<Instant>, tv: Option<Instant>) {
+    if let (Some(rl), Some(tp), Some(tv)) = (st.round_log.as_mut(), tp, tv) {
+        let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        rl.push(RoundRec { c0, drafts, acc, kept, propose_us: us(tv - tp), verify_us: us(tv.elapsed()) });
+    }
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
-    let log_tokens = b.log_tokens;
+    let (log_tokens, log_rounds) = (b.log_tokens, b.log_rounds);
     let end = |finish: &str, st: &Stats, committed: u64| {
         if let Some(trace) = &job.trace {
-            trace.record(
-                "request_end",
-                json!({
-                    "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
-                    "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                    "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
-                    "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes,
-                }),
-            );
+            let mut v = json!({
+                "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
+                "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
+                "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
+                "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes,
+            });
+            if log_rounds {
+                v["prompt"] = json!(job.prompt);
+                v["max_tokens"] = json!(job.max_tokens);
+                v["round_log"] = st.round_log.as_deref().map_or(serde_json::Value::Null, round_log_json);
+            }
+            trace.record("request_end", v);
         }
     };
     if job.prompt.is_empty() || job.max_tokens == 0 {
@@ -346,7 +382,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     if job.cancelled_in_queue() {
         return Ok(());
     }
-    let mut st = Stats { t_start: Some(Instant::now()), ..Stats::default() };
+    let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), ..Stats::default() };
     let mut reset = false;
     let result = (|| {
         let start = match b.pc.as_mut() {
@@ -472,7 +508,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                     fin = Some("length");
                     break;
                 }
+                let tp = st.round_log.is_some().then(Instant::now);
                 let drafts = s.propose(t, None)?;
+                let tv = tp.map(|_| Instant::now());
                 let mut step = Vec::with_capacity(drafts.len() + 1);
                 step.push(t);
                 step.extend_from_slice(&drafts);
@@ -510,6 +548,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 s.commit(kept)?;
                 st.rounds += 1;
                 st.accepted += acc;
+                log_round(st, c0, drafts, acc, kept, tp, tv);
             }
             st.decode_ms = ms(td);
             return Ok(fin.unwrap_or("length"));
@@ -539,7 +578,10 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 fin = Some("length");
                 break;
             }
+            let c0 = s.committed();
+            let tp = st.round_log.is_some().then(Instant::now);
             let drafts = s.propose(t, None)?;
+            let tv = tp.map(|_| Instant::now());
             let mut step = Vec::with_capacity(drafts.len() + 1);
             step.push(t);
             step.extend_from_slice(&drafts);
@@ -550,6 +592,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
             s.commit(kept)?;
             st.rounds += 1;
             st.accepted += acc;
+            log_round(st, c0, drafts, acc, kept, tp, tv);
         }
     } else {
         st.mode = "plain";
@@ -681,10 +724,30 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_round, host_cands, judge, pick, unit, Sampling, Stats};
+    use super::{emit_round, host_cands, judge, log_round, pick, round_log_json, unit, Sampling, Stats};
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn round_log_is_kept_only_when_recorded() {
+        // v3.0.453 (ASTRAL_REQUEST_LOG_ROUNDS): without the switch a round leaves no record; with it, one
+        // [c0, drafts, accepted, kept, propose_us, verify_us] array per round, in order.
+        let t = std::time::Instant::now();
+        let mut off = Stats::default();
+        log_round(&mut off, 10, vec![1, 2], 1, 1, Some(t), Some(t));
+        assert!(off.round_log.is_none());
+        let mut on = Stats { round_log: Some(Vec::new()), ..Stats::default() };
+        log_round(&mut on, 10, vec![1, 2, 3], 2, 2, Some(t), Some(t));
+        log_round(&mut on, 13, vec![4], 0, 0, Some(t), Some(t));
+        let v = round_log_json(on.round_log.as_deref().unwrap());
+        assert_eq!(v.as_array().map(Vec::len), Some(2));
+        assert_eq!(v[0][0], 10);
+        assert_eq!(v[0][1], serde_json::json!([1, 2, 3]));
+        assert_eq!((v[0][2].as_u64(), v[0][3].as_u64()), (Some(2), Some(2)));
+        assert_eq!((v[1][0].as_u64(), v[1][2].as_u64()), (Some(13), Some(0)));
+        assert!(v[1][4].is_u64() && v[1][5].is_u64());
+    }
 
     #[test]
     fn end_point_is_the_last_launch_boundary_before_the_ask() {
