@@ -54,6 +54,9 @@ struct Backend {
     /// v3.0.453 (`ASTRAL_REQUEST_LOG_ROUNDS=1`, default off, lab only: the prompt is user content): the request log also records
     /// the prompt ids, the request's max_tokens and each speculative round ([`RoundRec`]).
     log_rounds: bool,
+    /// v3.0.455 P0 (`ASTRAL_Q4_LOOKUP=<n>`, default off; `ASTRAL_Q4_LOOKUP_MIN=<k>`, default 1): a round's drafts from the prompt
+    /// lookup ([`Lookup`]) in place of the draft's proposal when the last n tokens recur with at least k tokens after them.
+    lookup: Option<(usize, usize)>,
 }
 
 /// Q4-23: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
@@ -298,7 +301,22 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     if log_rounds {
         eprintln!("astral: the request log records prompts and speculative rounds (ASTRAL_REQUEST_LOG_ROUNDS=1, lab only)");
     }
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds })
+    let lookup = match std::env::var("ASTRAL_Q4_LOOKUP").ok() {
+        None => None,
+        Some(v) => {
+            let n = v.parse::<usize>().ok().filter(|n| (2..=64).contains(n)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP={v}: 2..=64 tokens")))?;
+            if s.draft().is_none() || block < 2 {
+                return Err(AstralError::Invalid("ASTRAL_Q4_LOOKUP takes a draft (its rounds verify the proposals)".into()));
+            }
+            let min = match std::env::var("ASTRAL_Q4_LOOKUP_MIN").ok() {
+                None => 1,
+                Some(m) => m.parse::<usize>().ok().filter(|m| (1..block).contains(m)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP_MIN={m}: 1..={}", block - 1)))?,
+            };
+            eprintln!("astral: prompt lookup in place of the draft's proposal (the last {n} tokens recurring, {min}..={} tokens after them)", block - 1);
+            Some((n, min))
+        }
+    };
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup })
 }
 
 /// What a request did, for its receipt.
@@ -330,10 +348,14 @@ struct Stats {
     lanes: (usize, usize),
     /// v3.0.453 (ASTRAL_REQUEST_LOG_ROUNDS): the request's speculative rounds; None when the log does not record them.
     round_log: Option<Vec<RoundRec>>,
+    /// v3.0.455 (ASTRAL_Q4_LOOKUP): the rounds whose drafts came from the prompt lookup, and how many of those the target accepted.
+    lookups: usize,
+    lookup_accepted: usize,
 }
 
 /// v3.0.453: one speculative round for the lab request log: the committed position before it, the drafts, how many of them the
 /// target accepted and how many the session kept, and the host time of the propose and of the verify, emit and commit (µs).
+/// v3.0.455: and whether the drafts came from the prompt lookup (the propose time is then the lookup's).
 struct RoundRec {
     c0: u64,
     drafts: Vec<u32>,
@@ -341,23 +363,121 @@ struct RoundRec {
     kept: usize,
     propose_us: u64,
     verify_us: u64,
+    lookup: bool,
 }
 
-/// The request log's `round_log`: one `[c0, drafts, accepted, kept, propose_us, verify_us]` array per round.
+/// The request log's `round_log`: one `[c0, drafts, accepted, kept, propose_us, verify_us, lookup (0/1)]` array per round.
 fn round_log_json(log: &[RoundRec]) -> serde_json::Value {
-    json!(log.iter().map(|r| json!([r.c0, r.drafts, r.acc, r.kept, r.propose_us, r.verify_us])).collect::<Vec<_>>())
+    json!(log.iter().map(|r| json!([r.c0, r.drafts, r.acc, r.kept, r.propose_us, r.verify_us, u8::from(r.lookup)])).collect::<Vec<_>>())
 }
 
-/// Times a speculative round for the lab request log when it records rounds (no clock read otherwise).
-fn log_round(st: &mut Stats, c0: u64, drafts: Vec<u32>, acc: usize, kept: usize, tp: Option<Instant>, tv: Option<Instant>) {
+/// Counts a round's lookup drafts and, when the lab request log records rounds, times the round (no clock read otherwise).
+#[allow(clippy::too_many_arguments)]
+fn log_round(st: &mut Stats, c0: u64, drafts: Vec<u32>, acc: usize, kept: usize, lookup: bool, tp: Option<Instant>, tv: Option<Instant>) {
+    if lookup {
+        st.lookups += 1;
+        st.lookup_accepted += acc;
+    }
     if let (Some(rl), Some(tp), Some(tv)) = (st.round_log.as_mut(), tp, tv) {
         let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-        rl.push(RoundRec { c0, drafts, acc, kept, propose_us: us(tv - tp), verify_us: us(tv.elapsed()) });
+        rl.push(RoundRec { c0, drafts, acc, kept, propose_us: us(tv - tp), verify_us: us(tv.elapsed()), lookup });
+    }
+}
+
+/// v3.0.455 P0 (ASTRAL_Q4_LOOKUP): prompt lookup. At a round's anchor (the last token of the prompt and the tokens sent), the
+/// most recent earlier occurrence of the last `n` tokens proposes the tokens that followed it, at most `cap` (the draft's block
+/// less one: the rows one verify takes) and none when fewer than `min`. The round verifies them in place of the draft's proposal;
+/// the draft's context still takes every committed token (`Session::commit`), and a proposal is a one-point draft like the
+/// draft's, so greedy and sampled rounds keep the target's output. The n-grams sit in an open-addressing table (latest
+/// position per n-gram hash, a hit checked against the tokens), filled as the anchor moves.
+struct Lookup {
+    n: usize,
+    min: usize,
+    cap: usize,
+    /// The prompt's length; `seq` holds the prompt and the tokens sent so far.
+    p0: usize,
+    seq: Vec<u32>,
+    /// n-gram hashes (0: an empty slot) and their latest start; at most half the slots are used.
+    keys: Vec<u64>,
+    vals: Vec<usize>,
+    used: usize,
+    /// The n-grams starting before `built` are in the table.
+    built: usize,
+}
+
+impl Lookup {
+    /// `limit`: the most tokens the request's prompt and output can hold (the table takes twice as many slots).
+    fn new(n: usize, min: usize, cap: usize, prompt: &[u32], limit: usize) -> Lookup {
+        let slots = (2 * limit.max(prompt.len())).next_power_of_two().max(1024);
+        Lookup { n, min, cap, p0: prompt.len(), seq: prompt.to_vec(), keys: vec![0; slots], vals: vec![0; slots], used: 0, built: 0 }
+    }
+
+    fn hash(g: &[u32]) -> u64 {
+        let mut h = 0x243F_6A88_85A3_08D3u64;
+        for &t in g {
+            h = (h ^ u64::from(t)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
+        h ^= h >> 32;
+        h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        (h ^ (h >> 32)) | 1
+    }
+
+    fn insert(&mut self, at: usize) {
+        let h = Self::hash(&self.seq[at..at + self.n]);
+        let mask = self.keys.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            if self.keys[i] == h {
+                self.vals[i] = at;
+                return;
+            }
+            if self.keys[i] == 0 {
+                // Past half the slots, new n-grams are left out (a probe always meets an empty slot).
+                if 2 * (self.used + 1) <= self.keys.len() {
+                    (self.keys[i], self.vals[i]) = (h, at);
+                    self.used += 1;
+                }
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn find(&self, h: u64) -> Option<usize> {
+        let mask = self.keys.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            match self.keys[i] {
+                0 => return None,
+                k if k == h => return Some(self.vals[i]),
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    /// The proposal at the anchor, `out` being every token sent (its last one the anchor).
+    fn propose(&mut self, out: &[u32]) -> Option<Vec<u32>> {
+        if let Some(new) = out.get(self.seq.len() - self.p0..) {
+            self.seq.extend_from_slice(new);
+        }
+        let (n, end) = (self.n, self.seq.len());
+        if end <= n {
+            return None;
+        }
+        // The occurrences that end before the anchor.
+        while self.built + n < end {
+            self.insert(self.built);
+            self.built += 1;
+        }
+        let tail = &self.seq[end - n..];
+        let at = self.find(Self::hash(tail)).filter(|&p| self.seq[p..p + n] == *tail)?;
+        let (from, to) = (at + n, (at + n + self.cap).min(end));
+        (to - from >= self.min).then(|| self.seq[from..to].to_vec())
     }
 }
 
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
-    let (log_tokens, log_rounds) = (b.log_tokens, b.log_rounds);
+    let (log_tokens, log_rounds, lookup_on) = (b.log_tokens, b.log_rounds, b.lookup.is_some());
     let end = |finish: &str, st: &Stats, committed: u64| {
         if let Some(trace) = &job.trace {
             let mut v = json!({
@@ -366,6 +486,10 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
                 "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes,
             });
+            if lookup_on {
+                v["lookup_rounds"] = json!(st.lookups);
+                v["lookup_accepted"] = json!(st.lookup_accepted);
+            }
             if log_rounds {
                 v["prompt"] = json!(job.prompt);
                 v["max_tokens"] = json!(job.max_tokens);
@@ -458,8 +582,8 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
-    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, .. } = b;
-    let (gpu_sample, spec_sample, spec_lead) = (*gpu_sample, *spec_sample, *spec_lead);
+    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, lookup, .. } = b;
+    let (gpu_sample, spec_sample, spec_lead, lookup) = (*gpu_sample, *spec_sample, *spec_lead, *lookup);
     let block = *block as u64;
     let stop = || job.cancel.load(Ordering::Relaxed);
     let t0 = Instant::now();
@@ -503,13 +627,19 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 t = sampled_step(s, st, &sp, gpu_sample, t)?;
                 fin = emit(job, st, t);
             }
+            let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
             while fin.is_none() {
                 if s.committed() + block > cap {
                     fin = Some("length");
                     break;
                 }
                 let tp = st.round_log.is_some().then(Instant::now);
-                let drafts = s.propose(t, None)?;
+                let hit = lk.as_mut().and_then(|l| l.propose(&st.tokens));
+                let looked = hit.is_some();
+                let drafts = match hit {
+                    Some(d) => d,
+                    None => s.propose(t, None)?,
+                };
                 let tv = tp.map(|_| Instant::now());
                 let mut step = Vec::with_capacity(drafts.len() + 1);
                 step.push(t);
@@ -548,7 +678,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
                 s.commit(kept)?;
                 st.rounds += 1;
                 st.accepted += acc;
-                log_round(st, c0, drafts, acc, kept, tp, tv);
+                log_round(st, c0, drafts, acc, kept, looked, tp, tv);
             }
             st.decode_ms = ms(td);
             return Ok(fin.unwrap_or("length"));
@@ -573,6 +703,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
     let mut fin = emit(job, st, t);
     if job.use_draft && s.draft().is_some() {
         st.mode = "spec";
+        let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
         while fin.is_none() {
             if s.committed() + block > cap {
                 fin = Some("length");
@@ -580,7 +711,12 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
             }
             let c0 = s.committed();
             let tp = st.round_log.is_some().then(Instant::now);
-            let drafts = s.propose(t, None)?;
+            let hit = lk.as_mut().and_then(|l| l.propose(&st.tokens));
+            let looked = hit.is_some();
+            let drafts = match hit {
+                Some(d) => d,
+                None => s.propose(t, None)?,
+            };
             let tv = tp.map(|_| Instant::now());
             let mut step = Vec::with_capacity(drafts.len() + 1);
             step.push(t);
@@ -592,7 +728,7 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Resul
             s.commit(kept)?;
             st.rounds += 1;
             st.accepted += acc;
-            log_round(st, c0, drafts, acc, kept, tp, tv);
+            log_round(st, c0, drafts, acc, kept, looked, tp, tv);
         }
     } else {
         st.mode = "plain";
@@ -724,7 +860,7 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_round, host_cands, judge, log_round, pick, round_log_json, unit, Sampling, Stats};
+    use super::{emit_round, host_cands, judge, log_round, pick, round_log_json, unit, Lookup, Sampling, Stats};
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
@@ -732,14 +868,16 @@ mod tests {
     #[test]
     fn round_log_is_kept_only_when_recorded() {
         // v3.0.453 (ASTRAL_REQUEST_LOG_ROUNDS): without the switch a round leaves no record; with it, one
-        // [c0, drafts, accepted, kept, propose_us, verify_us] array per round, in order.
+        // [c0, drafts, accepted, kept, propose_us, verify_us, lookup] array per round, in order. v3.0.455: lookup rounds are
+        // counted either way.
         let t = std::time::Instant::now();
         let mut off = Stats::default();
-        log_round(&mut off, 10, vec![1, 2], 1, 1, Some(t), Some(t));
+        log_round(&mut off, 10, vec![1, 2], 1, 1, true, Some(t), Some(t));
         assert!(off.round_log.is_none());
+        assert_eq!((off.lookups, off.lookup_accepted), (1, 1));
         let mut on = Stats { round_log: Some(Vec::new()), ..Stats::default() };
-        log_round(&mut on, 10, vec![1, 2, 3], 2, 2, Some(t), Some(t));
-        log_round(&mut on, 13, vec![4], 0, 0, Some(t), Some(t));
+        log_round(&mut on, 10, vec![1, 2, 3], 2, 2, false, Some(t), Some(t));
+        log_round(&mut on, 13, vec![4], 0, 0, true, Some(t), Some(t));
         let v = round_log_json(on.round_log.as_deref().unwrap());
         assert_eq!(v.as_array().map(Vec::len), Some(2));
         assert_eq!(v[0][0], 10);
@@ -747,6 +885,54 @@ mod tests {
         assert_eq!((v[0][2].as_u64(), v[0][3].as_u64()), (Some(2), Some(2)));
         assert_eq!((v[1][0].as_u64(), v[1][2].as_u64()), (Some(13), Some(0)));
         assert!(v[1][4].is_u64() && v[1][5].is_u64());
+        assert_eq!((v[0][6].as_u64(), v[1][6].as_u64()), (Some(0), Some(1)));
+        assert_eq!((on.lookups, on.lookup_accepted), (1, 0));
+    }
+
+    #[test]
+    fn lookup_proposes_what_followed_the_latest_earlier_occurrence() {
+        // v3.0.455 (ASTRAL_Q4_LOOKUP): the last n tokens [1, 2, 3] occur at 0 and 4; the later one proposes what followed it, up
+        // to the anchor.
+        let mut l = Lookup::new(3, 1, 7, &[1, 2, 3, 4, 1, 2, 3, 5, 1, 2], 64);
+        assert_eq!(l.propose(&[3]), Some(vec![5, 1, 2, 3]));
+        // At most cap tokens, and the anchor's own n-gram is never its own match.
+        let mut l = Lookup::new(2, 1, 3, &[9, 7, 8, 1, 2, 3, 4, 5, 6, 7], 64);
+        assert_eq!(l.propose(&[8]), Some(vec![1, 2, 3]));
+        let mut l = Lookup::new(3, 1, 7, &[1, 2, 3], 64);
+        assert_eq!(l.propose(&[]), None);
+        // A run of one token: the n-gram ending just before the anchor proposes one token.
+        let mut l = Lookup::new(2, 1, 7, &[0, 7, 7, 7], 64);
+        assert_eq!(l.propose(&[7]), Some(vec![7]));
+    }
+
+    #[test]
+    fn lookup_follows_the_tokens_sent_and_its_minimum() {
+        // The output joins the sequence as it is sent; a proposal shorter than min is none.
+        let prompt = [5, 6, 1, 2, 3, 4];
+        let mut l = Lookup::new(2, 1, 7, &prompt, 64);
+        assert_eq!(l.propose(&[9]), None);
+        assert_eq!(l.propose(&[9, 1, 2]), Some(vec![3, 4, 9, 1, 2]));
+        assert_eq!(l.propose(&[9, 1, 2, 3, 4, 9]), Some(vec![1, 2, 3, 4, 9]));
+        let mut l = Lookup::new(2, 4, 7, &prompt, 64);
+        assert_eq!(l.propose(&[1, 2, 3, 5, 6]), Some(vec![1, 2, 3, 4, 1, 2, 3]));
+        assert_eq!(l.propose(&[1, 2, 3, 5, 6, 7, 8, 7, 8]), None);
+    }
+
+    #[test]
+    fn lookup_table_stays_half_empty() {
+        // Past half the slots new n-grams are left out, and a miss still ends (1024 slots: at most 512 n-grams).
+        let prompt: Vec<u32> = (0..4000).collect();
+        let mut l = Lookup::new(2, 1, 7, &prompt, 10);
+        assert_eq!(l.keys.len(), 8192);
+        assert_eq!(l.propose(&[4001]), None);
+        assert_eq!(l.used, 3999);
+        let mut l = Lookup::new(2, 1, 7, &[], 10);
+        let out: Vec<u32> = (0..2000).collect();
+        assert_eq!(l.propose(&out), None);
+        assert_eq!((l.keys.len(), l.used), (1024, 512));
+        let mut more = out.clone();
+        more.extend([0, 1]);
+        assert_eq!(l.propose(&more), Some(vec![2, 3, 4, 5, 6, 7, 8]));
     }
 
     #[test]
