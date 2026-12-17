@@ -3415,6 +3415,11 @@ impl Session {
     }
 
     /// The committed boundary (tokens consumed for good).
+    /// The prefill's launch width (tokens).
+    pub fn tmax(&self) -> usize {
+        self.s.tmax
+    }
+
     pub fn committed(&self) -> u64 {
         self.txn.committed()
     }

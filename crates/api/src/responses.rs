@@ -725,7 +725,7 @@ impl Output<'_> {
 }
 
 /// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value) -> io::Result<()> {
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (crate::engine::Class, Option<String>)) -> io::Result<()> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
         return http::respond_error(stream, 404, "not found");
@@ -767,9 +767,10 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value) -> io::Res
     let id = format!("resp_{tag}");
     let trace = app.engine.request_trace(app.boot, &id);
     if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len() }));
+        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
     }
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: app.proto.stop_ids(), use_draft, sampling: req.sampling, top_k: req.top_k, cancel, tx, trace };
+    let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: app.proto.stop_ids(), use_draft, sampling: req.sampling, top_k: req.top_k, cancel, tx, trace, class, marks, queued, yields };
     if let Err(e) = app.engine.submit(job) {
         return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream);
     }

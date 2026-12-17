@@ -217,7 +217,7 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
             http::respond(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default())
         }
         ("POST", "/v1/responses") if app.responses.is_some() => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(body) => responses::handle(app, &mut stream, &body),
+            Ok(body) => responses::handle(app, &mut stream, &body, sched_of(&req)),
             Err(e) => http::respond_error(&mut stream, 400, &format!("invalid JSON: {e}")),
         },
         ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
@@ -227,13 +227,18 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
             };
             match p {
                 "/tokenize" => tokenize(app, &mut stream, &body),
-                "/v1/completions" => generate(app, &mut stream, &body, false),
-                _ => generate(app, &mut stream, &body, true),
+                "/v1/completions" => generate(app, &mut stream, &body, false, sched_of(&req)),
+                _ => generate(app, &mut stream, &body, true, sched_of(&req)),
             }
         }
         (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
         _ => http::respond_error(&mut stream, 404, "not found"),
     }
+}
+
+/// Q4-25: a request's scheduling class and the `x-openai-subagent` value it came with (for the request log).
+fn sched_of(req: &http::Request) -> (engine::Class, Option<String>) {
+    (engine::Class::from_headers(req.priority.as_deref(), req.subagent.as_deref()), req.subagent.clone())
 }
 
 /// `enable_thinking` (top level, else `chat_template_kwargs`), the boolean switch other servers
@@ -391,7 +396,7 @@ impl Drop for CancelOnDrop {
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> std::io::Result<()> {
+fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>)) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
     let prompt = match prompt_ids(app, body, chat_req) {
         Ok(p) => p,
@@ -446,9 +451,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let trace = app.engine.request_trace(app.boot, &id);
     // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
     if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len() }));
+        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
     }
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, top_k, cancel, tx, trace };
+    let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
+    let job =
+        Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, top_k, cancel, tx, trace, class, marks, queued, yields };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }

@@ -6,13 +6,15 @@
 //! in speculative rounds with ASTRAL_Q4_SPEC_SAMPLE=1). The prefill asks for a cancel before every launch, and a
 //! request ends at its first stop token: nothing runs after it.
 
-use crate::engine::{Engine, Event, Job};
+use crate::engine::{prefix_marks, Engine, Event, Job, JobReceiver, MARK};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Event as GpuEvent, Stream};
 use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, HostParked, Parked, PrefixCache, Session, Weights, END_MARKS};
 use serde_json::json;
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -59,6 +61,29 @@ struct Backend {
     /// v3.0.455 P0 (`ASTRAL_Q4_LOOKUP=<n>`, default off; `ASTRAL_Q4_LOOKUP_MIN=<k>`, default 1): a round's drafts from the prompt
     /// lookup ([`Lookup`]) in place of the draft's proposal when the last n tokens recur with at least k tokens after them.
     lookup: Option<(usize, usize)>,
+    /// Q4-25: the prefix marks of the last [`KNOWN`] conversations (prompt and tokens held), published to the queue for the
+    /// waiting jobs' costs.
+    known: VecDeque<Vec<u64>>,
+}
+
+/// Q4-25: conversations whose prefix marks the queue sees.
+const KNOWN: usize = 32;
+
+impl Backend {
+    /// Q4-25: `marks` of a conversation just held, the oldest ones forgotten past [`KNOWN`].
+    fn remember(&mut self, marks: Vec<u64>) {
+        if marks.is_empty() {
+            return;
+        }
+        if self.known.len() == KNOWN {
+            self.known.pop_front();
+        }
+        self.known.push_back(marks);
+    }
+
+    fn known(&self) -> HashSet<u64> {
+        self.known.iter().flatten().copied().collect()
+    }
 }
 
 /// Q4-23: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
@@ -558,10 +583,16 @@ pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
                 }
                 Err(_) => break,
             };
-            if let Err(e) = run_job(&mut b, &job) {
-                let _ = job.tx.send(Event::Error(e.to_string()));
+            match run_job(&mut b, &job, &rx) {
+                // Q4-25: it gave way at a launch boundary; what it computed is held as a conversation like any other.
+                Ok(true) => rx.requeue(job),
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = job.tx.send(Event::Error(e.to_string()));
+                }
             }
             after_job(&mut b);
+            rx.publish(b.known());
         },
     )
 }
@@ -774,7 +805,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             Some((n, min))
         }
     };
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup })
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup, known: VecDeque::new() })
 }
 
 /// What a request did, for its receipt.
@@ -962,7 +993,9 @@ fn after_job(b: &mut Backend) {
     }
 }
 
-fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
+/// Runs `job`; true when it gave way to a waiting one (Q4-25, [`JobReceiver::should_yield`]) before its prefill ended: the
+/// state then holds the part of its prompt computed, and the job goes back to the queue.
+fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
     let (log_tokens, log_rounds, lookup_on) = (b.log_tokens, b.log_rounds, b.lookup.is_some());
     let end = |finish: &str, st: &Stats, committed: u64| {
         if let Some(trace) = &job.trace {
@@ -970,7 +1003,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                 "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
                 "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
-                "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
+                "class": job.class.name(), "yields": job.yields, "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
             });
             if lookup_on {
                 v["lookup_rounds"] = json!(st.lookups);
@@ -987,11 +1020,18 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     if job.prompt.is_empty() || job.max_tokens == 0 {
         end("length", &Stats::default(), 0);
         let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
-        return Ok(());
+        return Ok(false);
     }
     if job.cancelled_in_queue() {
-        return Ok(());
+        return Ok(false);
     }
+    // Q4-25: asked before each prefill launch with the prompt tokens left; true (the job gives way) is remembered.
+    let yielded = Cell::new(false);
+    let gate = |left: usize| {
+        let y = rx.should_yield(job, left);
+        yielded.set(y);
+        y
+    };
     let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), ..Stats::default() };
     // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
     astral_model::qwen4::session::take_host_rows();
@@ -1019,8 +1059,31 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
             }
         };
         reset = true;
-        run_tokens(b, job, &mut st, start)
+        run_tokens(b, job, &mut st, start, &gate)
     })();
+    if yielded.get() && matches!(result, Ok("cancelled")) && !job.cancel.load(Ordering::Relaxed) {
+        // Q4-25: the state holds the prompt's first `held` tokens; kept as that conversation's history, so that the switch of
+        // the next request parks it and this job, back from the queue, continues it.
+        let held = b.s.committed() as usize;
+        if let Some(pc) = b.pc.as_mut() {
+            if held <= job.prompt.len() {
+                pc.finished(&b.s, &job.prompt[..held], &[]);
+            } else {
+                pc.forget();
+            }
+        }
+        b.remember(job.marks[..(held / MARK).min(job.marks.len())].to_vec());
+        if let Some(trace) = &job.trace {
+            trace.record(
+                "request_yield",
+                json!({
+                    "held": held, "prompt_tokens": job.prompt.len(), "yields": job.yields + 1, "class": job.class.name(),
+                    "ms": st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3), "park": st.park, "park_ms": st.park_ms, "reuse": st.reuse, "reused_tokens": st.reused,
+                }),
+            );
+        }
+        return Ok(true);
+    }
     if let Some(pc) = b.pc.as_mut() {
         match &result {
             Ok(f) if *f != "cancelled" => pc.finished(&b.s, &job.prompt, &st.tokens),
@@ -1034,8 +1097,13 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     let finish = result?;
     if finish != "cancelled" {
         let _ = job.tx.send(Event::Done { finish, cached: st.reused });
+        // Q4-25: the conversation the state now holds, for the waiting jobs' costs.
+        let mut held = job.prompt.clone();
+        held.extend_from_slice(&st.tokens);
+        held.truncate(b.s.committed() as usize);
+        b.remember(prefix_marks(&held));
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Q4-21: sends a speculative round's accepted drafts and then `next` until the request ends; returns how many drafts the
@@ -1074,11 +1142,20 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     (st.emitted >= job.max_tokens).then_some("length")
 }
 
-fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize) -> Result<&'static str> {
+fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &dyn Fn(usize) -> bool) -> Result<&'static str> {
     let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, lookup, .. } = b;
     let (gpu_sample, spec_sample, spec_lead, lookup) = (*gpu_sample, *spec_sample, *spec_lead, *lookup);
     let block = *block as u64;
-    let stop = || job.cancel.load(Ordering::Relaxed);
+    // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the prompt tokens left (launches of tmax).
+    let (launches, tmax) = (Cell::new(0usize), s.tmax());
+    let stop = || {
+        if job.cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let n = launches.get();
+        launches.set(n + 1);
+        gate(job.prompt.len().saturating_sub(start + n * tmax))
+    };
     let t0 = Instant::now();
     // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
     // Q4-21 (ASTRAL_Q4_REUSE_END): and at the prefill's end point when it is not a grid point.
@@ -1493,7 +1570,22 @@ mod tests {
         // length end keeps the token that reached it; a round that does not end keeps every accepted draft.
         let run = |max_tokens: usize, acc: &[u32], next: u32| {
             let (tx, rx) = mpsc::channel();
-            let job = Job { prompt: vec![1], max_tokens, stop_ids: vec![99], use_draft: true, sampling: None, top_k: 0, cancel: Arc::new(AtomicBool::new(false)), tx, trace: None };
+            let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1]);
+            let job = Job {
+                prompt: vec![1],
+                max_tokens,
+                stop_ids: vec![99],
+                use_draft: true,
+                sampling: None,
+                top_k: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+                trace: None,
+                class,
+                marks,
+                queued,
+                yields,
+            };
             let (mut st, mut fin) = (Stats::default(), None);
             let kept = emit_round(&job, &mut st, acc, next, &mut fin);
             drop(job);
