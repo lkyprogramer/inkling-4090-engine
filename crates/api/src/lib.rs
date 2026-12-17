@@ -301,6 +301,12 @@ fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
 
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
+    prompt_ids_anchored(app, body, chat_req).map(|(ids, _)| ids)
+}
+
+/// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored`];
+/// none otherwise).
+fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::Result<(Vec<u32>, Vec<usize>), String> {
     let text = if chat_req || body.get("messages").is_some() {
         let msgs = body.get("messages").ok_or("missing messages")?;
         if let Proto::Qwen4(q) = &app.proto {
@@ -309,7 +315,7 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
                 Some(Value::String(s)) if s == "auto" => {}
                 Some(v) => return Err(format!("tool_choice {v} is not supported (auto only)")),
             }
-            return q.render(msgs, body.get("tools"), qwen4chat::Options::from_body(body)?);
+            return q.render_anchored(msgs, body.get("tools"), qwen4chat::Options::from_body(body)?);
         }
         let effort = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
         let effort = thinking_alias(body, effort)?;
@@ -317,10 +323,10 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
     } else {
         match body.get("prompt") {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a),
+            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())),
             Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
                 Value::String(s) => s.clone(),
-                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids),
+                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())),
                 _ => return Err("prompt must be a string or a list of token ids".into()),
             },
             Some(Value::Array(_)) => return Err("batched prompts are not supported; send one prompt per request".into()),
@@ -328,7 +334,7 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
         }
     };
     let enc = app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?;
-    Ok(enc.get_ids().to_vec())
+    Ok((enc.get_ids().to_vec(), Vec::new()))
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
@@ -398,7 +404,7 @@ impl Drop for CancelOnDrop {
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
 fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>)) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
-    let prompt = match prompt_ids(app, body, chat_req) {
+    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
         Ok(p) => p,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
@@ -454,8 +460,22 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
     }
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
-    let job =
-        Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() }, use_draft, sampling, top_k, cancel, tx, trace, class, marks, queued, yields };
+    let job = Job {
+        prompt: prompt.clone(),
+        max_tokens,
+        stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() },
+        use_draft,
+        sampling,
+        top_k,
+        cancel,
+        tx,
+        trace,
+        class,
+        marks,
+        queued,
+        yields,
+        anchors,
+    };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }

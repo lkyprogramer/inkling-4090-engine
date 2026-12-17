@@ -82,7 +82,9 @@ impl Backend {
     }
 
     fn known(&self) -> HashSet<u64> {
-        self.known.iter().flatten().copied().collect()
+        // Q4-26: and the shared prefixes'.
+        let pool = self.park.iter().flat_map(|p| &p.pool).flat_map(|e| &e.marks);
+        self.known.iter().flatten().chain(pool).copied().collect()
     }
 }
 
@@ -107,6 +109,32 @@ struct Park {
     /// Q4-24: device-parked states let go of (unparked or dropped) while their host copies were still being written: their memory
     /// goes once those copies end ([`Park::reap`]), so that the request does not wait for them.
     retiring: Vec<(Parked, HostCopy)>,
+    /// Q4-26 (`ASTRAL_Q4_PREFIX_POOL=<n>`, with the host tier; 0: off): shared prefixes (a prompt's leading system turns, which a
+    /// client sends alike in each new conversation) on the host, at most `pool_max`, the least recently used going first.
+    pool: Vec<Shared>,
+    pool_max: usize,
+    /// Q4-26 (`ASTRAL_Q4_PREFIX_MIN=<tokens>`, default 1024): the shortest prefix stored.
+    pool_min: usize,
+}
+
+/// Q4-26: a shared prefix: its tokens and their [`prefix_marks`], its state on the host (no prompt-end checkpoint), when it was
+/// last stored or used, and how often a request started from it.
+struct Shared {
+    tokens: Vec<u32>,
+    marks: Vec<u64>,
+    h: HostParked,
+    at: Instant,
+    hits: u64,
+}
+
+/// Q4-26: of `prefixes`, the longest that `prompt` extends (shorter than it), as (tokens, index).
+fn longest_prefix<'a>(prefixes: impl Iterator<Item = &'a [u32]>, prompt: &[u32]) -> Option<(usize, usize)> {
+    prefixes.enumerate().filter(|(_, p)| !p.is_empty() && p.len() < prompt.len() && prompt.starts_with(p)).map(|(i, p)| (p.len(), i)).max()
+}
+
+/// Q4-26: the index of the oldest of `times`.
+fn oldest(times: impl Iterator<Item = Instant>) -> Option<usize> {
+    times.enumerate().min_by_key(|&(_, t)| t).map(|(i, _)| i)
 }
 
 /// Q4-24 (`ASTRAL_Q4_HOST_PARK=<MiB>`, with PARK): parked states in page-locked host memory, taken as needed.
@@ -376,7 +404,13 @@ impl Park {
                 ht.copy.synchronize()?;
                 return Ok(Some(h));
             }
-            let Some(j) = self.victim(false) else { return Ok(None) };
+            // Q4-26: the shared prefixes go after the host-parked conversations.
+            let Some(j) = self.victim(false) else {
+                if self.drop_shared() {
+                    continue;
+                }
+                return Ok(None);
+            };
             self.discard(j);
             self.moves.1 += 1;
             if j < i {
@@ -392,7 +426,12 @@ impl Park {
             if let Some(h) = s.park_host_direct(chain.checkpoint(), &mut ht.hs)? {
                 return Ok(Some(h));
             }
-            let Some(j) = self.victim(false) else { return Ok(None) };
+            let Some(j) = self.victim(false) else {
+                if self.drop_shared() {
+                    continue;
+                }
+                return Ok(None);
+            };
             self.discard(j);
             self.moves.1 += 1;
         }
@@ -402,6 +441,36 @@ impl Park {
     fn discard(&mut self, j: usize) {
         let l = self.lanes.remove(j);
         self.release(l.state);
+    }
+
+    /// Q4-26: drops the least recently used shared prefix; false when there is none.
+    fn drop_shared(&mut self) -> bool {
+        let Some(j) = oldest(self.pool.iter().map(|e| e.at)) else { return false };
+        let e = self.pool.remove(j);
+        if let Some(ht) = self.host.as_mut() {
+            e.h.release(&mut ht.hs);
+        }
+        true
+    }
+
+    /// Q4-26: the session's state, which holds `prefix` (and nothing after it), stored as a shared prefix on the host unless one
+    /// holds it already: past `pool_max` the least recently used goes first, and when the host tier has no room the oldest go
+    /// (parked conversations stay). Returns whether it was stored.
+    fn store(&mut self, s: &mut Session, prefix: &[u32]) -> Result<bool> {
+        if self.pool_max == 0 || self.pool.iter().any(|e| e.tokens == prefix) {
+            return Ok(false);
+        }
+        while self.pool.len() >= self.pool_max && self.drop_shared() {}
+        loop {
+            let Some(ht) = self.host.as_mut() else { return Ok(false) };
+            if let Some(h) = s.park_host_direct(None, &mut ht.hs)? {
+                self.pool.push(Shared { tokens: prefix.to_vec(), marks: prefix_marks(prefix), h, at: Instant::now(), hits: 0 });
+                return Ok(true);
+            }
+            if !self.drop_shared() {
+                return Ok(false);
+            }
+        }
     }
 
     /// Lets go of a parked state: a device one whose host copy is still being written goes once the copy ends ([`Park::reap`]).
@@ -446,10 +515,17 @@ impl Park {
         while let Some(j) = self.lanes.iter().position(|l| !l.on_device() && now.saturating_duration_since(l.at) >= ttl) {
             self.discard(j);
         }
+        // Q4-26: a shared prefix unused for the TTL goes too.
+        while self.pool.iter().any(|e| now.saturating_duration_since(e.at) >= ttl) {
+            self.drop_shared();
+        }
         let low = || hostpark::mem_available().is_some_and(|m| m < press);
         while low() {
-            let Some(j) = self.victim(false) else { break };
-            self.discard(j);
+            match self.victim(false) {
+                Some(j) => self.discard(j),
+                None if self.drop_shared() => {}
+                None => break,
+            }
             if let Some(ht) = self.host.as_mut() {
                 ht.hs.release_idle(Duration::ZERO, 0);
             }
@@ -481,10 +557,13 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     park.upkeep(true);
     let here = pc.hit(prompt);
     let best = park.lanes.iter().enumerate().map(|(i, l)| (l.hit(prompt), i)).filter(|&(h, _)| h > here).max();
+    // Q4-26: a shared prefix the prompt extends, when it skips more than the session's state and the parked conversations would.
+    let shared = longest_prefix(park.pool.iter().map(|e| e.tokens.as_slice()), prompt).filter(|&(h, _)| h > here && best.is_none_or(|(b, _)| h > b));
+    let best = if shared.is_some() { None } else { best };
     let held = pc.parkable(s);
     let lose = held.map_or(0, |n| n.saturating_sub(here));
-    let keep = held.is_some() && lose >= park.min && (best.is_some() || here < park.min);
-    if best.is_none() && !keep {
+    let keep = held.is_some() && lose >= park.min && (best.is_some() || shared.is_some() || here < park.min);
+    if best.is_none() && shared.is_none() && !keep {
         return Ok("");
     }
     let target = best.map(|(_, i)| park.lanes.remove(i));
@@ -555,6 +634,25 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
             }
         }
         pc.put_chain(l.chain)?;
+    } else if let Some((_, i)) = shared {
+        // Q4-26: a copy of the shared prefix (it stays in the pool); the conversation continues from its end.
+        drop(pc.take_chain()?);
+        let Some(ht) = park.host.as_mut() else { return Err(AstralError::Invalid("a shared prefix without a host tier".into())) };
+        let e = &mut park.pool[i];
+        let mut ck = None;
+        let t = Instant::now();
+        let r = s.unpark_host(&e.h, &ht.hs, &mut ck);
+        park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
+        drop(ck);
+        if let Err(err) = r {
+            s.reset()?;
+            eprintln!("astral: shared prefix restore failed ({err}); cold start");
+            return Ok("unpark-failed");
+        }
+        e.at = Instant::now();
+        e.hits += 1;
+        pc.put_chain(Chain::prefix(e.tokens.clone()))?;
+        did = if did.is_empty() { "pool" } else { "switched-pool" };
     }
     Ok(did)
 }
@@ -747,7 +845,20 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PARK_MIN={m}: tokens")))?,
             };
             eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
-            (mib > 0).then(|| Park { lanes: Vec::new(), budget: mib << 20, min, clock: 0, ver: 0, host: None, moves: (0, 0), split_ms: (0.0, 0.0), retiring: Vec::new() })
+            (mib > 0).then(|| Park {
+                lanes: Vec::new(),
+                budget: mib << 20,
+                min,
+                clock: 0,
+                ver: 0,
+                host: None,
+                moves: (0, 0),
+                split_ms: (0.0, 0.0),
+                retiring: Vec::new(),
+                pool: Vec::new(),
+                pool_max: 0,
+                pool_min: 1024,
+            })
         }
     };
     // Q4-24 (ASTRAL_Q4_HOST_PARK=<MiB>, with PARK; ASTRAL_Q4_HOST_PARK_FLOOR=<MiB>, ASTRAL_Q4_HOST_PARK_IDLE / _TTL=<s>): parked
@@ -783,6 +894,18 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 tables >> 20,
                 if ahead { "copies written after each request" } else { "copies made on demotion" }
             );
+        }
+    }
+    // Q4-26 (ASTRAL_Q4_PREFIX_POOL=<n>, with the host tier; ASTRAL_Q4_PREFIX_MIN=<tokens>): shared prefixes.
+    if let Ok(v) = std::env::var("ASTRAL_Q4_PREFIX_POOL") {
+        let n = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_POOL={v}: prefixes")))?;
+        if n > 0 {
+            let Some(p) = park.as_mut().filter(|p| p.host.is_some()) else { return Err(AstralError::Invalid("ASTRAL_Q4_PREFIX_POOL takes ASTRAL_Q4_HOST_PARK".into())) };
+            if let Ok(m) = std::env::var("ASTRAL_Q4_PREFIX_MIN") {
+                p.pool_min = m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_MIN={m}: tokens")))?;
+            }
+            p.pool_max = n;
+            eprintln!("astral: shared prefix pool: up to {n} prefixes (a prompt's leading system turns, at least {} tokens) on the host tier", p.pool_min);
         }
     }
     let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
@@ -850,6 +973,11 @@ struct Stats {
     /// v3.0.455 (ASTRAL_Q4_LOOKUP): the rounds whose drafts came from the prompt lookup, and how many of those the target accepted.
     lookups: usize,
     lookup_accepted: usize,
+    /// Q4-26 (ASTRAL_Q4_PREFIX_POOL): what the prefill did at the prompt's anchor ("stored", "split" when the pool held it or had no
+    /// room; empty when it started past it), the store's ms, and the shared prefixes after the request.
+    pool: &'static str,
+    pool_ms: f64,
+    pool_n: usize,
 }
 
 /// v3.0.453: one speculative round for the lab request log: the committed position before it, the drafts, how many of them the
@@ -1004,6 +1132,7 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
                 "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
                 "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
                 "class": job.class.name(), "yields": job.yields, "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
+                "anchors": job.anchors, "pool": st.pool, "pool_ms": st.pool_ms, "pool_entries": st.pool_n,
             });
             if lookup_on {
                 v["lookup_rounds"] = json!(st.lookups);
@@ -1092,6 +1221,7 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
         st.marks = pc.marks();
     }
     st.host_rows = astral_model::qwen4::session::take_host_rows();
+    st.pool_n = b.park.as_ref().map_or(0, |p| p.pool.len());
     st.io_read = io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
     end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
     let finish = result?;
@@ -1143,7 +1273,7 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &dyn Fn(usize) -> bool) -> Result<&'static str> {
-    let Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, lookup, .. } = b;
+    let Backend { s, block, pc, park, gpu_sample, spec_sample, spec_lead, lookup, .. } = b;
     let (gpu_sample, spec_sample, spec_lead, lookup) = (*gpu_sample, *spec_sample, *spec_lead, *lookup);
     let block = *block as u64;
     // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the prompt tokens left (launches of tmax).
@@ -1157,6 +1287,32 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
         gate(job.prompt.len().saturating_sub(start + n * tmax))
     };
     let t0 = Instant::now();
+    // Q4-26 (ASTRAL_Q4_PREFIX_POOL): a prompt is prefilled to each end of its leading system turns (`anchors`) that the state does
+    // not hold yet, one after another, and the state at each is stored as a shared prefix (when the pool has none of it), so that
+    // a new conversation of the same client starts from the longest it shares. A request that starts from the pool prefills the
+    // rest in the same launches as one that stored it.
+    let mut start = start;
+    if let Some(p) = park.as_mut().filter(|p| p.pool_max > 0) {
+        let min = p.pool_min;
+        let anchors: Vec<usize> = job.anchors.iter().copied().filter(|&a| a >= min && a < job.prompt.len()).collect();
+        for (i, &a) in anchors.iter().enumerate() {
+            if a <= start {
+                continue;
+            }
+            if s.prefill_until_marked(&job.prompt[start..a], &[], stop, &mut |_: &mut Session, _: usize| Ok(()))?.is_none() {
+                return Ok("cancelled");
+            }
+            // The state at an anchor fewer than `min` tokens before the next is not stored (that one holds almost all of it); the
+            // prefill is split there all the same, so that every path to the rest runs the same launches.
+            let keep = anchors.get(i + 1).is_none_or(|&n| n - a >= min);
+            let t = Instant::now();
+            let stored = keep && p.store(s, &job.prompt[..a])?;
+            st.pool = if stored || st.pool == "stored" { "stored" } else { "split" };
+            st.pool_ms += t.elapsed().as_secs_f64() * 1e3;
+            start = a;
+        }
+    }
+    let start = start;
     // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
     // Q4-21 (ASTRAL_Q4_REUSE_END): and at the prefill's end point when it is not a grid point.
     let grid: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, job.prompt.len())).unwrap_or_default();
@@ -1430,10 +1586,25 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_round, first_to_go, host_cands, judge, log_round, pick, round_log_json, unit, CopyState, Lookup, Sampling, Stats, PARK_STALE};
+    use super::{emit_round, first_to_go, host_cands, judge, log_round, longest_prefix, oldest, pick, round_log_json, unit, CopyState, Lookup, Sampling, Stats, PARK_STALE};
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn a_prompt_starts_from_the_longest_shared_prefix_it_extends() {
+        // Q4-26: only prefixes shorter than the prompt that it starts with; the longest of them.
+        let p: [&[u32]; 4] = [&[1, 2], &[1, 2, 3], &[1, 9], &[1, 2, 3, 4]];
+        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 5]), Some((3, 1)));
+        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 4]), Some((3, 1)));
+        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 4, 0]), Some((4, 3)));
+        assert_eq!(longest_prefix(p.iter().copied(), &[7, 1, 2]), None);
+        assert_eq!(longest_prefix([&[][..]].into_iter(), &[1]), None);
+        let t = std::time::Instant::now();
+        let later = t + std::time::Duration::from_secs(1);
+        assert_eq!(oldest([later, t, later].into_iter()), Some(1));
+        assert_eq!(oldest(std::iter::empty()), None);
+    }
 
     #[test]
     fn a_stale_host_copy_never_restores_a_newer_state() {
@@ -1585,6 +1756,7 @@ mod tests {
                 marks,
                 queued,
                 yields,
+                anchors: Vec::new(),
             };
             let (mut st, mut fin) = (Stats::default(), None);
             let kept = emit_round(&job, &mut st, acc, next, &mut fin);

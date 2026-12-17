@@ -404,6 +404,13 @@ impl Qwen4Chat {
     /// The prompt of a chat request with the generation prompt (`<|im_start|>assistant\n<think>`, and
     /// `</think>` when the effort is off).
     pub fn render(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<Vec<u32>, String> {
+        self.render_anchored(messages, tools, opt).map(|(ids, _)| ids)
+    }
+
+    /// Q4-26: [`Qwen4Chat::render`] and where its leading system turns end, ascending: the effort and tools turn, then (when there
+    /// are any) the system and developer messages before the first other one. A client sends the first alike in every
+    /// conversation, the second in every conversation of one setting (a working directory may be in it).
+    pub fn render_anchored(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<(Vec<u32>, Vec<usize>), String> {
         let msgs = normalize_messages(messages, opt.preserve_thinking)?;
         let tools = normalize_tools(tools)?;
         let mut out = Vec::new();
@@ -416,8 +423,12 @@ impl Qwen4Chat {
             self.tools_block(&mut out, &tools)?;
         }
         self.sp(&mut out, &format!("{IM_END}\n"))?;
+        let first = out.len();
+        let (mut anchor, mut lead) = (first, true);
         for m in &msgs {
-            match m.get("role").and_then(Value::as_str) {
+            let role = m.get("role").and_then(Value::as_str);
+            lead &= role == Some("system");
+            match role {
                 Some("system") => {
                     self.sp(&mut out, &format!("{IM_START}system\n"))?;
                     self.content(&mut out, m.get("content"))?;
@@ -436,13 +447,16 @@ impl Qwen4Chat {
                 Some("assistant") => self.assistant(&mut out, m)?,
                 r => return Err(format!("unsupported message role {r:?}")),
             }
+            if lead {
+                anchor = out.len();
+            }
         }
         self.sp(&mut out, &format!("{IM_START}assistant\n"))?;
         self.sp(&mut out, THINK_O)?;
         if opt.effort == Effort::Off {
             self.sp(&mut out, THINK_C)?;
         }
-        Ok(out)
+        Ok((out, if anchor > first { vec![first, anchor] } else { vec![first] }))
     }
 
     /// The data segments of a content field (each part its own segment).
@@ -1116,6 +1130,35 @@ mod tests {
 
     fn text(q: &Qwen4Chat, ids: &[u32]) -> String {
         ids.iter().map(|&i| if i < 128 { (i as u8 as char).to_string() } else { format!("[{}]", q.tok.id_to_token(i).unwrap()) }).collect()
+    }
+
+    #[test]
+    fn anchor_ends_the_leading_system_turns() {
+        // Q4-26: the effort and tools turn, then the system and developer messages before the first other one.
+        let q = toy();
+        let opt = || Options { effort: Effort::High, preserve_thinking: true };
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+        let a = json!([{"role": "system", "content": "be brief"}, {"role": "developer", "content": "sandbox: none"}, {"role": "user", "content": "hi"}, {"role": "system", "content": "late"}]);
+        let b = json!([{"role": "system", "content": "be brief"}, {"role": "developer", "content": "sandbox: none"}, {"role": "user", "content": "other"}]);
+        let (ia, aa) = q.render_anchored(&a, Some(&tools), opt()).unwrap();
+        let (ib, ab) = q.render_anchored(&b, Some(&tools), opt()).unwrap();
+        assert_eq!(aa, ab);
+        assert_eq!(aa.len(), 2);
+        let (n1, na) = (aa[0], aa[1]);
+        assert!(n1 < na);
+        assert_eq!(ia[..na], ib[..na]);
+        assert_ne!(ia[na..], ib[na..]);
+        assert_eq!(ia, q.render(&a, Some(&tools), opt()).unwrap());
+        // No leading system message: the first turn only, the same first anchor; another system message: the first anchor stays.
+        let (ic, ac) = q.render_anchored(&json!([{"role": "user", "content": "hi"}, {"role": "system", "content": "late"}]), Some(&tools), opt()).unwrap();
+        assert_eq!(ac, vec![n1]);
+        assert_eq!(ia[..n1], ic[..n1]);
+        let (ie, ae) = q.render_anchored(&json!([{"role": "system", "content": "other"}, {"role": "user", "content": "hi"}]), Some(&tools), opt()).unwrap();
+        assert_eq!(ae[0], n1);
+        assert_eq!(ia[..n1], ie[..n1]);
+        // Only system messages: the anchors are before the assistant's turn.
+        let (id, ad) = q.render_anchored(&json!([{"role": "system", "content": "be brief"}]), None, opt()).unwrap();
+        assert!(ad.iter().all(|&n| n < id.len()));
     }
 
     #[test]

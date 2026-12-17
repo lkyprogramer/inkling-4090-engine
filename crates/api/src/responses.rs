@@ -734,7 +734,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         Ok(r) => r,
         Err(e) => return e.respond(stream),
     };
-    let prompt = match q.render(&req.messages, Some(&req.tools), req.opt) {
+    let (prompt, anchors) = match q.render_anchored(&req.messages, Some(&req.tools), req.opt) {
         Ok(p) => p,
         Err(e) => return ApiErr::bad("input", e).respond(stream),
     };
@@ -770,7 +770,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
     }
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: app.proto.stop_ids(), use_draft, sampling: req.sampling, top_k: req.top_k, cancel, tx, trace, class, marks, queued, yields };
+    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: app.proto.stop_ids(), use_draft, sampling: req.sampling, top_k: req.top_k, cancel, tx, trace, class, marks, queued, yields, anchors };
     if let Err(e) = app.engine.submit(job) {
         return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream);
     }

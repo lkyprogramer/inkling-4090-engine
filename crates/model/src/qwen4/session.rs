@@ -1851,6 +1851,11 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// Q4-26: a shared prefix's chain: its history is the prefix (no prompt-end checkpoint).
+    pub fn prefix(tokens: Vec<u32>) -> Self {
+        Chain { hist: Some(tokens.clone()), ck_prompt: Vec::new(), ck: None, kv: tokens }
+    }
+
     /// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
     fn hit(&self, prompt: &[u32], ck: bool) -> usize {
         match &self.hist {

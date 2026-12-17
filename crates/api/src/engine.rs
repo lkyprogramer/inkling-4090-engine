@@ -172,6 +172,9 @@ pub struct Job {
     pub marks: Vec<u64>,
     pub queued: Instant,
     pub yields: u32,
+    /// Q4-26: where the prompt's leading system turns end (ascending; none when not known): ends of prefixes shared across
+    /// conversations.
+    pub anchors: Vec<usize>,
 }
 
 impl Job {
@@ -197,6 +200,7 @@ impl Job {
             marks,
             queued,
             yields,
+            anchors: Vec::new(),
         }
     }
 
@@ -629,6 +633,7 @@ mod queue_tests {
             marks: vec![],
             queued: Instant::now(),
             yields: 0,
+            anchors: Vec::new(),
         }
     }
 
