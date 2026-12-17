@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -129,6 +130,27 @@ impl JobReceiver {
                 return Err(mpsc::RecvError);
             } else {
                 p = self.0.ready.wait(p).unwrap();
+            }
+        }
+    }
+
+    /// Q4-24: [`JobReceiver::recv`] waiting at most `d`: Ok(None) when no job came by then.
+    pub(super) fn recv_timeout(&self, d: Duration) -> std::result::Result<Option<Job>, mpsc::RecvError> {
+        let deadline = Instant::now() + d;
+        let mut p = self.0.pending.lock().unwrap();
+        loop {
+            if let Some(job) = p.jobs.pop_front() {
+                if !job.cancelled_in_queue() {
+                    return Ok(Some(job));
+                }
+            } else if p.closed {
+                return Err(mpsc::RecvError);
+            } else {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                p = self.0.ready.wait_timeout(p, deadline - now).unwrap().0;
             }
         }
     }
@@ -413,6 +435,17 @@ mod queue_tests {
         assert_eq!(rx.recv().unwrap().prompt, [3]);
         drop(rx);
         assert!(q.submit(job(4)).is_err());
+    }
+
+    #[test]
+    fn recv_timeout_waits_at_most_its_time() {
+        // Q4-24: no job: None after the wait; a queued job comes back at once.
+        let (q, rx) = JobQueue::bounded(2);
+        let t = Instant::now();
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(30)), Ok(None)));
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        q.submit(job(5)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().prompt, [5]);
     }
 
     #[test]

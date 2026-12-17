@@ -11,6 +11,7 @@ pub mod config;
 pub mod draft;
 pub mod draft_ref;
 pub mod gdn_ref;
+pub mod hostpark;
 pub mod loop_ref;
 pub mod memory;
 pub mod model_ref;

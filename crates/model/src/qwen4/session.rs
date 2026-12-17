@@ -57,8 +57,9 @@
 //! ([`LoopFault`]) into a looped session, and [`TxnFault::SkipExtraPassRestore`] leaves the extra
 //! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
 
-use super::config::{GateKind, LayerKind, Qwen4Spec};
+use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
 use super::draft::{GpuDraft, ProposalDetail};
+use super::hostpark::{Extent, HostStore};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
 use super::mtp_ref::HNorm;
@@ -67,7 +68,7 @@ use super::ple_hash::PleHash;
 use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, Event, PinnedBuffer, Stream};
+use astral_gpu::{Context, Dev, DeviceBuffer, DeviceCopy, Event, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
@@ -78,6 +79,7 @@ use astral_loader::Gguf;
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 fn bad(m: String) -> AstralError {
@@ -1643,6 +1645,153 @@ impl Checkpoint {
     }
 }
 
+/// Q4-24: one device buffer's first `elems` elements in a host extent.
+#[derive(Clone, Copy, Debug)]
+struct HostPart {
+    e: Extent,
+    elems: usize,
+}
+
+/// Q4-24: a [`Checkpoint`] in host extents, its parts in [`Checkpoint::parts`] order.
+struct HostCk {
+    pos: u32,
+    resets: u64,
+    ple_history: Vec<i64>,
+    parts: Vec<HostPart>,
+}
+
+/// Q4-24 (`ASTRAL_Q4_HOST_PARK`): a parked state in page-locked host memory ([`Session::park_to_host`],
+/// [`Session::park_host_direct`]) with its conversation's prompt-end checkpoint; back by [`Session::unpark_host`], bit for bit.
+pub struct HostParked {
+    ck: HostCk,
+    /// Per QSA layer: the K and V rows below the boundary (and with FP8 their scales).
+    kv: Vec<Vec<HostPart>>,
+    bkeys: Vec<HostPart>,
+    chain: Option<HostCk>,
+}
+
+impl HostParked {
+    /// The boundary it holds.
+    pub fn pos(&self) -> u32 {
+        self.ck.pos
+    }
+
+    /// Whether it holds the conversation's prompt-end checkpoint.
+    pub fn has_chain_checkpoint(&self) -> bool {
+        self.chain.is_some()
+    }
+
+    /// Host bytes it holds.
+    pub fn bytes(&self) -> usize {
+        self.parts().map(|p| p.e.len).sum()
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &HostPart> {
+        self.ck.parts.iter().chain(self.kv.iter().flatten()).chain(&self.bkeys).chain(self.chain.iter().flat_map(|c| &c.parts))
+    }
+
+    /// Its extents back to `hs` (once every copy into or out of them has completed).
+    pub fn release(self, hs: &mut HostStore) {
+        for p in self.parts() {
+            hs.free(p.e);
+        }
+    }
+}
+
+/// Q4-24: device buffers copied into new host extents on one stream; [`ToHost::undo`] gives them back.
+struct ToHost<'a> {
+    hs: &'a mut HostStore,
+    st: &'a Stream,
+    got: Vec<HostPart>,
+    /// Whether a new host chunk may be taken now ([`HostStore::alloc`]).
+    grow: bool,
+}
+
+impl ToHost<'_> {
+    /// The first `elems` elements of `b` into a new extent; false when none fits.
+    fn put<T: DeviceCopy>(&mut self, b: &DeviceBuffer<T>, elems: usize) -> Result<bool> {
+        let Some(e) = self.hs.alloc(elems * size_of::<T>(), self.grow) else { return Ok(false) };
+        self.got.push(HostPart { e, elems });
+        b.copy_range_to_host_async(0, elems, self.hs.mem_mut(e.chunk)?, e.off, self.st)?;
+        Ok(true)
+    }
+
+    fn ck(&mut self, ck: &Checkpoint) -> Result<Option<HostCk>> {
+        let k = self.got.len();
+        for b in ck.parts() {
+            if !self.put(b, b.len())? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(HostCk { pos: ck.pos, resets: ck.resets, ple_history: ck.ple_history.clone(), parts: self.got[k..].to_vec() }))
+    }
+
+    /// A parked state: `ck`, then per QSA layer its K / V rows and block keys below `ck`'s boundary, then `chain`.
+    fn state<'b>(&mut self, ck: &Checkpoint, layers: &[(&'b QsaKv, &'b DeviceBuffer<f32>)], q: &QsaSpec, chain: Option<&Checkpoint>) -> Result<Option<HostParked>> {
+        let n = ck.pos as usize;
+        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
+        let (e, s) = (n * kvh * hd, n * kvh);
+        let Some(hck) = self.ck(ck)? else { return Ok(None) };
+        let (mut kv, mut bkeys) = (Vec::with_capacity(layers.len()), Vec::with_capacity(layers.len()));
+        for &(x, b) in layers {
+            let k = self.got.len();
+            let ok = match x {
+                QsaKv::F16 { kc, vc } => self.put(kc, e)? && self.put(vc, e)?,
+                QsaKv::Fp8 { kc, vc, ks, vs } => self.put(kc, e)? && self.put(vc, e)? && self.put(ks, s)? && self.put(vs, s)?,
+            };
+            if !ok {
+                return Ok(None);
+            }
+            kv.push(self.got[k..].to_vec());
+            let nb = (n.div_ceil(cmp) * idim).min(b.len());
+            if !self.put(b, nb)? {
+                return Ok(None);
+            }
+            bkeys.push(self.got[self.got.len() - 1]);
+        }
+        let chain = match chain {
+            Some(c) => match self.ck(c)? {
+                Some(h) => Some(h),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some(HostParked { ck: hck, kv, bkeys, chain }))
+    }
+
+    /// Waits for the copies queued and gives every extent back.
+    fn undo(self) {
+        let _ = self.st.synchronize();
+        for p in self.got {
+            self.hs.free(p.e);
+        }
+    }
+}
+
+/// Q4-24: `p`'s elements back into the first ones of `b` (exactly `want` of them), on `st`.
+fn from_host<T: DeviceCopy>(b: &mut DeviceBuffer<T>, p: &HostPart, want: usize, hs: &HostStore, st: &Stream) -> Result<()> {
+    if p.elems != want {
+        return Err(bad(format!("host part of {} elements for {want}", p.elems)));
+    }
+    b.copy_range_from_host_async(0, hs.mem(p.e.chunk)?, p.e.off, want, st)
+}
+
+/// Q4-24: `h` into `ck` (of the same shapes), on `st`.
+fn ck_from_host(ck: &mut Checkpoint, h: &HostCk, hs: &HostStore, st: &Stream) -> Result<()> {
+    for (b, p) in ck.parts_mut().zip(&h.parts) {
+        let n = b.len();
+        from_host(b, p, n, hs, st)?;
+    }
+    ck.ple_history.clone_from(&h.ple_history);
+    (ck.pos, ck.resets) = (h.pos, h.resets);
+    Ok(())
+}
+
+/// Q4-24: whether `h` has `ck`'s parts (count and lengths).
+fn same_shape(h: &HostCk, ck: &Checkpoint) -> bool {
+    h.parts.len() == ck.parts().count() && h.parts.iter().zip(ck.parts()).all(|(p, b)| p.elems == b.len())
+}
+
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most candidates [`Session::cand_rows`] returns for one row.
 pub const SAMPLE_CAP: usize = 4096;
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most `astral_q4_sample_cand` launches [`Session::cand_rows`] makes.
@@ -1729,6 +1878,27 @@ impl Chain {
     /// Device bytes of its checkpoint.
     pub fn bytes(&self) -> usize {
         self.ck.as_ref().map_or(0, |c| 4 * c.floats())
+    }
+
+    /// Q4-24: [`Chain::hit`] with or without the rewind to the prompt-end checkpoint (a host-parked conversation holds it on the
+    /// host, not here).
+    pub fn hit_with(&self, prompt: &[u32], ck: bool) -> usize {
+        self.hit(prompt, ck)
+    }
+
+    /// Q4-24: the prompt-end checkpoint taken out (its device memory goes with it).
+    pub fn take_checkpoint(&mut self) -> Option<Checkpoint> {
+        self.ck.take()
+    }
+
+    /// Q4-24: the prompt-end checkpoint back (restored from the host).
+    pub fn put_checkpoint(&mut self, ck: Option<Checkpoint>) {
+        self.ck = ck;
+    }
+
+    /// Q4-24: the prompt-end checkpoint, when the chain holds one.
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.ck.as_ref()
     }
 }
 
@@ -2276,6 +2446,16 @@ struct LoopScratch {
     lr: DeviceBuffer<f32>,
     delta: DeviceBuffer<f32>,
     shat: DeviceBuffer<f32>,
+}
+
+/// Q4-24 diagnostics: the host table reads of [`Session::prepare`] (embedding and PLE rows, from the weight files through the
+/// page cache) since the last [`take_host_rows`]: calls, total and longest nanoseconds (process-wide: one engine per process).
+static HOST_ROWS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Q4-24: the host table reads since the last call (calls, total ms, longest ms), counted from zero again.
+pub fn take_host_rows() -> (u64, f64, f64) {
+    let [n, ns, max] = HOST_ROWS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    (n, ns as f64 / 1e6, max as f64 / 1e6)
 }
 
 pub struct Session {
@@ -2966,6 +3146,117 @@ impl Session {
             }
             c.resets = self.resets;
         }
+        Ok(())
+    }
+
+    /// Q4-24 (`ASTRAL_Q4_HOST_PARK`): `p` and its conversation's prompt-end checkpoint `chain` copied into host extents of `hs` on `copy`
+    /// (asynchronous: the caller keeps `p` and `chain` alive and waits on `copy` before it reads the copy or drops them).
+    /// None when `hs` has no room (nothing is held then); `grow`: new host chunks may be taken for it now.
+    pub fn park_to_host(&self, p: &Parked, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, grow: bool) -> Result<Option<HostParked>> {
+        let layers: Vec<(&QsaKv, &DeviceBuffer<f32>)> = p.kv.iter().zip(&p.bkeys).collect();
+        // The copies start after the work queued so far on the session's stream (which wrote `p` and `chain`).
+        let ready = Event::new_untimed(&self.ctx)?;
+        ready.record(&self.stream)?;
+        copy.wait_event(&ready)?;
+        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow };
+        match t.state(&p.ck, &layers, &self.w.spec.qsa, chain) {
+            Ok(Some(h)) => Ok(Some(h)),
+            r => {
+                t.undo();
+                r
+            }
+        }
+    }
+
+    /// Q4-24: [`Session::park`] straight into host extents of `hs` (when the device cannot hold the parked copy): returns once
+    /// the copies are done. None when `hs` has no room.
+    pub fn park_host_direct(&mut self, chain: Option<&Checkpoint>, hs: &mut HostStore) -> Result<Option<HostParked>> {
+        let mut ck = None;
+        self.checkpoint(&mut ck)?;
+        let ck = ck.ok_or_else(|| bad("park: no checkpoint".into()))?;
+        let mut layers = Vec::with_capacity(self.qsa.len());
+        for m in &self.qsa {
+            let MixState::Qsa { kv, bkeys, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            layers.push((kv, bkeys));
+        }
+        let mut t = ToHost { hs, st: &self.stream, got: Vec::new(), grow: true };
+        let r = t.state(&ck, &layers, &self.w.spec.qsa, chain);
+        // The copies read the live state and `ck`, which goes at the end of this call.
+        let w = self.stream.synchronize();
+        match (r, w) {
+            (Ok(Some(h)), Ok(())) => Ok(Some(h)),
+            (r, w) => {
+                t.undo();
+                w?;
+                r
+            }
+        }
+    }
+
+    /// Q4-24: back to a host-parked state, as [`Session::unpark`]: the K / V rows and block keys go straight into the session's
+    /// buffers, the rest through a device checkpoint, which then holds the conversation's prompt-end checkpoint (in `chain`; None
+    /// when `h` has none). Returns once done (also after a failure); `h` can be released then.
+    pub fn unpark_host(&mut self, h: &HostParked, hs: &HostStore, chain: &mut Option<Checkpoint>) -> Result<()> {
+        let r = self.unpark_host_copies(h, hs, chain);
+        // The copies read `h`'s host memory: they end before the caller can give it back.
+        let w = self.stream.synchronize();
+        r.and(w)
+    }
+
+    fn unpark_host_copies(&mut self, h: &HostParked, hs: &HostStore, chain: &mut Option<Checkpoint>) -> Result<()> {
+        if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
+            return Err(bad("unpark: an open step, an MTP draft or a looped plan".into()));
+        }
+        let n = h.ck.pos as usize;
+        let q = &self.w.spec.qsa;
+        let (kvh, hd) = (q.kv_heads as usize, q.head_dim as usize);
+        if n > self.capacity as usize || h.kv.len() != self.qsa.len() || h.bkeys.len() != self.qsa.len() {
+            return Err(bad(format!("unpark at {n}: not this session's state")));
+        }
+        // A device checkpoint of this session's shapes (holding its current state, overwritten below).
+        let mut tmp = None;
+        self.checkpoint(&mut tmp)?;
+        let mut tmp = tmp.ok_or_else(|| bad("unpark: no checkpoint".into()))?;
+        if !same_shape(&h.ck, &tmp) || h.chain.as_ref().is_some_and(|c| !same_shape(c, &tmp) || c.pos > h.ck.pos) {
+            return Err(bad(format!("unpark at {n}: not this session's state")));
+        }
+        let (e, s) = (n * kvh * hd, n * kvh);
+        // A failure part-way leaves the session poisoned (reset() clears it).
+        self.poisoned = true;
+        for (m, (parts, b)) in self.qsa.iter_mut().zip(h.kv.iter().zip(&h.bkeys)) {
+            let MixState::Qsa { kv, bkeys, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            match (kv, parts.as_slice()) {
+                (QsaKv::F16 { kc, vc }, [a, b2]) => {
+                    from_host(kc, a, e, hs, &self.stream)?;
+                    from_host(vc, b2, e, hs, &self.stream)?;
+                }
+                (QsaKv::Fp8 { kc, vc, ks, vs }, [a, b2, c, d]) => {
+                    from_host(kc, a, e, hs, &self.stream)?;
+                    from_host(vc, b2, e, hs, &self.stream)?;
+                    from_host(ks, c, s, hs, &self.stream)?;
+                    from_host(vs, d, s, hs, &self.stream)?;
+                }
+                _ => return Err(bad("host K / V parts of another kind".into())),
+            }
+            let nb = b.elems.min(bkeys.len());
+            from_host(bkeys, b, nb, hs, &self.stream)?;
+        }
+        ck_from_host(&mut tmp, &h.ck, hs, &self.stream)?;
+        self.poisoned = false;
+        self.load_checkpoint(&tmp)?;
+        self.resets += 1;
+        *chain = match &h.chain {
+            Some(c) => {
+                ck_from_host(&mut tmp, c, hs, &self.stream)?;
+                tmp.resets = self.resets;
+                Some(tmp)
+            }
+            None => None,
+        };
         Ok(())
     }
 
@@ -3780,9 +4071,26 @@ impl Session {
         Ok(pieces.iter().map(|p| p.2).sum())
     }
 
+    /// Q4-24: bytes of the host tables [`Self::prepare`] reads rows of (embedding and PLE): they stay in the page cache, which
+    /// the host tier for parked conversations leaves them.
+    pub fn host_table_bytes(&self) -> u64 {
+        self.host_table_ranges().iter().map(|r| r.2).sum()
+    }
+
+    /// Q4-24: where the host tables are: (file, offset, length) of the embedding tensor and of each PLE part.
+    pub fn host_table_ranges(&self) -> Vec<(std::path::PathBuf, u64, u64)> {
+        let set = &*self.w.set;
+        let mut names = vec![format!("{PREFIX}embed_tokens.weight")];
+        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
+            names.extend(p.parts.iter().map(|l| l.tensor().name.clone()));
+        }
+        names.iter().filter_map(|n| Some((set.dir().join(set.shard_of(n)?), set.tensor(n)?.offset, set.tensor(n)?.len))).collect()
+    }
+
     /// The host side of [`Self::upload`]: embedding rows and PLE rows of `tokens` after PLE history `hist` (left unchanged;
     /// the history after them is returned in the result).
     fn prepare(&self, tokens: &[u32], hist: &[i64]) -> Result<Staged> {
+        let t0 = std::time::Instant::now();
         let s = &self.w.spec;
         let h = s.hidden as usize;
         let emb_name = format!("{PREFIX}embed_tokens.weight");
@@ -3828,6 +4136,10 @@ impl Session {
             }
             ple = Some(bytes);
         }
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        HOST_ROWS[0].fetch_add(1, Ordering::Relaxed);
+        HOST_ROWS[1].fetch_add(ns, Ordering::Relaxed);
+        HOST_ROWS[2].fetch_max(ns, Ordering::Relaxed);
         Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple, preloaded: false })
     }
 

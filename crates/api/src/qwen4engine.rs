@@ -8,13 +8,15 @@
 
 use crate::engine::{Engine, Event, Job};
 use astral_core::{AstralError, Result};
+use astral_gpu::{Context, Event as GpuEvent, Stream};
 use astral_model::qwen4::draft_ref::DraftSpec;
-use astral_model::qwen4::session::{Chain, Parked, PrefixCache, Session, Weights, END_MARKS};
+use astral_model::qwen4::hostpark::{self, HostStore};
+use astral_model::qwen4::session::{Chain, HostParked, Parked, PrefixCache, Session, Weights, END_MARKS};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
@@ -60,7 +62,8 @@ struct Backend {
 }
 
 /// Q4-23: conversations parked on the device ([`Session::park`]), so that a request of one of them (the main session's after a
-/// subagent's, or a subagent's after another's) continues it instead of a cold prefill.
+/// subagent's, or a subagent's after another's) continues it instead of a cold prefill. Q4-24 (`ASTRAL_Q4_HOST_PARK`): and below
+/// them a host tier ([`HostTier`]): a conversation that needs to leave the device goes there instead of being dropped.
 struct Park {
     lanes: Vec<Lane>,
     /// Device bytes the parked states may take (`ASTRAL_Q4_PARK`, MiB).
@@ -68,17 +71,116 @@ struct Park {
     /// A conversation is parked when a request would leave at least this many of its tokens (`ASTRAL_Q4_PARK_MIN`, default 8192).
     min: usize,
     clock: u64,
+    /// Q4-24: the version the next parked state takes (each park makes a new one).
+    ver: u64,
+    host: Option<HostTier>,
+    /// Q4-24: lanes the last switch moved to the host and dropped, for the request log.
+    moves: (usize, usize),
+    /// Q4-24: the last switch's milliseconds in demotions (host copies waited for or made, chunks taken at once) and in the
+    /// restore from the host, for the request log.
+    split_ms: (f64, f64),
+    /// Q4-24: device-parked states let go of (unparked or dropped) while their host copies were still being written: their memory
+    /// goes once those copies end ([`Park::reap`]), so that the request does not wait for them.
+    retiring: Vec<(Parked, HostCopy)>,
+}
+
+/// Q4-24 (`ASTRAL_Q4_HOST_PARK=<MiB>`, with PARK): parked states in page-locked host memory, taken as needed.
+struct HostTier {
+    hs: HostStore,
+    /// The stream host copies of device-parked states are written on, after a request ([`Park::write_behind`]).
+    copy: Stream,
+    ctx: Arc<Context>,
+    /// An empty host chunk goes back after this long (`ASTRAL_Q4_HOST_PARK_IDLE`, s, default 600).
+    idle: Duration,
+    /// A host-parked conversation unused this long is dropped (`ASTRAL_Q4_HOST_PARK_TTL`, s, default 7200).
+    ttl: Duration,
+    /// Host-parked conversations are dropped while the host's available memory is under this many bytes: the floor plus the host
+    /// tables ([`Session::host_table_bytes`]), whose page cache it counts.
+    press: usize,
+    /// `ASTRAL_Q4_HOST_PARK_AHEAD=1` (default off): every device-parked state is copied to the host after the request that parked
+    /// it ([`Park::write_behind`]) with chunks for the whole device budget held ahead, so that a demotion only frees device memory.
+    /// Off: a state is copied when it is demoted (at once), and after the first demotion the chunks the next one needs are held
+    /// ahead.
+    ahead: bool,
 }
 
 struct Lane {
     chain: Chain,
-    state: Parked,
+    state: Tier,
     used: u64,
+    /// Q4-24: the version of the parked state.
+    ver: u64,
+    at: Instant,
+}
+
+/// Q4-24: where a parked state is (a few lanes at a time: the variants' sizes do not matter).
+#[allow(clippy::large_enum_variant)]
+enum Tier {
+    /// On the device; `copy`: its host copy, written or being written.
+    Dev { p: Parked, copy: Option<HostCopy> },
+    /// Only on the host (the chain's prompt-end checkpoint too).
+    Host(HostParked),
+}
+
+/// Q4-24: a host copy of a device-parked state, written on the copy stream before `done`.
+struct HostCopy {
+    h: HostParked,
+    state: CopyState,
+    done: GpuEvent,
+}
+
+impl HostCopy {
+    /// Waits for its copies.
+    fn settle(&mut self) -> Result<()> {
+        if !self.state.complete {
+            self.done.synchronize()?;
+            self.state = self.state.completed();
+        }
+        Ok(())
+    }
+}
+
+/// Q4-24: a host copy's version (the parked state's when the copy was queued) and whether its copies have completed. A copy
+/// restores a lane only when both hold: complete, and of the lane's version now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyState {
+    ver: u64,
+    complete: bool,
+}
+
+impl CopyState {
+    fn issued(ver: u64) -> Self {
+        Self { ver, complete: false }
+    }
+
+    fn completed(self) -> Self {
+        Self { complete: true, ..self }
+    }
+
+    fn restorable(self, ver: u64) -> bool {
+        self.complete && self.ver == ver
+    }
 }
 
 impl Lane {
+    /// Device bytes it holds.
     fn bytes(&self) -> usize {
-        self.state.bytes() + self.chain.bytes()
+        match &self.state {
+            Tier::Dev { p, .. } => p.bytes() + self.chain.bytes(),
+            Tier::Host(_) => 0,
+        }
+    }
+
+    /// Prompt tokens `prompt` would skip on it.
+    fn hit(&self, prompt: &[u32]) -> usize {
+        match &self.state {
+            Tier::Dev { .. } => self.chain.hit_of(prompt),
+            Tier::Host(h) => self.chain.hit_with(prompt, h.has_chain_checkpoint()),
+        }
+    }
+
+    fn on_device(&self) -> bool {
+        matches!(self.state, Tier::Dev { .. })
     }
 }
 
@@ -88,38 +190,272 @@ const PARK_STALE: u64 = 64;
 /// Device bytes left free beside a new parked state (the next prompt-end checkpoint and other small allocations).
 const PARK_SLACK: usize = 256 << 20;
 
+/// Q4-23 / Q4-24: the lane that goes first when room is needed, of `(index, last use, held tokens)`: a stale one (unused for more
+/// than PARK_STALE requests at `clock`) first, then the one holding the fewest tokens (the cheapest to prefill again).
+fn first_to_go(clock: u64, lanes: impl Iterator<Item = (usize, u64, usize)>) -> Option<usize> {
+    lanes.min_by_key(|&(_, used, held)| (clock.saturating_sub(used) <= PARK_STALE, held)).map(|(i, _, _)| i)
+}
+
 impl Park {
+    /// Device bytes of the parked states (those let go of whose copies have not ended too).
     fn bytes(&self) -> usize {
-        self.lanes.iter().map(Lane::bytes).sum()
+        self.lanes.iter().map(Lane::bytes).sum::<usize>() + self.retiring.iter().map(|(p, _)| p.bytes()).sum::<usize>()
     }
 
-    /// Drops parked states until `need` more bytes fit: stale ones first, then the shortest (cheapest to prefill again).
-    fn make_room(&mut self, need: usize) -> usize {
-        let mut gone = 0;
-        while self.bytes() + need > self.budget && self.drop_one() {
-            gone += 1;
+    /// Q4-24: lanes on the device and their bytes; lanes on the host, host bytes in use and taken.
+    fn stats(&self) -> ((usize, usize), (usize, usize, usize)) {
+        let dev = self.lanes.iter().filter(|l| l.on_device()).count();
+        let host = self.host.as_ref().map_or((0, 0, 0), |h| (self.lanes.len() - dev, h.hs.used(), h.hs.allocated()));
+        ((dev, self.bytes()), host)
+    }
+
+    fn victim(&self, on_device: bool) -> Option<usize> {
+        first_to_go(self.clock, self.lanes.iter().enumerate().filter(|(_, l)| l.on_device() == on_device).map(|(i, l)| (i, l.used, l.chain.held())))
+    }
+
+    /// Moves device-parked states to the host (or drops them) until `need` more device bytes fit the budget; the states let go of
+    /// are waited for only when nothing else can go.
+    fn make_room(&mut self, s: &Session, need: usize) -> Result<()> {
+        self.reap(false);
+        while self.bytes() + need > self.budget {
+            if !self.demote_one(s)? && !self.reap(true) {
+                break;
+            }
         }
-        gone
+        Ok(())
     }
 
-    /// Drops the parked state [`Park::make_room`] would drop first; false when there is none.
-    fn drop_one(&mut self) -> bool {
-        let clock = self.clock;
-        let Some(i) = (0..self.lanes.len()).min_by_key(|&i| (clock.saturating_sub(self.lanes[i].used) <= PARK_STALE, self.lanes[i].chain.held())) else {
-            return false;
+    /// As [`Park::make_room`], until the device has `need` bytes free.
+    fn free_device(&mut self, s: &Session, need: usize) -> Result<()> {
+        self.reap(false);
+        while s.device_free()? < need {
+            if !self.demote_one(s)? && !self.reap(true) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Q4-24: frees the states let go of whose copies have ended (with `wait`: all, after waiting). Returns whether any was freed.
+    fn reap(&mut self, wait: bool) -> bool {
+        let Some(ht) = self.host.as_mut() else { return false };
+        let n = self.retiring.len();
+        let mut keep = Vec::new();
+        for (p, c) in self.retiring.drain(..) {
+            match if wait { c.done.synchronize().map(|()| true) } else { c.done.query() } {
+                Ok(true) => {
+                    drop(p);
+                    c.h.release(&mut ht.hs);
+                }
+                Ok(false) => keep.push((p, c)),
+                Err(e) => {
+                    // The copy may still read p and write c.h: keep both (leaked) rather than free memory in use.
+                    eprintln!("astral: host copy wait failed ({e}); its memory is kept");
+                    std::mem::forget(p);
+                    std::mem::forget(c);
+                }
+            }
+        }
+        self.retiring = keep;
+        self.retiring.len() < n
+    }
+
+    /// Q4-24: free host bytes to hold ahead while a conversation was parked within the host tier's idle time (else none): with
+    /// AHEAD the device budget (every device-parked state can be copied without taking a chunk), else, once the host tier is in
+    /// use, the bytes of the state the next demotion takes.
+    fn host_want(&self) -> usize {
+        let Some(ht) = self.host.as_ref() else { return 0 };
+        if !self.lanes.iter().any(|l| l.at.elapsed() < ht.idle) {
+            return 0;
+        }
+        if ht.ahead {
+            self.budget
+        } else if ht.hs.allocated() > 0 {
+            self.victim(true).map_or(0, |i| self.lanes[i].bytes())
+        } else {
+            0
+        }
+    }
+
+    /// Q4-24: frees what [`Park::reap`] can without waiting, and takes host chunks ahead ([`HostStore::grow_ahead`]); a new chunk
+    /// is started only with `spawn` (when a request starts).
+    fn upkeep(&mut self, spawn: bool) {
+        self.reap(false);
+        let want = self.host_want();
+        if let Some(ht) = self.host.as_mut() {
+            ht.hs.grow_ahead(want, spawn);
+        }
+    }
+
+    /// Q4-24: whether upkeep has work in flight (a chunk being taken, a copy to wait for).
+    fn busy(&self) -> bool {
+        !self.retiring.is_empty() || self.host.as_ref().is_some_and(|h| h.hs.growing())
+    }
+
+    /// The device-parked state [`first_to_go`] picks off the device: to the host when the host tier holds it, else dropped. False
+    /// when none is on the device.
+    fn demote_one(&mut self, s: &Session) -> Result<bool> {
+        let Some(i) = self.victim(true) else { return Ok(false) };
+        let t = Instant::now();
+        let moved = self.move_to_host(s, i);
+        self.split_ms.0 += t.elapsed().as_secs_f64() * 1e3;
+        if moved? {
+            self.moves.0 += 1;
+        } else {
+            self.discard(i);
+            self.moves.1 += 1;
+        }
+        Ok(true)
+    }
+
+    /// Q4-24: lane `i` (on the device) to the host: its written-back copy when complete and of its version, else a copy now
+    /// (host-parked lanes dropped for room). False when the host tier cannot hold it.
+    fn move_to_host(&mut self, s: &Session, i: usize) -> Result<bool> {
+        let Some(ht) = self.host.as_mut() else { return Ok(false) };
+        let ver = self.lanes[i].ver;
+        let copy = match &mut self.lanes[i].state {
+            Tier::Dev { copy, .. } => copy.take(),
+            Tier::Host(_) => return Ok(true),
         };
-        self.lanes.remove(i);
-        true
+        let mut got = None;
+        if let Some(mut c) = copy {
+            c.settle()?;
+            if c.state.restorable(ver) {
+                got = Some(c.h);
+            } else {
+                c.h.release(&mut ht.hs);
+            }
+        }
+        let h = match got {
+            Some(h) => h,
+            None => match self.copy_now(s, i)? {
+                Some(h) => h,
+                None => return Ok(false),
+            },
+        };
+        let i = self.lanes.iter().position(|l| l.ver == ver).ok_or_else(|| AstralError::Invalid("host park: lane gone".into()))?;
+        let lane = &mut self.lanes[i];
+        drop(lane.chain.take_checkpoint());
+        lane.state = Tier::Host(h);
+        Ok(true)
+    }
+
+    /// Q4-24: a host copy of device-parked lane `i`, made now (returns once done); host-parked lanes are dropped while the host tier
+    /// has no room for it. None when it still has none.
+    fn copy_now(&mut self, s: &Session, mut i: usize) -> Result<Option<HostParked>> {
+        loop {
+            let Some(ht) = self.host.as_mut() else { return Ok(None) };
+            let lane = &self.lanes[i];
+            let Tier::Dev { p, .. } = &lane.state else { return Ok(None) };
+            if let Some(h) = s.park_to_host(p, lane.chain.checkpoint(), &mut ht.hs, &ht.copy, true)? {
+                ht.copy.synchronize()?;
+                return Ok(Some(h));
+            }
+            let Some(j) = self.victim(false) else { return Ok(None) };
+            self.discard(j);
+            self.moves.1 += 1;
+            if j < i {
+                i -= 1;
+            }
+        }
+    }
+
+    /// Q4-24: the session's state straight to the host (when the device cannot hold it), host-parked lanes dropped for room.
+    fn park_direct(&mut self, s: &mut Session, chain: &Chain) -> Result<Option<HostParked>> {
+        loop {
+            let Some(ht) = self.host.as_mut() else { return Ok(None) };
+            if let Some(h) = s.park_host_direct(chain.checkpoint(), &mut ht.hs)? {
+                return Ok(Some(h));
+            }
+            let Some(j) = self.victim(false) else { return Ok(None) };
+            self.discard(j);
+            self.moves.1 += 1;
+        }
+    }
+
+    /// Drops lane `j` (its host memory back once its copies are done).
+    fn discard(&mut self, j: usize) {
+        let l = self.lanes.remove(j);
+        self.release(l.state);
+    }
+
+    /// Lets go of a parked state: a device one whose host copy is still being written goes once the copy ends ([`Park::reap`]).
+    fn release(&mut self, t: Tier) {
+        let Some(ht) = self.host.as_mut() else { return };
+        match t {
+            Tier::Dev { p, copy: Some(c) } => {
+                self.retiring.push((p, c));
+                self.reap(false);
+            }
+            Tier::Dev { copy: None, .. } => {}
+            Tier::Host(h) => h.release(&mut ht.hs),
+        }
+    }
+
+    /// Q4-24: after a request: host copies of the device-parked states that have none (as far as the chunks held have room: no
+    /// chunk is taken and nothing is dropped for them), queued on the copy stream. Returns how many.
+    fn write_behind(&mut self, s: &Session) -> Result<usize> {
+        let Some(ht) = self.host.as_mut().filter(|h| h.ahead) else { return Ok(0) };
+        let mut n = 0;
+        for l in &mut self.lanes {
+            let Tier::Dev { p, copy } = &mut l.state else { continue };
+            if copy.is_some() {
+                continue;
+            }
+            let Some(h) = s.park_to_host(p, l.chain.checkpoint(), &mut ht.hs, &ht.copy, false)? else { break };
+            let done = GpuEvent::new_untimed(&ht.ctx)?;
+            done.record(&ht.copy)?;
+            *copy = Some(HostCopy { h, state: CopyState::issued(l.ver), done });
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Q4-24: drops host-parked conversations unused for the TTL, and more while the host's available memory is under half the
+    /// floor; gives back host chunks empty for the idle time beyond what [`Park::host_want`] holds (all at once under that pressure).
+    fn tidy(&mut self) {
+        let want = self.host_want();
+        let Some(ht) = self.host.as_ref() else { return };
+        let (ttl, idle, press) = (ht.ttl, ht.idle, ht.press);
+        let now = Instant::now();
+        while let Some(j) = self.lanes.iter().position(|l| !l.on_device() && now.saturating_duration_since(l.at) >= ttl) {
+            self.discard(j);
+        }
+        let low = || hostpark::mem_available().is_some_and(|m| m < press);
+        while low() {
+            let Some(j) = self.victim(false) else { break };
+            self.discard(j);
+            if let Some(ht) = self.host.as_mut() {
+                ht.hs.release_idle(Duration::ZERO, 0);
+            }
+        }
+        if let Some(ht) = self.host.as_mut() {
+            let (after, keep) = if low() { (Duration::ZERO, 0) } else { (idle, want) };
+            ht.hs.release_idle(after, keep);
+        }
+    }
+}
+
+impl Drop for Park {
+    /// Host copies may still run into chunks the drop frees.
+    fn drop(&mut self) {
+        if let Some(h) = &self.host {
+            let _ = h.copy.synchronize();
+        }
     }
 }
 
 /// Q4-23: before `prompt`'s prefix lookup. Unparks the parked conversation that `prompt` continues (when it skips more than the
 /// session's own state would), and first parks the session's conversation when the request would leave at least `min` of its
-/// tokens. Returns what it did ("" for nothing).
+/// tokens. Returns what it did ("" for nothing). Q4-24: a state that does not fit the device goes to the host tier instead of being
+/// dropped, and a host-parked conversation comes back from there.
 fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]) -> Result<&'static str> {
     park.clock += 1;
+    park.moves = (0, 0);
+    park.split_ms = (0.0, 0.0);
+    park.upkeep(true);
     let here = pc.hit(prompt);
-    let best = park.lanes.iter().enumerate().map(|(i, l)| (l.chain.hit_of(prompt), i)).filter(|&(h, _)| h > here).max();
+    let best = park.lanes.iter().enumerate().map(|(i, l)| (l.hit(prompt), i)).filter(|&(h, _)| h > here).max();
     let held = pc.parkable(s);
     let lose = held.map_or(0, |n| n.saturating_sub(here));
     let keep = held.is_some() && lose >= park.min && (best.is_some() || here < park.min);
@@ -130,34 +466,70 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     let mut did = "";
     if keep && let Some(n) = held {
         // The budget counts the lanes without the target (its buffers go once it is unparked below), but until then they are still
-        // on the device: the copy must also fit in what the device has free now, with PARK_SLACK to spare. Lanes are dropped only
-        // when that lets it fit (the budget first, then the free memory).
+        // on the device: the copy must also fit in what the device has free now, with PARK_SLACK to spare. Lanes leave the device
+        // (Q4-24: to the host when it has a tier) only when that lets it fit (the budget first, then the free memory).
         let need = s.park_bytes(n);
         if need <= park.budget && s.device_free()? + park.bytes() >= need + PARK_SLACK {
-            park.make_room(need);
-            while s.device_free()? < need + PARK_SLACK && park.drop_one() {}
+            park.make_room(s, need)?;
+            park.free_device(s, need + PARK_SLACK)?;
         }
+        park.ver += 1;
+        let (ver, used, at) = (park.ver, park.clock, Instant::now());
         if park.bytes() + need <= park.budget && s.device_free()? >= need + PARK_SLACK {
             match s.park() {
-                Ok(state) => {
+                Ok(p) => {
                     let chain = pc.take_chain()?;
-                    park.lanes.push(Lane { chain, state, used: park.clock });
+                    park.lanes.push(Lane { chain, state: Tier::Dev { p, copy: None }, used, ver, at });
                     did = "parked";
                 }
                 Err(e) => eprintln!("astral: park of {n} tokens failed ({e}); the conversation is dropped"),
+            }
+        } else if park.host.is_some() {
+            let chain = pc.take_chain()?;
+            match park.park_direct(s, &chain) {
+                Ok(Some(h)) => {
+                    let mut chain = chain;
+                    drop(chain.take_checkpoint());
+                    park.lanes.push(Lane { chain, state: Tier::Host(h), used, ver, at });
+                    did = "parked-host";
+                }
+                Ok(None) => eprintln!("astral: no host room to park {n} tokens; the conversation is dropped"),
+                Err(e) => eprintln!("astral: host park of {n} tokens failed ({e}); the conversation is dropped"),
             }
         }
     }
     if let Some(mut l) = target {
         // The session's own conversation (if not parked) is overwritten from here.
         drop(pc.take_chain()?);
-        if let Err(e) = s.unpark(&l.state, l.chain.checkpoint_mut()) {
-            s.reset()?;
-            eprintln!("astral: unpark failed ({e}); cold start");
-            return Ok("unpark-failed");
+        match l.state {
+            Tier::Dev { p, copy } => {
+                let r = s.unpark(&p, l.chain.checkpoint_mut());
+                // The conversation runs on from here: its host copy is out of date (and given back once written).
+                park.release(Tier::Dev { p, copy });
+                if let Err(e) = r {
+                    s.reset()?;
+                    eprintln!("astral: unpark failed ({e}); cold start");
+                    return Ok("unpark-failed");
+                }
+                did = if did.is_empty() { "unparked" } else { "switched" };
+            }
+            Tier::Host(h) => {
+                let Some(ht) = park.host.as_mut() else { return Err(AstralError::Invalid("host-parked lane without a host tier".into())) };
+                let mut ck = None;
+                let t = Instant::now();
+                let r = s.unpark_host(&h, &ht.hs, &mut ck);
+                park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
+                h.release(&mut ht.hs);
+                if let Err(e) = r {
+                    s.reset()?;
+                    eprintln!("astral: unpark from the host failed ({e}); cold start");
+                    return Ok("unpark-failed");
+                }
+                l.chain.put_checkpoint(ck);
+                did = if did.is_empty() { "unparked-host" } else { "switched-host" };
+            }
         }
         pc.put_chain(l.chain)?;
-        did = if did.is_empty() { "unparked" } else { "switched" };
     }
     Ok(did)
 }
@@ -171,12 +543,25 @@ pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
             let (capacity, draft, k) = (b.s.capacity, b.s.draft().is_some(), b.block - 1);
             Ok((b, capacity, draft, k))
         },
-        |mut b, rx| {
-            while let Ok(job) = rx.recv() {
-                if let Err(e) = run_job(&mut b, &job) {
-                    let _ = job.tx.send(Event::Error(e.to_string()));
+        |mut b, rx| loop {
+            // Q4-24: with a host tier, the queue is polled each minute so that host memory goes back while no request comes (each
+            // second while a host chunk is being taken or a copy is to be waited for).
+            let busy = b.park.as_ref().is_some_and(Park::busy);
+            let job = match rx.recv_timeout(Duration::from_secs(if busy { 1 } else { 60 })) {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    if let Some(p) = b.park.as_mut() {
+                        p.upkeep(false);
+                        p.tidy();
+                    }
+                    continue;
                 }
+                Err(_) => break,
+            };
+            if let Err(e) = run_job(&mut b, &job) {
+                let _ = job.tx.send(Event::Error(e.to_string()));
             }
+            after_job(&mut b);
         },
     )
 }
@@ -276,6 +661,44 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         let n = s.warm_host_tables(4)?;
         eprintln!("astral: embedding and PLE tables read ({:.2} GiB in {:.1} s)", n as f64 / f64::from(1u32 << 30), t0.elapsed().as_secs_f64());
     }
+    // Q4-24 (ASTRAL_Q4_DROP_LOAD_CACHE=1): the page cache of the files read only at load (their weights are on the device now: the
+    // model's shards outside the host tables, the GGUF experts, the overlay, the draft) goes back to free memory, which the host
+    // tier takes its chunks from; the host tables' ranges stay cached. The next start reads those files from disk again.
+    if flag("ASTRAL_Q4_DROP_LOAD_CACHE") {
+        let t0 = std::time::Instant::now();
+        let keep = s.host_table_ranges();
+        let mut roots: Vec<PathBuf> = vec![cfg.dir.clone()];
+        roots.extend(cfg.draft.iter().cloned());
+        roots.extend(std::env::var_os("ASTRAL_Q4_OVERLAY").map(PathBuf::from));
+        let gguf_dir = std::env::var_os("ASTRAL_Q4_EXPERTS_GGUF").and_then(|g| PathBuf::from(g).parent().map(PathBuf::from));
+        let list = |d: &PathBuf| -> Vec<PathBuf> {
+            if d.is_file() {
+                return vec![d.clone()];
+            }
+            std::fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect()).unwrap_or_default()
+        };
+        let mut files: Vec<PathBuf> = roots.iter().flat_map(list).collect();
+        if let Some(g) = &gguf_dir {
+            files.extend(list(g).into_iter().filter(|p| p.extension().is_some_and(|x| x == "gguf")));
+        }
+        let (mut bytes, mut n) = (0u64, 0usize);
+        for f in &files {
+            let k: Vec<(u64, u64)> = keep.iter().filter(|r| &r.0 == f).map(|r| (r.1, r.2)).collect();
+            match hostpark::drop_file_cache(f, &k) {
+                Ok(b) => {
+                    bytes += b;
+                    n += 1;
+                }
+                Err(e) => eprintln!("astral: page cache of {} not dropped ({e})", f.display()),
+            }
+        }
+        eprintln!(
+            "astral: page cache of {n} files read only at load dropped ({:.2} GiB advised, {} host table ranges kept, {:.1} s)",
+            bytes as f64 / f64::from(1u32 << 30),
+            keep.len(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
     let spec_lead = match std::env::var("ASTRAL_Q4_SPEC_SAMPLE_LEAD").ok() {
         None => 4,
         Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
@@ -293,9 +716,44 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PARK_MIN={m}: tokens")))?,
             };
             eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
-            (mib > 0).then(|| Park { lanes: Vec::new(), budget: mib << 20, min, clock: 0 })
+            (mib > 0).then(|| Park { lanes: Vec::new(), budget: mib << 20, min, clock: 0, ver: 0, host: None, moves: (0, 0), split_ms: (0.0, 0.0), retiring: Vec::new() })
         }
     };
+    // Q4-24 (ASTRAL_Q4_HOST_PARK=<MiB>, with PARK; ASTRAL_Q4_HOST_PARK_FLOOR=<MiB>, ASTRAL_Q4_HOST_PARK_IDLE / _TTL=<s>): parked
+    // conversations in page-locked host memory below the device ones, taken as needed.
+    let mut park = park;
+    if let Ok(v) = std::env::var("ASTRAL_Q4_HOST_PARK") {
+        let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_HOST_PARK={v}: MiB")))?;
+        let num = |name: &str, default: usize| -> Result<usize> {
+            match std::env::var(name).ok() {
+                None => Ok(default),
+                Some(x) => x.parse::<usize>().map_err(|_| AstralError::Invalid(format!("{name}={x}: a number"))),
+            }
+        };
+        let (floor, idle, ttl) = (num("ASTRAL_Q4_HOST_PARK_FLOOR", 4096)?, num("ASTRAL_Q4_HOST_PARK_IDLE", 600)?, num("ASTRAL_Q4_HOST_PARK_TTL", 7200)?);
+        if mib > 0 {
+            let Some(p) = park.as_mut() else { return Err(AstralError::Invalid("ASTRAL_Q4_HOST_PARK takes ASTRAL_Q4_PARK".into())) };
+            // Chunks are taken only from free memory (MemFree above the floor): the embedding and PLE tables (about 20 GiB) are read
+            // through the page cache at every launch, and a chunk taken by evicting page cache evicts them too (v3.0.460). Under
+            // real shortage (MemAvailable, which counts their cache, under the floor plus them) host-parked conversations go.
+            let tables = usize::try_from(s.host_table_bytes()).unwrap_or(usize::MAX);
+            let ahead = flag("ASTRAL_Q4_HOST_PARK_AHEAD");
+            p.host = Some(HostTier {
+                hs: HostStore::new(&ctx, mib << 20, floor << 20),
+                copy: Stream::new(&ctx)?,
+                ctx: ctx.clone(),
+                idle: Duration::from_secs(idle as u64),
+                ttl: Duration::from_secs(ttl as u64),
+                press: (floor << 20).saturating_add(tables),
+                ahead,
+            });
+            eprintln!(
+                "astral: host tier for parked conversations up to {mib} MiB, taken as needed from free memory (kept above {floor} MiB free; shrunk below {floor} MiB available besides {} MiB of host tables; {}; empty chunks back after {idle} s, unused conversations dropped after {ttl} s)",
+                tables >> 20,
+                if ahead { "copies written after each request" } else { "copies made on demotion" }
+            );
+        }
+    }
     let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
     let log_rounds = flag("ASTRAL_REQUEST_LOG_ROUNDS");
     if log_rounds {
@@ -346,6 +804,16 @@ struct Stats {
     park: &'static str,
     park_ms: f64,
     lanes: (usize, usize),
+    /// Q4-24 (ASTRAL_Q4_HOST_PARK): host-parked conversations, host bytes in use and taken after the switch; lanes it moved to the host
+    /// and dropped.
+    host: (usize, usize, usize),
+    moves: (usize, usize),
+    /// Q4-24: the switch's demotion and host restore milliseconds ([`Park::split_ms`]).
+    split_ms: (f64, f64),
+    /// Q4-24 diagnostics: the request's host table reads (calls, total ms, longest ms) and the bytes the process read from storage
+    /// during it (`read_bytes` of /proc/self/io; None where unreadable).
+    host_rows: (u64, f64, f64),
+    io_read: Option<u64>,
     /// v3.0.453 (ASTRAL_REQUEST_LOG_ROUNDS): the request's speculative rounds; None when the log does not record them.
     round_log: Option<Vec<RoundRec>>,
     /// v3.0.455 (ASTRAL_Q4_LOOKUP): the rounds whose drafts came from the prompt lookup, and how many of those the target accepted.
@@ -476,6 +944,24 @@ impl Lookup {
     }
 }
 
+/// Q4-24 diagnostics: `read_bytes` of /proc/self/io (what the process has read from storage, page cache hits not counted).
+fn io_read_bytes() -> Option<u64> {
+    let t = std::fs::read_to_string("/proc/self/io").ok()?;
+    t.lines().find_map(|l| l.strip_prefix("read_bytes:"))?.trim().parse().ok()
+}
+
+/// Q4-24: after a request (its answer sent): host copies of the newly device-parked states, then the host tier's upkeep.
+fn after_job(b: &mut Backend) {
+    if let Some(p) = b.park.as_mut() {
+        p.upkeep(false);
+        if let Err(e) = p.write_behind(&b.s) {
+            eprintln!("astral: host copy of parked conversations failed ({e})");
+        }
+        p.upkeep(false);
+        p.tidy();
+    }
+}
+
 fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
     let (log_tokens, log_rounds, lookup_on) = (b.log_tokens, b.log_rounds, b.lookup.is_some());
     let end = |finish: &str, st: &Stats, committed: u64| {
@@ -484,7 +970,7 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                 "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
                 "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
                 "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
-                "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes,
+                "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
             });
             if lookup_on {
                 v["lookup_rounds"] = json!(st.lookups);
@@ -507,6 +993,9 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
         return Ok(());
     }
     let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), ..Stats::default() };
+    // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
+    astral_model::qwen4::session::take_host_rows();
+    let io0 = io_read_bytes();
     let mut reset = false;
     let result = (|| {
         let start = match b.pc.as_mut() {
@@ -515,7 +1004,9 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
                     let t = Instant::now();
                     st.park = switch(&mut b.s, pc, park, &job.prompt)?;
                     st.park_ms = t.elapsed().as_secs_f64() * 1e3;
-                    st.lanes = (park.lanes.len(), park.bytes());
+                    (st.lanes, st.host) = park.stats();
+                    st.moves = park.moves;
+                    st.split_ms = park.split_ms;
                 }
                 let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
                 (st.reuse, st.reused) = (how, n);
@@ -537,6 +1028,8 @@ fn run_job(b: &mut Backend, job: &Job) -> Result<()> {
         }
         st.marks = pc.marks();
     }
+    st.host_rows = astral_model::qwen4::session::take_host_rows();
+    st.io_read = io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
     end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
     let finish = result?;
     if finish != "cancelled" {
@@ -860,10 +1353,37 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_round, host_cands, judge, log_round, pick, round_log_json, unit, Lookup, Sampling, Stats};
+    use super::{emit_round, first_to_go, host_cands, judge, log_round, pick, round_log_json, unit, CopyState, Lookup, Sampling, Stats, PARK_STALE};
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn a_stale_host_copy_never_restores_a_newer_state() {
+        // Q4-24 (GPT review, v3.0.459): a host copy queued for version 1 completes only after the conversation was unparked, ran on
+        // and was parked again (version 2). The late copy is not restorable for version 2, the new copy only once it completes.
+        let old = CopyState::issued(1);
+        assert!(!old.restorable(1));
+        let new = CopyState::issued(2);
+        let old = old.completed();
+        assert!(old.restorable(1));
+        assert!(!old.restorable(2));
+        assert!(!new.restorable(2));
+        let new = new.completed();
+        assert!(new.restorable(2));
+        assert!(!new.restorable(3));
+    }
+
+    #[test]
+    fn the_stale_then_the_shortest_lane_goes_first() {
+        // Q4-23 / Q4-24 (index, last use, held tokens): at clock 100, lane 2 is stale (unused for more than PARK_STALE requests)
+        // and goes first though it is the longest; without a stale lane, the shortest goes.
+        let c = 100;
+        let stale = c - PARK_STALE - 1;
+        assert_eq!(first_to_go(c, [(0, 99, 20_000), (1, 98, 9_000), (2, stale, 190_000)].into_iter()), Some(2));
+        assert_eq!(first_to_go(c, [(0, 99, 20_000), (1, 98, 9_000), (2, 97, 190_000)].into_iter()), Some(1));
+        assert_eq!(first_to_go(c, std::iter::empty()), None);
+    }
 
     #[test]
     fn round_log_is_kept_only_when_recorded() {

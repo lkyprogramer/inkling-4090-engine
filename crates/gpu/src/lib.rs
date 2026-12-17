@@ -546,11 +546,39 @@ impl<T: DeviceCopy> Drop for DeviceBuffer<T> {
     }
 }
 
+/// Q4-24: `posix_fadvise(POSIX_FADV_DONTNEED)` of `len` bytes of `file` from `offset`: the kernel drops the clean page cache pages
+/// wholly inside the range. Here (the crate with the FFI) for the host tier: its page-locked chunks then come from free memory
+/// instead of from evicting pages that are still read.
+#[cfg(target_os = "linux")]
+pub fn drop_page_cache(file: &std::fs::File, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: std::ffi::c_int, offset: i64, len: i64, advice: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const POSIX_FADV_DONTNEED: std::ffi::c_int = 4;
+    let (Ok(o), Ok(l)) = (i64::try_from(offset), i64::try_from(len)) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    };
+    // SAFETY: an open descriptor; the call only advises the kernel about the file's cached pages.
+    match unsafe { posix_fadvise(file.as_raw_fd(), o, l, POSIX_FADV_DONTNEED) } {
+        0 => Ok(()),
+        e => Err(std::io::Error::from_raw_os_error(e)),
+    }
+}
+
+/// Not available off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn drop_page_cache(_file: &std::fs::File, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
 /// Q4-21: page-locked host memory of `len` elements (zero-filled), the source of [`DeviceBuffer::copy_prefix_from_pinned_async`].
 pub struct PinnedBuffer<T: DeviceCopy> {
     ptr: *mut T,
     len: usize,
     ctx: Arc<Context>,
+    /// Q4-24: an anonymous mapping registered with the driver ([`PinnedBuffer::registered`]), not a driver allocation.
+    registered: bool,
 }
 
 // SAFETY: the buffer owns its host allocation; access goes through &self / &mut self.
@@ -560,7 +588,7 @@ impl<T: DeviceCopy> PinnedBuffer<T> {
     pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self> {
         let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))?;
         if bytes == 0 {
-            return Ok(Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, ctx: ctx.clone() });
+            return Ok(Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, ctx: ctx.clone(), registered: false });
         }
         ctx.bind()?;
         let d = drv()?;
@@ -569,7 +597,65 @@ impl<T: DeviceCopy> PinnedBuffer<T> {
         check("cuMemAllocHost_v2", unsafe { (d.fns.cuMemAllocHost_v2)(&mut p, bytes) })?;
         // SAFETY: `p` holds `bytes` writable bytes (page aligned), and all-zero bytes are a valid T (DeviceCopy: plain numbers).
         unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
-        Ok(Self { ptr: p as *mut T, len, ctx: ctx.clone() })
+        Ok(Self { ptr: p as *mut T, len, ctx: ctx.clone(), registered: false })
+    }
+
+    /// Q4-24: page-locked host memory of `len` elements (zero-filled) that the driver does not allocate: an anonymous mapping whose
+    /// pages this thread faults in, then registered with cuMemHostRegister. The driver's own allocation ([`PinnedBuffer::zeroed`])
+    /// holds its locks for the whole call, about 80 ms a 256 MiB chunk on the 4090, and other threads' CUDA calls and memory maps
+    /// wait for it; registering pages already there holds them about 10 ms (v3.0.461, hp_pinlat.py).
+    #[cfg(target_os = "linux")]
+    pub fn registered(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        use std::ffi::c_int;
+        unsafe extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+            fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        }
+        const PROT_READ_WRITE: c_int = 0x3;
+        const MAP_PRIVATE_ANONYMOUS: c_int = 0x02 | 0x20;
+        const MADV_DONTFORK: c_int = 10;
+        const PAGE: usize = 4096;
+        let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))?;
+        if bytes == 0 {
+            return Ok(Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, ctx: ctx.clone(), registered: false });
+        }
+        // SAFETY: a new private anonymous mapping (no address hint, no file); the result is checked against MAP_FAILED.
+        let p = unsafe { mmap(std::ptr::null_mut(), bytes, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0) };
+        if p as isize == -1 {
+            return Err(AstralError::Invalid(format!("mmap of {bytes} bytes: {}", std::io::Error::last_os_error())));
+        }
+        let fail = |e: AstralError| {
+            // SAFETY: the mapping made above, unmapped once on this error path (never registered).
+            unsafe { munmap(p, bytes) };
+            Err(e)
+        };
+        // SAFETY: the mapping holds `bytes` writable bytes; a page-locked range is not inherited by a child process. One write per
+        // page faults the pages in here (the kernel's zero pages, so the buffer reads as zeros, a valid T).
+        unsafe {
+            madvise(p, bytes, MADV_DONTFORK);
+            for off in (0..bytes).step_by(PAGE) {
+                std::ptr::write_volatile((p as *mut u8).add(off), 0);
+            }
+        }
+        if let Err(e) = ctx.bind() {
+            return fail(e);
+        }
+        let d = match drv() {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        // SAFETY: `p` is a live, page-aligned mapping of `bytes` bytes; unregistered in Drop before it is unmapped.
+        if let Err(e) = check("cuMemHostRegister_v2", unsafe { (d.fns.cuMemHostRegister_v2)(p, bytes, 0) }) {
+            return fail(e);
+        }
+        Ok(Self { ptr: p as *mut T, len, ctx: ctx.clone(), registered: true })
+    }
+
+    /// Not available off Linux: the driver's allocation.
+    #[cfg(not(target_os = "linux"))]
+    pub fn registered(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        Self::zeroed(ctx, len)
     }
 
     pub fn len(&self) -> usize {
@@ -597,9 +683,20 @@ impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
             && let Ok(d) = sys::driver()
         {
             let _ = self.ctx.bind();
-            // SAFETY: `ptr` came from cuMemAllocHost and is freed exactly once.
-            unsafe {
-                (d.fns.cuMemFreeHost)(self.ptr as *mut c_void);
+            if self.registered {
+                unsafe extern "C" {
+                    fn munmap(addr: *mut c_void, len: usize) -> std::ffi::c_int;
+                }
+                // SAFETY: `ptr` is the registered mapping of len elements, unregistered and unmapped exactly once.
+                unsafe {
+                    (d.fns.cuMemHostUnregister)(self.ptr as *mut c_void);
+                    munmap(self.ptr as *mut c_void, self.len * size_of::<T>());
+                }
+            } else {
+                // SAFETY: `ptr` came from cuMemAllocHost and is freed exactly once.
+                unsafe {
+                    (d.fns.cuMemFreeHost)(self.ptr as *mut c_void);
+                }
             }
         }
     }
@@ -651,6 +748,42 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         let d = drv()?;
         // SAFETY: the host range was bounds-checked against src's allocation; the device buffer is live; ordering is on `stream`.
         check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(self.ptr, src.ptr.add(offset) as *const c_void, self.bytes(), stream.raw) })
+    }
+}
+
+impl<T: DeviceCopy> DeviceBuffer<T> {
+    /// Q4-24: asynchronous device-to-host copy of elements `[off, off + len)` into the page-locked bytes `dst[at..]`, ordered on
+    /// `stream`. The caller reads `dst` (and keeps both alive) only after the stream has passed the copy.
+    pub fn copy_range_to_host_async(&self, off: usize, len: usize, dst: &mut PinnedBuffer<u8>, at: usize, stream: &Stream) -> Result<()> {
+        let src = self.range(off, len)?;
+        let bytes = len * size_of::<T>();
+        if at.checked_add(bytes).is_none_or(|e| e > dst.len) {
+            return Err(AstralError::Invalid(format!("host copy of {bytes} bytes at {at} into {}", dst.len)));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the device range and the host range were bounds-checked; ordering is on `stream`.
+        check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(at) as *mut c_void, src, bytes, stream.raw) })
+    }
+
+    /// Q4-24: asynchronous host-to-device copy of `len` elements from the page-locked bytes `src[at..]` into elements
+    /// `[off, off + len)`, ordered on `stream`. The caller keeps `src` unchanged until the stream has passed the copy.
+    pub fn copy_range_from_host_async(&mut self, off: usize, src: &PinnedBuffer<u8>, at: usize, len: usize, stream: &Stream) -> Result<()> {
+        let dst = self.range(off, len)?;
+        let bytes = len * size_of::<T>();
+        if at.checked_add(bytes).is_none_or(|e| e > src.len) {
+            return Err(AstralError::Invalid(format!("host copy of {bytes} bytes at {at} from {}", src.len)));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the device range and the host range were bounds-checked; ordering is on `stream`.
+        check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(dst, src.ptr.add(at) as *const c_void, bytes, stream.raw) })
     }
 }
 
@@ -873,6 +1006,18 @@ impl Event {
         let d = drv()?;
         // SAFETY: live event.
         check("cuEventSynchronize", unsafe { (d.fns.cuEventSynchronize)(self.raw) })
+    }
+
+    /// Q4-24: whether the work before the event's record has completed (without waiting).
+    pub fn query(&self) -> Result<bool> {
+        const CUDA_ERROR_NOT_READY: sys::CUresult = 600;
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: live event.
+        match unsafe { (d.fns.cuEventQuery)(self.raw) } {
+            CUDA_ERROR_NOT_READY => Ok(false),
+            code => check("cuEventQuery", code).map(|()| true),
+        }
     }
 
     /// Milliseconds from `self` to `end`. Both must have completed.
