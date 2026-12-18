@@ -2335,6 +2335,44 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         ));
         g.set_q6_mma_wide(false);
     }
+    // L4 (v3.0.478): the pipelined form (ASTRAL_Q4_Q6MMA_PIPE) against the 8-warp form bit for bit, at k 512 / 2048 / 4096 (2, 8 and
+    // 16 chunks: fewer chunks than stages at 512), on 2048 rows and 1025 (a partial block of 16 rows), 1 to 8 tokens.
+    {
+        let (mut pipe_diff, mut taken) = (0usize, 0usize);
+        for kk in [512usize, 2048, 4096] {
+            let wk = rng.vec_f32(2048 * kk, 0.05);
+            let mut bk = vec![0u8; 2048 * kk / 32 * 34];
+            for (r, b) in wk.chunks_exact(kk).zip(bk.chunks_exact_mut(kk / 32 * 34)) {
+                astral_quant::quantize_q8_0_into(r, b)?;
+            }
+            let (mut qk, sk) = astral_quant::repack_q8_0(&bk)?;
+            for v in qk.iter_mut() {
+                *v = ((*v as i8) / 4).clamp(-31, 31) as u8;
+            }
+            for nn in [2048usize, 1025] {
+                let mm = GemvMatrix::upload_q6(ctx, nn as u32, kk as u32, &astral_quant::pack_q6_rows(&qk[..nn * kk], nn, kk)?, &sk[..nn * (kk / 32 * 2)])?;
+                for t in [1usize, 2, 3, 5, 8] {
+                    let mut ys = Vec::new();
+                    for pipe in [false, true] {
+                        g.set_q6_mma_pipe(pipe);
+                        taken += usize::from(pipe && g.q6_mma_pipe_fits(&mm, &dx, kk as u32));
+                        let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, t * nn)?;
+                        g.launch_q6_mma(&stream, &mm, &dx, kk as u32, &mut y1, t as u32)?;
+                        stream.synchronize()?;
+                        ys.push(y1.to_vec()?);
+                    }
+                    pipe_diff += bits(&ys[0], &ys[1]);
+                }
+            }
+        }
+        g.set_q6_mma_pipe(false);
+        out.push(exact(
+            "astral_gemv_q6_mma_p",
+            "six-bit n2048 and n1025, k 512 / 2048 / 4096, 1 to 8 tokens: the pipelined form against astral_gemv_q6_mma bit for bit".to_string(),
+            pipe_diff == 0 && taken == 30,
+            Some(format!("values differing {pipe_diff}, pipelined launches {taken} of 30")),
+        ));
+    }
     g.set_dense_s8(true);
     g.reserve_s8_workspace(ctx, k as u32, 1100)?;
     for (f16, lw) in [(false, 0u8), (true, 1)] {

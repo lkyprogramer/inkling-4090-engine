@@ -4993,6 +4993,101 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemv_q6_mma_st(const u8
     }
 }
 
+// L4 (v3.0.478, A class, ASTRAL_Q4_Q6MMA_PIPE=1): astral_gemv_q6_mma for matrices of fewer than 256 row blocks, where one block an
+// SM with two Q8_0 blocks' loads in flight a warp leaves DRAM idle (window v1w1: 2048 rows of 4096 at 8 tokens 17.0 us against 8.2
+// us to stream them). The block's 16 rows and the tokens' x, 256 values a chunk, are staged by cp.async Q6P_STAGES chunks deep (one
+// 16-byte copy per piece); warp w still takes blocks w, w + 8, ... in order with the same fragments, mma and sums, so the outputs
+// are astral_gemv_q6_mma's bits. A staged row as in astral_gemv_q6_mma_st (208 bytes); a token's x chunk 256 floats and 8 of pad
+// (1056 bytes: the fragment reads of a half warp fall in distinct banks). Dynamic shared memory Q6P_STAGES (3328 + 1056 T) + 4096
+// bytes. K % 256 == 0, x 16-byte aligned, x_stride % 4 == 0.
+#define Q6P_STAGES 4u
+extern "C" __global__ void __launch_bounds__(256) astral_gemv_q6_mma_p(const u8* __restrict__ qs, const u8* __restrict__ aux,
+                                                                       const float* __restrict__ x, float* __restrict__ y, unsigned N,
+                                                                       unsigned K, unsigned x_stride, unsigned T,
+                                                                       const float* __restrict__ mat_scale) {
+    PDL_WAIT();
+    extern __shared__ __align__(16) u8 q6p_smem[];
+    const unsigned SB = 16u * Q6S_ROW + T * 1056u;   // one stage: the rows, then the tokens' x
+    float* red = reinterpret_cast<float*>(q6p_smem + Q6P_STAGES * SB);   // [8 warps][16 rows][8 tokens]
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t4 = lane & 3u;
+    const unsigned n0 = blockIdx.x * 16u, kb = K >> 5, nch = K >> 8, rowb = 3u * (K >> 2);
+    const bool tok = g < T;
+    // copy c: c < 208 row c / 13 (rows past N repeat the last; not written), piece c % 13 (0-7 nibbles, 8-11 high pairs, 12
+    // scales); then token (c - 208) / 64, x piece (c - 208) % 64
+    const unsigned ncp = 208u + 64u * T;
+    auto stage = [&](unsigned buf, unsigned ch) {
+        u8* sb = q6p_smem + buf * SB;
+        for (unsigned c = threadIdx.x; c < ncp; c += 256u) {
+            const u8* src;
+            u8* dst;
+            if (c < 208u) {
+                const unsigned r = c / 13u, p = c - 13u * r, grow = min(n0 + r, N - 1u);
+                src = p < 8u ? qs + (u64)grow * rowb + 128u * ch + 16u * p
+                    : p < 12u ? qs + (u64)grow * rowb + (K >> 1) + 64u * ch + 16u * (p - 8u)
+                              : aux + (u64)grow * kb * 2u + 16u * ch;
+                dst = sb + r * Q6S_ROW + 16u * p;
+            } else {
+                const unsigned t = (c - 208u) >> 6, p = (c - 208u) & 63u;
+                src = reinterpret_cast<const u8*>(x + (u64)t * x_stride + 256u * ch + 4u * p);
+                dst = sb + 16u * Q6S_ROW + t * 1056u + 16u * p;
+            }
+            tf_cp16(dst, src, true);
+        }
+        cp_async_commit();
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (unsigned s = 0; s + 1u < Q6P_STAGES; ++s) {
+        if (s < nch) stage(s, s);
+        else cp_async_commit();   // empty groups keep the wait count below uniform
+    }
+    for (unsigned ch = 0; ch < nch; ++ch) {
+        cp_async_wait<Q6P_STAGES - 2>();
+        __syncthreads();   // chunk ch landed for every thread; chunk ch - 1's buffer is free again
+        if (ch + Q6P_STAGES - 1u < nch) stage((ch + Q6P_STAGES - 1u) % Q6P_STAGES, ch + Q6P_STAGES - 1u);
+        else cp_async_commit();
+        const u8* sb = q6p_smem + (ch % Q6P_STAGES) * SB;
+        unsigned x0 = 0u, x1 = 0u, x2 = 0u, x3 = 0u;
+        if (tok) {
+            const float* xs = reinterpret_cast<const float*>(sb + 16u * Q6S_ROW + g * 1056u) + 32u * warp + 2u * t4;
+            x0 = f16x2_rn(*reinterpret_cast<const float2*>(xs));
+            x1 = f16x2_rn(*reinterpret_cast<const float2*>(xs + 8));
+            x2 = f16x2_rn(*reinterpret_cast<const float2*>(xs + 16));
+            x3 = f16x2_rn(*reinterpret_cast<const float2*>(xs + 24));
+        }
+        const u8* sa = sb + g * Q6S_ROW;
+        const u8* sr = sa + 8u * Q6S_ROW;
+        const uint2 la0 = *reinterpret_cast<const uint2*>(sa + 16u * warp), la1 = *reinterpret_cast<const uint2*>(sa + 16u * warp + 8u);
+        const uint2 lb0 = *reinterpret_cast<const uint2*>(sr + 16u * warp), lb1 = *reinterpret_cast<const uint2*>(sr + 16u * warp + 8u);
+        const uint2 ha = *reinterpret_cast<const uint2*>(sa + 128u + 8u * warp), hb = *reinterpret_cast<const uint2*>(sr + 128u + 8u * warp);
+        const float da = __half2float(*reinterpret_cast<const __half*>(sa + 192u + 2u * warp));
+        const float db = __half2float(*reinterpret_cast<const __half*>(sr + 192u + 2u * warp));
+        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const unsigned a0[4] = {q6_pair_f16(la0.x, ha.x & 0xffffu, t4), q6_pair_f16(lb0.x, hb.x & 0xffffu, t4),
+                                q6_pair_f16(la0.y, ha.x >> 16, t4), q6_pair_f16(lb0.y, hb.x >> 16, t4)};
+        mma_f16(part, a0, x0, x1);
+        const unsigned a1[4] = {q6_pair_f16(la1.x, ha.y & 0xffffu, t4), q6_pair_f16(lb1.x, hb.y & 0xffffu, t4),
+                                q6_pair_f16(la1.y, ha.y >> 16, t4), q6_pair_f16(lb1.y, hb.y >> 16, t4)};
+        mma_f16(part, a1, x2, x3);
+        acc[0] = __fmaf_rn(part[0], da, acc[0]);
+        acc[1] = __fmaf_rn(part[1], da, acc[1]);
+        acc[2] = __fmaf_rn(part[2], db, acc[2]);
+        acc[3] = __fmaf_rn(part[3], db, acc[3]);
+    }
+    red[(warp * 16u + g) * 8u + 2u * t4] = acc[0];
+    red[(warp * 16u + g) * 8u + 2u * t4 + 1u] = acc[1];
+    red[(warp * 16u + g + 8u) * 8u + 2u * t4] = acc[2];
+    red[(warp * 16u + g + 8u) * 8u + 2u * t4 + 1u] = acc[3];
+    __syncthreads();
+    if (threadIdx.x < 128u) {
+        const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u;
+        float s = red[r * 8u + t];
+#pragma unroll
+        for (unsigned w = 1; w < 8u; ++w) s += red[(w * 16u + r) * 8u + t];
+        if (n0 + r < N && t < T) y[(u64)t * N + n0 + r] = mat_scale ? s * mat_scale[0] : s;
+    }
+}
+
 // L4 (v3.0.445, B class, ASTRAL_Q4_BF16_TC_MIN): y[t] = W x[t] for t < T <= 8 of a bf16 matrix (N rows of K) on tensor cores
 // (the HC dz projection: 260 rows of 8192). A block takes 16 rows with 32 warps; warp w the 16-column chunks w, w + 32, ... of K.
 // Lane t4 reads the 4 adjacent columns 4 t4 .. 4 t4 + 3 of a chunk (one 8-byte weight read a row, one 16-byte x read) and feeds
