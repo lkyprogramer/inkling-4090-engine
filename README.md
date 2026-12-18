@@ -34,7 +34,7 @@ Build with `ASTRAL_CUDA_ARCHS=89 cargo build --release` and start the production
 |---|---|
 | Decode with DFlash2, questions on a 32K / 200K-token document (greedy) | 297 / 274 tok/s |
 | Decode with DFlash2, a real pi coding session (median) | 299 tok/s |
-| Decode without a draft, 8K / 200K context | 202 / 184 tok/s (72% / 67% of the bandwidth floor) |
+| Decode without a draft, 8K / 200K context | 228–233 / 206 tok/s (68–70% / 67% of the bandwidth floor) |
 | Cold prefill to the first token over HTTP, 32K / 200K tokens | 2.50 s / 16.2 s (13.1K / 12.6K tok/s) |
 | First token of the main session after subagent turns (p50 / p95) | 86 / 99 ms |
 | First token of a session restored from host memory (p50) | 135 ms, against 1.6 s recomputed |

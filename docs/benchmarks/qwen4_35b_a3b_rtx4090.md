@@ -42,17 +42,25 @@ sampling settings. Tokens per round counts the accepted drafts plus the one toke
 adds. Acceptance depends on the text, so throughput does too: a round costs 7.6–7.7 ms at these
 contexts whether its drafts are accepted or not.
 
-Without a draft, from the command line, wall clock per step without a profiler (3 runs each,
-[record](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/tools/q4/results/q4_l1_20261213/w63/README.md)):
+Without a draft, greedy, on the serving path (argmax on the GPU): three texts after an 8,192-token
+document and one after 204,800 tokens ([record](https://github.com/lkyprogramer/CodexGame/blob/85da2311a46b39cda8f2d457aeaef23d3cd2ea91/ledger/tools/q4/results/q4_l1_20261213/w59/summary.txt), arm O, the
+production build):
 
 | Context | ms/token | tok/s | Bandwidth floor | Share of the floor |
 |---|---|---|---|---|
-| 8,192 | 4.95 | 202 | 3.55 ms | 72% |
-| 204,800 | 5.42 | 184 | 3.65 ms | 67% |
+| 8,192 | 4.29–4.39 | 228–233 | 2.985 ms | 68–70% |
+| 204,800 | 4.85 | 206 | 3.251 ms | 67% |
 
 The floor is the bytes one step has to read at the card's measured read bandwidth (945.9 GB/s):
-3.234 GB of weights, 0.126 GB of Gated DeltaNet state, and at 204,800 tokens about 0.09 GB of
-index keys and selected K/V ([byte census](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/tools/q4/results/q4_21f_20261209/byte_census/README.md)).
+2.666 GB of weights in the deployed formats, 0.126 GB of Gated DeltaNet state, the f32 index keys
+(0.010 GB at 8,192 tokens, 0.262 GB at 204,800) and the FP8 K/V of the 2,048 kept positions
+(0.021 GB) ([byte census](https://github.com/lkyprogramer/CodexGame/blob/85da2311a46b39cda8f2d457aeaef23d3cd2ea91/ledger/tools/q4/results/q4_limit_gap_20261218/README.md)).
+
+These figures replace the 4.95 / 5.42 ms (202 / 184 tok/s, 72% / 67%) first published here. Those
+were the wall clock of the `qwen4-prof` tool, which copies the logits to the host and takes the
+argmax on the CPU (about 0.64 ms per token that serving does not spend,
+[record](https://github.com/lkyprogramer/CodexGame/blob/85da2311a46b39cda8f2d457aeaef23d3cd2ea91/ledger/tools/q4/results/q4_l1_20261213/w63/README.md)), set against a byte census taken before the hybrid
+LM head and the six-bit dense groups.
 
 ## Prefill
 
@@ -90,8 +98,12 @@ request (9K and 114K tokens) was computed cold.
 NInfer, another engine for this model, reports on an RTX 4090 (its author's figures, not run
 here; [record](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/tools/q4/results/q4_l1_20261213/w33/README.md)): greedy decode without a draft at 3.73 ms/token
 for short contexts and 4.17 ms at 127K tokens, with experts from the same IQ3_S family; prefill
-about 10.6K tok/s at 33K tokens with UD-IQ4_XS. Plain decode here is about 25% slower, partly
-because a step reads more bytes (3.23 GB against the author's 2.8 GB); prefill is faster here.
+about 10.6K tok/s at 33K tokens with UD-IQ4_XS. Plain decode here is 15–18% slower at short contexts (4.29–4.39 against 3.73 ms) with about the
+same bytes per step (2.67 GB of weights here against the author's 2.8 GB), so the gap is in the
+kernels; prefill is faster here. Seppia, a third engine, reports 3.94 ms per token for short contexts
+and 4.36 ms at 224K tokens without a draft (UD-IQ4_XS experts), and a cold prefill of 17,752 tok/s
+at 224K tokens, 1.4 times the rate here ([its README](https://github.com/sfumato-ai/seppia);
+[comparison](https://github.com/lkyprogramer/CodexGame/blob/85da2311a46b39cda8f2d457aeaef23d3cd2ea91/ledger/tools/q4/results/q4_limit_gap_20261218/README.md)).
 
 ## Quality gates
 
