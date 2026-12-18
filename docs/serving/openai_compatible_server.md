@@ -57,6 +57,25 @@ Chat responses follow the OpenAI schema. The model's thinking is returned in `me
 - Text input only; image parts are rejected.
 - Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
 
+## Qwen4-35B-A3B
+
+```bash
+astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N]
+```
+
+The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) is the configuration measured in the [benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; host, port and queue as above.
+
+What differs from the Inkling 2 Mini server:
+
+| Item | Qwen4 |
+|---|---|
+| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` (or `none`); other values return `400` |
+| `thinking_token_budget` or `thinking_budget` | Thinking tokens a request may spend; when the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
+| Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
+| `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
+| `usage.prompt_tokens_details.cached_tokens` | The prompt prefix the engine reused instead of computing it |
+| Scheduling | With `ASTRAL_SCHED=1`, `x-astral-priority: interactive \| background`, or else Codex's `x-openai-subagent`, sets a request's class: interactive requests go first, a waiting background request is promoted after a while, and a background prefill gives way at a launch boundary. Requests still run one at a time |
+
 ## Request diagnostics
 
 Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An open failure prevents the server from starting. If a write or flush fails after startup, the server reports it once on stderr, disables the request trace, and continues serving. The trace may end with a partial line or lack the terminal event.

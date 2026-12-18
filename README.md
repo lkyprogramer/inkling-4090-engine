@@ -17,11 +17,35 @@ Fast, lean LLM inference and serving in Rust and CUDA
 </p>
 
 > [!IMPORTANT]
-> **About this fork.** `inkling-4090-engine` is an unofficial fork of [Astral Inference Server](https://github.com/syntheticminds-lab/Astral-Inference-Server) by Synthetic Minds LTD, ported to and validated on a single **GeForce RTX 4090 (sm_89)** for Inkling 2 Mini research. It is not affiliated with or endorsed by Synthetic Minds LTD; "Astral" is their trademark and is used here only to name the origin of the code. Crate and binary names are unchanged. Everything after the next section is the upstream README.
+> **About this fork.** `inkling-4090-engine` is an unofficial fork of [Astral Inference Server](https://github.com/syntheticminds-lab/Astral-Inference-Server) by Synthetic Minds LTD, ported to a single **GeForce RTX 4090 (sm_89)**, where it serves **Qwen4-35B-A3B** and was first used for Inkling 2 Mini research. It is not affiliated with or endorsed by Synthetic Minds LTD; "Astral" is their trademark and is used here only to name the origin of the code. Crate and binary names are unchanged. Everything after the next section is the upstream README.
 
 ## This fork
 
-Based on upstream `49a0a2b`. Changes so far:
+Based on upstream `49a0a2b`, on one RTX 4090 (24 GiB, PCIe Gen3 x16):
+
+- **Qwen4-35B-A3B serving (current work).** `astral serve-qwen4` runs Qwen4-35B-A3B with the DFlash2 draft and a 206,848-token context for coding agents such as pi and Codex. It offers OpenAI-compatible Chat Completions and Responses, and keeps sessions between turns. Requests run one at a time; there is no batching across requests.
+- **Inkling 2 Mini port (earlier work).** The sm_89 port, a stream-ordering fix for all GPUs and llama.cpp comparison tools; see [below](#inkling-2-mini).
+
+### Qwen4-35B-A3B
+
+Build with `ASTRAL_CUDA_ARCHS=89 cargo build --release` and start the production configuration with [examples/qwen4_rtx4090_serve.sh](examples/qwen4_rtx4090_serve.sh): dense layers in Q8_0 and six bits, routed experts in IQ3_S, FP8 K/V, DFlash2 draft. Single stream, measured 2026-12-13 to 12-17 ([method and sources](docs/benchmarks/qwen4_35b_a3b_rtx4090.md)):
+
+| Measurement | Result |
+|---|---|
+| Decode with DFlash2, questions on a 32K / 200K-token document (greedy) | 297 / 274 tok/s |
+| Decode with DFlash2, a real pi coding session (median) | 299 tok/s |
+| Decode without a draft, 8K / 200K context | 202 / 184 tok/s (72% / 67% of the bandwidth floor) |
+| Cold prefill to the first token over HTTP, 32K / 200K tokens | 2.50 s / 16.2 s (13.1K / 12.6K tok/s) |
+| First token of the main session after subagent turns (p50 / p95) | 86 / 99 ms |
+| First token of a session restored from host memory (p50) | 135 ms, against 1.6 s recomputed |
+
+Serving features, each behind an environment variable (see the [server docs](docs/serving/openai_compatible_server.md#qwen4-35b-a3b)):
+
+- `/v1/chat/completions` with tools, `reasoning_effort` and a thinking budget (`thinking_token_budget`, server default `ASTRAL_Q4_THINKING_BUDGET`); `/v1/responses` and a Codex model catalog (`ASTRAL_RESPONSES`, `ASTRAL_CODEX_CATALOG`); the release's sampling defaults for chat requests that send none (`ASTRAL_Q4_DEFAULT_SAMPLING`).
+- Sessions: prefix reuse across a session's turns (`ASTRAL_Q4_REUSE`), parking in VRAM (`ASTRAL_Q4_PARK`) and pinned host memory (`ASTRAL_Q4_HOST_PARK`), and a shared pool for tool definitions and system prompts (`ASTRAL_Q4_PREFIX_POOL`).
+- Scheduling (`ASTRAL_SCHED`): interactive requests ahead of background ones, set by `x-astral-priority` or Codex's `x-openai-subagent`; a long background prefill gives way at a launch boundary.
+
+### Inkling 2 Mini
 
 - **RTX 4090 support:** `ArchProfile::Sm89` (F80 kernel family); build with `ASTRAL_CUDA_ARCHS=89`. See [RTX 4090](docs/hardware/rtx4090.md).
 - **Bug fix (all GPUs):** synchronous uploads and fills now finish on the legacy stream before work starts on Astral's non-blocking streams. Before the fix, kernels could read half-copied inputs; on a PCIe Gen3 host the self-test failed 3–4 MXFP4 cases.
@@ -35,7 +59,9 @@ On one RTX 4090 with the unsloth UD-Q4_K_XL GGUF, compared with llama.cpp b12751
 | Decode, DSpark draft | 206.3 tok/s | 90.5 tok/s (k = 3) | 2.28× |
 | KL divergence vs llama.cpp, decode path | mean 0.0018, p99 0.023 | llama.cpp's own `-ub 512` vs `-ub 1`: 0.0020 / 0.028 | |
 
-Open items: DSpark beyond 114K tokens of context (runs with the KV8 cache: 117.9 tok/s at 130,944 and 138.3 at 204,800, see [benchmarks](docs/benchmarks/inkling2_mini_rtx4090.md)), and tuning the prefill (`mma3`) and MoE paths for sm_89. Issues and pull requests for this fork go to [this repository](https://github.com/lkyprogramer/inkling-4090-engine/issues); upstream issues belong upstream.
+Open items: DSpark beyond 114K tokens of context (runs with the KV8 cache: 117.9 tok/s at 130,944 and 138.3 at 204,800, see [benchmarks](docs/benchmarks/inkling2_mini_rtx4090.md)), and tuning the prefill (`mma3`) and MoE paths for sm_89.
+
+Issues and pull requests for this fork go to [this repository](https://github.com/lkyprogramer/inkling-4090-engine/issues); upstream issues belong upstream.
 
 ---
 

@@ -9,7 +9,7 @@ Astral Inference Server is an inference engine and OpenAI-compatible server for 
 
 ## Serving
 
-- [OpenAI-compatible server](serving/openai_compatible_server.md): endpoints, request parameters, server options
+- [OpenAI-compatible server](serving/openai_compatible_server.md): endpoints, request parameters, server options, and [Qwen4-35B-A3B serving](serving/openai_compatible_server.md#qwen4-35b-a3b)
 - [Speculative decoding](features/speculative_decoding.md): the DSpark draft, adaptive draft length, tuning
 
 ## Reference
@@ -17,7 +17,7 @@ Astral Inference Server is an inference engine and OpenAI-compatible server for 
 - [Supported models](models/supported_models.md)
 - [Supported hardware](hardware/supported_hardware.md), including the [RTX 4090 port](hardware/rtx4090.md)
 - [Environment variables](configuration/environment_variables.md)
-- [Benchmarks: Inkling 2 Mini](benchmarks/inkling2_mini.md) (H100) and [on RTX 4090](benchmarks/inkling2_mini_rtx4090.md)
+- [Benchmarks: Inkling 2 Mini](benchmarks/inkling2_mini.md) (H100) and [on RTX 4090](benchmarks/inkling2_mini_rtx4090.md); [Qwen4-35B-A3B on RTX 4090](benchmarks/qwen4_35b_a3b_rtx4090.md)
 - [llama.cpp comparison tools](../bench/llamacpp_compare/README.md)
 
 ## Editions
