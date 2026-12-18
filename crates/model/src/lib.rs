@@ -11,4 +11,5 @@ pub mod dflash2;
 pub mod dspark;
 pub mod inkling;
 pub mod qwen35;
+pub mod qwen4;
 pub mod request_log;

@@ -17,6 +17,7 @@
 
 pub mod inkling_checkpoint;
 pub mod safetensors;
+pub mod safetensors_set;
 
 use astral_core::{AstralError, Result};
 use astral_quant::GgmlType;

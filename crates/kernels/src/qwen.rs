@@ -27,6 +27,9 @@ const GDN_CHUNK_SMEM: u32 = 4 * (128 * 64 + 3 * 64 * 132 + 2 * 64 * 68 + 2 * 64 
 /// [64][65], 3 x 64; scan: S [128][32], K, Q, W [64][132], U [64][36], P [64][65], 64).
 const GDN_PREP2_SMEM: u32 = 4 * (2 * 64 * 132 + 64 * 68 + 64 * 65 + 3 * 64);
 const GDN_SCAN2_SMEM: u32 = 4 * (128 * 32 + 3 * 64 * 132 + 64 * 36 + 64 * 65 + 64);
+/// Dynamic shared memory of `astral_qw_gdn_chunk8`: two stages of q, k [32][160], v [32][32], g, beta [32] and the coefficients
+/// (4 sub-chunks x (2 x 8 x 8 + 3 x 8)).
+const GDN_C8_SMEM: u32 = 4 * (2 * (2 * 32 * 160 + 32 * 32 + 2 * 32) + 4 * (2 * 64 + 3 * 8));
 
 /// Floats of two-phase delta-rule scratch for `ntok` tokens and `vh` value heads (W, U: 64 x 128,
 /// P: 64 x 64, G: 64 per head and 64-token chunk).
@@ -53,8 +56,27 @@ pub struct QwenOps {
     gdn_prep: Function,
     gdn_recur: Function,
     gdn_chunk: Function,
+    /// Q4-21: `astral_qw_gdn_recur8` and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R8=1`, opt-in, P1).
+    gdn_recur8: Function,
+    gdn_r8: bool,
+    /// Q4-21: `astral_qw_gdn_recur8v` (recur8 with 16-byte q / k reads, the same bits) in place of recur8 (`ASTRAL_GDN_R8V=1`).
+    gdn_recur8v: Function,
+    gdn_r8v: bool,
+    /// Q4-21 (`ASTRAL_GDN_R8U=2` / `4`, with R8V): `astral_qw_gdn_recur8u2` / `u4`, recur8v with the token loop unrolled (same bits);
+    /// `5`: `astral_qw_gdn_recur8u5` (u4 with the next tile prefetched, same bits).
+    gdn_recur8u: [Function; 3],
+    gdn_r8u: u8,
+    /// Q4-21: `astral_qw_gdn_chunk8` (8-token sub-chunks) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_C8=1`,
+    /// opt-in, P1; before R8).
+    gdn_chunk8: Function,
+    gdn_c8: bool,
+    /// Q4-21: `astral_qw_gdn_recur16` (16 lanes per column) and whether launches of more than 16 tokens take it (`ASTRAL_GDN_R16=1`).
+    gdn_recur16: Function,
+    gdn_r16: bool,
     gdn_prep2: Function,
     gdn_scan2: Function,
+    /// (chunked, two-pass) delta rule launchable on this device; see [`QwenOps::gdn_paths`].
+    gdn_smem: std::sync::OnceLock<(bool, bool)>,
     gated_norm: Function,
     attn_prep: Function,
     attn_split: Function,
@@ -94,21 +116,32 @@ impl QwenOps {
             conv_state: f("astral_qw_conv_state")?,
             gdn_prep: f("astral_qw_gdn_prep")?,
             gdn_recur: f("astral_qw_gdn_recur")?,
-            gdn_prep2: {
-                let fp = f("astral_qw_gdn_prep2")?;
-                fp.set_max_dynamic_shared(GDN_PREP2_SMEM)?;
-                fp
+            // Their dynamic shared memory is allowed at first use, where the device grants it (gdn_paths).
+            gdn_prep2: f("astral_qw_gdn_prep2")?,
+            gdn_scan2: f("astral_qw_gdn_scan2")?,
+            gdn_chunk: f("astral_qw_gdn_chunk")?,
+            gdn_recur8: f("astral_qw_gdn_recur8")?,
+            gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
+            gdn_recur8v: f("astral_qw_gdn_recur8v")?,
+            gdn_r8v: std::env::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
+            gdn_recur8u: [f("astral_qw_gdn_recur8u2")?, f("astral_qw_gdn_recur8u4")?, f("astral_qw_gdn_recur8u5")?],
+            gdn_r8u: match std::env::var("ASTRAL_GDN_R8U").as_deref() {
+                Ok("2") => 2,
+                Ok("4") => 4,
+                Ok("5") => 5,
+                _ => 0,
             },
-            gdn_scan2: {
-                let fs = f("astral_qw_gdn_scan2")?;
-                fs.set_max_dynamic_shared(GDN_SCAN2_SMEM)?;
-                fs
-            },
-            gdn_chunk: {
-                let fc = f("astral_qw_gdn_chunk")?;
-                fc.set_max_dynamic_shared(GDN_CHUNK_SMEM)?;
+            gdn_chunk8: {
+                let fc = f("astral_qw_gdn_chunk8")?;
+                if std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
+                    fc.set_max_dynamic_shared(GDN_C8_SMEM)?;
+                }
                 fc
             },
+            gdn_c8: std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1"),
+            gdn_recur16: f("astral_qw_gdn_recur16")?,
+            gdn_r16: std::env::var_os("ASTRAL_GDN_R16").is_some_and(|v| v == "1"),
+            gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
             attn_split: f("astral_qw_attn_split")?,
@@ -213,9 +246,10 @@ impl QwenOps {
         Self::go(&self.gdn_prep, s, LaunchConfig { grid: (sh.k_heads, ntok, 1), block: (sh.head_dim, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
         let (mut pq, mut qs, mut pbe, mut pg, mut pst, mut po, mut nn, mut kh, mut vhh) = (qkv.dptr(), sh.qkv_width(), beta.dptr(), g.dptr(), state.dptr(), out.dptr(), ntok, sh.k_heads, sh.v_heads);
         let mut p = [param(&mut pq), param(&mut qs), param(&mut pbe), param(&mut pg), param(&mut pst), param(&mut po), param(&mut nn), param(&mut kh), param(&mut vhh)];
+        let (chunk_ok, two_ok) = self.gdn_paths(s)?;
         // Two-phase (parallel prep + sequential scan) measured slower than one pass on H100
         // (scan 632 us vs one pass 507 us per 512-token layer): opt-in only.
-        if ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() && std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
+        if two_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() && std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
             let sc = scratch.expect("checked");
             need("gdn scratch", sc.dlen(), gdn_scratch(ntok, sh.v_heads))?;
             let nch = ntok.div_ceil(64);
@@ -245,11 +279,66 @@ impl QwenOps {
                 param(&mut nc),
             ];
             Self::go(&self.gdn_scan2, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_SCAN2_SMEM }, &mut p)
-        } else if ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
+        } else if chunk_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
+        } else if self.gdn_c8 && ntok > 16 && sh.qkv_width().is_multiple_of(4) && qkv.dptr().is_multiple_of(16) {
+            Self::go(&self.gdn_chunk8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_C8_SMEM }, &mut p)
+        } else if self.gdn_r16 && ntok > 16 {
+            Self::go(&self.gdn_recur16, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 16, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
+        } else if self.gdn_r8 && ntok > 16 {
+            let fr = match (self.gdn_r8v, self.gdn_r8u) {
+                (true, 2) => &self.gdn_recur8u[0],
+                (true, 4) => &self.gdn_recur8u[1],
+                (true, 5) => &self.gdn_recur8u[2],
+                (true, _) => &self.gdn_recur8v,
+                _ => &self.gdn_recur8,
+            };
+            Self::go(fr, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
         } else {
             Self::go(&self.gdn_recur, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
         }
+    }
+
+    /// Q4-21: launches of more than 16 tokens take `astral_qw_gdn_chunk8` (`ASTRAL_GDN_C8`), `astral_qw_gdn_recur16` (`ASTRAL_GDN_R16`) or
+    /// `astral_qw_gdn_recur8` (`ASTRAL_GDN_R8`), in that order.
+    pub fn set_gdn_r8v(&mut self, on: bool) {
+        self.gdn_r8v = on;
+    }
+
+    /// Q4-21: with R8V, `u` 2 / 4 / 5 takes `astral_qw_gdn_recur8u2` / `u4` / `u5` (0: recur8v).
+    pub fn set_gdn_r8u(&mut self, u: u8) {
+        self.gdn_r8u = u;
+    }
+
+    pub fn set_gdn_long(&mut self, c8: bool, r16: bool, r8: bool) -> Result<()> {
+        if c8 {
+            self.gdn_chunk8.set_max_dynamic_shared(GDN_C8_SMEM)?;
+        }
+        self.gdn_c8 = c8;
+        self.gdn_r16 = r16;
+        self.gdn_r8 = r8;
+        Ok(())
+    }
+
+    /// Which delta-rule kernels this device can launch: (chunked, two-pass). Their dynamic shared
+    /// memory (`GDN_CHUNK_SMEM`, `GDN_PREP2_SMEM`, `GDN_SCAN2_SMEM`) is allowed on first use where the
+    /// device grants that much to one block. sm_86 / sm_89 grant 99 KiB, less than either needs, so
+    /// there `gdn` takes the recurrent kernel at every token count.
+    fn gdn_paths(&self, s: &Stream) -> Result<(bool, bool)> {
+        if let Some(&v) = self.gdn_smem.get() {
+            return Ok(v);
+        }
+        let optin = u32::try_from(s.context().device().attribute(astral_gpu::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?).unwrap_or(0);
+        let chunk = GDN_CHUNK_SMEM <= optin;
+        let two = GDN_PREP2_SMEM.max(GDN_SCAN2_SMEM) <= optin;
+        if chunk {
+            self.gdn_chunk.set_max_dynamic_shared(GDN_CHUNK_SMEM)?;
+        }
+        if two {
+            self.gdn_prep2.set_max_dynamic_shared(GDN_PREP2_SMEM)?;
+            self.gdn_scan2.set_max_dynamic_shared(GDN_SCAN2_SMEM)?;
+        }
+        Ok(*self.gdn_smem.get_or_init(|| (chunk, two)))
     }
 
     /// `y = rms_norm(x_h) * w * silu(z_h)` per value head, quantised into `qa` (`qa.k = vh * dv`).

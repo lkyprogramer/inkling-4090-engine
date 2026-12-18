@@ -13,6 +13,9 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    /// Q4-25: the scheduling headers kept (at most 64 characters each): `x-astral-priority` and Codex's `x-openai-subagent`.
+    pub priority: Option<String>,
+    pub subagent: Option<String>,
 }
 
 /// Reads one request. `Ok(None)` when the client closed the connection before sending one.
@@ -29,6 +32,8 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     };
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len = 0usize;
+    let (mut priority, mut subagent) = (None, None);
+    let keep = |v: &str| v.trim().chars().take(64).collect::<String>();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 {
@@ -43,6 +48,10 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
                 len = v.trim().parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
             } else if k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked request bodies are not supported"));
+            } else if k.trim().eq_ignore_ascii_case("x-astral-priority") {
+                priority = Some(keep(v));
+            } else if k.trim().eq_ignore_ascii_case("x-openai-subagent") {
+                subagent = Some(keep(v));
             }
         }
     }
@@ -51,7 +60,7 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request { method, path, body, priority, subagent }))
 }
 
 const STATUS_PREFIX: &str = "HTTP/1.1 ";
@@ -141,6 +150,12 @@ pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Resu
 
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
+    stream.flush()
+}
+
+/// A named Server-Sent Event: an `event:` line, then the data (one JSON line), in one write.
+pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<()> {
+    stream.write_all(format!("event: {event}\ndata: {data}\n\n").as_bytes())?;
     stream.flush()
 }
 

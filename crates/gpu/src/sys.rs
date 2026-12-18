@@ -113,6 +113,12 @@ api_table! {
         cuMemcpyHtoD_v2(CUdeviceptr, *const c_void, usize);
         cuMemcpyDtoH_v2(*mut c_void, CUdeviceptr, usize);
         cuMemcpyDtoDAsync_v2(CUdeviceptr, CUdeviceptr, usize, CUstream);
+        cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
+        cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
+        cuMemAllocHost_v2(*mut *mut c_void, usize);
+        cuMemFreeHost(*mut c_void);
+        cuMemHostRegister_v2(*mut c_void, usize, u32);
+        cuMemHostUnregister(*mut c_void);
         cuMemsetD8_v2(CUdeviceptr, u8, usize);
         cuMemsetD8Async(CUdeviceptr, u8, usize, CUstream);
         cuStreamCreate(*mut CUstream, u32);
@@ -122,6 +128,8 @@ api_table! {
         cuEventDestroy_v2(CUevent);
         cuEventRecord(CUevent, CUstream);
         cuEventSynchronize(CUevent);
+        cuEventQuery(CUevent);
+        cuStreamWaitEvent(CUstream, CUevent, u32);
         cuModuleLoadData(*mut CUmodule, *const c_void);
         cuModuleUnload(CUmodule);
         cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
@@ -142,6 +150,8 @@ api_table! {
         cuGraphLaunch(CUgraphExec, CUstream);
         cuGraphExecDestroy(CUgraphExec);
         cuGraphDestroy(CUgraph);
+        cuProfilerStart();
+        cuProfilerStop();
     }
 }
 

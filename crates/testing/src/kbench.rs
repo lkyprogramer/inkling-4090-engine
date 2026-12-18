@@ -222,3 +222,77 @@ pub fn nvfp4_items(ctx: &Arc<Context>, n: usize, k: usize, x_rows: usize, iters:
     let call_bytes = (USED * n * k) as f64 * (0.5 + 1.0 / 16.0);
     Ok(ItemsBench { base_us, cand_us, call_bytes, bitwise_equal: equal, err_base, err_wrong })
 }
+
+/// PW-04 result: the shared-matrix BF16 kernel against the warp-per-row kernel.
+pub struct SharedBench {
+    pub bitwise_equal: bool,
+    pub nonzero: usize,
+    pub base_us: Vec<f64>,
+    pub cand_us: Vec<f64>,
+    pub weight_bytes: f64,
+}
+
+/// PW-04: `slots` rows through one BF16 `n x k` matrix (the Qwen4 LM head is 248320 x 2048, 1 GB, far past L2):
+/// the launch-invariant warp-per-row kernel against the shared-matrix kernel with `rows` slots per warp. Checks
+/// the outputs bit for bit, warms up for 300 ms, then times `rounds` rounds of `iters` calls per arm, the arms
+/// alternating which goes first.
+pub fn bf16_shared(ctx: &Arc<Context>, n: usize, k: usize, slots: usize, rows: u32, iters: u32, rounds: u32) -> Result<SharedBench> {
+    let reg = KernelRegistry::load(ctx)?;
+    let mut base = Gemv::new(&reg)?;
+    base.set_launch_invariant(true);
+    base.set_shared_rows(1, 0)?;
+    let mut cand = Gemv::new(&reg)?;
+    cand.set_launch_invariant(true);
+    cand.set_shared_rows(rows, 0)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x9404);
+    // Random BF16 of magnitude 2^-7 .. 2^-3 and either sign, built as bits (no f32 copy of the matrix).
+    let raw: Vec<u8> = (0..n * k)
+        .flat_map(|_| {
+            let r = rng.next_u64();
+            ((((r & 1) << 15) | ((120 + (r >> 1) % 5) << 7) | ((r >> 8) & 0x7f)) as u16).to_le_bytes()
+        })
+        .collect();
+    let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
+    let weight_bytes = raw.len() as f64;
+    drop(raw);
+    let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
+    let ids = DeviceBuffer::from_slice(ctx, &vec![0i32; slots])?;
+    let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+    let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+    base.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &ids)?;
+    cand.launch_ids(&stream, &m, &dx, k as u32, &mut y1, &ids)?;
+    stream.synchronize()?;
+    let (a, b) = (y0.to_vec()?, y1.to_vec()?);
+    let bitwise_equal = a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits());
+    let nonzero = b.iter().filter(|v| **v != 0.0).count();
+    let t = Instant::now();
+    while t.elapsed().as_millis() < 300 {
+        base.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &ids)?;
+        cand.launch_ids(&stream, &m, &dx, k as u32, &mut y1, &ids)?;
+        stream.synchronize()?;
+    }
+    let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+    let (mut base_us, mut cand_us) = (Vec::new(), Vec::new());
+    for round in 0..rounds.max(1) {
+        for arm in [round % 2, 1 - round % 2] {
+            e0.record(&stream)?;
+            for _ in 0..iters.max(1) {
+                if arm == 0 {
+                    base.launch_ids(&stream, &m, &dx, k as u32, &mut y0, &ids)?;
+                } else {
+                    cand.launch_ids(&stream, &m, &dx, k as u32, &mut y1, &ids)?;
+                }
+            }
+            e1.record(&stream)?;
+            e1.synchronize()?;
+            let us = e0.elapsed_ms(&e1)? as f64 * 1e3 / iters.max(1) as f64;
+            if arm == 0 {
+                base_us.push(us);
+            } else {
+                cand_us.push(us);
+            }
+        }
+    }
+    Ok(SharedBench { bitwise_equal, nonzero, base_us, cand_us, weight_bytes })
+}

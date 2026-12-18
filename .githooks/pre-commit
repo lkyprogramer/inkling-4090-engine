@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Synthetic Minds LTD
+set -eu
+
+# Skip commits that cannot affect Rust source or formatting configuration.
+if git diff --cached --quiet -- '*.rs' '*.toml'; then
+    exit 0
+fi
+
+# Run the same check as host CI on what will be committed, not unstaged edits.
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/astral-rustfmt.XXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+trap 'exit 1' HUP INT TERM
+git checkout-index --all --prefix="$snapshot/"
+if ! (cd "$snapshot" && cargo fmt --all --check); then
+    echo "Staged Rust formatting check failed. Run 'cargo fmt --all', then review and stage the formatting changes before committing." >&2
+    exit 1
+fi

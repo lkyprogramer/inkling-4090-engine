@@ -8,11 +8,12 @@ use astral_core::{AstralError, Result};
 use astral_model::inkling::{Session, Weights};
 use astral_model::request_log::{RequestLog, RequestTrace};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -31,11 +32,135 @@ pub struct EngineConfig {
 
 pub enum Event {
     Token(u32),
-    /// The request finished: "stop" (a stop token) or "length".
+    /// The request finished: "stop" (a stop token) or "length". `cached`: the prompt tokens taken from the kept prefix instead
+    /// of computed (reported as `usage.prompt_tokens_details.cached_tokens`; 0 without prefix reuse).
     Done {
         finish: &'static str,
+        cached: usize,
     },
     Error(String),
+}
+
+/// Q4-25: the scheduling class of a request (`ASTRAL_SCHED=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// A client waits on it (the default).
+    #[default]
+    Interactive,
+    /// A sub-agent's request: runs after the interactive ones, and as one of them once it waited [`PROMOTE`].
+    Background,
+}
+
+impl Class {
+    /// From the request headers: `x-astral-priority: interactive | background` first; then Codex's `x-openai-subagent`
+    /// (`thread_spawn`, a spawned agent, `collab_spawn` in older versions, `review`, `memory_consolidation`: background;
+    /// `compact`, which the user waits on, and other values: interactive); neither: interactive.
+    pub fn from_headers(priority: Option<&str>, subagent: Option<&str>) -> Self {
+        match priority.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+            Some("background") => return Self::Background,
+            Some("interactive") => return Self::Interactive,
+            _ => {}
+        }
+        match subagent.map(str::trim) {
+            Some("thread_spawn" | "collab_spawn" | "review" | "memory_consolidation") => Self::Background,
+            _ => Self::Interactive,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Background => "background",
+        }
+    }
+}
+
+/// Q4-25: tokens per prefix mark. A waiting job's cost is its prompt less the longest marked prefix a recent conversation
+/// shares with it ([`JobReceiver::publish`]).
+pub const MARK: usize = 1024;
+
+/// Q4-25: the running FNV-1a hash of `tokens` at each multiple of [`MARK`] tokens.
+pub fn prefix_marks(tokens: &[u32]) -> Vec<u64> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut out = Vec::with_capacity(tokens.len() / MARK);
+    for (i, &t) in tokens.iter().enumerate() {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if (i + 1) % MARK == 0 {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Q4-25: a background job that waited this long runs as an interactive one (the cross-class cap).
+const PROMOTE: Duration = Duration::from_secs(60);
+/// Q4-25: within a class, a job that waited this long goes first (the longest waiting of them).
+const FORCE: Duration = Duration::from_secs(30);
+/// Q4-25: tokens of cost each second of waiting takes off.
+const AGING: f64 = 4096.0;
+/// Q4-25: a job gives way at most this many times.
+const MAX_YIELDS: u32 = 2;
+/// Q4-25: a job of the same class takes the running one's place only when its cost times this is under the running one's
+/// tokens left, and at least [`YIELD_MIN`] are left.
+const YIELD_RATIO: usize = 4;
+const YIELD_MIN: usize = 8192;
+
+/// Q4-25: what the scheduler sees of a job.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Waiting {
+    pub class: Class,
+    /// Prompt tokens to compute.
+    pub cost: usize,
+    pub waited: Duration,
+}
+
+impl Waiting {
+    fn class(&self) -> Class {
+        if self.class == Class::Background && self.waited >= PROMOTE {
+            Class::Interactive
+        } else {
+            self.class
+        }
+    }
+
+    fn score(&self) -> f64 {
+        self.cost as f64 - AGING * self.waited.as_secs_f64()
+    }
+}
+
+/// Q4-25: which of the waiting jobs runs next: the best class (background ones that waited [`PROMOTE`] count as
+/// interactive); in it, the longest waiting of those that waited [`FORCE`], else the lowest cost less [`AGING`] per second
+/// waited (ties: the longest waiting). None when none waits.
+pub(crate) fn pick(w: &[Waiting]) -> Option<usize> {
+    let best = w.iter().map(Waiting::class).min()?;
+    let cands = || w.iter().enumerate().filter(move |(_, x)| x.class() == best);
+    if let Some((i, _)) = cands().filter(|(_, x)| x.waited >= FORCE).max_by_key(|(_, x)| x.waited) {
+        return Some(i);
+    }
+    cands().min_by(|(_, a), (_, b)| a.score().total_cmp(&b.score()).then(b.waited.cmp(&a.waited))).map(|(i, _)| i)
+}
+
+/// Q4-25: whether the running job `cur` (`left` prompt tokens still to prefill, given way `yields` times) gives way to one of
+/// `w`: one of a better class, or of the same class costing under 1/[`YIELD_RATIO`] of `left` (not when `cur` waited
+/// [`FORCE`] itself, nor with fewer than [`YIELD_MIN`] left); at most [`MAX_YIELDS`] times.
+pub(crate) fn yields_to(cur: &Waiting, left: usize, yields: u32, w: &[Waiting]) -> bool {
+    if yields >= MAX_YIELDS {
+        return false;
+    }
+    let c = cur.class();
+    w.iter().any(|x| x.class() < c || (x.class() == c && cur.waited < FORCE && left >= YIELD_MIN && x.cost.saturating_mul(YIELD_RATIO) < left))
+}
+
+/// v3.0.465: a request's thinking budget: at most `budget` tokens of the model while the reasoning its prompt opened is not closed
+/// by `close`; then `end` (the closing text, `close` in it) is sent and computed in the model's place, and the answer follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkBudget {
+    pub budget: usize,
+    pub close: u32,
+    pub end: Vec<u32>,
 }
 
 pub struct Job {
@@ -45,14 +170,63 @@ pub struct Job {
     pub use_draft: bool,
     /// `(temperature, top_p, seed)`; None: greedy.
     pub sampling: Option<(f32, f32, u64)>,
+    /// Q4-21 (audit F4): the request's top_k (0: off), before top_p; the Qwen4 engine applies it.
+    pub top_k: u32,
     /// Set when the client is gone: the job is dropped before its prefill, or at the next token.
     pub cancel: Arc<AtomicBool>,
     pub tx: Sender<Event>,
     pub trace: Option<RequestTrace>,
+    /// Q4-25: its class, its prompt's [`prefix_marks`], when it was queued and how often it gave way.
+    pub class: Class,
+    pub marks: Vec<u64>,
+    pub queued: Instant,
+    pub yields: u32,
+    /// Q4-26: where the prompt's leading system turns end (ascending; none when not known): ends of prefixes shared across
+    /// conversations.
+    pub anchors: Vec<usize>,
+    /// v3.0.465: the thinking budget (Qwen4).
+    pub think: Option<ThinkBudget>,
 }
 
 impl Job {
-    fn cancelled_in_queue(&self) -> bool {
+    /// Q4-25: the scheduling fields of a new job of `class` with `prompt`.
+    pub fn sched(class: Class, prompt: &[u32]) -> (Class, Vec<u64>, Instant, u32) {
+        (class, prefix_marks(prompt), Instant::now(), 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(prompt: Vec<u32>) -> Self {
+        let (class, marks, queued, yields) = Self::sched(Class::Interactive, &prompt);
+        Job {
+            prompt,
+            max_tokens: 1,
+            stop_ids: vec![],
+            use_draft: false,
+            sampling: None,
+            top_k: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: mpsc::channel().0,
+            trace: None,
+            class,
+            marks,
+            queued,
+            yields,
+            anchors: Vec::new(),
+            think: None,
+        }
+    }
+
+    /// Q4-25: the prompt tokens to compute, the longest marked prefix of a `known` conversation taken off.
+    fn cost(&self, known: &HashSet<u64>) -> usize {
+        let shared = self.marks.iter().rposition(|h| known.contains(h)).map_or(0, |i| (i + 1) * MARK);
+        self.prompt.len().saturating_sub(shared)
+    }
+
+    fn waiting(&self, known: &HashSet<u64>, now: Instant) -> Waiting {
+        Waiting { class: self.class, cost: self.cost(known), waited: now.saturating_duration_since(self.queued) }
+    }
+
+    pub(crate) fn cancelled_in_queue(&self) -> bool {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         if cancelled && let Some(trace) = &self.trace {
             trace.record(
@@ -71,6 +245,25 @@ impl Job {
 struct Pending {
     jobs: VecDeque<Job>,
     closed: bool,
+    /// Q4-25 (`ASTRAL_SCHED=1`): jobs are picked by [`pick`] (else in order) and may give way ([`JobReceiver::should_yield`]).
+    sched: bool,
+    /// Q4-25: the prefix marks of the recent conversations ([`JobReceiver::publish`]).
+    known: HashSet<u64>,
+}
+
+impl Pending {
+    /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
+    fn take(&mut self) -> Option<Job> {
+        self.jobs.retain(|j| !j.cancelled_in_queue());
+        let i = if self.sched {
+            let now = Instant::now();
+            let w: Vec<Waiting> = self.jobs.iter().map(|j| j.waiting(&self.known, now)).collect();
+            pick(&w)?
+        } else {
+            0
+        };
+        self.jobs.remove(i)
+    }
 }
 
 struct JobQueue {
@@ -83,7 +276,9 @@ pub(super) struct JobReceiver(Arc<JobQueue>);
 
 impl JobQueue {
     fn bounded(capacity: usize) -> (Arc<Self>, JobReceiver) {
-        let queue = Arc::new(Self { capacity: capacity.max(1), pending: Mutex::default(), ready: Condvar::new() });
+        let sched = std::env::var_os("ASTRAL_SCHED").is_some_and(|v| v == "1");
+        let pending = Mutex::new(Pending { sched, ..Pending::default() });
+        let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new() });
         (queue.clone(), JobReceiver(queue))
     }
 
@@ -103,7 +298,7 @@ impl JobQueue {
                 "request_queued",
                 json!({
                     "mode": if job.use_draft { "spec" } else { "plain" },
-                    "prompt_tokens": job.prompt.len(), "max_tokens": job.max_tokens,
+                    "prompt_tokens": job.prompt.len(), "max_tokens": job.max_tokens, "class": job.class.name(),
                 }),
             );
         }
@@ -117,14 +312,58 @@ impl JobReceiver {
     pub(super) fn recv(&self) -> std::result::Result<Job, mpsc::RecvError> {
         let mut p = self.0.pending.lock().unwrap();
         loop {
-            if let Some(job) = p.jobs.pop_front() {
-                if !job.cancelled_in_queue() {
-                    return Ok(job);
-                }
+            if let Some(job) = p.take() {
+                return Ok(job);
             } else if p.closed {
                 return Err(mpsc::RecvError);
             } else {
                 p = self.0.ready.wait(p).unwrap();
+            }
+        }
+    }
+
+    /// Q4-25: the prefix marks of the recent conversations, for the waiting jobs' costs.
+    pub(super) fn publish(&self, known: HashSet<u64>) {
+        self.0.pending.lock().unwrap().known = known;
+    }
+
+    /// Q4-25: whether the running `job`, `left` prompt tokens still to prefill, gives way to a waiting one ([`yields_to`]);
+    /// false without `ASTRAL_SCHED=1`.
+    pub(super) fn should_yield(&self, job: &Job, left: usize) -> bool {
+        let p = self.0.pending.lock().unwrap();
+        if !p.sched || p.jobs.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let w: Vec<Waiting> = p.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).map(|j| j.waiting(&p.known, now)).collect();
+        yields_to(&job.waiting(&p.known, now), left, job.yields, &w)
+    }
+
+    /// Q4-25: a job that gave way goes back to the queue (ahead of the others, its queued time kept).
+    pub(super) fn requeue(&self, mut job: Job) {
+        job.yields += 1;
+        let mut p = self.0.pending.lock().unwrap();
+        if !p.closed {
+            p.jobs.push_front(job);
+            self.0.ready.notify_one();
+        }
+    }
+
+    /// Q4-24: [`JobReceiver::recv`] waiting at most `d`: Ok(None) when no job came by then.
+    pub(super) fn recv_timeout(&self, d: Duration) -> std::result::Result<Option<Job>, mpsc::RecvError> {
+        let deadline = Instant::now() + d;
+        let mut p = self.0.pending.lock().unwrap();
+        loop {
+            if let Some(job) = p.take() {
+                return Ok(Some(job));
+            } else if p.closed {
+                return Err(mpsc::RecvError);
+            } else {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                p = self.0.ready.wait_timeout(p, deadline - now).unwrap().0;
             }
         }
     }
@@ -162,27 +401,51 @@ impl Engine {
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
+        let queue = cfg.queue;
+        Self::start_with(
+            queue,
+            move || {
+                let s = load(&cfg)?;
+                let (capacity, draft) = (s.capacity(), s.spec_enabled());
+                Ok((s, capacity, draft, cfg.k))
+            },
+            |mut s, rx| run(&mut s, rx),
+        )
+    }
+
+    /// Starts an engine thread: `load` builds the backend there and gives its context capacity, whether it
+    /// drafts and its drafts per round; `serve` then runs the jobs until the queue closes.
+    pub(crate) fn start_with<B: 'static>(
+        queue: usize,
+        load: impl FnOnce() -> Result<(B, u32, bool, usize)> + Send + 'static,
+        serve: impl FnOnce(B, JobReceiver) + Send + 'static,
+    ) -> Result<Arc<Engine>> {
         let request_log =
             std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
-        let (tx, rx) = JobQueue::bounded(cfg.queue);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool)>>();
-        let k = cfg.k;
+        let (tx, rx) = JobQueue::bounded(queue);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
         std::thread::Builder::new()
             .name("astral-engine".into())
             .spawn(move || {
-                let mut s = match load(&cfg) {
-                    Ok(s) => s,
+                let (b, capacity, draft, k) = match load() {
+                    Ok(x) => x,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((s.capacity(), s.spec_enabled())));
-                run(&mut s, rx);
+                let _ = ready_tx.send(Ok((capacity, draft, k)));
+                serve(b, rx);
             })
             .map_err(|e| AstralError::Invalid(format!("engine thread: {e}")))?;
-        let (capacity, draft) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
+        let (capacity, draft, k) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
         Ok(Arc::new(Engine { tx, capacity, draft, k, request_log }))
+    }
+
+    /// Whether a new request would be queued now: the engine runs and its queue has room.
+    pub fn ready(&self) -> bool {
+        let p = self.tx.pending.lock().unwrap();
+        !p.closed && p.jobs.len() < self.tx.capacity
     }
 
     /// Queues a request; `Err` when the queue is full (the caller answers 503).
@@ -263,7 +526,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
                 }),
             );
         }
-        let _ = job.tx.send(Event::Done { finish: "length" });
+        let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
         return Ok(());
     }
     if job.cancelled_in_queue() {
@@ -293,7 +556,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
     }
     let finish = result?;
     if finish != "cancelled" {
-        let _ = job.tx.send(Event::Done { finish });
+        let _ = job.tx.send(Event::Done { finish, cached: 0 });
     }
     Ok(())
 }
@@ -368,7 +631,23 @@ mod queue_tests {
     use super::*;
 
     fn job(token: u32) -> Job {
-        Job { prompt: vec![token], max_tokens: 1, stop_ids: vec![], use_draft: false, sampling: None, cancel: Arc::new(AtomicBool::new(false)), tx: mpsc::channel().0, trace: None }
+        Job {
+            prompt: vec![token],
+            max_tokens: 1,
+            stop_ids: vec![],
+            use_draft: false,
+            sampling: None,
+            top_k: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: mpsc::channel().0,
+            trace: None,
+            class: Class::Interactive,
+            marks: vec![],
+            queued: Instant::now(),
+            yields: 0,
+            anchors: Vec::new(),
+            think: None,
+        }
     }
 
     #[test]
@@ -385,6 +664,17 @@ mod queue_tests {
         assert_eq!(rx.recv().unwrap().prompt, [3]);
         drop(rx);
         assert!(q.submit(job(4)).is_err());
+    }
+
+    #[test]
+    fn recv_timeout_waits_at_most_its_time() {
+        // Q4-24: no job: None after the wait; a queued job comes back at once.
+        let (q, rx) = JobQueue::bounded(2);
+        let t = Instant::now();
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(30)), Ok(None)));
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        q.submit(job(5)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().prompt, [5]);
     }
 
     #[test]
@@ -423,5 +713,142 @@ mod queue_tests {
         let worker = std::thread::spawn(move || reader.recv().is_err());
         drop(engine);
         assert!(worker.join().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod sched_tests {
+    use super::*;
+
+    fn w(class: Class, cost: usize, waited_s: f64) -> Waiting {
+        Waiting { class, cost, waited: Duration::from_secs_f64(waited_s) }
+    }
+
+    #[test]
+    fn class_comes_from_the_priority_header_then_the_codex_subagent_header() {
+        assert_eq!(Class::from_headers(None, None), Class::Interactive);
+        assert_eq!(Class::from_headers(Some(" Background "), None), Class::Background);
+        assert_eq!(Class::from_headers(Some("interactive"), Some("collab_spawn")), Class::Interactive);
+        assert_eq!(Class::from_headers(Some("bogus"), Some("review")), Class::Background);
+        assert_eq!(Class::from_headers(None, Some("memory_consolidation")), Class::Background);
+        assert_eq!(Class::from_headers(None, Some("thread_spawn")), Class::Background);
+        // Compaction blocks the user's next turn: interactive. Unknown values too.
+        assert_eq!(Class::from_headers(None, Some("compact")), Class::Interactive);
+        assert_eq!(Class::from_headers(None, Some("something_new")), Class::Interactive);
+    }
+
+    #[test]
+    fn cost_takes_off_the_longest_marked_prefix_a_known_conversation_shares() {
+        let a: Vec<u32> = (0..5000).collect();
+        let mut b = a[..3000].to_vec();
+        b.extend(9000..9500u32);
+        let ma = prefix_marks(&a);
+        assert_eq!(ma.len(), 4);
+        assert_eq!(prefix_marks(&b)[..2], ma[..2]);
+        assert_ne!(prefix_marks(&b)[2], ma[2]);
+        let known: HashSet<u64> = ma.iter().copied().collect();
+        let mut j = Job::new_for_test(b.clone());
+        j.marks = prefix_marks(&b);
+        // b shares 3000 tokens with a; the marks at 1024 and 2048 match, the one at 3072 does not.
+        assert_eq!(j.cost(&known), 3500 - 2048);
+        assert_eq!(j.cost(&HashSet::new()), 3500);
+    }
+
+    #[test]
+    fn pick_takes_the_class_then_the_forced_then_the_cheapest_after_aging() {
+        assert_eq!(pick(&[]), None);
+        // Interactive first, whatever the cost.
+        assert_eq!(pick(&[w(Class::Background, 10, 5.0), w(Class::Interactive, 100_000, 0.0)]), Some(1));
+        // A background job that waited 60 s runs as interactive, and having waited 30 s it goes first.
+        assert_eq!(pick(&[w(Class::Interactive, 10, 1.0), w(Class::Background, 100_000, 61.0)]), Some(1));
+        // Waited 30 s: first, however expensive.
+        assert_eq!(pick(&[w(Class::Interactive, 200_000, 31.0), w(Class::Interactive, 1_000, 0.0)]), Some(0));
+        // Two forced: the longest waiting.
+        assert_eq!(pick(&[w(Class::Interactive, 1, 31.0), w(Class::Interactive, 2, 40.0)]), Some(1));
+        // Aging: 40K waited 5 s scores 40,000 - 20,480 < 20,000.
+        assert_eq!(pick(&[w(Class::Interactive, 20_000, 0.0), w(Class::Interactive, 40_000, 5.0)]), Some(1));
+        assert_eq!(pick(&[w(Class::Interactive, 20_000, 0.0), w(Class::Interactive, 40_000, 4.0)]), Some(0));
+        // Equal scores: the longest waiting (FIFO among equals).
+        assert_eq!(pick(&[w(Class::Interactive, 5, 0.0), w(Class::Interactive, 5, 0.0)]), Some(0));
+    }
+
+    #[test]
+    fn a_running_job_gives_way_to_a_better_class_or_a_much_cheaper_job_a_bounded_number_of_times() {
+        let bg = w(Class::Background, 0, 1.0);
+        let it = w(Class::Interactive, 0, 1.0);
+        assert!(yields_to(&bg, 100, 0, &[w(Class::Interactive, 50_000, 0.0)]));
+        assert!(!yields_to(&bg, 100, 2, &[w(Class::Interactive, 50_000, 0.0)]));
+        assert!(!yields_to(&it, 100_000, 0, &[w(Class::Background, 10, 0.0)]));
+        // Same class: a quarter of the tokens left, at least 8192 left.
+        assert!(yields_to(&it, 20_000, 0, &[w(Class::Interactive, 4_000, 0.0)]));
+        assert!(!yields_to(&it, 20_000, 0, &[w(Class::Interactive, 5_000, 0.0)]));
+        assert!(!yields_to(&it, 8_000, 0, &[w(Class::Interactive, 100, 0.0)]));
+        // A job that waited 30 s itself, or a background one promoted at 60 s, gives way to no job of its class.
+        assert!(!yields_to(&w(Class::Interactive, 0, 31.0), 100_000, 0, &[w(Class::Interactive, 10, 0.0)]));
+        assert!(!yields_to(&w(Class::Background, 0, 61.0), 100_000, 0, &[w(Class::Interactive, 10, 0.0)]));
+    }
+
+    /// One closed-loop foreground client (its next request comes as the last one ends: the GPU never idles) and background
+    /// sub-agents arriving over time: each background job starts within 60 s plus one foreground job plus the background jobs
+    /// that started while it waited; the foreground client keeps being served.
+    #[test]
+    fn under_steady_foreground_load_every_background_job_starts_within_the_cap() {
+        let fg = |k: u64| (2_000 + (k * 7_919) % 6_000) as usize; // foreground costs 2,000..8,000 tokens
+        let ms_of = |cost: usize| (cost as f64 * 0.08) as u64 + 300; // 0.08 ms a prefill token + 0.3 s of decode
+        let mut bg: Vec<(u64, usize)> = (0..8).map(|i| (i * 7_000, 20_000 + (i as usize % 3) * 10_000)).collect(); // (arrival ms, cost)
+        bg.sort();
+        let (mut now, mut k) = (0u64, 0u64);
+        let mut queue: Vec<(Class, usize, u64, Option<usize>)> = vec![(Class::Interactive, fg(0), 0, None)]; // (class, cost, queued, bg index)
+        let mut started: Vec<Option<u64>> = vec![None; bg.len()];
+        let mut bg_runs: Vec<(u64, u64)> = Vec::new(); // (start, ms) of background runs
+        let (mut fg_done, mut max_fg_ms) = (0, 0u64);
+        let mut next_bg = 0;
+        while now < 400_000 && started.iter().any(Option::is_none) {
+            while next_bg < bg.len() && bg[next_bg].0 <= now {
+                queue.push((Class::Background, bg[next_bg].1, bg[next_bg].0, Some(next_bg)));
+                next_bg += 1;
+            }
+            let ws: Vec<Waiting> = queue.iter().map(|&(c, cost, q, _)| Waiting { class: c, cost, waited: Duration::from_millis(now - q) }).collect();
+            let Some(i) = pick(&ws) else {
+                now = bg[next_bg].0;
+                continue;
+            };
+            let (_, cost, _, b) = queue.remove(i);
+            let ms = ms_of(cost);
+            match b {
+                Some(b) => {
+                    started[b] = Some(now);
+                    bg_runs.push((now, ms));
+                }
+                None => {
+                    fg_done += 1;
+                    max_fg_ms = max_fg_ms.max(ms);
+                }
+            }
+            now += ms;
+            if b.is_none() {
+                k += 1;
+                queue.push((Class::Interactive, fg(k), now, None));
+            }
+        }
+        assert!(fg_done > 100, "foreground starved: {fg_done}");
+        for (b, &(arrival, _)) in bg.iter().enumerate() {
+            let s = started[b].expect("a background job never started");
+            let ahead: u64 = bg_runs.iter().filter(|&&(t, _)| t >= arrival && t < s).map(|&(_, ms)| ms).sum();
+            assert!(s - arrival <= 60_000 + max_fg_ms + ahead, "background {b}: waited {} ms (cap {})", s - arrival, 60_000 + max_fg_ms + ahead);
+        }
+    }
+
+    #[test]
+    fn a_requeued_job_keeps_its_queued_time_and_counts_its_yields() {
+        let (q, rx) = JobQueue::bounded(4);
+        let mut j = Job::new_for_test(vec![7]);
+        let t0 = j.queued;
+        j.class = Class::Background;
+        q.submit(j).unwrap();
+        let j = rx.recv().unwrap();
+        rx.requeue(j);
+        let j = rx.recv().unwrap();
+        assert_eq!((j.yields, j.queued), (1, t0));
     }
 }

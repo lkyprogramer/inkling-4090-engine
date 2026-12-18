@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Synthetic Minds LTD
-//! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini.
+//! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini and (Q4-15) Qwen4.
 //!
-//! Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/completions`,
+//! Endpoints: `GET /health` (the process is up), `GET /ready` (a request would be queued now),
+//! `GET /v1/models`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
-//! `POST /tokenize`. One engine thread owns the GPU and runs requests one at a time from a
+//! `POST /tokenize`; with ASTRAL_RESPONSES=1 (Qwen4) also `POST /v1/responses` and `GET /v1/codex/models` ([`responses`]). One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
 //!
-//! Decoding is greedy unless the request sets `temperature` above 0; then `top_p` (default 1) and
-//! `seed` (default: one per request) apply. A fixed seed gives the same tokens with and without a
+//! Decoding is greedy unless the request sets `temperature` above 0; then `top_k` (Qwen4; default off), `top_p` (default 1)
+//! and `seed` (default: one per request) apply. A fixed seed gives the same tokens with and without a
 //! draft.
 
 #![forbid(unsafe_code)]
@@ -16,14 +17,18 @@
 pub mod chat;
 pub mod engine;
 pub mod http;
+pub mod qwen4chat;
+pub mod qwen4engine;
+mod responses;
 
 use astral_core::{AstralError, Result};
 use chat::{OutputParser, Part, Specials};
 use engine::{Engine, EngineConfig, Event, Job};
+use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,14 +43,81 @@ pub struct ServerConfig {
     pub model_name: String,
 }
 
+/// Q4-15: a model's chat protocol.
+enum Proto {
+    Inkling(Specials),
+    Qwen4(Box<Qwen4Chat>),
+}
+
+impl Proto {
+    fn stop_ids(&self) -> Vec<u32> {
+        match self {
+            Self::Inkling(sp) => sp.stop_ids(),
+            Self::Qwen4(q) => q.stop_ids(),
+        }
+    }
+}
+
+/// The answer parser of a chat request.
+enum Parser {
+    Inkling(OutputParser),
+    Qwen4(Qwen4Parser),
+}
+
+impl Parser {
+    fn push(&mut self, t: u32, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
+        match self {
+            Self::Inkling(p) => p.push(t, tk),
+            Self::Qwen4(p) => p.push(t, tk),
+        }
+    }
+
+    fn finish(&mut self, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
+        match self {
+            Self::Inkling(p) => p.finish(tk),
+            Self::Qwen4(p) => p.finish(tk),
+        }
+    }
+
+    fn content(&self) -> &str {
+        match self {
+            Self::Inkling(p) => &p.content,
+            Self::Qwen4(p) => &p.content,
+        }
+    }
+
+    fn content_mut(&mut self) -> &mut String {
+        match self {
+            Self::Inkling(p) => &mut p.content,
+            Self::Qwen4(p) => &mut p.content,
+        }
+    }
+
+    fn reasoning(&self) -> &str {
+        match self {
+            Self::Inkling(p) => &p.reasoning,
+            Self::Qwen4(p) => &p.reasoning,
+        }
+    }
+
+    fn tool_calls(&self, prefix: &str) -> std::result::Result<Vec<Value>, String> {
+        match self {
+            Self::Inkling(p) => p.tool_calls(prefix),
+            Self::Qwen4(p) => p.tool_calls(prefix),
+        }
+    }
+}
+
 struct App {
     engine: Arc<Engine>,
     tok: tokenizers::Tokenizer,
-    sp: Specials,
+    proto: Proto,
     model: String,
     next_id: AtomicU64,
     /// Start time of the server: part of the tool-call ids, so histories that cross a restart do not collide.
     boot: u64,
+    /// `/v1/responses` (ASTRAL_RESPONSES=1, Qwen4).
+    responses: Option<responses::Responses>,
 }
 
 /// Wall-clock nanoseconds at start (truncated to 64 bits).
@@ -58,19 +130,73 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let tok = tokenizers::Tokenizer::from_file(cfg.tokenizer_dir.join("tokenizer.json")).map_err(|e| AstralError::Invalid(format!("tokenizer: {e}")))?;
     let sp = Specials::from_tokenizer(&tok).map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
-    let app = Arc::new(App { engine, tok, sp, model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id() });
-    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
+    let app = App { engine, tok, proto: Proto::Inkling(sp), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None };
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen4ServerConfig {
+    pub engine: qwen4engine::Qwen4Config,
+    /// The release's `tokenizer-compat/tokenizer.json`.
+    pub tokenizer: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub model_name: String,
+}
+
+/// Q4-15: loads Qwen4 and serves until the process is stopped.
+pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
+    let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
+    let engine = qwen4engine::start(cfg.engine.clone())?;
+    let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
+    let responses = responses::Responses::from_env(&cfg.model_name).map_err(AstralError::Invalid)?;
+    if let Some(r) = &responses {
+        eprintln!("astral: POST /v1/responses on{}", if r.catalog.is_some() { ", Codex model catalog at GET /v1/codex/models" } else { "" });
+    }
+    if default_sampling() {
+        eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
+    }
+    if let Ok(v) = std::env::var("ASTRAL_Q4_THINKING_BUDGET") {
+        match default_think_budget() {
+            Some(n) => eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)"),
+            None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
+        }
+    }
+    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+}
+
+/// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
+const SPARE_CONNECTIONS: usize = 32;
+
+/// A connection slot, given back when its thread ends (or is never started).
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
+    let app = Arc::new(app);
+    let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
-    eprintln!(
-        "astral: serving {} on http://{addr} (context {}, {})",
-        cfg.model_name,
-        app.engine.capacity,
-        if app.engine.draft { format!("DSpark draft, k = {}", app.engine.k) } else { "no draft".into() }
-    );
+    eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
+    let limit = queue.saturating_add(SPARE_CONNECTIONS);
+    let open = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+        let Ok(mut stream) = conn else { continue };
+        if open.fetch_add(1, Ordering::Relaxed) >= limit {
+            open.fetch_sub(1, Ordering::Relaxed);
+            let _ = http::respond_error(&mut stream, 503, "server busy: too many connections");
+            continue;
+        }
+        let slot = Slot(open.clone());
         let app = app.clone();
         let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
+            let _slot = slot;
             let _ = handle(&app, stream);
         });
     }
@@ -89,11 +215,20 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => http::respond(&mut stream, 200, "text/plain", b"ok"),
+        ("GET", "/ready") if app.engine.ready() => http::respond(&mut stream, 200, "text/plain", b"ready"),
+        ("GET", "/ready") => http::respond_error(&mut stream, 503, "server busy: request queue is full"),
         ("GET", "/v1/models") => http::respond_json(
             &mut stream,
             200,
             &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
         ),
+        ("GET", "/v1/codex/models") if app.responses.as_ref().is_some_and(|r| r.catalog.is_some()) => {
+            http::respond(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default())
+        }
+        ("POST", "/v1/responses") if app.responses.is_some() => match serde_json::from_slice::<Value>(&req.body) {
+            Ok(body) => responses::handle(app, &mut stream, &body, sched_of(&req)),
+            Err(e) => http::respond_error(&mut stream, 400, &format!("invalid JSON: {e}")),
+        },
         ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -101,13 +236,18 @@ fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
             };
             match p {
                 "/tokenize" => tokenize(app, &mut stream, &body),
-                "/v1/completions" => generate(app, &mut stream, &body, false),
-                _ => generate(app, &mut stream, &body, true),
+                "/v1/completions" => generate(app, &mut stream, &body, false, sched_of(&req)),
+                _ => generate(app, &mut stream, &body, true, sched_of(&req)),
             }
         }
-        (_, "/health" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
+        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
         _ => http::respond_error(&mut stream, 404, "not found"),
     }
+}
+
+/// Q4-25: a request's scheduling class and the `x-openai-subagent` value it came with (for the request log).
+fn sched_of(req: &http::Request) -> (engine::Class, Option<String>) {
+    (engine::Class::from_headers(req.priority.as_deref(), req.subagent.as_deref()), req.subagent.clone())
 }
 
 /// `enable_thinking` (top level, else `chat_template_kwargs`), the boolean switch other servers
@@ -149,20 +289,82 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
     Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
 }
 
+/// v3.0.464: `ASTRAL_Q4_DEFAULT_SAMPLING=1` (default off): Qwen4 chat requests without sampling fields use the release's.
+fn default_sampling() -> bool {
+    std::env::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
+}
+
+/// v3.0.465: `ASTRAL_Q4_THINKING_BUDGET=<n>` (default off): the thinking budget of a request that sends none.
+fn default_think_budget() -> Option<usize> {
+    std::env::var("ASTRAL_Q4_THINKING_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1)
+}
+
+/// v3.0.465: a Qwen4 request's thinking budget: `thinking_token_budget` (pi's and vLLM's name) or `thinking_budget`, else the
+/// server's default; none when the prompt does not leave the reasoning open (it ends with `<think>`: an effort other than off).
+fn think_budget(q: &Qwen4Chat, body: &Value, prompt: &[u32]) -> std::result::Result<Option<engine::ThinkBudget>, String> {
+    let mut asked = None;
+    for k in ["thinking_token_budget", "thinking_budget"] {
+        match body.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                asked = Some(v.as_u64().filter(|&n| n >= 1).ok_or(format!("{k} must be a positive integer, got {v}"))? as usize);
+                break;
+            }
+        }
+    }
+    match asked.or_else(default_think_budget) {
+        Some(budget) if prompt.last() == Some(&q.c.think_open) => Ok(Some(engine::ThinkBudget { budget, close: q.c.think_close, end: q.budget_end()? })),
+        _ => Ok(None),
+    }
+}
+
+/// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
+/// number (20 or 20.0), refused otherwise.
+fn top_k(body: &Value) -> std::result::Result<u32, String> {
+    let v = match body.get("top_k") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(v) => v,
+    };
+    match v.as_f64() {
+        Some(k) if k == -1.0 || k == 0.0 => Ok(0),
+        Some(k) if k >= 1.0 && k.fract() == 0.0 => Ok(if k >= f64::from(u32::MAX) { u32::MAX } else { k as u32 }),
+        _ => Err(format!("top_k must be a positive integer or -1, got {v}")),
+    }
+}
+
+/// Q4-21 (audit F6): a prompt given as token ids, each within u32 (a larger one is refused, not truncated).
+fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
+    a.iter().map(|x| x.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("token id {x} is out of range"))).collect()
+}
+
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
+    prompt_ids_anchored(app, body, chat_req).map(|(ids, _)| ids)
+}
+
+/// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored`];
+/// none otherwise).
+fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::Result<(Vec<u32>, Vec<usize>), String> {
     let text = if chat_req || body.get("messages").is_some() {
         let msgs = body.get("messages").ok_or("missing messages")?;
+        if let Proto::Qwen4(q) = &app.proto {
+            match body.get("tool_choice") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s == "auto" => {}
+                Some(v) => return Err(format!("tool_choice {v} is not supported (auto only)")),
+            }
+            return q.render_anchored(msgs, body.get("tools"), qwen4chat::Options::from_body(body)?);
+        }
         let effort = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
         let effort = thinking_alias(body, effort)?;
         chat::render(msgs, body.get("tools"), effort.as_ref())?
     } else {
         match body.get("prompt") {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return Ok(a.iter().map(|x| x.as_u64().unwrap_or(0) as u32).collect()),
+            Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())),
             Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
                 Value::String(s) => s.clone(),
-                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return Ok(ids.iter().map(|x| x.as_u64().unwrap_or(0) as u32).collect()),
+                Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())),
                 _ => return Err("prompt must be a string or a list of token ids".into()),
             },
             Some(Value::Array(_)) => return Err("batched prompts are not supported; send one prompt per request".into()),
@@ -170,11 +372,11 @@ fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Ve
         }
     };
     let enc = app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?;
-    Ok(enc.get_ids().to_vec())
+    Ok((enc.get_ids().to_vec(), Vec::new()))
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
-    match prompt_ids(app, body, body.get("messages").is_some()) {
+    match qwen4chat::without_cache_insert(|| prompt_ids(app, body, body.get("messages").is_some())) {
         Ok(ids) => http::respond_json(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity })),
         Err(e) => http::respond_error(stream, 400, &e),
     }
@@ -204,6 +406,16 @@ fn shown(text: &str, stops: &[String]) -> (usize, bool) {
     }
 }
 
+/// The output budget a request runs with: the one asked for (cut to `room` when `clamp`; an error past it otherwise, worded as a
+/// context overflow so that clients compact and retry), else the room (chat) or 16 (completions).
+fn fit_budget(asked: Option<usize>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
+    match asked {
+        Some(m) if m > room && !clamp => Err(format!("max_tokens {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
+        Some(m) => Ok(m.min(room)),
+        None => Ok(if chat_req { room } else { 16.min(room) }),
+    }
+}
+
 /// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
 fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
     for k in ["max_completion_tokens", "max_tokens"] {
@@ -228,35 +440,61 @@ impl Drop for CancelOnDrop {
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> std::io::Result<()> {
-    let prompt = match prompt_ids(app, body, chat_req) {
+fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>)) -> std::io::Result<()> {
+    let t_prompt = std::time::Instant::now();
+    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
         Ok(p) => p,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
     let cap = app.engine.capacity as usize;
-    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true);
+    // v3.0.464 (ASTRAL_Q4_DEFAULT_SAMPLING=1): a Qwen4 chat request's absent sampling fields take the release's values, as in
+    // /v1/responses (an explicit temperature 0 stays greedy); /v1/completions keeps greedy decoding as its default.
+    let (filled_body, filled) = if chat_req && matches!(app.proto, Proto::Qwen4(_)) && default_sampling() {
+        let (s, n) = responses::release_sampling(|k| body.get(k));
+        (Some(s), n)
+    } else {
+        (None, 0)
+    };
+    let sbody = filled_body.as_ref().unwrap_or(body);
+    let sampling = match sampling(sbody, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+        Ok(s) => s,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
+    let top_k = match top_k(sbody) {
+        Ok(k) => k,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
+    // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
+    // ASTRAL_Q4_SPEC_SAMPLE=1.
+    let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
+    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
-        return http::respond_error(stream, 400, &format!("prompt of {} tokens does not fit the context of {cap}", prompt.len()));
+        return http::respond_error(stream, 400, &format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len()));
     }
     let asked = match budget(body) {
         Ok(m) => m,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
-    if asked.is_some_and(|m| m > room) {
-        return http::respond_error(stream, 400, &format!("max_tokens {} exceeds the room left in the context ({room} after a {}-token prompt)", asked.unwrap_or(0), prompt.len()));
-    }
-    let max_tokens = asked.unwrap_or(if chat_req { room } else { 16.min(room) });
+    // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
+    let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
+    let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
+        Ok(m) => m,
+        Err(e) => return http::respond_error(stream, 400, &e),
+    };
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
-    let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
-        Ok(s) => s,
-        Err(e) => return http::respond_error(stream, 400, &e),
-    };
     let stops = match stop_strings(body) {
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
+    };
+    let mut parser = match &app.proto {
+        Proto::Inkling(sp) => Parser::Inkling(OutputParser::new(sp.clone())),
+        Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
+            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools"))),
+            Err(e) => return http::respond_error(stream, 400, &e),
+        },
     };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -264,7 +502,36 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: if ignore_eos { Vec::new() } else { app.sp.stop_ids() }, use_draft, sampling, cancel, tx, trace };
+    // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
+    if let Some(t) = &trace {
+        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1, "sampling_filled": filled }));
+    }
+    // v3.0.465: the thinking budget of a Qwen4 chat request.
+    let think = match &app.proto {
+        Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
+            Ok(t) => t,
+            Err(e) => return http::respond_error(stream, 400, &e),
+        },
+        _ => None,
+    };
+    let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
+    let job = Job {
+        prompt: prompt.clone(),
+        max_tokens,
+        stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() },
+        use_draft,
+        sampling,
+        top_k,
+        cancel,
+        tx,
+        trace,
+        class,
+        marks,
+        queued,
+        yields,
+        anchors,
+        think,
+    };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
     }
@@ -279,11 +546,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         }
     }
     let mut pending = http::PendingResponse::new(streaming);
-    let mut parser = OutputParser::new(app.sp.clone());
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
     let mut completion_tokens = 0;
     let mut finish = "length";
+    let mut cached = 0usize;
     let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut error: Option<String> = None;
@@ -312,8 +579,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                 completion_tokens += 1;
                 Some(t)
             }
-            Ok(Event::Done { finish: f }) => {
+            Ok(Event::Done { finish: f, cached: c }) => {
                 finish = f;
+                cached = c.min(prompt.len());
                 None
             }
             Ok(Event::Error(e)) => {
@@ -321,7 +589,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            // Q4-21 (audit F6): the worker dropped the request without Done or Error (it died): an error, not a normal end.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                error = Some("the engine worker stopped before finishing the request".into());
+                break;
+            }
         };
         let delta = if chat_req {
             match token {
@@ -338,7 +610,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         if let Some((part, delta)) = delta {
             if part == Part::Content {
                 let full = if chat_req {
-                    &mut parser.content
+                    parser.content_mut()
                 } else {
                     completion.push_str(&delta);
                     &mut completion
@@ -390,10 +662,14 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
     if !tool_calls.is_empty() {
         finish = "tool_calls";
     }
-    let usage = json!({ "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens });
+    // `cached_tokens` (OpenAI's field, read by clients such as pi as cache reads) is the prompt prefix the engine reused.
+    let usage = json!({
+        "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": cached },
+    });
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
-        let full = if chat_req { &parser.content } else { &completion };
+        let full: &str = if chat_req { parser.content() } else { &completion };
         send_delta(stream, Part::Content, &full[sent..])?;
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
@@ -420,9 +696,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
         return http::sse_send(stream, "[DONE]");
     }
     let resp = if chat_req {
-        let mut msg = json!({ "role": "assistant", "content": parser.content });
-        if !parser.reasoning.is_empty() {
-            msg["reasoning_content"] = json!(parser.reasoning);
+        let mut msg = json!({ "role": "assistant", "content": parser.content() });
+        if !parser.reasoning().is_empty() {
+            msg["reasoning_content"] = json!(parser.reasoning());
         }
         if !tool_calls.is_empty() {
             msg["tool_calls"] = json!(tool_calls);
@@ -436,7 +712,27 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{budget, sampling, shown, stop_strings, thinking_alias};
+    #[test]
+    fn top_k_parses_integers_and_off() {
+        // Q4-21 (audit F4): the model card's top_k 20 reaches the engine; -1 / 0 / absent are off; others are refused.
+        assert_eq!(super::top_k(&json!({"top_k": 20})), Ok(20));
+        assert_eq!(super::top_k(&json!({"top_k": 20.0})), Ok(20));
+        for b in [json!({}), json!({"top_k": null}), json!({"top_k": 0}), json!({"top_k": -1})] {
+            assert_eq!(super::top_k(&b), Ok(0), "{b}");
+        }
+        for b in [json!({"top_k": 2.5}), json!({"top_k": -3}), json!({"top_k": "20"})] {
+            assert!(super::top_k(&b).is_err(), "{b}");
+        }
+    }
+
+    #[test]
+    fn token_ids_refuse_values_past_u32() {
+        // Q4-21 (audit F6): 4294967297 used to become 1.
+        assert_eq!(super::token_ids(&[serde_json::json!(1), serde_json::json!(4294967295u64)]), Ok(vec![1, u32::MAX]));
+        assert!(super::token_ids(&[serde_json::json!(4294967297u64)]).is_err());
+    }
+
+    use super::{budget, fit_budget, sampling, shown, stop_strings, thinking_alias};
     use serde_json::{json, Value};
 
     type JobInput = (Vec<u32>, usize);
@@ -448,7 +744,7 @@ mod tests {
 
         let sp = super::Specials::from_tokenizer(tok).unwrap();
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: tok.clone(), sp, model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab };
+        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -464,7 +760,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = job.tx.send(super::Event::Done { finish });
+            let _ = job.tx.send(super::Event::Done { finish, cached: 0 });
             Some((job.prompt, job.max_tokens))
         });
         let (server, _) = listener.accept().unwrap();
@@ -664,6 +960,12 @@ mod tests {
         assert_eq!(budget(&json!({})), Ok(None));
         assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
         assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
+        // Q4-23: past the room, an overflow error clients recognise, or the room with the clamp.
+        assert!(fit_budget(Some(10), 9, true, false, 100).unwrap_err().contains("exceeds the context window"));
+        assert_eq!(fit_budget(Some(10), 9, true, true, 100), Ok(9));
+        assert_eq!(fit_budget(Some(5), 9, true, false, 100), Ok(5));
+        assert_eq!(fit_budget(None, 9, true, false, 100), Ok(9));
+        assert_eq!(fit_budget(None, 40, false, false, 100), Ok(16));
         for bad in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
             assert!(budget(&json!({ "max_tokens": bad })).is_err(), "{bad}");
             assert!(budget(&json!({ "max_completion_tokens": bad, "max_tokens": 7 })).is_err(), "{bad}");
@@ -707,7 +1009,7 @@ mod tests {
         let (engine, jobs) = super::Engine::test_engine();
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
         let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
-        let app = super::App { engine, tok, sp, model: "fixture".into(), next_id: Default::default(), boot: 0 };
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
@@ -722,10 +1024,24 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_worker_is_an_error_not_an_end() {
+        // Q4-21 (audit F6): the worker drops the job without Done or Error; the client gets a 500, not a 200 / length.
+        use std::io::Read;
+        let (mut client, job, exit) = stalled_completion(false);
+        job.tx.send(super::Event::Token(7)).unwrap();
+        drop(job);
+        let mut all = String::new();
+        client.read_to_string(&mut all).unwrap();
+        exit.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        assert!(all.starts_with("HTTP/1.1 500"), "{all}");
+        assert!(all.contains("engine worker stopped"), "{all}");
+    }
+
+    #[test]
     fn half_closed_nonstreaming_receives_the_final_status() {
         use std::io::Read;
         use std::net::Shutdown;
-        for (event, expected_status) in [(super::Event::Done { finish: "stop" }, "200 OK"), (super::Event::Error("fixture failure".into()), "500 Internal Server Error")] {
+        for (event, expected_status) in [(super::Event::Done { finish: "stop", cached: 1 }, "200 OK"), (super::Event::Error("fixture failure".into()), "500 Internal Server Error")] {
             let (mut client, job, exit) = stalled_completion(false);
             client.shutdown(Shutdown::Write).unwrap();
             let mut prefix = [0; 9];
@@ -744,6 +1060,7 @@ mod tests {
             let value: Value = serde_json::from_str(body).unwrap();
             if expected_status.starts_with("200") {
                 assert_eq!(value["choices"][0]["finish_reason"], "stop");
+                assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 1);
             } else {
                 assert_eq!(value["error"]["message"], "fixture failure");
             }
@@ -767,7 +1084,7 @@ mod tests {
         assert_ne!(response.read_line(&mut comment).unwrap(), 0);
         assert!(comment.starts_with(':'));
         assert!(!job.cancel.load(super::Ordering::Relaxed));
-        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+        job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
 
         let mut events = String::new();
         response.read_to_string(&mut events).unwrap();
@@ -801,7 +1118,7 @@ mod tests {
         let err = client.read(&mut [0]).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock));
         assert!(!job.cancel.load(super::Ordering::Relaxed));
-        job.tx.send(super::Event::Done { finish: "stop" }).unwrap();
+        job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
 
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
@@ -839,5 +1156,44 @@ mod tests {
         for b in [json!({"temperature": -0.1}), json!({"temperature": 2.5}), json!({"temperature": "1"}), json!({"top_p": 1.1}), json!({"seed": 1.5})] {
             assert!(s(b).is_err());
         }
+    }
+
+    #[test]
+    fn thinking_budget_from_the_request() {
+        let q = crate::qwen4chat::toy();
+        let open = [1, q.c.think_open];
+        let b = |body: Value, prompt: &[u32]| super::think_budget(&q, &body, prompt);
+        assert_eq!(b(json!({"thinking_token_budget": 8}), &open).unwrap().map(|t| t.budget), Some(8));
+        assert_eq!(b(json!({"thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(5));
+        assert_eq!(b(json!({"thinking_token_budget": 3, "thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(3));
+        assert_eq!(b(json!({"thinking_token_budget": null, "thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(5));
+        // Without an open reasoning (effort off) there is nothing to cut.
+        assert_eq!(b(json!({"thinking_token_budget": 8}), &[1, q.c.think_close]).unwrap(), None);
+        for v in [json!(0), json!(-1), json!(2.5), json!("8")] {
+            assert!(b(json!({ "thinking_token_budget": v }), &open).is_err());
+        }
+        // The closing text ends the reasoning: the close, then a blank line.
+        let t = b(json!({"thinking_budget": 5}), &open).unwrap().unwrap();
+        assert_eq!(t.close, q.c.think_close);
+        assert!(t.end.ends_with(&[q.c.think_close, 10, 10]) && t.end.len() > 20);
+    }
+
+    #[test]
+    fn release_sampling_fills_only_absent_fields() {
+        let r = |b: Value| {
+            let (f, n) = crate::responses::release_sampling(|k| b.get(k));
+            (sampling(&f, || 7).unwrap(), super::top_k(&f).unwrap(), n)
+        };
+        // Nothing sent: the release's sampling (temperature 1.0, top_p 0.95, top_k 20).
+        assert_eq!(r(json!({})), (Some((1.0, 0.95, 7)), 20, 3));
+        assert_eq!(r(json!({"temperature": null, "top_p": null, "top_k": null, "seed": 5})), (Some((1.0, 0.95, 5)), 20, 3));
+        // An explicit temperature 0 stays greedy; the request's fields win over the release's.
+        assert_eq!(r(json!({"temperature": 0})).0, None);
+        assert_eq!(r(json!({"temperature": 0.6})), (Some((0.6, 0.95, 7)), 20, 2));
+        assert_eq!(r(json!({"temperature": 0.7, "top_p": 0.8, "top_k": -1, "seed": 3})), (Some((0.7, 0.8, 3)), 0, 0));
+        // Invalid values sent are still refused.
+        let bad = json!({"temperature": 3});
+        let (f, _) = crate::responses::release_sampling(|k| bad.get(k));
+        assert!(sampling(&f, || 7).is_err());
     }
 }

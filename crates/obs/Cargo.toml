@@ -1,6 +1,6 @@
 [package]
 name = "astral-obs"
-description = "Astral: Prometheus and OpenTelemetry metrics, tracing."
+description = "Astral: run receipts shared by every model backend (identity, workload, timings, memory, acceptance, loss)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,4 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde_json.workspace = true

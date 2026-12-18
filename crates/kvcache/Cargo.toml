@@ -1,6 +1,6 @@
 [package]
 name = "astral-kvcache"
-description = "Astral: typed KV pools, prefix cache, offload tiers."
+description = "Astral: per-session state layout and the speculative-decoding state transaction."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
