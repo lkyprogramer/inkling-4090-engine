@@ -154,6 +154,9 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
     if let Some(r) = &responses {
         eprintln!("astral: POST /v1/responses on{}", if r.catalog.is_some() { ", Codex model catalog at GET /v1/codex/models" } else { "" });
     }
+    if default_sampling() {
+        eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
+    }
     let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
@@ -278,6 +281,11 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
         return Ok(None);
     }
     Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
+}
+
+/// v3.0.464: `ASTRAL_Q4_DEFAULT_SAMPLING=1` (default off): Qwen4 chat requests without sampling fields use the release's.
+fn default_sampling() -> bool {
+    std::env::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
 }
 
 /// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
@@ -409,11 +417,20 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         Err(e) => return http::respond_error(stream, 400, &e),
     };
     let cap = app.engine.capacity as usize;
-    let sampling = match sampling(body, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+    // v3.0.464 (ASTRAL_Q4_DEFAULT_SAMPLING=1): a Qwen4 chat request's absent sampling fields take the release's values, as in
+    // /v1/responses (an explicit temperature 0 stays greedy); /v1/completions keeps greedy decoding as its default.
+    let (filled_body, filled) = if chat_req && matches!(app.proto, Proto::Qwen4(_)) && default_sampling() {
+        let (s, n) = responses::release_sampling(|k| body.get(k));
+        (Some(s), n)
+    } else {
+        (None, 0)
+    };
+    let sbody = filled_body.as_ref().unwrap_or(body);
+    let sampling = match sampling(sbody, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(s) => s,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
-    let top_k = match top_k(body) {
+    let top_k = match top_k(sbody) {
         Ok(k) => k,
         Err(e) => return http::respond_error(stream, 400, &e),
     };
@@ -457,7 +474,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let trace = app.engine.request_trace(app.boot, &id);
     // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
     if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
+        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1, "sampling_filled": filled }));
     }
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
     let job = Job {
@@ -1100,5 +1117,24 @@ mod tests {
         for b in [json!({"temperature": -0.1}), json!({"temperature": 2.5}), json!({"temperature": "1"}), json!({"top_p": 1.1}), json!({"seed": 1.5})] {
             assert!(s(b).is_err());
         }
+    }
+
+    #[test]
+    fn release_sampling_fills_only_absent_fields() {
+        let r = |b: Value| {
+            let (f, n) = crate::responses::release_sampling(|k| b.get(k));
+            (sampling(&f, || 7).unwrap(), super::top_k(&f).unwrap(), n)
+        };
+        // Nothing sent: the release's sampling (temperature 1.0, top_p 0.95, top_k 20).
+        assert_eq!(r(json!({})), (Some((1.0, 0.95, 7)), 20, 3));
+        assert_eq!(r(json!({"temperature": null, "top_p": null, "top_k": null, "seed": 5})), (Some((1.0, 0.95, 5)), 20, 3));
+        // An explicit temperature 0 stays greedy; the request's fields win over the release's.
+        assert_eq!(r(json!({"temperature": 0})).0, None);
+        assert_eq!(r(json!({"temperature": 0.6})), (Some((0.6, 0.95, 7)), 20, 2));
+        assert_eq!(r(json!({"temperature": 0.7, "top_p": 0.8, "top_k": -1, "seed": 3})), (Some((0.7, 0.8, 3)), 0, 0));
+        // Invalid values sent are still refused.
+        let bad = json!({"temperature": 3});
+        let (f, _) = crate::responses::release_sampling(|k| bad.get(k));
+        assert!(sampling(&f, || 7).is_err());
     }
 }

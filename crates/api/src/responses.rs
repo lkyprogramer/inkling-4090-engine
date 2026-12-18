@@ -37,6 +37,25 @@ use std::time::{Duration, Instant};
 const DEFAULT_MAX_OUTPUT: usize = 32768;
 /// The release's recommended sampling: temperature, top_p, top_k.
 const RELEASE_SAMPLING: (f64, f64, u64) = (1.0, 0.95, 20);
+
+/// A request's sampling fields (`temperature`, `top_p`, `top_k`, and `seed` as sent), each absent or null one filled with the
+/// release's recommended value; also how many were filled.
+pub(crate) fn release_sampling<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> (Value, usize) {
+    let mut s = Map::new();
+    let mut filled = 0;
+    for (k, d) in [("temperature", json!(RELEASE_SAMPLING.0)), ("top_p", json!(RELEASE_SAMPLING.1)), ("top_k", json!(RELEASE_SAMPLING.2))] {
+        let v = get(k).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| {
+            filled += 1;
+            d
+        });
+        s.insert(k.into(), v);
+    }
+    if let Some(seed) = get("seed") {
+        s.insert("seed".into(), seed.clone());
+    }
+    (Value::Object(s), filled)
+}
+
 /// A stream that sent nothing for this long (queued, or a long prefill) gets a `response.in_progress` event: clients time
 /// out a stream that sends no event (comments do not count).
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -284,14 +303,7 @@ impl Request {
         };
         let opt = Options::from_body(&json!({ "reasoning_effort": effort })).map_err(|e| ApiErr::unsupported("reasoning.effort", e))?;
         // Sampling: the request's fields, else the release's.
-        let mut s = Map::new();
-        for (k, d) in [("temperature", json!(RELEASE_SAMPLING.0)), ("top_p", json!(RELEASE_SAMPLING.1)), ("top_k", json!(RELEASE_SAMPLING.2))] {
-            s.insert(k.into(), o.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d));
-        }
-        if let Some(seed) = o.get("seed") {
-            s.insert("seed".into(), seed.clone());
-        }
-        let s = Value::Object(s);
+        let (s, _) = release_sampling(|k| o.get(k));
         let sampling = crate::sampling(&s, default_seed).map_err(|e| ApiErr::bad("temperature", e))?;
         let top_k = crate::top_k(&s).map_err(|e| ApiErr::bad("top_k", e))?;
         let max_output = match o.get("max_output_tokens") {
