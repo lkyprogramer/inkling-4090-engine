@@ -157,6 +157,12 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
     if default_sampling() {
         eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
     }
+    if let Ok(v) = std::env::var("ASTRAL_Q4_THINKING_BUDGET") {
+        match default_think_budget() {
+            Some(n) => eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)"),
+            None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
+        }
+    }
     let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
@@ -286,6 +292,30 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
 /// v3.0.464: `ASTRAL_Q4_DEFAULT_SAMPLING=1` (default off): Qwen4 chat requests without sampling fields use the release's.
 fn default_sampling() -> bool {
     std::env::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
+}
+
+/// v3.0.465: `ASTRAL_Q4_THINKING_BUDGET=<n>` (default off): the thinking budget of a request that sends none.
+fn default_think_budget() -> Option<usize> {
+    std::env::var("ASTRAL_Q4_THINKING_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1)
+}
+
+/// v3.0.465: a Qwen4 request's thinking budget: `thinking_token_budget` (pi's and vLLM's name) or `thinking_budget`, else the
+/// server's default; none when the prompt does not leave the reasoning open (it ends with `<think>`: an effort other than off).
+fn think_budget(q: &Qwen4Chat, body: &Value, prompt: &[u32]) -> std::result::Result<Option<engine::ThinkBudget>, String> {
+    let mut asked = None;
+    for k in ["thinking_token_budget", "thinking_budget"] {
+        match body.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                asked = Some(v.as_u64().filter(|&n| n >= 1).ok_or(format!("{k} must be a positive integer, got {v}"))? as usize);
+                break;
+            }
+        }
+    }
+    match asked.or_else(default_think_budget) {
+        Some(budget) if prompt.last() == Some(&q.c.think_open) => Ok(Some(engine::ThinkBudget { budget, close: q.c.think_close, end: q.budget_end()? })),
+        _ => Ok(None),
+    }
 }
 
 /// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
@@ -476,6 +506,14 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     if let Some(t) = &trace {
         t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1, "sampling_filled": filled }));
     }
+    // v3.0.465: the thinking budget of a Qwen4 chat request.
+    let think = match &app.proto {
+        Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
+            Ok(t) => t,
+            Err(e) => return http::respond_error(stream, 400, &e),
+        },
+        _ => None,
+    };
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
     let job = Job {
         prompt: prompt.clone(),
@@ -492,6 +530,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         queued,
         yields,
         anchors,
+        think,
     };
     if let Err(e) = app.engine.submit(job) {
         return http::respond_error(stream, 503, &e);
@@ -1117,6 +1156,26 @@ mod tests {
         for b in [json!({"temperature": -0.1}), json!({"temperature": 2.5}), json!({"temperature": "1"}), json!({"top_p": 1.1}), json!({"seed": 1.5})] {
             assert!(s(b).is_err());
         }
+    }
+
+    #[test]
+    fn thinking_budget_from_the_request() {
+        let q = crate::qwen4chat::toy();
+        let open = [1, q.c.think_open];
+        let b = |body: Value, prompt: &[u32]| super::think_budget(&q, &body, prompt);
+        assert_eq!(b(json!({"thinking_token_budget": 8}), &open).unwrap().map(|t| t.budget), Some(8));
+        assert_eq!(b(json!({"thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(5));
+        assert_eq!(b(json!({"thinking_token_budget": 3, "thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(3));
+        assert_eq!(b(json!({"thinking_token_budget": null, "thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(5));
+        // Without an open reasoning (effort off) there is nothing to cut.
+        assert_eq!(b(json!({"thinking_token_budget": 8}), &[1, q.c.think_close]).unwrap(), None);
+        for v in [json!(0), json!(-1), json!(2.5), json!("8")] {
+            assert!(b(json!({ "thinking_token_budget": v }), &open).is_err());
+        }
+        // The closing text ends the reasoning: the close, then a blank line.
+        let t = b(json!({"thinking_budget": 5}), &open).unwrap().unwrap();
+        assert_eq!(t.close, q.c.think_close);
+        assert!(t.end.ends_with(&[q.c.think_close, 10, 10]) && t.end.len() > 20);
     }
 
     #[test]

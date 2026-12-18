@@ -154,6 +154,15 @@ pub(crate) fn yields_to(cur: &Waiting, left: usize, yields: u32, w: &[Waiting]) 
     w.iter().any(|x| x.class() < c || (x.class() == c && cur.waited < FORCE && left >= YIELD_MIN && x.cost.saturating_mul(YIELD_RATIO) < left))
 }
 
+/// v3.0.465: a request's thinking budget: at most `budget` tokens of the model while the reasoning its prompt opened is not closed
+/// by `close`; then `end` (the closing text, `close` in it) is sent and computed in the model's place, and the answer follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkBudget {
+    pub budget: usize,
+    pub close: u32,
+    pub end: Vec<u32>,
+}
+
 pub struct Job {
     pub prompt: Vec<u32>,
     pub max_tokens: usize,
@@ -175,6 +184,8 @@ pub struct Job {
     /// Q4-26: where the prompt's leading system turns end (ascending; none when not known): ends of prefixes shared across
     /// conversations.
     pub anchors: Vec<usize>,
+    /// v3.0.465: the thinking budget (Qwen4).
+    pub think: Option<ThinkBudget>,
 }
 
 impl Job {
@@ -201,6 +212,7 @@ impl Job {
             queued,
             yields,
             anchors: Vec::new(),
+            think: None,
         }
     }
 
@@ -634,6 +646,7 @@ mod queue_tests {
             queued: Instant::now(),
             yields: 0,
             anchors: Vec::new(),
+            think: None,
         }
     }
 

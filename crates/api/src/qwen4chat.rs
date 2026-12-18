@@ -270,6 +270,13 @@ impl Qwen4Chat {
         vec![self.c.im_end, self.c.endoftext]
     }
 
+    /// v3.0.465: what a spent thinking budget sends in the model's place, ending the reasoning (Qwen's wording for it).
+    pub fn budget_end(&self) -> Result<Vec<u32>, String> {
+        let mut v = Vec::new();
+        self.sp(&mut v, "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")?;
+        Ok(v)
+    }
+
     fn enc(t: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
         if !text.is_empty() {
             out.extend_from_slice(t.encode(text, false).map_err(|e| format!("tokenize: {e}"))?.get_ids());

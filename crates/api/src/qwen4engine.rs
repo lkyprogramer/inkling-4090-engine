@@ -978,6 +978,11 @@ struct Stats {
     pool: &'static str,
     pool_ms: f64,
     pool_n: usize,
+    /// v3.0.465 (thinking budget): the model's tokens it may still send in the open reasoning (None once closed, or without a
+    /// budget), those it sent there, and whether the budget closed it.
+    think_left: Option<usize>,
+    think_tokens: usize,
+    think_forced: bool,
 }
 
 /// v3.0.453: one speculative round for the lab request log: the committed position before it, the drafts, how many of them the
@@ -1138,6 +1143,11 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
                 v["lookup_rounds"] = json!(st.lookups);
                 v["lookup_accepted"] = json!(st.lookup_accepted);
             }
+            if let Some(b) = &job.think {
+                v["think_budget"] = json!(b.budget);
+                v["think_tokens"] = json!(st.think_tokens);
+                v["think_forced"] = json!(st.think_forced);
+            }
             if log_rounds {
                 v["prompt"] = json!(job.prompt);
                 v["max_tokens"] = json!(job.max_tokens);
@@ -1161,7 +1171,7 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
         yielded.set(y);
         y
     };
-    let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), ..Stats::default() };
+    let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), think_left: job.think.as_ref().map(|t| t.budget), ..Stats::default() };
     // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
     astral_model::qwen4::session::take_host_rows();
     let io0 = io_read_bytes();
@@ -1240,13 +1250,14 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
 /// session keeps (commits). A draft that is a stop token ends the request unsent: it and the drafts after it are not kept, so the
 /// state holds the prompt and exactly the tokens sent, and the next request of the conversation continues from it (HX17: a stop
 /// among the accepted drafts left the state past the history, and the next request rewound and prefilled the answer again).
+/// v3.0.465: a draft that spends the thinking budget is sent but not kept either: [`force_close`] computes the closing text after it.
 fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut Option<&'static str>) -> usize {
     for (j, &x) in accepted.iter().chain(std::iter::once(&next)).enumerate() {
         *fin = emit(job, st, x);
         if let Some(f) = *fin {
             return if j >= accepted.len() {
                 accepted.len()
-            } else if f == "stop" {
+            } else if f == "stop" || f == "budget" {
                 j
             } else {
                 j + 1
@@ -1256,7 +1267,8 @@ fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut 
     accepted.len()
 }
 
-/// Sends one token; Some(finish) when the request is over (a stop token, a cancel or the length).
+/// Sends one token; Some(finish) when the request is over (a stop token, a cancel or the length). v3.0.465: Some("budget") when
+/// it is the model's last token the thinking budget allows (sent; the request goes on through [`force_close`]).
 fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     if job.stop_ids.contains(&t) {
         return Some("stop");
@@ -1269,7 +1281,61 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     }
     st.emitted += 1;
     st.tokens.push(t);
-    (st.emitted >= job.max_tokens).then_some("length")
+    let spent = match (st.think_left, &job.think) {
+        (Some(_), Some(b)) if t == b.close => {
+            st.think_left = None;
+            false
+        }
+        (Some(n), Some(_)) => {
+            st.think_tokens += 1;
+            st.think_left = Some(n.saturating_sub(1));
+            n <= 1
+        }
+        _ => false,
+    };
+    if st.emitted >= job.max_tokens {
+        Some("length")
+    } else if spent {
+        Some("budget")
+    } else {
+        None
+    }
+}
+
+/// v3.0.465: the thinking budget is spent at `t` (sent, not in the state yet): sends the closing text ([`crate::engine::ThinkBudget::end`]) and
+/// computes it after `t` in one prefill, then sends the answer's first token (greedy, or drawn with `sp`). Returns that token, and
+/// the request's finish when it ended.
+fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>) -> Result<(u32, Option<&'static str>)> {
+    let Some(b) = job.think.as_ref() else { return Ok((t, None)) };
+    st.think_left = None;
+    st.think_forced = true;
+    if s.committed() + 1 + b.end.len() as u64 > u64::from(s.capacity) {
+        return Ok((t, Some("length")));
+    }
+    for &x in &b.end {
+        if let Some(f) = emit(job, st, x) {
+            return Ok((x, Some(f)));
+        }
+    }
+    let mut seq = Vec::with_capacity(b.end.len() + 1);
+    seq.push(t);
+    seq.extend_from_slice(&b.end);
+    let stop = || job.cancel.load(Ordering::Relaxed);
+    let next = match sp {
+        None => match s.prefill_greedy_until_marked(&seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
+            Some(x) => x,
+            None => return Ok((t, Some("cancelled"))),
+        },
+        Some(sp) => match s.prefill_until_marked(&seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
+            Some(l) => {
+                let (w, mass) = sp.dist(host_cands(&l, sp.span()));
+                pick(&w, unit(sp.seed, s.committed()) * mass)
+            }
+            None => return Ok((t, Some("cancelled"))),
+        },
+    };
+    let fin = emit(job, st, next);
+    Ok((next, fin))
 }
 
 fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &dyn Fn(usize) -> bool) -> Result<&'static str> {
@@ -1340,6 +1406,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
         let (w, mass) = sp.dist(host_cands(&l, span));
         let mut t = pick(&w, unit(seed, s.committed()) * mass);
         let mut fin = emit(job, st, t);
+        if fin == Some("budget") {
+            (t, fin) = force_close(s, job, st, t, Some(&sp))?;
+        }
         if spec_sample && job.use_draft && s.draft().is_some() {
             st.mode = "spec-sampled";
             for _ in 0..spec_lead {
@@ -1352,6 +1421,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
                 }
                 t = sampled_step(s, st, &sp, gpu_sample, t)?;
                 fin = emit(job, st, t);
+                if fin == Some("budget") {
+                    (t, fin) = force_close(s, job, st, t, Some(&sp))?;
+                }
             }
             let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
             while fin.is_none() {
@@ -1402,9 +1474,13 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
                 t = next;
                 let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
                 s.commit(kept)?;
+                let spent = (fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { t });
                 st.rounds += 1;
                 st.accepted += acc;
                 log_round(st, c0, drafts, acc, kept, looked, tp, tv);
+                if let Some(last) = spent {
+                    (t, fin) = force_close(s, job, st, last, Some(&sp))?;
+                }
             }
             st.decode_ms = ms(td);
             return Ok(fin.unwrap_or("length"));
@@ -1416,6 +1492,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
             }
             t = sampled_step(s, st, &sp, gpu_sample, t)?;
             fin = emit(job, st, t);
+            if fin == Some("budget") {
+                (t, fin) = force_close(s, job, st, t, Some(&sp))?;
+            }
         }
         st.decode_ms = ms(td);
         return Ok(fin.unwrap_or("length"));
@@ -1427,6 +1506,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
     st.prefill_ms = ms(t0);
     let td = Instant::now();
     let mut fin = emit(job, st, t);
+    if fin == Some("budget") {
+        (t, fin) = force_close(s, job, st, t, None)?;
+    }
     if job.use_draft && s.draft().is_some() {
         st.mode = "spec";
         let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
@@ -1452,9 +1534,13 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
             t = choice[acc];
             let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
             s.commit(kept)?;
+            let spent = (fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { t });
             st.rounds += 1;
             st.accepted += acc;
             log_round(st, c0, drafts, acc, kept, looked, tp, tv);
+            if let Some(last) = spent {
+                (t, fin) = force_close(s, job, st, last, None)?;
+            }
         }
     } else {
         st.mode = "plain";
@@ -1465,6 +1551,9 @@ fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &d
             }
             t = s.step_greedy(t)?;
             fin = emit(job, st, t);
+            if fin == Some("budget") {
+                (t, fin) = force_close(s, job, st, t, None)?;
+            }
         }
     }
     st.decode_ms = ms(td);
@@ -1736,6 +1825,44 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_thinking_budget_ends_the_round_at_its_token() {
+        // v3.0.465: the model's tokens in the open reasoning count down; the one that spends the budget is sent and not kept (the
+        // closing text is computed after it); a close of the model's own ends the count.
+        let run = |budget: usize, acc: &[u32], next: u32| {
+            let (tx, rx) = mpsc::channel();
+            let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1]);
+            let think = Some(crate::engine::ThinkBudget { budget, close: 77, end: vec![76, 77, 78] });
+            let job = Job {
+                prompt: vec![1],
+                max_tokens: 100,
+                stop_ids: vec![99],
+                use_draft: true,
+                sampling: None,
+                top_k: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                tx,
+                trace: None,
+                class,
+                marks,
+                queued,
+                yields,
+                anchors: Vec::new(),
+                think,
+            };
+            let mut st = Stats { think_left: Some(budget), ..Stats::default() };
+            let mut fin = None;
+            let kept = emit_round(&job, &mut st, acc, next, &mut fin);
+            drop(job);
+            let sent: Vec<u32> = rx.iter().filter_map(|e| if let Event::Token(t) = e { Some(t) } else { None }).collect();
+            (kept, fin, sent, st.think_left, st.think_tokens)
+        };
+        assert_eq!(run(2, &[1, 2, 3], 4), (1, Some("budget"), vec![1, 2], Some(0), 2));
+        assert_eq!(run(4, &[1, 2, 3], 4), (3, Some("budget"), vec![1, 2, 3, 4], Some(0), 4));
+        assert_eq!(run(9, &[1, 2, 3], 4), (3, None, vec![1, 2, 3, 4], Some(5), 4));
+        assert_eq!(run(2, &[1, 77, 3], 4), (3, None, vec![1, 77, 3, 4], None, 1));
+    }
+
+    #[test]
     fn a_round_keeps_only_the_tokens_it_sent() {
         // Q4-21 (HX17): a stop among the accepted drafts ends the request unsent and is not kept (nor the drafts after it); a
         // length end keeps the token that reached it; a round that does not end keeps every accepted draft.
@@ -1757,6 +1884,7 @@ mod tests {
                 queued,
                 yields,
                 anchors: Vec::new(),
+                think: None,
             };
             let (mut st, mut fin) = (Stats::default(), None);
             let kept = emit_round(&job, &mut st, acc, next, &mut fin);

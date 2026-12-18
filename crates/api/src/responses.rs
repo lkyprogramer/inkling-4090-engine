@@ -782,7 +782,28 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
     }
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
-    let job = Job { prompt: prompt.clone(), max_tokens, stop_ids: app.proto.stop_ids(), use_draft, sampling: req.sampling, top_k: req.top_k, cancel, tx, trace, class, marks, queued, yields, anchors };
+    // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
+    let think = match crate::think_budget(q, &Value::Null, &prompt) {
+        Ok(t) => t,
+        Err(e) => return ApiErr::bad("input", e).respond(stream),
+    };
+    let job = Job {
+        prompt: prompt.clone(),
+        max_tokens,
+        stop_ids: app.proto.stop_ids(),
+        use_draft,
+        sampling: req.sampling,
+        top_k: req.top_k,
+        cancel,
+        tx,
+        trace,
+        class,
+        marks,
+        queued,
+        yields,
+        anchors,
+        think,
+    };
     if let Err(e) = app.engine.submit(job) {
         return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream);
     }
