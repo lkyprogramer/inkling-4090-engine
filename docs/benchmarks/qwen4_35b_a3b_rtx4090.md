@@ -19,10 +19,17 @@ kernel and gate runs; each figure links to its record in the [lab ledger](https:
 | Draft | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) `cb9d9b2` in Q8_0: blocks of 8, so up to 7 drafts verified per round, cut where the draft's probability falls below 0.35 |
 
 [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) sets the full environment.
-The kernels are those of fork `4fdf4bf`. The commits after it changed sessions, scheduling and
-the API, not the kernels; the host-memory tier's gate measured single-session prefill, decode
-and time to first token within 0.3% of the build before it
+The kernels measured below are those of fork `4fdf4bf`. The commits after it up to `cc8ebbd` changed
+sessions, scheduling and the API, not the kernels; the host-memory tier's gate measured
+single-session prefill, decode and time to first token within 0.3% of the build before it
 ([record](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/tools/q4/results/q4_hp_20261217/README.md)).
+
+Since 2026-12-19 production also sets `ASTRAL_Q4_Q6MMA_PIPE=1` (fork `9f075d4`), which pipelines
+the six-bit verify GEMVs of the small dense matrices (Gated DeltaNet and attention outputs, the
+shared expert) with cp.async. The output bits are the same: on a 549-request set (long-document
+questions, 420 greedy tasks, 105 thinking tasks) every output was identical, and a speculative
+round took 8.579 ms against 8.807 ms (−2.6%; −2.7% on the greedy tasks, −0.8 to −1.0% on the
+long-document questions, which accept fewer drafts per round), with cold prefill unchanged ([record](https://github.com/lkyprogramer/CodexGame/blob/2d55e9c6c3677e2e322a44a44aed0a7d180f475e/ledger/tools/q4/results/q4_v1_20261218/README.md)). The tables below predate it.
 
 ## Decode
 
