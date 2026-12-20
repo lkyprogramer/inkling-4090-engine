@@ -538,6 +538,20 @@ impl Qwen4Chat {
             Some(f @ Value::Object(_)) => (f.get("name"), f.get("arguments")),
             _ => (tc.get("name"), tc.get("arguments")),
         };
+        if let Some(raw) = raw_call_text(args) {
+            // A call that did not parse, sent back as it was generated: the same text between the control tokens.
+            match raw.strip_prefix('\n') {
+                Some(rest) => {
+                    self.sp(out, &format!("{TOOL_O}\n"))?;
+                    self.dt(out, rest)?;
+                }
+                None => {
+                    self.sp(out, TOOL_O)?;
+                    self.dt(out, raw)?;
+                }
+            }
+            return self.sp(out, TOOL_C);
+        }
         let name = name.and_then(Value::as_str).unwrap_or("");
         let mut body = format!("<function={name}>\n");
         for (k, v) in arguments(args)? {
@@ -779,23 +793,44 @@ impl Qwen4Parser {
         Some((self.part, delta))
     }
 
-    /// Tool calls made by the answer, as OpenAI `tool_calls` entries (`call_<prefix>_<i>` ids). An unclosed
-    /// or malformed call invalidates the batch.
+    /// Tool calls made by the answer, as OpenAI `tool_calls` entries (`call_<prefix>_<i>` ids).
+    ///
+    /// A call that is unclosed (the answer ended inside it) or whose markup `parse_call` refuses goes out with its raw
+    /// text as `arguments`, which is not JSON (the OpenAI API allows arguments that do not parse): clients such as pi
+    /// and Codex then report the error to the model, which can write the call again, instead of the request failing.
+    /// Nothing is cut or guessed, so the refusals that keep a value from being cut into an injected parameter still
+    /// hold. A call whose text does not start with `<function=NAME>` invalidates the batch.
     pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
         for (i, (raw, closed)) in self.calls.iter().enumerate() {
-            if !closed {
-                return Err(format!("tool call {i} is missing </tool_call>"));
-            }
-            let (name, args) = parse_call(raw, &self.tools).ok_or_else(|| format!("tool call {i}: invalid function/parameter markup"))?;
+            let parsed = if *closed { parse_call(raw, &self.tools) } else { None };
+            let (name, arguments) = match parsed {
+                Some((name, args)) => (name, Value::Object(args).to_string()),
+                None => (raw_call_name(raw).ok_or_else(|| format!("tool call {i}: no <function=NAME> markup"))?, raw.clone()),
+            };
             v.push(json!({
                 "id": format!("call_{prefix}_{i}"),
                 "type": "function",
-                "function": { "name": name, "arguments": Value::Object(args).to_string() },
+                "function": { "name": name, "arguments": arguments },
             }));
         }
         Ok(v)
     }
+}
+
+/// The function name of a call's raw text, which must start (after whitespace) with `<function=NAME>`; the text then
+/// starts with `<`, so no client reads it as JSON arguments.
+fn raw_call_name(raw: &str) -> Option<String> {
+    let rest = raw.trim_start_matches(|c: char| c.is_ascii_whitespace()).strip_prefix("<function=")?;
+    let name = rest[..rest.find('>')?].trim_matches(py_space);
+    (!name.is_empty() && !name.contains(['\n', '<'])).then(|| name.to_string())
+}
+
+/// A call's raw text sent back as its `arguments` (see `Qwen4Parser::tool_calls`): not JSON and starting with
+/// `<function=`, it is rendered as it was generated.
+fn raw_call_text(args: Option<&Value>) -> Option<&str> {
+    let s = args?.as_str()?;
+    (raw_call_name(s).is_some() && serde_json::from_str::<Value>(s.trim()).is_err()).then_some(s)
 }
 
 /// Strips one leading line break (`\r\n` or `\n`).
@@ -1262,5 +1297,50 @@ mod tests {
         open.push(q.c.tool_open, &q.tok);
         assert!(open.tool_calls("x").is_err());
         assert!(parse_call("\n<function=f>\nno newline</function>", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn calls_that_do_not_parse_go_out_raw_and_render_back_as_generated() {
+        // A refused or unclosed call goes out with its raw text as (non-JSON) arguments, so the client reports the error to
+        // the model instead of the request failing; sent back, it renders as generated. A call with no function name still
+        // invalidates the batch.
+        let q = toy();
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"x": {"type": "integer"}}}}}]);
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let undeclared = "\n<function=f>\n<parameter=y>\n1\n</parameter>\n</function>\n";
+        let valid = "\n<function=f>\n<parameter=x>\n2\n</parameter>\n</function>\n";
+        let cut = "\n<function=f>\n<parameter=x>\n3";
+        let feed = |p: &mut Qwen4Parser, s: &str| {
+            for ch in s.chars() {
+                p.push(u32::from(ch as u8), &q.tok);
+            }
+        };
+        let mut p = q.parser(opt, Some(&tools));
+        feed(&mut p, "plan");
+        p.push(q.c.think_close, &q.tok);
+        for (s, close) in [(undeclared, true), (valid, true), (cut, false)] {
+            p.push(q.c.tool_open, &q.tok);
+            feed(&mut p, s);
+            if close {
+                p.push(q.c.tool_close, &q.tok);
+            }
+        }
+        p.finish(&q.tok);
+        let calls = p.tool_calls("x").unwrap();
+        let args: Vec<&str> = calls.iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
+        assert_eq!(args, [undeclared, "{\"x\":2}", cut]);
+        assert!(calls.iter().all(|c| c["function"]["name"] == "f"));
+        // Sent back, the raw calls render as generated and the parsed one as the template writes it.
+        let msgs = json!([{"role": "user", "content": "go"}, {"role": "assistant", "reasoning_content": "plan", "content": "", "tool_calls": calls}]);
+        let t = text(&q, &q.render(&msgs, Some(&tools), opt).unwrap());
+        assert!(t.contains(&format!("[<tool_call>]{undeclared}[</tool_call>][<tool_call>]{valid}[</tool_call>][<tool_call>]{cut}[</tool_call>]")), "{t}");
+        for bad in ["\n{\"name\": \"f\", \"arguments\": {}}\n", "\n<function=>\n</function>\n", "\nplain text\n"] {
+            let mut p = q.parser(opt, Some(&tools));
+            p.push(q.c.think_close, &q.tok);
+            p.push(q.c.tool_open, &q.tok);
+            feed(&mut p, bad);
+            p.push(q.c.tool_close, &q.tok);
+            assert!(p.tool_calls("x").is_err(), "{bad:?}");
+        }
     }
 }

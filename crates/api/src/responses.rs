@@ -9,9 +9,11 @@
 //! with its text (`reasoning_text`); the client sends it back and it is rendered as the turn's reasoning again, so the next
 //! request extends the prompt the engine has kept. Tools are `function`s, and `namespace`s of functions, whose members the
 //! model sees as `<namespace>__<name>` (a name that would clash with another is refused); the answer's calls go back as
-//! `function_call` items with the client's namespace and name. A tool call is sent only once the whole batch has parsed
-//! against the tools (`response.output_item.done` is where clients run it); a batch that does not, or names an unknown
-//! tool, fails the response (`invalid_tool_call`) without running anything.
+//! `function_call` items with the client's namespace and name. A tool call is sent only once the whole batch has been
+//! read (`response.output_item.done` is where clients run it). A call whose markup does not parse against the tools, or
+//! that the answer left unclosed, goes out with its raw text as `arguments` (not JSON), so the client reports the error
+//! to the model instead of running it; a batch with a call that has no `<function=NAME>`, or that names an unknown tool,
+//! fails the response (`invalid_tool_call`) without running anything.
 //!
 //! Without sampling fields a request samples with the release's settings (temperature 1, top_p 0.95, top_k 20); Codex
 //! sends none, and greedy decoding loops on long agent tasks. Without `max_output_tokens` the output (reasoning
@@ -1229,6 +1231,25 @@ mod tests {
     }
 
     #[test]
+    fn calls_that_do_not_parse_go_to_the_client_raw() {
+        // An undeclared key, or a call the answer left unclosed: the response completes with the raw text as the arguments
+        // (not JSON), which the client reports to the model.
+        let c = toy().c;
+        let tools = json!([{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}]);
+        for (raw, close) in [("\n<function=f>\n<parameter=y>\n1\n</parameter>\n</function>\n", true), ("\n<function=f>\n", false)] {
+            let tokens = [text("p"), vec![c.think_close, c.tool_open], text(raw), if close { vec![c.tool_close] } else { Vec::new() }].concat();
+            let body = json!({"model": "qwen4", "input": "go", "tools": tools, "stream": true});
+            let (a, jobs) = app(None);
+            let (_, wire, _) = exchange(a, jobs, &post(&body), tokens, "stop");
+            let evs = events(&wire);
+            let last = evs.last().unwrap();
+            assert_eq!(last["type"], "response.completed", "{raw:?}: {last}");
+            let fc = &evs[evs.len() - 2]["item"];
+            assert_eq!((fc["type"].as_str(), fc["name"].as_str(), fc["arguments"].as_str()), (Some("function_call"), Some("f"), Some(raw)), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn failed_and_cut_answers_run_no_tool() {
         let c = toy().c;
         let tools = json!([{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}]);
@@ -1236,8 +1257,7 @@ mod tests {
         let ran = |evs: &[Value]| evs.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call");
         for (name, tokens, extra) in [
             ("unknown tool", [text("p"), vec![c.think_close], call("g")].concat(), json!({})),
-            ("unclosed call", [text("p"), vec![c.think_close, c.tool_open], text("\n<function=f>\n")].concat(), json!({})),
-            ("undeclared key", [text("p"), vec![c.think_close, c.tool_open], text("\n<function=f>\n<parameter=y>\n1\n</parameter>\n</function>\n"), vec![c.tool_close]].concat(), json!({})),
+            ("no function name", [text("p"), vec![c.think_close, c.tool_open], text("\nplain\n"), vec![c.tool_close]].concat(), json!({})),
             ("two calls, not parallel", [text("p"), vec![c.think_close], call("f"), call("f")].concat(), json!({"parallel_tool_calls": false})),
         ] {
             let mut body = json!({"model": "qwen4", "input": "go", "tools": tools, "stream": true});
