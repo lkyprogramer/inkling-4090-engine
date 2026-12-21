@@ -62,6 +62,13 @@ const TOPK_SEG_S: u32 = 4096;
 /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): blocks per row of `astral_q4_argmax_part`, and the most rows a session's partials hold.
 pub const ARGMAX_MB_P: u32 = 128;
 pub const ARGMAX_MB_ROWS: u32 = 64;
+/// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): blocks per row of [`Qwen4Ops::sample_sel`].
+pub const SAMPLE_SEL_B: u32 = 64;
+
+/// S4-a: the u32 scratch [`Qwen4Ops::sample_sel`] needs for `rows` rows.
+pub fn sample_sel_scratch(rows: usize) -> usize {
+    rows * (3 * SAMPLE_SEL_B as usize + 1024 + 16)
+}
 const TOPK_SEG_CAP: u32 = 8192;
 const TOPK_SEG_ROWS: u32 = 16;
 /// L4 (`ASTRAL_Q4_TOPK4`): dynamic shared memory of `astral_q4_idx_topk4`: 8,192 histogram bins and 8,192 candidate keys and
@@ -214,6 +221,12 @@ pub struct Qwen4Ops {
     argmax_fin: Function,
     /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): `astral_q4_sample_cand`, a sampled row's candidates ([`Qwen4Ops::sample_cand`]).
     sample_cand: Function,
+    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): `astral_q4_sel_{max,count,pass,thresh,emit}` ([`Qwen4Ops::sample_sel`]).
+    sel_max: Function,
+    sel_count: Function,
+    sel_pass: Function,
+    sel_thresh: Function,
+    sel_emit: Function,
     argmax_mb: bool,
     read_ahead: Function,
     /// Q4-19: `astral_q4_rms_groups_2048`, `astral_q4_hc_mix_s4r256`, `astral_q4_router_r{4,8,16}` and whether
@@ -381,6 +394,11 @@ impl Qwen4Ops {
             argmax_part: f("astral_q4_argmax_part")?,
             argmax_fin: f("astral_q4_argmax_fin")?,
             sample_cand: f("astral_q4_sample_cand")?,
+            sel_max: f("astral_q4_sel_max")?,
+            sel_count: f("astral_q4_sel_count")?,
+            sel_pass: f("astral_q4_sel_pass")?,
+            sel_thresh: f("astral_q4_sel_thresh")?,
+            sel_emit: f("astral_q4_sel_emit")?,
             argmax_mb: false,
             read_ahead: f("astral_q4_read_ahead")?,
             rms_groups_2048: f("astral_q4_rms_groups_2048")?,
@@ -1860,6 +1878,32 @@ impl Qwen4Ops {
         let (mut px, mut nn, mut st, mut ps, mut c, mut po) = (x.dptr(), n, stride as u32, spans.dptr(), cap, out.dptr());
         let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps), param(&mut c), param(&mut po)];
         Self::go(&self.sample_cand, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
+    }
+
+    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): [`Qwen4Ops::sample_cand`] for `rows` rows with one `span`, plus the host's top_k narrowing,
+    /// in five launches and no host step. Per row `r`: `out[3r]` = the bits of its largest finite logit `m` (-inf when none),
+    /// `out[3r + 1]` = how many candidates it has (`u32::MAX` when more than `cap`), `out[3r + 2]` = where its {index, logit
+    /// bits} pairs start, counted in pairs from `out[3 rows]` (rows in order, unordered within a row). A row's candidates are its
+    /// finite logits in `[m - span, m]` when at most `cap`; otherwise, with `0 < k <= cap`, its finite logits at or above its
+    /// k-th largest (which lie in the span). `sel` holds [`sample_sel_scratch`] values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_sel(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, span: f32, cap: u32, k: u32, sel: &mut impl DevMut<u32>, out: &mut impl DevMut<u32>, rows: u32) -> Result<()> {
+        if rows == 0 || n == 0 || cap == 0 || n as usize > stride || stride > u32::MAX as usize || span.is_nan() || span < 0.0 {
+            return Err(invalid(format!("qwen4 sample_sel: {rows} rows of {n} (stride {stride}), cap {cap}, span {span}")));
+        }
+        need("sample_sel x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
+        need("sample_sel scratch", sel.dlen(), sample_sel_scratch(rows as usize))?;
+        need("sample_sel out", out.dlen(), rows as usize * (3 + 2 * cap as usize))?;
+        let grid = || Self::cfg((SAMPLE_SEL_B, rows, 1), 256, 0);
+        let (mut px, mut nn, mut st, mut sp, mut c, mut kk, mut ps, mut po) = (x.dptr(), n, stride as u32, span, cap, k, sel.dptr(), out.dptr());
+        Self::go(&self.sel_max, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps)])?;
+        Self::go(&self.sel_count, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut ps)])?;
+        for pass in 1..=3u32 {
+            let mut pp = pass;
+            Self::go(&self.sel_pass, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut c), param(&mut kk), param(&mut pp), param(&mut ps)])?;
+        }
+        Self::go(&self.sel_thresh, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut c), param(&mut kk), param(&mut ps)])?;
+        Self::go(&self.sel_emit, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut c), param(&mut ps), param(&mut po)])
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::argmax_rows_mb`] picks over ARGMAX_MB_P blocks per row (the same choices).

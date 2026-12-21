@@ -1290,6 +1290,89 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
         }
         out.push(exact("astral_q4_sample_cand", format!("4 x {n}, span {span}"), ok, Some(info)));
     }
+    // S4-a (ASTRAL_Q4_SAMPLE_SEL): astral_q4_sel_* against the host's sets: the span when it holds at most cap logits, else
+    // with 0 < k <= cap every finite logit >= the k-th largest in the span (None when that is over cap), else None. Rows: a
+    // peak, uniform (the span holds the whole row), nothing finite, flat (ties past the cap), quarter steps (ties at the k-th),
+    // and NaN / inf among small values.
+    let rows = 6usize;
+    let mut y = rng.vec_f32(rows * n, 3.0);
+    y[17] = 30.0;
+    y[2 * n..3 * n].fill(f32::NEG_INFINITY);
+    y[3 * n..4 * n].fill(0.5);
+    for v in &mut y[4 * n..5 * n] {
+        *v = (*v * 4.0).round() / 4.0;
+    }
+    for (j, v) in y[5 * n..].iter_mut().enumerate() {
+        *v = match j % 1000 {
+            7 => f32::NAN,
+            8 => f32::INFINITY,
+            9 => f32::NEG_INFINITY,
+            _ => *v / 3.0,
+        };
+    }
+    let dy = DeviceBuffer::from_slice(ctx, &y)?;
+    let mut sel = DeviceBuffer::<u32>::zeroed(ctx, astral_kernels::qwen4::sample_sel_scratch(rows))?;
+    let mut so = DeviceBuffer::<u32>::zeroed(ctx, rows * (3 + 2 * cap))?;
+    for span in [6.0f32, 20.0] {
+        for k in [0u32, 1, 20, 4096, 5000] {
+            q4.sample_sel(&stream, &dy, n as u32, n, span, cap as u32, k, &mut sel, &mut so, rows as u32)?;
+            stream.synchronize()?;
+            let all = so.to_vec()?;
+            let mut ok = true;
+            let mut info = String::new();
+            for r in 0..rows {
+                let row = &y[r * n..(r + 1) * n];
+                let m = row.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+                let want: Option<Vec<(u32, u32)>> = if !m.is_finite() {
+                    Some(Vec::new())
+                } else {
+                    let lo = m - span;
+                    let keep = |th: f32| -> Vec<(u32, u32)> { row.iter().enumerate().filter(|(_, v)| v.is_finite() && **v >= th).map(|(i, v)| (i as u32, v.to_bits())).collect() };
+                    let inspan = keep(lo);
+                    if inspan.len() <= cap {
+                        Some(inspan)
+                    } else if k == 0 || k as usize > cap {
+                        None
+                    } else {
+                        let mut vals: Vec<f32> = inspan.iter().map(|p| f32::from_bits(p.1)).collect();
+                        vals.sort_unstable_by(|a, b| b.total_cmp(a));
+                        let set = keep(vals[k as usize - 1]);
+                        if set.len() > cap {
+                            None
+                        } else {
+                            Some(set)
+                        }
+                    }
+                };
+                let (gm, cnt, off) = (all[3 * r], all[3 * r + 1], all[3 * r + 2] as usize);
+                let got: Option<Vec<(u32, u32)>> = (cnt != u32::MAX).then(|| {
+                    let b = 3 * rows + 2 * off;
+                    let mut g: Vec<(u32, u32)> = all[b..b + 2 * cnt as usize].as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
+                    g.sort_unstable();
+                    g
+                });
+                ok &= gm == m.to_bits() && got == want;
+                info += &format!(" row {r}: {}/{};", got.as_ref().map_or(-1, |g| g.len() as i64), want.as_ref().map_or(-1, |w| w.len() as i64));
+            }
+            if span == 20.0 && k == 20 {
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    q4.sample_sel(&stream, &dy, n as u32, n, span, cap as u32, k, &mut sel, &mut so, rows as u32)?;
+                }
+                stream.synchronize()?;
+                let us_sel = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
+                let spans = DeviceBuffer::from_slice(ctx, &[span; 6])?;
+                let mut d = DeviceBuffer::<u32>::zeroed(ctx, 2 * rows * (1 + cap))?;
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    q4.sample_cand(&stream, &dy, n as u32, n, &spans, cap as u32, &mut d, rows as u32)?;
+                }
+                stream.synchronize()?;
+                info += &format!(" {us_sel:.1} us per call vs sample_cand {:.1} us per launch", t0.elapsed().as_secs_f64() * 1e6 / 20.0);
+            }
+            out.push(exact("astral_q4_sel", format!("{rows} x {n}, span {span}, k {k}"), ok, Some(info)));
+        }
+    }
     Ok(())
 }
 
