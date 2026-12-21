@@ -41,6 +41,8 @@ Build with `ASTRAL_CUDA_ARCHS=89 cargo build --release` and start the production
 
 Since 2026-12-19 the six-bit dense GEMVs of small matrices are pipelined in verify rounds (`ASTRAL_Q4_Q6MMA_PIPE`, the same output bits): a speculative round costs 2.6% less on a 549-request set, about 1% less on document questions like those above ([record](https://github.com/lkyprogramer/CodexGame/blob/2d55e9c6c3677e2e322a44a44aed0a7d180f475e/ledger/tools/q4/results/q4_v1_20261218/README.md)).
 
+Since 2026-12-21 sampled requests find their candidate tokens and the top_k cut on the GPU in one host round trip (`ASTRAL_Q4_SAMPLE_SEL`, the same output bits): a sampled speculative round costs 2.1% less on replayed pi sessions, 7.99 -> 7.82 ms ([record](https://github.com/lkyprogramer/CodexGame/blob/2d43fa06eee381d4bf549c724b695796d5c66d81/ledger/tools/q4/results/q4_s4a_20261221/README.md)).
+
 Serving features, each behind an environment variable (see the [server docs](docs/serving/openai_compatible_server.md#qwen4-35b-a3b)):
 
 - `/v1/chat/completions` with tools, `reasoning_effort` and a thinking budget (`thinking_token_budget`, server default `ASTRAL_Q4_THINKING_BUDGET`); `/v1/responses` and a Codex model catalog (`ASTRAL_RESPONSES`, `ASTRAL_CODEX_CATALOG`); the release's sampling defaults for chat requests that send none (`ASTRAL_Q4_DEFAULT_SAMPLING`).

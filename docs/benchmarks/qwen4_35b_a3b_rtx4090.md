@@ -31,6 +31,17 @@ questions, 420 greedy tasks, 105 thinking tasks) every output was identical, and
 round took 8.579 ms against 8.807 ms (−2.6%; −2.7% on the greedy tasks, −0.8 to −1.0% on the
 long-document questions, which accept fewer drafts per round), with cold prefill unchanged ([record](https://github.com/lkyprogramer/CodexGame/blob/2d55e9c6c3677e2e322a44a44aed0a7d180f475e/ledger/tools/q4/results/q4_v1_20261218/README.md)). The tables below predate it.
 
+Since 2026-12-21 production also sets `ASTRAL_Q4_SAMPLE_SEL=1` (fork `b0399f7`). Sampled requests
+(temperature above 0, which the release's defaults give chat requests) used to find their candidate
+tokens with one GPU block per row, cut them to top_k by bisecting on the host with up to four launches,
+and copy each row back on its own: about 0.36 ms of each round. Five kernels with 64 blocks per row
+now find the candidate count and the exact k-th largest logit on the GPU and write the candidates
+packed, with one synchronization and two copies. The host keeps its sort and cut, so the output bits
+are the same: 102 replayed pi requests at xhigh effort gave identical tokens, and a speculative round
+took 7.825 ms against 7.990 ms (−2.07%, 95% interval −1.9 to −2.2%); on the 549-request set every
+output was identical, the thinking tasks −1.7% per round, the greedy tasks unchanged (they do not
+sample) ([record](https://github.com/lkyprogramer/CodexGame/blob/2d43fa06eee381d4bf549c724b695796d5c66d81/ledger/tools/q4/results/q4_s4a_20261221/README.md)).
+
 ## Decode
 
 Speculative decoding with DFlash2. Decode time per generated token, taken from the server's own
