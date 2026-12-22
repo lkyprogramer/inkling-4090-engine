@@ -11,6 +11,7 @@
 use crate::engine::{self, prefix_marks, Class, Engine, Event, Job, JobReceiver, Waiting, MARK};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Event as GpuEvent, Stream};
+use astral_model::qwen4::draft::{Draw, Guess};
 use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS};
@@ -53,6 +54,9 @@ struct Backend {
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE_LEAD=<n>`, default 4): plain steps before the speculative rounds of a sampled request, so that its
     /// first visible text (after the opening tokens a client does not show) is not held for a round (HX16).
     spec_lead: usize,
+    /// `ASTRAL_Q4_DRAFT_TEMP=<r>` (default off, with ASTRAL_Q4_LAZY_DRAFT): a sampled request's drafts are drawn from the draft's own
+    /// distribution at r times the request's temperature, and accepted so that the output keeps the target's distribution ([`judge_drawn`]).
+    draft_temp: Option<f32>,
     /// Q4-23 (`ASTRAL_Q4_PARK=<MiB>`, with REUSE): other conversations' states parked on the device.
     park: Option<Park>,
     /// `ASTRAL_REQUEST_LOG_TOKENS=0`: the request log leaves out the generated token ids.
@@ -1309,6 +1313,17 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             Some((n, min))
         }
     };
+    let draft_temp = match std::env::var("ASTRAL_Q4_DRAFT_TEMP").ok() {
+        None => None,
+        Some(v) => {
+            let r = v.parse::<f32>().ok().filter(|r| (0.05..=2.0).contains(r)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_DRAFT_TEMP={v}: 0.05..=2.0")))?;
+            if !s.proposes_shares() {
+                return Err(AstralError::Invalid("ASTRAL_Q4_DRAFT_TEMP takes ASTRAL_Q4_LAZY_DRAFT".into()));
+            }
+            eprintln!("astral: a sampled request's drafts are drawn at {r} times its temperature");
+            Some(r)
+        }
+    };
     let turns = (sessions > 1).then(|| Turns {
         max: sessions,
         share: share as f64 / 100.0,
@@ -1330,7 +1345,21 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     if turns.is_some() {
         eprintln!("astral: up to {sessions} requests take turns (at most {} of them background; interactive ones get {share}% of the time beside those)", sessions - 1);
     }
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup, known: VecDeque::new(), turns })
+    Ok(Backend {
+        s,
+        block,
+        pc,
+        gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"),
+        spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"),
+        spec_lead,
+        draft_temp,
+        park,
+        log_tokens,
+        log_rounds,
+        lookup,
+        known: VecDeque::new(),
+        turns,
+    })
 }
 
 /// What a request did, for its receipt.
@@ -1623,6 +1652,7 @@ struct Knobs {
     gpu_sample: bool,
     spec_sample: bool,
     spec_lead: usize,
+    draft_temp: Option<f32>,
     lookup: Option<(usize, usize)>,
 }
 
@@ -1728,7 +1758,7 @@ fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
 /// One launch of `a`'s prefill or one round of its decode, on the session's state (its own); Some(finish) when it is over. Before a
 /// prefill launch `gate` is asked with the prompt tokens left: true ends the request there ("cancelled").
 fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
-    let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, lookup: b.lookup };
+    let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, draft_temp: b.draft_temp, lookup: b.lookup };
     let (job, st) = (&a.job, &mut a.st);
     let fin = match &mut a.ph {
         Phase::Prefill(p) => match p.launch(&mut b.s, &mut b.pc, &mut b.park, job, st, gate)? {
@@ -2754,6 +2784,7 @@ struct Part {
     /// The anchor, then the drafts to verify (empty: it only gets its state's updates).
     step: Vec<u32>,
     chance: Vec<f32>,
+    dist: Vec<Vec<(u32, f64)>>,
     looked: bool,
     acc: usize,
     left: usize,
@@ -2816,7 +2847,7 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
             Phase::Decode(d) if member => vec![d.t],
             _ => Vec::new(),
         };
-        parts.push(Part { i, kept, c0, step, chance: Vec::new(), looked: false, acc: 0, left: 0, propose: Duration::ZERO });
+        parts.push(Part { i, kept, c0, step, chance: Vec::new(), dist: Vec::new(), looked: false, acc: 0, left: 0, propose: Duration::ZERO });
     }
     let r = merged_round(b, run, &mut parts);
     let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -2894,7 +2925,7 @@ fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option
 /// KV-3: proposes, verifies all rows at once, then judges, sends and commits each request's.
 fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Result<()> {
     let most = b.turns.as_ref().map_or(0, |t| t.merge);
-    let gpu = b.gpu_sample;
+    let (gpu, temp) = (b.gpu_sample, b.draft_temp);
     let s = &mut b.s;
     let members = parts.iter().filter(|p| !p.step.is_empty()).count();
     // The interactive ones propose first; the others only while rows are left.
@@ -2927,11 +2958,18 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
         for (&j, n) in who.iter().zip(block_rows(left, &of)) {
             rows[j] += n;
         }
+        let draws: Vec<Draw> = parts
+            .iter()
+            .map(|p| match (temp, &run[p.i].ph) {
+                (Some(r), Phase::Decode(Decode { sp: Some(sp), .. })) => sp.draw(r, p.c0),
+                _ => Draw::default(),
+            })
+            .collect();
         let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
-        let got = s.propose_shares(&mut shares, &rows)?;
+        let got = s.propose_shares(&mut shares, &rows, &draws)?;
         drop(shares);
-        for (j, (d, c)) in got.into_iter().enumerate().filter(|(j, _)| rows[*j] > 1) {
-            (drafts[j], parts[j].chance) = (d, c);
+        for (j, g) in got.into_iter().enumerate().filter(|(j, _)| rows[*j] > 1) {
+            (drafts[j], parts[j].chance, parts[j].dist) = (g.ids, g.chance, g.dist);
         }
         for &j in &order {
             parts[j].propose = t.elapsed();
@@ -2998,7 +3036,7 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
                 let acc = ds.iter().zip(c).take_while(|(d, c)| d == c).count();
                 (acc, c[acc])
             }
-            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &p.step, p.c0)?,
+            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &Round { step: &p.step, dist: &p.dist, c0: p.c0 })?,
         };
         d.t = next;
         let kept = emit_round(job, st, &ds[..acc], next, &mut d.fin);
@@ -3297,9 +3335,10 @@ impl Decode {
         let tp = st.round_log.is_some().then(Instant::now);
         let hit = self.lk.as_mut().and_then(|l| l.propose(&st.tokens));
         let looked = hit.is_some();
-        let drafts = match hit {
-            Some(d) => d,
-            None => s.propose(self.t, None)?,
+        let Guess { ids: drafts, dist, .. } = match (hit, k.draft_temp.zip(self.sp.as_ref())) {
+            (Some(ids), _) => Guess { ids, ..Guess::default() },
+            (None, Some((r, sp))) => s.propose_drawn(self.t, sp.draw(r, c0))?,
+            (None, None) => Guess { ids: s.propose(self.t, None)?, ..Guess::default() },
         };
         let tv = tp.map(|_| Instant::now());
         let mut step = Vec::with_capacity(drafts.len() + 1);
@@ -3311,7 +3350,7 @@ impl Decode {
                 let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
                 (acc, choice[acc])
             }
-            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &step, c0)?,
+            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0 })?,
         };
         self.t = next;
         let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);
@@ -3327,19 +3366,27 @@ impl Decode {
     }
 }
 
+/// A round to judge: the anchor and the drafts, from position `c0`, and the distribution each draft was drawn from (none: not drawn).
+struct Round<'a> {
+    step: &'a [u32],
+    dist: &'a [Vec<(u32, f64)>],
+    c0: u64,
+}
+
 /// Q4-21: a sampled speculative round's verify of `step` (the anchor, then the drafts) from position `c0`: how many drafts are accepted
 /// and the token after them.
-fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, step: &[u32], c0: u64) -> Result<(usize, u32)> {
+fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, r: &Round<'_>) -> Result<(usize, u32)> {
     if gpu {
         s.expect_cands(sp.span(), sp.top_k as usize);
     }
-    let rows = s.verify_rows(step)?;
+    let rows = s.verify_rows(r.step)?;
     let found = if gpu { Some(s.cand_rows(rows, sp.span(), sp.top_k as usize)?) } else { None };
-    judge_found(s, st, sp, found.as_deref(), 0, step, c0)
+    judge_found(s, st, sp, found.as_deref(), 0, r)
 }
 
 /// [`judge_rows`] on the last verify's rows from `at` on, whose candidates are `found` (within the request's span or a wider one).
-fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, step: &[u32], c0: u64) -> Result<(usize, u32)> {
+fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, r: &Round<'_>) -> Result<(usize, u32)> {
+    let Round { step, dist, c0 } = *r;
     let (span, drafts) = (sp.span(), &step[1..]);
     let mut acc = 0;
     for i in 0..step.len() {
@@ -3356,7 +3403,7 @@ fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands
         let (w, mass) = sp.dist(row);
         let pos = c0 + i as u64 + 1;
         match drafts.get(i) {
-            Some(&d) => match judge(&w, mass, d, sp.seed, pos) {
+            Some(&d) => match dist.get(i).map_or_else(|| judge(&w, mass, d, sp.seed, pos), |q| judge_drawn(&w, mass, d, q, sp.seed, pos)) {
                 None => acc += 1,
                 Some(x) => return Ok((acc, x)),
             },
@@ -3400,6 +3447,8 @@ const SAMPLE_NATS: f32 = 20.0;
 
 /// Q4-21 (ASTRAL_Q4_SPEC_SAMPLE): the acceptance draw of a position uses another stream than its token draw.
 const ACCEPT_SALT: u64 = 0x5DEE_CE66_D1A4_F00D;
+/// The draws of the drafts, apart from both others at the same position.
+const DRAFT_SALT: u64 = 0x2B99_2DDF_A232_49D6;
 
 /// A request's sampling: temperature, top_p, top_k (0: off; audit F4) and seed.
 struct Sampling {
@@ -3413,6 +3462,15 @@ impl Sampling {
     /// The candidates' logit span: weight >= exp(-SAMPLE_NATS) at this temperature.
     fn span(&self) -> f32 {
         SAMPLE_NATS * self.temp
+    }
+
+    /// How the drafts after position `c0` are drawn at `r` times the request's temperature.
+    fn draw(&self, r: f32, c0: u64) -> Draw {
+        let mut d = Draw { it: 1.0 / (r * self.temp), ..Draw::default() };
+        for (u, pos) in d.u.iter_mut().zip(c0 + 1..) {
+            *u = unit(self.seed ^ DRAFT_SALT, pos) as f32;
+        }
+        d
     }
 
     /// The distribution a row's candidates `(max, [(id, logit)])` give: by logit (ties by id), the first top_k, then the smallest
@@ -3486,11 +3544,23 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
     Some(pick(&rest, unit(seed, pos) * rm))
 }
 
+/// [`judge`] for a draft drawn from `q` (probabilities): accepted with probability min(1, p / q) for the target's p, else replaced by a
+/// draw from what p has over q. The token at `pos` follows the target's distribution whatever q is.
+fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64) -> Option<u32> {
+    let of = |v: &[(u32, f64)], t: u32| v.iter().find(|p| p.0 == t).map_or(0.0, |p| p.1);
+    if unit(seed ^ ACCEPT_SALT, pos) * of(q, d) < of(w, d) / mass {
+        return None;
+    }
+    let rest: Vec<(u32, f64)> = w.iter().map(|&(i, p)| (i, p / mass - of(q, i))).filter(|p| p.1 > 0.0).collect();
+    let rm: f64 = rest.iter().map(|p| p.1).sum();
+    Some(if rest.is_empty() { pick(w, unit(seed, pos) * mass) } else { pick(&rest, unit(seed, pos) * rm) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, judge, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Sampling, Stats, Turn,
-        Turns, PARK_STALE,
+        block_rows, emit_round, first_out, first_to_go, host_cands, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Sampling,
+        Stats, Turn, Turns, PARK_STALE,
     };
     use crate::engine::{Event, Job};
     use std::cell::Cell;
@@ -3885,6 +3955,32 @@ mod tests {
             }
             let pd = w.iter().find(|p| p.0 == d).map_or(0.0, |p| p.1);
             assert!((accepted as f64 / n as f64 - pd).abs() < 0.01, "draft {d}: accepted {accepted}");
+        }
+    }
+
+    #[test]
+    fn drawn_drafts_leave_the_targets_distribution() {
+        // ASTRAL_Q4_DRAFT_TEMP: the draft draws from q, which misses one of the target's tokens and has one the target never gives; each
+        // outcome's frequency is the target's within 5 standard deviations, and the accepted share is the sum of min(p, q).
+        let w = [(5u32, 1.0f64), (6, 0.6), (7, 0.3), (8, 0.1)];
+        let sp = Sampling { temp: 1.0, top_p: 1.0, top_k: 0, seed: 23 };
+        let n = 200_000u64;
+        for q in [[(5u32, 0.2f64), (6, 0.5), (8, 0.1), (99, 0.2)], [(99, 0.7), (98, 0.3), (97, 0.0), (5, 0.0)], [(5, 0.5), (6, 0.3), (7, 0.15), (8, 0.05)]] {
+            let (mut count, mut accepted) = ([0u64; 4], 0u64);
+            for pos in 0..n {
+                let d = pick(&q, f64::from(sp.draw(0.5, pos - pos % 7).u[(pos % 7) as usize]));
+                let t = judge_drawn(&w, 2.0, d, &q, sp.seed, pos - pos % 7 + 1 + pos % 7).unwrap_or_else(|| {
+                    accepted += 1;
+                    d
+                });
+                count[w.iter().position(|p| p.0 == t).expect("a target token")] += 1;
+            }
+            for (k, &(_, p)) in w.iter().enumerate() {
+                let (f, p) = (count[k] as f64 / n as f64, p / 2.0);
+                assert!((f - p).abs() < 5.0 * (p * (1.0 - p) / n as f64).sqrt(), "token {k}: {f} vs {p}");
+            }
+            let both: f64 = w.iter().map(|&(i, p)| q.iter().find(|q| q.0 == i).map_or(0.0, |q| q.1.min(p / 2.0))).sum();
+            assert!((accepted as f64 / n as f64 - both).abs() < 0.01, "accepted {accepted} vs {both}");
         }
     }
 

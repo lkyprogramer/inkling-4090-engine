@@ -58,7 +58,7 @@
 //! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
 
 use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
-use super::draft::{Ask, GpuDraft, ProposalDetail};
+use super::draft::{Ask, Draw, GpuDraft, Guess, ProposalDetail};
 use super::hostpark::{Extent, HostStore};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
@@ -5028,8 +5028,7 @@ impl Session {
             return Err(bad("propose inside a speculative step".into()));
         }
         if self.dlazy && detail.is_none() {
-            let r = self.propose_shares(&mut [Share { slot: None, tokens: &[anchor] }], &[ROWS_MAX])?;
-            return Ok(r.into_iter().next().map(|r| r.0).unwrap_or_default());
+            return Ok(self.propose_drawn(anchor, Draw::default())?.ids);
         }
         self.feed(true, &mut [])?;
         let row = self.embed_row(anchor)?;
@@ -5220,16 +5219,22 @@ impl Session {
         self.dlazy
     }
 
-    /// KV-3: the drafts after the anchor (its one token) of every share whose `rows` are at least 2, that many less one, and the chance that
-    /// each and those before it are right; one launch for all of them. Every state whose ring lacks context rows must be among the shares.
-    pub fn propose_shares(&mut self, shares: &mut [Share<'_>], rows: &[usize]) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+    /// ASTRAL_Q4_DRAFT_TEMP: [`Session::propose`] with the drafts drawn as `draw` says (needs [`Session::proposes_shares`]).
+    pub fn propose_drawn(&mut self, anchor: u32, draw: Draw) -> Result<Guess> {
+        let r = self.propose_shares(&mut [Share { slot: None, tokens: &[anchor] }], &[ROWS_MAX], &[draw])?;
+        Ok(r.into_iter().next().unwrap_or_default())
+    }
+
+    /// KV-3: the drafts after the anchor (its one token) of every share whose `rows` are at least 2, that many less one, drawn as its
+    /// `draws` says; one launch for all of them. Every state whose ring lacks context rows must be among the shares.
+    pub fn propose_shares(&mut self, shares: &mut [Share<'_>], rows: &[usize], draws: &[Draw]) -> Result<Vec<Guess>> {
         self.usable()?;
-        let mut out = vec![(Vec::new(), Vec::new()); shares.len()];
+        let mut out = vec![Guess::default(); shares.len()];
         let (mut asks, mut whose) = (Vec::new(), Vec::new());
         for (i, (s, &n)) in shares.iter().zip(rows).enumerate().filter(|&(_, (_, &n))| n > 1) {
             let (base, pos, open) = s.slot.as_ref().map_or_else(|| (self.state_base(), self.pos, self.txn.open_step()), |l| (l.mem.range.base(), l.pos, l.txn.open_step()));
             let (&[anchor, ..], None) = (s.tokens, open) else { return Err(bad("a proposal without an anchor or inside a speculative step".into())) };
-            asks.push(Ask { base, pos, anchor, row: self.embed_row(anchor)?, n });
+            asks.push(Ask { base, pos, anchor, row: self.embed_row(anchor)?, n, draw: draws.get(i).copied().unwrap_or_default() });
             whose.push(i);
         }
         if asks.is_empty() {

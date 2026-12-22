@@ -451,17 +451,22 @@ pub struct DraftRow {
     pub first: u32,
 }
 
-/// u64 words of a [`draft_table`]: ROWS_MAX rows of the block, then as many of the context.
-pub const DRAFT_WORDS: usize = 4 * ROWS_MAX;
+/// u64 words of a [`draft_table`]: ROWS_MAX rows of the block, as many of the context, then how each row of the block is drawn.
+pub const DRAFT_WORDS: usize = 5 * ROWS_MAX;
+/// 32-bit words [`DraftRows::select`] writes per draft: the token, the best candidate's chance, the candidates' scores and their ids.
+pub const DRAWN_WORDS: usize = 2 + 2 * crate::dspark::DF2_TOPK as usize;
 
-pub fn draft_table(block: &[DraftRow], feed: &[DraftRow]) -> Result<[u64; DRAFT_WORDS]> {
-    if block.len() > ROWS_MAX || feed.len() > ROWS_MAX || block.iter().enumerate().any(|(i, r)| r.first as usize > i) {
+pub fn draft_table(block: &[DraftRow], feed: &[DraftRow], draws: &[(f32, f32)]) -> Result<[u64; DRAFT_WORDS]> {
+    if block.len() > ROWS_MAX || draws.len() > ROWS_MAX || feed.len() > ROWS_MAX || block.iter().enumerate().any(|(i, r)| r.first as usize > i) {
         return Err(invalid(format!("draft table: {} rows after {} of context", block.len(), feed.len())));
     }
     let mut t = [0u64; DRAFT_WORDS];
     for (at, r) in block.iter().enumerate().chain(feed.iter().enumerate().map(|(i, r)| (ROWS_MAX + i, r))) {
         t[2 * at] = r.base;
         t[2 * at + 1] = u64::from(r.pos) | (u64::from(r.first) << 32);
+    }
+    for (w, d) in t[4 * ROWS_MAX..].iter_mut().zip(draws) {
+        *w = u64::from(d.0.to_bits()) | (u64::from(d.1.to_bits()) << 32);
     }
     Ok(t)
 }
@@ -623,7 +628,7 @@ impl DraftRows {
         vocab: u32,
         token: &mut DeviceBuffer<i32>,
         n: u32,
-        chance: &mut DeviceBuffer<f32>,
+        drawn: &mut DeviceBuffer<f32>,
         tab: &impl Dev<u64>,
     ) -> Result<()> {
         need("draft select rows", ROWS_MAX, n as usize + 1)?;
@@ -631,9 +636,9 @@ impl DraftRows {
         need("draft select gate", gate.dlen(), (n * rank) as usize)?;
         need("draft select codebooks", books.0.dlen().min(books.1.dlen()), (vocab * rank) as usize)?;
         need("draft select token", token.dlen(), n as usize + 1)?;
-        need("draft select chance", chance.dlen(), n as usize)?;
+        need("draft select drawn", drawn.dlen(), n as usize * DRAWN_WORDS)?;
         launch!(self.select, s, (1, 1, 1), 512, 0;
-            ci = cand.0.dptr(), cv = cand.1.dptr(), g = gate.dptr(), pp = books.0.dptr(), ps = books.1.dptr(), r = rank, v = vocab, t = token.dptr(), nn = n, c = chance.dptr(), tb = Self::part(tab, false)?)
+            ci = cand.0.dptr(), cv = cand.1.dptr(), g = gate.dptr(), pp = books.0.dptr(), ps = books.1.dptr(), r = rank, v = vocab, t = token.dptr(), nn = n, c = drawn.dptr(), tb = Self::part(tab, false)?)
     }
 }
 
@@ -660,11 +665,12 @@ mod tests {
     #[test]
     fn a_draft_table_lists_the_block_then_the_context() {
         let r = |base, pos, first| DraftRow { base, pos, first };
-        let t = draft_table(&[r(0x10, 9, 0), r(0x10, 10, 0), r(0x20, 4, 2)], &[r(0, 0, 0), r(0x20, 3, 0)]).unwrap();
+        let t = draft_table(&[r(0x10, 9, 0), r(0x10, 10, 0), r(0x20, 4, 2)], &[r(0, 0, 0), r(0x20, 3, 0)], &[(0.0, 0.0), (0.5, 2.0)]).unwrap();
+        assert_eq!(&t[4 * ROWS_MAX..4 * ROWS_MAX + 3], &[0, 0x3f00_0000 | 0x4000_0000 << 32, 0]);
         assert_eq!(&t[..6], &[0x10, 9, 0x10, 10, 0x20, 4 | 2 << 32]);
         assert_eq!(&t[2 * ROWS_MAX..2 * ROWS_MAX + 4], &[0, 0, 0x20, 3]);
-        assert!(draft_table(&[r(1, 0, 1)], &[]).is_err());
-        assert!(draft_table(&[DraftRow::default(); 9], &[]).is_err());
+        assert!(draft_table(&[r(1, 0, 1)], &[], &[]).is_err());
+        assert!(draft_table(&[DraftRow::default(); 9], &[], &[]).is_err());
     }
 
     #[test]

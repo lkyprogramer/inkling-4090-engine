@@ -154,6 +154,7 @@ extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep(const floa
 
 // KV-3 (ASTRAL_Q4_LAZY_DRAFT): a row of a proposal or of the context rows written before it: its conversation's state (0: no such row),
 // its position, and the row of the block its conversation's part begins at. Same layout as RowT of qwen4.cu.
+// After the block's 8 rows and the context's: a float2 per block row, how its draft is drawn (df2_select_walk).
 struct DrRow { u64 base; int pos; unsigned b0; };
 
 // astral_dsp_head_prep with a position per row; with to_cache dst is the ring's offset in the row's conversation's state.
@@ -629,7 +630,8 @@ __device__ __forceinline__ void df2_select_walk(const int* __restrict__ cand_i, 
                                                 const float* __restrict__ gate, const unsigned short* __restrict__ pred,
                                                 const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
                                                 int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
-                                                const unsigned* __restrict__ prm, const int* __restrict__ start, float rho, const DrRow* __restrict__ tab) {
+                                                const unsigned* __restrict__ prm, const int* __restrict__ start, float rho, const DrRow* __restrict__ tab,
+                                                float* __restrict__ drawn) {
     __shared__ float sc[DF2_TOPK];
     __shared__ float gk[DF2_TOPK];
     __shared__ int prev_s;
@@ -680,9 +682,29 @@ __device__ __forceinline__ void df2_select_walk(const int* __restrict__ cand_i, 
                     if (key > bk) { bk = key; pick = j; }
                 }
             }
+            // ASTRAL_Q4_DRAFT_TEMP: a draw from the softmax of the scores times .y with the uniform .x (.y 0: the best).
+            const float2 dw = tab ? ((const float2*)(tab + 16))[t] : make_float2(0.0f, 0.0f);
+            if (dw.y > 0.0f) {
+                float m = 0.0f, c = 0.0f;
+                for (unsigned j = 0; j < DF2_TOPK; j++) m += __expf((sc[j] - sc[best]) * dw.y);
+                m *= dw.x;
+                for (unsigned j = 0; j < DF2_TOPK; j++) {
+                    c += __expf((sc[j] - sc[best]) * dw.y);
+                    if (m < c) { pick = j; break; }
+                }
+            }
             const int tok = cand_i[(t - 1) * DF2_TOPK + pick];
             token[t] = tok;
             prev_s = tok;
+            if (drawn) {
+                float* o = drawn + (t - 1) * (2 * DF2_TOPK + 2);
+                o[0] = __int_as_float(tok);
+                o[1] = 1.0f / z;
+                for (unsigned j = 0; j < DF2_TOPK; j++) {
+                    o[2 + j] = sc[j];
+                    o[2 + DF2_TOPK + j] = __int_as_float(cand_i[(t - 1) * DF2_TOPK + j]);
+                }
+            }
             if (chance) chance[t - 1] = pick == best ? 1.0f / z : __expf(sc[pick] - sc[best]) / z;
         }
         __syncthreads();
@@ -693,12 +715,12 @@ extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* _
                                                                     const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
                                                                     int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
                                                                     const unsigned* __restrict__ prm, const int* __restrict__ start, float rho) { PDL_WAIT();
-    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, cap, chance, prm, start, rho, nullptr);
+    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, cap, chance, prm, start, rho, nullptr, nullptr);
 }
 extern "C" __global__ void __launch_bounds__(512) astral_df2_select_l(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
                                                                       const float* __restrict__ gate, const unsigned short* __restrict__ pred,
                                                                       const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
-                                                                      int* __restrict__ token, unsigned n, float* __restrict__ chance,
+                                                                      int* __restrict__ token, unsigned n, float* __restrict__ drawn,
                                                                       const DrRow* __restrict__ tab) { PDL_WAIT();
-    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, 0.0f, chance, nullptr, nullptr, 0.0f, tab);
+    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, 0.0f, nullptr, nullptr, nullptr, 0.0f, tab, drawn);
 }

@@ -24,7 +24,7 @@ use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MultiItem, QAct};
 use astral_kernels::qwen4::Qwen4Ops;
-use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff, DRAFT_WORDS, ROWS_MAX};
+use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff, DRAFT_WORDS, DRAWN_WORDS, ROWS_MAX};
 use astral_kernels::KernelRegistry;
 use astral_loader::safetensors_set::SafetensorsSet;
 use serde_json::Value;
@@ -117,6 +117,8 @@ pub struct GpuDraft {
     cand_i: DeviceBuffer<i32>,
     gate: DeviceBuffer<f32>,
     chance: DeviceBuffer<f32>,
+    /// KV-3: what the selector drew in a proposal through a table of rows ([`DRAWN_WORDS`] per draft).
+    drawn: DeviceBuffer<f32>,
     token: DeviceBuffer<i32>,
     /// `[position]` of the rows a call writes (context or block).
     pos: DeviceBuffer<i32>,
@@ -163,6 +165,34 @@ pub struct Ask {
     pub anchor: u32,
     pub row: Vec<f32>,
     pub n: usize,
+    pub draw: Draw,
+}
+
+/// How a proposal's drafts are drawn: the i-th from the softmax of the selector's scores times `it`, with the uniform `u[i]` (it = 0:
+/// the best candidate).
+#[derive(Clone, Copy, Default)]
+pub struct Draw {
+    pub it: f32,
+    pub u: [f32; ROWS_MAX],
+}
+
+/// A conversation's drafts; the chance that each and those before it are right, by the chance of the best candidate (not of the one drawn:
+/// what is cut by it must not depend on the draw); and, when drawn, the distribution each was drawn from.
+#[derive(Clone, Default)]
+pub struct Guess {
+    pub ids: Vec<u32>,
+    pub chance: Vec<f32>,
+    pub dist: Vec<Vec<(u32, f64)>>,
+}
+
+/// The distribution of a draw with `it` over the candidates in `o` (their scores, then the bits of their ids).
+fn drawn_from(o: &[f32], it: f32) -> Vec<(u32, f64)> {
+    let (sc, id) = o.split_at(o.len() / 2);
+    let best = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut q: Vec<(u32, f64)> = id.iter().zip(sc).map(|(i, s)| (i.to_bits(), f64::from((s - best) * it).exp())).collect();
+    let all: f64 = q.iter().map(|q| q.1).sum();
+    q.iter_mut().for_each(|q| q.1 /= all);
+    q
 }
 
 /// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`): a proposal's layer GEMVs (aproj, wqkv, wo, mproj, wgu, wdown) on the int8 tensor cores
@@ -315,6 +345,7 @@ impl GpuDraft {
             cand_i: DeviceBuffer::zeroed(ctx, nd * DF2_TOPK as usize)?,
             gate: z(nd * s.selector_rank)?,
             chance: z(nd)?,
+            drawn: z(nd * DRAWN_WORDS)?,
             floor,
             graph: (std::env::var("ASTRAL_Q4_GRAPH").is_ok_and(|v| v == "2"), None),
             token: DeviceBuffer::zeroed(ctx, nb)?,
@@ -557,7 +588,7 @@ impl GpuDraft {
         gemv.launch_ids(st, &self.sel, &rows, hu, &mut self.gate, &ids)?;
         match rt {
             Some(r) => {
-                r.ops.select(st, (&self.cand_i, &self.cand_v), &self.gate, (&self.pred, &self.succ), s.selector_rank as u32, s.vocab as u32, &mut self.token, nd as u32, &mut self.chance, &r.tab)
+                r.ops.select(st, (&self.cand_i, &self.cand_v), &self.gate, (&self.pred, &self.succ), s.selector_rank as u32, s.vocab as u32, &mut self.token, nd as u32, &mut self.drawn, &r.tab)
             }
             None => {
                 self.ops.df2_select(st, &self.cand_i, &self.cand_v, &self.gate, &self.pred, &self.succ, s.selector_rank as u32, s.vocab as u32, &self.token, nd as u32, 0.0, &mut self.chance, None)
@@ -619,7 +650,7 @@ impl GpuDraft {
     /// KV-3: only the context rows `feed` (row i of it: row i of `cat`).
     pub fn feed_rows(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, feed: &[DraftRow]) -> Result<()> {
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
-        r.tab.copy_from_slice(&draft_table(&[], feed)?)?;
+        r.tab.copy_from_slice(&draft_table(&[], feed, &[])?)?;
         match &r.feed {
             Some(g) => g.launch(st)?,
             None => self.feed_kernels(gemv, st, cat)?,
@@ -628,9 +659,9 @@ impl GpuDraft {
     }
 
     /// KV-3: [`GpuDraft::propose`] for several conversations in one block of rows (at most ROWS_MAX in all), after the context rows `feed`. For
-    /// each its drafts (one fewer than its rows, cut at the floor) and the product of the chances up to each.
+    /// each its drafts (one fewer than its rows, cut at the floor).
     #[allow(clippy::too_many_arguments)]
-    pub fn propose_rows(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, cat: &DeviceBuffer<f32>, asks: &[Ask], feed: &[DraftRow]) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+    pub fn propose_rows(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, cat: &DeviceBuffer<f32>, asks: &[Ask], feed: &[DraftRow]) -> Result<Vec<Guess>> {
         let h = self.spec.hidden;
         let all: usize = asks.iter().map(|a| a.n).sum();
         if asks.is_empty() || all > ROWS_MAX || asks.iter().any(|a| a.n == 0 || a.row.len() != h || a.base == 0) || lm_head.k as usize != h {
@@ -638,6 +669,7 @@ impl GpuDraft {
         }
         self.bank = None;
         let (mut x, mut tok, mut block) = (Vec::with_capacity(ROWS_MAX * h), Vec::with_capacity(ROWS_MAX), Vec::with_capacity(ROWS_MAX));
+        let mut draws = Vec::with_capacity(ROWS_MAX);
         for (i, a) in asks.iter().enumerate() {
             let first = block.len() as u32;
             // The last one's rows fill the block: every row needs a state.
@@ -648,12 +680,13 @@ impl GpuDraft {
                 x.extend_from_slice(&self.mask_row);
                 tok.push(0);
             }
+            draws.extend((0..n).map(|r| (if r == 0 { 0.0 } else { a.draw.u[r - 1] }, a.draw.it)));
             block.extend((0..n as u32).map(|r| DraftRow { base: a.base, pos: a.pos + r, first }));
         }
         self.xin.copy_from_slice(&x)?;
         self.token.copy_from_slice(&tok)?;
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
-        r.tab.copy_from_slice(&draft_table(&block, feed)?)?;
+        r.tab.copy_from_slice(&draft_table(&block, feed, &draws)?)?;
         match &r.propose {
             Some(g) => g.launch(st)?,
             None => {
@@ -662,19 +695,22 @@ impl GpuDraft {
             }
         }
         st.synchronize()?;
-        let (token, chance) = (self.token.to_vec()?, self.chance.to_vec()?);
+        let drawn = self.drawn.to_vec()?;
         let mut at = 0;
         Ok(asks
             .iter()
             .map(|a| {
-                let (mut p, mut out) = (1f32, (Vec::new(), Vec::new()));
-                for t in at + 1..at + a.n {
-                    p *= chance[t - 1];
+                let (mut p, mut out) = (1f32, Guess::default());
+                for o in drawn.chunks_exact(DRAWN_WORDS).skip(at).take(a.n - 1) {
+                    p *= o[1];
                     if self.floor.is_some_and(|f| p < f) {
                         break;
                     }
-                    out.0.push(token[t] as u32);
-                    out.1.push(p);
+                    out.ids.push(o[0].to_bits());
+                    out.chance.push(p);
+                    if a.draw.it > 0.0 {
+                        out.dist.push(drawn_from(&o[2..], a.draw.it));
+                    }
                 }
                 at += a.n;
                 out
