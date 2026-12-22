@@ -5,10 +5,11 @@
 //! before update the recurrent state at the start of the next one. A state buffer is passed as its offset from the base of a
 //! conversation's state ([`StateOff`]), whose layout all conversations share.
 
+use crate::ops::QAct;
 use crate::qwen4::{sparse_max_splits, sparse_workspace, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
-use astral_gpu::{param, Dev, DevMut, DeviceCopy, Function, LaunchConfig, Stream};
+use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchConfig, Stream};
 
 /// Rows of one table, and conversations (`KV3_ROWS`, the `SegT` entries after them).
 pub const ROWS_MAX: usize = 8;
@@ -441,9 +442,204 @@ impl Qwen4Rows {
     }
 }
 
+/// One row of a proposal, or of the context rows written before it: the state of its conversation (0: no such row), its position, and the
+/// row of the block at which its conversation's part begins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DraftRow {
+    pub base: u64,
+    pub pos: u32,
+    pub first: u32,
+}
+
+/// u64 words of a [`draft_table`]: ROWS_MAX rows of the block, then as many of the context.
+pub const DRAFT_WORDS: usize = 4 * ROWS_MAX;
+
+pub fn draft_table(block: &[DraftRow], feed: &[DraftRow]) -> Result<[u64; DRAFT_WORDS]> {
+    if block.len() > ROWS_MAX || feed.len() > ROWS_MAX || block.iter().enumerate().any(|(i, r)| r.first as usize > i) {
+        return Err(invalid(format!("draft table: {} rows after {} of context", block.len(), feed.len())));
+    }
+    let mut t = [0u64; DRAFT_WORDS];
+    for (at, r) in block.iter().enumerate().chain(feed.iter().enumerate().map(|(i, r)| (ROWS_MAX + i, r))) {
+        t[2 * at] = r.base;
+        t[2 * at + 1] = u64::from(r.pos) | (u64::from(r.first) << 32);
+    }
+    Ok(t)
+}
+
+/// KV-3 (`ASTRAL_Q4_LAZY_DRAFT`): the draft's kernels that read a position or the context ring, with a [`draft_table`] on the device: one
+/// proposal holds the rows of several conversations, each with its own ring (given by its offset in the state).
+pub struct DraftRows {
+    head_prep: Function,
+    conv: Function,
+    select: Function,
+    attn_part: Function,
+    attn_merge: Function,
+}
+
+/// Where [`DraftRows::head_prep`] writes: rows of a buffer, or the rows' positions in a ring of so many rows.
+pub enum PrepTo {
+    Rows(u64),
+    Ring(StateOff, u32),
+}
+
+/// The draft's attention: heads, key / value heads, window, rows of the ring.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftShape {
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub window: u32,
+    pub ring: u32,
+}
+
+impl DraftRows {
+    pub fn new(reg: &KernelRegistry) -> Result<Self> {
+        let f = |n: &str| reg.function("dspark", n);
+        Ok(Self {
+            head_prep: f("astral_dsp_head_prep_l")?,
+            conv: f("astral_df2_conv_l")?,
+            select: f("astral_df2_select_l")?,
+            attn_part: reg.function("qwen4", "astral_q4d_attn_part_l")?,
+            attn_merge: reg.function("qwen4", "astral_q4d_attn_merge")?,
+        })
+    }
+
+    fn part(tab: &impl Dev<u64>, feed: bool) -> Result<u64> {
+        need("draft table", tab.dlen(), DRAFT_WORDS)?;
+        Ok(tab.dptr() + if feed { 16 * ROWS_MAX as u64 } else { 0 })
+    }
+
+    /// [`crate::dspark::DsparkOps::head_prep`] with the table's positions (`feed`: of its context rows); `src` holds at least `rows` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_prep(
+        &self,
+        s: &Stream,
+        src: u64,
+        stride: u32,
+        to: PrepTo,
+        w: Option<&DeviceBuffer<f32>>,
+        rope: bool,
+        tab: &impl Dev<u64>,
+        feed: bool,
+        rows: u32,
+        heads: u32,
+        theta: f32,
+        eps: f32,
+    ) -> Result<()> {
+        const HD: u32 = crate::dspark::HEAD_DIM;
+        if rows == 0 || rows as usize > ROWS_MAX || heads == 0 || heads * HD > stride {
+            return Err(invalid(format!("draft head_prep: {rows} rows x {heads} heads, stride {stride}")));
+        }
+        if let Some(w) = w {
+            need("draft head_prep w", w.dlen(), HD as usize)?;
+        }
+        let (dst, ds, ring) = match to {
+            PrepTo::Rows(p) => (p, stride, 0),
+            PrepTo::Ring(o, ring) => {
+                need("draft ring", o.len, (ring * heads * HD) as usize)?;
+                (o.off, heads * HD, ring)
+            }
+        };
+        launch!(self.head_prep, s, (rows, heads, 1), 64, 0;
+            p = src, st = stride, d = dst, dd = ds, ww = w.map_or(0, |w| w.dptr()), r = u32::from(rope), t = Self::part(tab, feed)?, c = u32::from(ring > 0), n = ring, th = theta, e = eps)
+    }
+
+    /// [`crate::dspark::DsparkOps::df2_conv`] with every conversation's first row the first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv(
+        &self,
+        s: &Stream,
+        x: &DeviceBuffer<f32>,
+        dynamic: &DeviceBuffer<f32>,
+        base: &DeviceBuffer<f32>,
+        side: u32,
+        out: Option<&mut DeviceBuffer<f32>>,
+        qa: Option<&mut QAct>,
+        rows: u32,
+        dim: u32,
+        tab: &impl Dev<u64>,
+    ) -> Result<()> {
+        if rows == 0 || rows as usize > ROWS_MAX || !dim.is_multiple_of(32) || side > 1 {
+            return Err(invalid(format!("draft conv: {rows} rows of {dim}, side {side}")));
+        }
+        let n = (rows * dim) as usize;
+        need("draft conv x", x.dlen(), n)?;
+        need("draft conv dyn", dynamic.dlen(), n / 4)?;
+        need("draft conv base", base.dlen(), 4 * dim as usize)?;
+        if let Some(o) = &out {
+            need("draft conv out", o.dlen(), n)?;
+        }
+        let (pq, pd, ph) = qa.map_or(Ok((0, 0, 0)), |q| q.planes_for(rows))?;
+        launch!(self.conv, s, (rows, 1, 1), (dim / 4).next_multiple_of(32).clamp(64, 1024), 0;
+            px = x.dptr(), py = dynamic.dptr(), pb = base.dptr(), sd = side, po = out.map_or(0, |o| o.dptr()), a = pq, b = pd, c = ph, d = dim, t = Self::part(tab, false)?)
+    }
+
+    /// [`crate::qwen4::Qwen4Ops::draft_attn_split`] with every row's own position and ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn(
+        &self,
+        s: &Stream,
+        q: &DeviceBuffer<f32>,
+        q_stride: u32,
+        kc: StateOff,
+        vc: StateOff,
+        part: &mut DeviceBuffer<f32>,
+        out: &mut DeviceBuffer<f32>,
+        tab: &impl Dev<u64>,
+        rows: u32,
+        a: DraftShape,
+    ) -> Result<()> {
+        const HD: u32 = crate::dspark::HEAD_DIM;
+        let DraftShape { heads, kv_heads, window, ring } = a;
+        if rows == 0
+            || rows as usize > ROWS_MAX
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || heads / kv_heads > 8
+            || window == 0
+            || ring < window + rows
+            || q_stride < heads * HD
+            || !q_stride.is_multiple_of(4)
+        {
+            return Err(invalid(format!("draft attn: {rows} rows, {a:?}, q stride {q_stride}")));
+        }
+        need("draft attn q", q.dlen(), (rows * q_stride) as usize)?;
+        need("draft attn ring", kc.len.min(vc.len), (ring * kv_heads * HD) as usize)?;
+        need("draft attn part", part.dlen(), crate::qwen4::Qwen4Ops::draft_attn_part_len(rows, heads))?;
+        need("draft attn out", out.dlen(), (rows * heads * HD) as usize)?;
+        launch!(self.attn_part, s, (16, rows, kv_heads), 256, 0;
+            pq = q.dptr(), qs = q_stride, pk = kc.off, pv = vc.off, pw = part.dptr(), t = Self::part(tab, false)?, h = heads, kh = kv_heads, wi = window, r = ring, sc = 1.0f32 / (HD as f32).sqrt())?;
+        launch!(self.attn_merge, s, (rows, heads, 1), HD, 0; pw = part.dptr(), po = out.dptr(), h = heads)
+    }
+
+    /// [`crate::dspark::DsparkOps::df2_select`] over the candidates of rows 1 ..= n, from every conversation's anchor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select(
+        &self,
+        s: &Stream,
+        cand: (&DeviceBuffer<i32>, &DeviceBuffer<f32>),
+        gate: &DeviceBuffer<f32>,
+        books: (&DeviceBuffer<u16>, &DeviceBuffer<u16>),
+        rank: u32,
+        vocab: u32,
+        token: &mut DeviceBuffer<i32>,
+        n: u32,
+        chance: &mut DeviceBuffer<f32>,
+        tab: &impl Dev<u64>,
+    ) -> Result<()> {
+        need("draft select rows", ROWS_MAX, n as usize + 1)?;
+        need("draft select cand", cand.0.dlen().min(cand.1.dlen()), (n * crate::dspark::DF2_TOPK) as usize)?;
+        need("draft select gate", gate.dlen(), (n * rank) as usize)?;
+        need("draft select codebooks", books.0.dlen().min(books.1.dlen()), (vocab * rank) as usize)?;
+        need("draft select token", token.dlen(), n as usize + 1)?;
+        need("draft select chance", chance.dlen(), n as usize)?;
+        launch!(self.select, s, (1, 1, 1), 512, 0;
+            ci = cand.0.dptr(), cv = cand.1.dptr(), g = gate.dptr(), pp = books.0.dptr(), ps = books.1.dptr(), r = rank, v = vocab, t = token.dptr(), nn = n, c = chance.dptr(), tb = Self::part(tab, false)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{rows_table, Seg, ROWS_MAX, TABLE_WORDS};
+    use super::{draft_table, rows_table, DraftRow, Seg, ROWS_MAX, TABLE_WORDS};
 
     #[test]
     fn a_table_lists_rows_then_conversations() {
@@ -459,6 +655,16 @@ mod tests {
         assert_eq!(&s[8..12], &[0x5000, 9 | 2 << 32, 1 | 4 << 32, 0]);
         assert_eq!(s[12..].iter().sum::<u64>(), 0);
         assert_eq!(t.len(), TABLE_WORDS);
+    }
+
+    #[test]
+    fn a_draft_table_lists_the_block_then_the_context() {
+        let r = |base, pos, first| DraftRow { base, pos, first };
+        let t = draft_table(&[r(0x10, 9, 0), r(0x10, 10, 0), r(0x20, 4, 2)], &[r(0, 0, 0), r(0x20, 3, 0)]).unwrap();
+        assert_eq!(&t[..6], &[0x10, 9, 0x10, 10, 0x20, 4 | 2 << 32]);
+        assert_eq!(&t[2 * ROWS_MAX..2 * ROWS_MAX + 4], &[0, 0, 0x20, 3]);
+        assert!(draft_table(&[r(1, 0, 1)], &[]).is_err());
+        assert!(draft_table(&[DraftRow::default(); 9], &[]).is_err());
     }
 
     #[test]

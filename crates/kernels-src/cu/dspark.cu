@@ -112,27 +112,33 @@ extern "C" __global__ void astral_dsp_mix4(const float* __restrict__ feat, u64 t
 // weight w, optional neox RoPE at position pos_p[pos_idx] + t (theta), written to dst row t
 // (or, when to_cache, row = position clamped to rows - 1, or position % rows when ring; f16 when
 // half) at column h * 128. Grid (ntok, heads), block 64.
-extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep(const float* src, unsigned src_stride, float* dst, unsigned dst_stride,
-                                                                      const float* __restrict__ w, unsigned rope, const int* __restrict__ pos_p,
-                                                                      unsigned pos_idx, unsigned to_cache, unsigned rows, float theta, float eps, unsigned ring,
-                                                                      unsigned half) { PDL_WAIT();
-    const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
-    const float* s = src + (u64)t * src_stride + h * DSP_HD;
+__device__ __forceinline__ void head_prep_row(const float* s, const float* __restrict__ w, unsigned rope, int pos, float theta, float eps, float* o1, float* o2) {
+    const unsigned i = threadIdx.x;
     float x1 = s[i], x2 = s[i + 64];
     if (w) {
         const float inv = rsqrtf(block_sum(x1 * x1 + x2 * x2) / (float)DSP_HD + eps);
         x1 *= inv * w[i];
         x2 *= inv * w[i + 64];
     }
-    const int pos = pos_p[pos_idx] + (int)t;
     if (rope) {
         const float inv_freq = 1.0f / powf(theta, (float)(2 * i) / (float)DSP_HD);
         float sn, cs;
         sincosf((float)pos * inv_freq, &sn, &cs);
-        const float o1 = x1 * cs - x2 * sn, o2 = x2 * cs + x1 * sn;
-        x1 = o1;
-        x2 = o2;
+        const float r1 = x1 * cs - x2 * sn, r2 = x2 * cs + x1 * sn;
+        x1 = r1;
+        x2 = r2;
     }
+    *o1 = x1;
+    *o2 = x2;
+}
+extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep(const float* src, unsigned src_stride, float* dst, unsigned dst_stride,
+                                                                      const float* __restrict__ w, unsigned rope, const int* __restrict__ pos_p,
+                                                                      unsigned pos_idx, unsigned to_cache, unsigned rows, float theta, float eps, unsigned ring,
+                                                                      unsigned half) { PDL_WAIT();
+    const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const int pos = pos_p[pos_idx] + (int)t;
+    float x1, x2;
+    head_prep_row(src + (u64)t * src_stride + h * DSP_HD, w, rope, pos, theta, eps, &x1, &x2);
     const unsigned p = (unsigned)max(pos, 0);
     const u64 row = to_cache ? (u64)(ring ? p % rows : min(p, rows - 1u)) : (u64)t;
     if (half) {
@@ -142,6 +148,25 @@ extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep(const floa
         return;
     }
     float* d = dst + row * dst_stride + h * DSP_HD;
+    d[i] = x1;
+    d[i + 64] = x2;
+}
+
+// KV-3 (ASTRAL_Q4_LAZY_DRAFT): a row of a proposal or of the context rows written before it: its conversation's state (0: no such row),
+// its position, and the row of the block its conversation's part begins at. Same layout as RowT of qwen4.cu.
+struct DrRow { u64 base; int pos; unsigned b0; };
+
+// astral_dsp_head_prep with a position per row; with to_cache dst is the ring's offset in the row's conversation's state.
+extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep_l(const float* __restrict__ src, unsigned src_stride, u64 dst, unsigned dst_stride,
+                                                                        const float* __restrict__ w, unsigned rope, const DrRow* __restrict__ tab,
+                                                                        unsigned to_cache, unsigned rows, float theta, float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const DrRow r = tab[t];
+    if (r.base == 0) return;
+    float x1, x2;
+    head_prep_row(src + (u64)t * src_stride + h * DSP_HD, w, rope, r.pos, theta, eps, &x1, &x2);
+    const u64 row = to_cache ? (u64)((unsigned)max(r.pos, 0) % rows) : (u64)t;
+    float* d = reinterpret_cast<float*>(to_cache ? r.base + dst : dst) + row * dst_stride + h * DSP_HD;
     d[i] = x1;
     d[i + 64] = x2;
 }
@@ -446,9 +471,9 @@ extern "C" __global__ void astral_df2_gather4(const float* __restrict__ feat, u6
 // y[t][c] = (base[side][0][c] + dyn[t][side][0][g]) x[t][c] + [t > 0] (base[side][1][c] + dyn[t][side][1][g]) x[t-1][c],
 // g = c / 16, dyn rows of 4 * groups laid out [side][tap][group]. y to out (optional) and/or
 // quantised into (xq, xd, xh). x and out must not alias. One block per row.
-extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
-                                                                   unsigned side, float* __restrict__ out, signed char* __restrict__ xq,
-                                                                   float* __restrict__ xd, __half* __restrict__ xh, unsigned dim) { PDL_WAIT();
+__device__ __forceinline__ void df2_conv_row(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+                                             unsigned side, float* __restrict__ out, signed char* __restrict__ xq,
+                                             float* __restrict__ xd, __half* __restrict__ xh, unsigned dim, unsigned t0) {
     const unsigned t = blockIdx.x, lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
     const unsigned groups = dim >> 4;
     const u64 o = (u64)t * dim;
@@ -458,10 +483,22 @@ extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv(const float* 
     for (unsigned b = threadIdx.x >> 5; b < (dim >> 5); b += nw) {
         const unsigned c = b * 32u + lane, g = c >> 4;
         float v = (b0[c] + dy[g]) * x[o + c];
-        if (t > 0) v = fmaf(b1[c] + dy[groups + g], x[o - dim + c], v);
+        if (t > t0) v = fmaf(b1[c] + dy[groups + g], x[o - dim + c], v);
         if (out) out[o + c] = v;
         if (xq) q8_store(v, xq + o, xd + (o >> 5), b, lane, xh ? xh + o : nullptr);
     }
+}
+extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+                                                                   unsigned side, float* __restrict__ out, signed char* __restrict__ xq,
+                                                                   float* __restrict__ xd, __half* __restrict__ xh, unsigned dim) { PDL_WAIT();
+    df2_conv_row(x, dyn, base, side, out, xq, xd, xh, dim, 0u);
+}
+// KV-3: the rows of several conversations; each one's first has none before it.
+extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv_l(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+                                                                     unsigned side, float* __restrict__ out, signed char* __restrict__ xq,
+                                                                     float* __restrict__ xd, __half* __restrict__ xh, unsigned dim,
+                                                                     const DrRow* __restrict__ tab) { PDL_WAIT();
+    df2_conv_row(x, dyn, base, side, out, xq, xd, xh, dim, tab[blockIdx.x].b0);
 }
 
 #define DF2_TOPK 16
@@ -587,11 +624,12 @@ __device__ __forceinline__ unsigned df2_philox(unsigned c0, unsigned c1, unsigne
 // rho * T with the target sampler's noise for the same position, so the two agree more often;
 // the target's samples, and so the output, do not change. chance[t-1] = softmax of the 16 capped
 // scores at the pick. Codebooks are bf16 [vocab][rank].
-extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
-                                                                    const float* __restrict__ gate, const unsigned short* __restrict__ pred,
-                                                                    const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
-                                                                    int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
-                                                                    const unsigned* __restrict__ prm, const int* __restrict__ start, float rho) { PDL_WAIT();
+// With tab (KV-3): token[b0] of every conversation's part of the block is its anchor; the walk starts again there.
+__device__ __forceinline__ void df2_select_walk(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
+                                                const float* __restrict__ gate, const unsigned short* __restrict__ pred,
+                                                const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
+                                                int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
+                                                const unsigned* __restrict__ prm, const int* __restrict__ start, float rho, const DrRow* __restrict__ tab) {
     __shared__ float sc[DF2_TOPK];
     __shared__ float gk[DF2_TOPK];
     __shared__ int prev_s;
@@ -602,6 +640,11 @@ extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* _
     if (threadIdx.x == 0) prev_s = token[0];
     __syncthreads();
     for (unsigned t = 1; t <= n; t++) {
+        if (tab && tab[t].b0 == t) {
+            if (threadIdx.x == 0) prev_s = token[t];
+            __syncthreads();
+            continue;
+        }
         const unsigned prev = (unsigned)min(max(prev_s, 0), (int)vocab - 1);
         if (w < DF2_TOPK) {
             const unsigned c = (unsigned)min(max(cand_i[(t - 1) * DF2_TOPK + w], 0), (int)vocab - 1);
@@ -644,4 +687,18 @@ extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* _
         }
         __syncthreads();
     }
+}
+extern "C" __global__ void __launch_bounds__(512) astral_df2_select(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
+                                                                    const float* __restrict__ gate, const unsigned short* __restrict__ pred,
+                                                                    const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
+                                                                    int* __restrict__ token, unsigned n, float cap, float* __restrict__ chance,
+                                                                    const unsigned* __restrict__ prm, const int* __restrict__ start, float rho) { PDL_WAIT();
+    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, cap, chance, prm, start, rho, nullptr);
+}
+extern "C" __global__ void __launch_bounds__(512) astral_df2_select_l(const int* __restrict__ cand_i, const float* __restrict__ cand_v,
+                                                                      const float* __restrict__ gate, const unsigned short* __restrict__ pred,
+                                                                      const unsigned short* __restrict__ succ, unsigned rank, unsigned vocab,
+                                                                      int* __restrict__ token, unsigned n, float* __restrict__ chance,
+                                                                      const DrRow* __restrict__ tab) { PDL_WAIT();
+    df2_select_walk(cand_i, cand_v, gate, pred, succ, rank, vocab, token, n, 0.0f, chance, nullptr, nullptr, 0.0f, tab);
 }

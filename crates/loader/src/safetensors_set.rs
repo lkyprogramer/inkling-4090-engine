@@ -124,6 +124,12 @@ impl SafetensorsSet {
         st.read_range_into(&loc.t, start, out)
     }
 
+    /// The shard a located tensor is in, by number, and its file.
+    pub fn file_of(&self, loc: &TensorLoc) -> Result<(usize, &std::fs::File)> {
+        let (_, st) = self.shards.get(loc.shard).ok_or_else(|| bad(format!("{}: shard {} of {}", loc.t.name, loc.shard, self.shards.len())))?;
+        Ok((loc.shard, st.file()))
+    }
+
     /// Reads `out.len()` bytes of tensor `name` starting `start` bytes into it.
     pub fn read_range(&self, name: &str, start: u64, out: &mut [u8]) -> Result<()> {
         let &i = self.index.get(name).ok_or_else(|| bad(format!("no tensor {name}")))?;

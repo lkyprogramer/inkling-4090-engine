@@ -28,11 +28,13 @@ macro_rules! api_table {
     };
 }
 
+pub mod filemap;
 pub mod graph;
 pub mod nvml;
 pub mod sys;
 pub mod vmm;
 
+pub use filemap::FileMap;
 pub use graph::GraphExec;
 pub use vmm::{BlockPool, PagedRange, VirtualRange};
 

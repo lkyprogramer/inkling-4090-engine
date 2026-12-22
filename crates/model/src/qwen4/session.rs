@@ -58,7 +58,7 @@
 //! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
 
 use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
-use super::draft::{GpuDraft, ProposalDetail};
+use super::draft::{Ask, GpuDraft, ProposalDetail};
 use super::hostpark::{Extent, HostStore};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};
@@ -72,7 +72,7 @@ use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, Paged
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
-use astral_kernels::qwen4_rows::{rows_table, AttnShape, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX, TABLE_WORDS};
+use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
@@ -1568,8 +1568,10 @@ struct Lazy {
     /// The rows of the last verify, and those of the next.
     rec: [LazyRec; 2],
     last: usize,
-    /// Rows of `rec[last]` kept by the last commit whose updates the state still lacks.
-    kept: u32,
+    /// Verifies recorded so far ([`Unmade`]).
+    nth: u64,
+    /// The parts of the last merged verify: first row, rows, PLE token history before them.
+    parts: Vec<(usize, usize, Vec<i64>)>,
     /// Set while a lazy launch's kernels are launched or captured: conversations in the table.
     run: Option<u32>,
     /// Keyed by (rows, 0 for [`Session::settle`]; the record written, or settled; conversations).
@@ -1577,6 +1579,22 @@ struct Lazy {
     /// The PLE token history before the open step.
     history: Vec<i64>,
     open: bool,
+}
+
+/// KV-3: the rows `k0 .. k0 + k` of record `nth` whose updates a state still lacks (k = 0: none). They must be made before the record after
+/// the next one is written, which overwrites them: a state that comes too late is refused ([`Session::seg`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Unmade {
+    nth: u64,
+    k0: u32,
+    k: u32,
+}
+
+/// KV-3: one conversation in a merged verify ([`Session::verify_shares`]): its state (None: the session's own) and its anchor and drafts
+/// (none: only the updates its state lacks are made).
+pub struct Share<'a> {
+    pub slot: Option<&'a mut StateSlot>,
+    pub tokens: &'a [u32],
 }
 
 /// KV-3: the inputs of the recurrent updates of a verify's rows, per GDN visit and per PLE visit in plan order.
@@ -1630,7 +1648,8 @@ impl Lazy {
             tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
             rec: [rec()?, rec()?],
             last: 0,
-            kept: 0,
+            nth: 0,
+            parts: Vec::new(),
             run: None,
             execs: Vec::new(),
             history: Vec::new(),
@@ -1770,6 +1789,8 @@ pub struct StateSlot {
     /// KV-2: the snapshot's chunk lists for this state's addresses, and a prefill's next rows built ahead.
     snap_batch: Option<SnapBatch>,
     staged: Option<Staged>,
+    unmade: Unmade,
+    unfed: Unmade,
     mem: SlotMem,
 }
 
@@ -1785,6 +1806,16 @@ impl StateSlot {
     /// The boundary it holds.
     pub fn pos(&self) -> u32 {
         self.pos
+    }
+
+    /// KV-3: whether its recurrent state still lacks the last verify's kept rows ([`Session::settle_slots`]).
+    pub fn lacks(&self) -> bool {
+        self.unmade.k > 0 || self.unfed.k > 0
+    }
+
+    /// KV-3: its K / V rows are mapped up to this one.
+    pub fn rows_ready(&self) -> usize {
+        self.mem.rows
     }
 
     /// Device bytes mapped for it.
@@ -2904,6 +2935,43 @@ pub fn take_host_rows() -> (u64, f64, f64) {
     (n, ns as f64 / 1e6, max as f64 / 1e6)
 }
 
+/// The host tables' files mapped (`ASTRAL_Q4_ROW_MAP=1`): a decode round's few rows are copied without system calls.
+struct RowMaps {
+    maps: Vec<astral_gpu::FileMap>,
+    /// Which map the embedding table and each part of the PLE table is in, its first byte there and its length.
+    emb: (usize, usize, usize),
+    parts: Vec<(usize, usize, usize)>,
+}
+
+impl RowMaps {
+    fn new(w: &Weights) -> Result<Self> {
+        let (mut maps, mut shards) = (Vec::new(), Vec::new());
+        let mut at = |l: &TensorLoc| -> Result<(usize, usize, usize)> {
+            let (shard, f) = w.set.file_of(l)?;
+            let i = match shards.iter().position(|&s| s == shard) {
+                Some(i) => i,
+                None => {
+                    maps.push(astral_gpu::FileMap::new(f)?);
+                    shards.push(shard);
+                    shards.len() - 1
+                }
+            };
+            Ok((i, l.tensor().offset as usize, l.tensor().len as usize))
+        };
+        let emb = at(&w.set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad("no embed_tokens".into()))?)?;
+        let ple = w.layers.iter().find_map(|l| l.ple.as_ref());
+        let parts = ple.map_or(Ok(Vec::new()), |p| p.parts.iter().map(&mut at).collect::<Result<Vec<_>>>())?;
+        Ok(Self { maps, emb, parts })
+    }
+
+    fn row(&self, (map, first, len): (usize, usize, usize), start: usize, n: usize) -> Option<&[u8]> {
+        if start.checked_add(n)? > len {
+            return None;
+        }
+        self.maps.get(map)?.get(first + start..first + start + n)
+    }
+}
+
 /// KV-2: a prefill as its launches ([`Session::prefill_start`]).
 pub struct PrefillRun {
     tokens: Vec<u32>,
@@ -2997,6 +3065,13 @@ pub struct Session {
     kvp: Option<KvPool>,
     mem: Option<SlotMem>,
     lazy: Option<Lazy>,
+    unmade: Unmade,
+    /// KV-3 (`ASTRAL_Q4_LAZY_DRAFT=1`): the kept rows of launch `nth` (`taps_nth`) whose context rows the draft's ring lacks: the next proposal
+    /// writes them first. The taps hold them until the next launch, before which they are written at the latest.
+    unfed: Unmade,
+    taps_nth: u64,
+    dlazy: bool,
+    row_maps: Option<RowMaps>,
 }
 
 impl Session {
@@ -3351,6 +3426,11 @@ impl Session {
             kvp: None,
             mem: None,
             lazy,
+            unmade: Unmade::default(),
+            unfed: Unmade::default(),
+            taps_nth: 0,
+            dlazy: false,
+            row_maps: None,
         })
     }
 
@@ -3948,6 +4028,8 @@ impl Session {
                     draft_graph: None,
                     snap_batch: None,
                     staged: None,
+                    unmade: Unmade::default(),
+                    unfed: Unmade::default(),
                     mem: SlotMem { range, rows: 0, _alive: p.alive.clone() },
                 }
             }
@@ -3958,6 +4040,7 @@ impl Session {
         sl.ple_history = vec![i64::from(self.w.spec.eos[0]); (self.w.spec.ple.ngram - 1) as usize];
         sl.pos = 0;
         sl.txn.reset();
+        (sl.unmade, sl.unfed) = (Unmade::default(), Unmade::default());
         self.runs += 1;
         sl.resets = self.runs;
         Ok(Some(sl))
@@ -3990,7 +4073,6 @@ impl Session {
         if self.txn.open_step().is_some() {
             return Err(bad("exchange of states with an open step".into()));
         }
-        self.settle()?;
         self.exchange(sl)
     }
 
@@ -4004,6 +4086,8 @@ impl Session {
         std::mem::swap(&mut self.pos, &mut sl.pos);
         std::mem::swap(&mut self.txn, &mut sl.txn);
         std::mem::swap(&mut self.resets, &mut sl.resets);
+        std::mem::swap(&mut self.unmade, &mut sl.unmade);
+        std::mem::swap(&mut self.unfed, &mut sl.unfed);
         std::mem::swap(&mut self.graph.execs, &mut sl.execs);
         if let Some(d) = self.draft.as_mut() {
             d.exchange(&mut sl.ring, &mut sl.draft_graph);
@@ -4102,6 +4186,9 @@ impl Session {
         grow: bool,
         later: Option<VecDeque<Piece>>,
     ) -> Result<Option<(HostParked, Option<VecDeque<Piece>>)>> {
+        if sl.lacks() {
+            return Err(bad("a copy of a state that still lacks updates".into()));
+        }
         let mut layers = Vec::with_capacity(sl.qsa.len());
         for m in &sl.qsa {
             let MixState::Qsa { kv, bkeys, .. } = m else { return Err(bad("a GDN state among the QSA slots".into())) };
@@ -4526,7 +4613,11 @@ impl Session {
         // is state-only) holds the kept tokens' taps in its first n rows. A draft that missed them would
         // propose from a wrong context, so a failure here poisons the session.
         self.poisoned = true;
-        self.feed_draft(c.committed_before as u32, n)?;
+        if self.dlazy {
+            self.unfed = Unmade { nth: self.taps_nth, k0: 0, k: n as u32 };
+        } else {
+            self.feed_draft(c.committed_before as u32, n)?;
+        }
         self.feed_mtp(c.committed_before as u32, &toks[..n])?;
         self.poisoned = false;
         Ok(c)
@@ -4687,9 +4778,13 @@ impl Session {
             return Err(bad(format!("token {token} outside the vocabulary")));
         }
         let h = s.hidden as usize;
+        let f = |b: &[u8]| b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect();
+        if let Some(r) = self.row_maps.as_ref().and_then(|m| m.row(m.emb, token as usize * 2 * h, 2 * h)) {
+            return Ok(f(r));
+        }
         let mut b = vec![0u8; 2 * h];
         self.w.set.read_range(&format!("{PREFIX}embed_tokens.weight"), u64::from(token) * 2 * h as u64, &mut b)?;
-        Ok(b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect())
+        Ok(f(&b))
     }
 
     /// Q4-13M: attaches the native MTP draft (on the trunk plan, without a DFlash2 draft, before the first token):
@@ -4914,6 +5009,11 @@ impl Session {
         if self.txn.open_step().is_some() {
             return Err(bad("propose inside a speculative step".into()));
         }
+        if self.dlazy && detail.is_none() {
+            let r = self.propose_shares(&mut [Share { slot: None, tokens: &[anchor] }], &[ROWS_MAX])?;
+            return Ok(r.into_iter().next().map(|r| r.0).unwrap_or_default());
+        }
+        self.feed(true, &mut [])?;
         let row = self.embed_row(anchor)?;
         let d = self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?;
         d.propose(&self.ops.gemv, &self.stream, &self.w.lm_head, &row, anchor, self.pos, detail)
@@ -4968,15 +5068,18 @@ impl Session {
         self.pending.clear();
         self.pending.extend_from_slice(tokens);
         let history = self.ple_history.clone();
+        self.feed(true, &mut [])?;
+        self.taps_nth += 1;
         self.upload(tokens)?;
-        let base = self.state_base();
+        let seg = self.seg(None, t as u32)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab.copy_prefix_from_slice(&rows_table(&[Seg { base, pos: self.pos, n: t as u32, k0: 0, k: z.kept }])?)?;
+        z.tab.copy_prefix_from_slice(&rows_table(&[seg])?)?;
         let write = 1 - z.last;
         self.run_lazy((t, write, 1))?;
         self.stream.synchronize()?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        (z.last, z.kept, z.open, z.history) = (write, 0, true, history);
+        (z.last, z.nth, z.open, z.history) = (write, z.nth + 1, true, history);
+        self.unmade = Unmade::default();
         self.pos += t as u32;
         self.poisoned = false;
         Ok(t)
@@ -4986,7 +5089,8 @@ impl Session {
     /// token history is brought up to date.
     fn keep_rows(&mut self, start: u64, toks: &[u32]) -> Result<()> {
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        (z.open, z.kept) = (false, toks.len() as u32);
+        z.open = false;
+        self.unmade = Unmade { nth: z.nth, k0: 0, k: toks.len() as u32 };
         self.ple_history = std::mem::take(&mut z.history);
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()).filter(|_| !toks.is_empty()) {
             let t: Vec<i64> = toks.iter().map(|&x| i64::from(x)).collect();
@@ -5005,24 +5109,275 @@ impl Session {
     }
 
     fn forget_kept(&mut self) {
+        (self.unmade, self.unfed) = (Unmade::default(), Unmade::default());
         if let Some(z) = self.lazy.as_mut() {
-            (z.kept, z.open) = (0, false);
+            z.open = false;
         }
+    }
+
+    /// KV-3: the table entry of a state (None: the session's own) with `n` new rows and the updates it lacks. Refused when their record is
+    /// gone.
+    fn seg(&self, slot: Option<&StateSlot>, n: u32) -> Result<Seg> {
+        let (base, pos, u) = slot.map_or_else(|| (self.state_base(), self.pos, self.unmade), |s| (s.mem.range.base(), s.pos, s.unmade));
+        let nth = self.lazy.as_ref().map_or(0, |z| z.nth);
+        if u.k > 0 && u.nth != nth {
+            return Err(bad(format!("the updates of {} rows at {pos} are in record {}, the last is {nth}: the state is lost", u.k, u.nth)));
+        }
+        Ok(Seg { base, pos, n, k0: u.k0, k: u.k })
     }
 
     /// KV-3: makes the state updates the last commit left to the next verify. A no-op without any.
     fn settle(&mut self) -> Result<()> {
-        let base = self.state_base();
-        let pos = self.pos;
-        let Some(z) = self.lazy.as_mut().filter(|z| z.kept > 0) else { return Ok(()) };
+        self.feed(true, &mut [])?;
+        if self.unmade.k == 0 {
+            return Ok(());
+        }
+        let seg = self.seg(None, 0)?;
         let was = std::mem::replace(&mut self.poisoned, true);
-        z.tab.copy_prefix_from_slice(&rows_table(&[Seg { base, pos, n: 0, k0: 0, k: z.kept }])?)?;
-        let last = z.last;
-        self.run_lazy((0, last, 1))?;
-        self.stream.synchronize()?;
-        self.forget_kept();
+        self.settle_segs(&[seg], 1)?;
+        self.unmade = Unmade::default();
         self.poisoned = was;
         Ok(())
+    }
+
+    fn settle_segs(&mut self, segs: &[Seg], n: u32) -> Result<()> {
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.tab.copy_prefix_from_slice(&rows_table(segs)?)?;
+        let last = z.last;
+        self.run_lazy((0, last, n))?;
+        self.stream.synchronize()
+    }
+
+    /// KV-3: [`Session::settle`] for states the session does not run on (before a verify that is not theirs, or before one is copied or
+    /// given up to another use). Nothing is launched when none lacks updates.
+    pub fn settle_slots(&mut self, slots: &mut [&mut StateSlot]) -> Result<()> {
+        self.feed(false, slots)?;
+        for some in slots.chunks_mut(SEGS_MAX) {
+            let segs = some.iter().filter(|s| s.unmade.k > 0).map(|s| self.seg(Some(&**s), 0)).collect::<Result<Vec<_>>>()?;
+            if !segs.is_empty() {
+                self.settle_segs(&segs, SEGS_MAX as u32)?;
+                some.iter_mut().for_each(|s| s.unmade = Unmade::default());
+            }
+        }
+        Ok(())
+    }
+
+    /// KV-3: the context rows the draft's rings lack, of the session's own state (None) and of `slots`: row i of the taps to its place.
+    fn feed_table(&self, slots: &[Option<&StateSlot>]) -> Result<Vec<DraftRow>> {
+        let mut t = vec![DraftRow::default(); ROWS_MAX];
+        for s in slots {
+            let (base, pos, u) = s.map_or_else(|| (self.state_base(), self.pos, self.unfed), |s| (s.mem.range.base(), s.pos, s.unfed));
+            if u.k == 0 {
+                continue;
+            }
+            if u.nth != self.taps_nth || u.k > pos || (u.k0 + u.k) as usize > ROWS_MAX {
+                return Err(bad(format!("{} context rows before {pos} are of launch {}, the last is {}: the draft's context is lost", u.k, u.nth, self.taps_nth)));
+            }
+            for j in 0..u.k {
+                t[(u.k0 + j) as usize] = DraftRow { base, pos: pos - u.k + j, first: 0 };
+            }
+        }
+        Ok(t)
+    }
+
+    /// KV-3: writes the context rows that those of `slots` lack, and with `own` the session's own ring. Nothing is launched when none does.
+    fn feed(&mut self, own: bool, slots: &mut [&mut StateSlot]) -> Result<()> {
+        if !(own && self.unfed.k > 0) && slots.iter().all(|s| s.unfed.k == 0) {
+            return Ok(());
+        }
+        let of: Vec<Option<&StateSlot>> = own.then_some(None).into_iter().chain(slots.iter().map(|s| Some(&**s))).collect();
+        let t = self.feed_table(&of)?;
+        let (d, tp) = (self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?, self.taps.as_ref().ok_or_else(|| bad("no taps".into()))?);
+        d.feed_rows(&self.ops.gemv, &self.stream, &tp.cat, &t)?;
+        if own {
+            self.unfed = Unmade::default();
+        }
+        slots.iter_mut().for_each(|s| s.unfed = Unmade::default());
+        Ok(())
+    }
+
+    /// KV-3: whether one proposal serves several conversations ([`Session::propose_shares`]).
+    pub fn proposes_shares(&self) -> bool {
+        self.dlazy
+    }
+
+    /// KV-3: the drafts after the anchor (its one token) of every share whose `rows` are at least 2, that many less one, and the chance that
+    /// each and those before it are right; one launch for all of them. Every state whose ring lacks context rows must be among the shares.
+    pub fn propose_shares(&mut self, shares: &mut [Share<'_>], rows: &[usize]) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        self.usable()?;
+        let mut out = vec![(Vec::new(), Vec::new()); shares.len()];
+        let (mut asks, mut whose) = (Vec::new(), Vec::new());
+        for (i, (s, &n)) in shares.iter().zip(rows).enumerate().filter(|&(_, (_, &n))| n > 1) {
+            let (base, pos, open) = s.slot.as_ref().map_or_else(|| (self.state_base(), self.pos, self.txn.open_step()), |l| (l.mem.range.base(), l.pos, l.txn.open_step()));
+            let (&[anchor, ..], None) = (s.tokens, open) else { return Err(bad("a proposal without an anchor or inside a speculative step".into())) };
+            asks.push(Ask { base, pos, anchor, row: self.embed_row(anchor)?, n });
+            whose.push(i);
+        }
+        if asks.is_empty() {
+            return Ok(out);
+        }
+        let feed = self.feed_table(&shares.iter().map(|s| s.slot.as_deref()).collect::<Vec<_>>())?;
+        let (d, tp) = (self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?, self.taps.as_ref().ok_or_else(|| bad("no taps".into()))?);
+        let r = d.propose_rows(&self.ops.gemv, &self.stream, &self.w.lm_head, &tp.cat, &asks, &feed)?;
+        for s in shares.iter_mut() {
+            *s.slot.as_deref_mut().map_or(&mut self.unfed, |l| &mut l.unfed) = Unmade::default();
+        }
+        for (i, r) in whose.into_iter().zip(r) {
+            out[i] = r;
+        }
+        Ok(out)
+    }
+
+    /// KV-3: [`StateSlot::lacks`] of the session's own state.
+    pub fn lacks(&self) -> bool {
+        self.unmade.k > 0 || self.unfed.k > 0
+    }
+
+    /// KV-3: whether several conversations' rows can go into one verify ([`Session::verify_shares`]).
+    pub fn merges(&self) -> bool {
+        self.lazy_on() && self.kvp.is_some()
+    }
+
+    /// KV-3: [`Session::propose`] on the state in `slot` (None: the session's own), and the draft's chance that each token and those before
+    /// it are all right.
+    pub fn propose_for(&mut self, slot: Option<&mut StateSlot>, anchor: u32) -> Result<(Vec<u32>, Vec<f32>)> {
+        let Some(sl) = slot else {
+            let d = self.propose(anchor, None)?;
+            let c = self.draft.as_ref().map_or(Ok(Vec::new()), |g| g.chances(d.len()))?;
+            return Ok((d, c));
+        };
+        if self.dlazy || sl.txn.open_step().is_some() {
+            return Err(bad("propose for another state inside a speculative step, or beside propose_shares".into()));
+        }
+        let row = self.embed_row(anchor)?;
+        let d = self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?;
+        d.exchange(&mut sl.ring, &mut sl.draft_graph);
+        let r = d.propose(&self.ops.gemv, &self.stream, &self.w.lm_head, &row, anchor, sl.pos, None).and_then(|t| d.chances(t.len()).map(|c| (t, c)));
+        d.exchange(&mut sl.ring, &mut sl.draft_graph);
+        r
+    }
+
+    /// KV-3: one verify of the rows of several conversations (at most lmax in all), each at its own boundary: opens a step in every one
+    /// that has tokens and returns the number of rows; the logits rows follow the shares' order. A row's result can differ in the last
+    /// digits from the one it has alone: some kernels are chosen by the number of rows. Every state that lacks updates of the last verify
+    /// must be among the shares or settled before. After a failure the states of all shares are undefined ([`Session::reset`] each).
+    pub fn verify_shares(&mut self, shares: &mut [Share<'_>]) -> Result<usize> {
+        self.usable()?;
+        let rows: usize = shares.iter().map(|s| s.tokens.len()).sum();
+        if !self.merges() || rows == 0 || rows > self.s.lmax || shares.len() > SEGS_MAX || shares.iter().filter(|s| s.slot.is_none()).count() > 1 {
+            return Err(bad(format!("a merged verify of {rows} rows of {} conversations", shares.len())));
+        }
+        for s in shares.iter_mut().filter(|s| !s.tokens.is_empty()) {
+            let t = s.tokens.len();
+            let (pos, txn) = s.slot.as_ref().map_or((self.pos, &self.txn), |l| (l.pos, &l.txn));
+            let end = pos as usize + t;
+            if end > self.capacity as usize || txn.open_step().is_some() || txn.committed() != u64::from(pos) {
+                return Err(bad(format!("a merged verify of {t} tokens at {pos}, boundary {} (capacity {})", txn.committed(), self.capacity)));
+            }
+            let room = match s.slot.as_deref_mut() {
+                Some(l) => self.reserve_slot_rows(l, end)?,
+                None => self.reserve_rows(end)?,
+            };
+            if !room {
+                return Err(bad(format!("a merged verify of {t} tokens at {pos}: the block pool has no room")));
+            }
+        }
+        self.feed(shares.iter().any(|s| s.slot.is_none()), &mut shares.iter_mut().filter_map(|s| s.slot.as_deref_mut()).collect::<Vec<_>>())?;
+        self.taps_nth += 1;
+        let segs = shares.iter().map(|s| self.seg(s.slot.as_deref(), s.tokens.len() as u32)).collect::<Result<Vec<_>>>()?;
+        // The inputs of all rows; each conversation's PLE history moves with its own tokens.
+        let (mut emb, mut ple, mut parts, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut r0 = 0;
+        for s in shares.iter() {
+            let before = s.slot.as_ref().map_or(&self.ple_history, |l| &l.ple_history);
+            let t = s.tokens.len();
+            if t > 0 {
+                let st = self.prepare(s.tokens, before)?;
+                emb.extend_from_slice(&st.emb);
+                ple.extend_from_slice(st.ple.as_deref().unwrap_or_default());
+                after.push(st.hist_out);
+            } else {
+                after.push(before.clone());
+            }
+            parts.push((r0, t, before.clone()));
+            r0 += t;
+        }
+        // From here a failure leaves the states undefined: their steps stay open, the session's own is poisoned.
+        let own = shares.iter().any(|s| s.slot.is_none());
+        self.poisoned = own;
+        for (s, hist) in shares.iter_mut().zip(after) {
+            let Share { slot, tokens } = s;
+            let (txn, pos, history, unmade) = match slot.as_deref_mut() {
+                Some(l) => (&mut l.txn, &mut l.pos, &mut l.ple_history, &mut l.unmade),
+                None => (&mut self.txn, &mut self.pos, &mut self.ple_history, &mut self.unmade),
+            };
+            if !tokens.is_empty() {
+                txn.begin(tokens.len() as u64 - 1).map_err(txn_err)?;
+            }
+            *pos += tokens.len() as u32;
+            (*history, *unmade) = (hist, Unmade::default());
+        }
+        // Rows a prefill copied ahead are overwritten here.
+        self.staged = self.staged.take().filter(|s| !s.preloaded);
+        self.s.emb.copy_prefix_from_slice(&emb)?;
+        if !ple.is_empty() {
+            self.s.ple_rows.copy_prefix_from_slice(&ple)?;
+        }
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.tab.copy_prefix_from_slice(&rows_table(&segs)?)?;
+        let write = 1 - z.last;
+        self.run_lazy((rows, write, SEGS_MAX as u32))?;
+        self.stream.synchronize()?;
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        (z.last, z.nth, z.parts) = (write, z.nth + 1, parts);
+        self.poisoned = false;
+        Ok(rows)
+    }
+
+    /// KV-3: [`Session::commit`] of the step share `i` of the last merged verify opened: its anchor and first `accepted` drafts stay.
+    pub fn commit_share(&mut self, i: usize, share: &mut Share<'_>, accepted: usize) -> Result<Commit> {
+        self.usable()?;
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        let nth = z.nth;
+        let (r0, t, history) = z.parts.get_mut(i).map(|p| (p.0, p.1, std::mem::take(&mut p.2))).ok_or_else(|| bad(format!("no share {i} in the last merged verify")))?;
+        let toks = share.tokens;
+        if t != toks.len() || accepted >= t {
+            return Err(bad(format!("commit of {accepted} drafts of share {i}: {} tokens, {t} verified", toks.len())));
+        }
+        let (txn, pos, hist, unmade, unfed) = match share.slot.as_deref_mut() {
+            Some(l) => (&mut l.txn, &mut l.pos, &mut l.ple_history, &mut l.unmade, &mut l.unfed),
+            None => (&mut self.txn, &mut self.pos, &mut self.ple_history, &mut self.unmade, &mut self.unfed),
+        };
+        let c = txn.commit(accepted as u64).map_err(txn_err)?;
+        let n = accepted + 1;
+        *hist = history;
+        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
+            let ids: Vec<i64> = toks[..n].iter().map(|&x| i64::from(x)).collect();
+            p.hash.ids(hist, &ids);
+        }
+        *pos = u32::try_from(c.committed).map_err(|_| bad(format!("boundary {}", c.committed)))?;
+        *unmade = Unmade { nth, k0: r0 as u32, k: n as u32 };
+        if self.dlazy {
+            *unfed = Unmade { nth: self.taps_nth, ..*unmade };
+            return Ok(c);
+        }
+        let (d, tp) = (self.draft.as_mut().ok_or_else(|| bad("no draft attached".into()))?, self.taps.as_ref().ok_or_else(|| bad("no taps".into()))?);
+        let at = c.committed_before as u32;
+        match share.slot.as_deref_mut() {
+            Some(l) => {
+                d.exchange(&mut l.ring, &mut l.draft_graph);
+                let r = d.ingest_rows(&self.ops.gemv, &self.stream, &tp.cat, r0, n, at);
+                d.exchange(&mut l.ring, &mut l.draft_graph);
+                r?;
+            }
+            None => d.ingest_rows(&self.ops.gemv, &self.stream, &tp.cat, r0, n, at)?,
+        }
+        Ok(c)
+    }
+
+    /// KV-3: the greedy choices of the last verify's first `rows` rows ([`Session::verify_shares`]).
+    pub fn choices(&mut self, rows: usize) -> Result<Vec<u32>> {
+        self.greedy_rows(rows)
     }
 
     /// KV-3: the kernels of `key` (see [`Lazy::execs`]) on the session's stream, from its graph when graphs are on.
@@ -5204,6 +5559,15 @@ impl Session {
         self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
     }
 
+    /// `ASTRAL_Q4_ROW_MAP=1`: maps the embedding table's and the PLE table's files, so that a decode round's rows are copied from the page
+    /// cache without system calls; the tables' pages are mapped ahead (false when the kernel cannot: they are then on first use).
+    pub fn map_host_tables(&mut self) -> Result<bool> {
+        let m = RowMaps::new(&self.w)?;
+        let ok = std::iter::once(&m.emb).chain(&m.parts).all(|&(i, at, n)| m.maps[i].populate(at, n));
+        self.row_maps = Some(m);
+        Ok(ok)
+    }
+
     /// Q4-21 (`ASTRAL_Q4_PLE_WARM=1`; P-E): reads the embedding table and the PLE table once with `threads` readers, so that the
     /// page cache holds them when requests come. [`Self::prepare`] reads their rows at every prefill; after a server load the
     /// page cache held only part of them, and a new text prefilled 3-8 % slower than a repeated one (probes, v3.0.369). Returns
@@ -5257,6 +5621,8 @@ impl Session {
         let t0 = std::time::Instant::now();
         let s = &self.w.spec;
         let h = s.hidden as usize;
+        // ASTRAL_Q4_ROW_MAP=1: a verify's or step's rows from the mapped files (a prefill's many rows stay with the readers).
+        let maps = self.row_maps.as_ref().filter(|_| tokens.len() <= self.s.lmax);
         let emb_name = format!("{PREFIX}embed_tokens.weight");
         let mut rows = vec![0u16; tokens.len() * h];
         let mut b = vec![0u8; 2 * h];
@@ -5264,8 +5630,14 @@ impl Session {
             if t >= s.vocab {
                 return Err(bad(format!("token {t} outside the vocabulary")));
             }
-            self.w.set.read_range(&emb_name, t as u64 * 2 * h as u64, &mut b)?;
-            for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(b.as_chunks::<2>().0) {
+            let row = match maps.and_then(|m| m.row(m.emb, t as usize * 2 * h, 2 * h)) {
+                Some(r) => r,
+                None => {
+                    self.w.set.read_range(&emb_name, t as u64 * 2 * h as u64, &mut b)?;
+                    &b
+                }
+            };
+            for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(row.as_chunks::<2>().0) {
                 *d = u16::from_le_bytes(*c);
             }
         }
@@ -5283,7 +5655,10 @@ impl Session {
             let read = |ids: &[i64], out: &mut [u8]| -> Result<()> {
                 for (&r, o) in ids.iter().zip(out.chunks_exact_mut(d)) {
                     let (l, row) = usize::try_from(r).ok().and_then(|r| Some((parts.get(r / rpp)?, r % rpp))).ok_or_else(|| bad(format!("PLE row id {r}")))?;
-                    set.read_located(l, (row * d) as u64, o)?;
+                    match maps.and_then(|m| m.row(*m.parts.get(r as usize / rpp)?, row * d, d)) {
+                        Some(b) => o.copy_from_slice(b),
+                        None => set.read_located(l, (row * d) as u64, o)?,
+                    }
                 }
                 Ok(())
             };
@@ -5323,6 +5698,7 @@ impl Session {
         }
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
+        self.taps_nth += 1;
         self.upload(tokens)?;
         // Q4-20: a launch with logits and nothing traced replays the graph captured for its shape (ASTRAL_Q4_GRAPH=1: one
         // token; 2: also every launch of at most lmax and GRAPH_MAX_TOKENS tokens, as verify steps are).
@@ -5393,6 +5769,12 @@ impl Session {
     /// also each verify of up to lmax tokens and the draft's proposal), so that no step pays for a capture. Nothing runs.
     /// Call it after attaching the draft: its taps are part of the graphs. Returns the number of graphs held.
     pub fn warm_graphs(&mut self) -> Result<usize> {
+        // KV-3 (ASTRAL_Q4_LAZY_DRAFT=1, default off, with ASTRAL_Q4_LAZY and a block pool).
+        if !self.dlazy && self.merges() && std::env::var_os("ASTRAL_Q4_LAZY_DRAFT").is_some_and(|v| v == "1") {
+            let base = self.state_base();
+            self.dlazy = self.draft.as_mut().map_or(Ok(false), |d| d.enable_rows(&self.ctx, &self.reg, base))?;
+            eprintln!("qwen4 draft: context rows with the next proposal, one for several conversations: {}", self.dlazy);
+        }
         if self.graph.level == 0 || self.mtp.is_some() || self.lw.is_some() {
             return Ok(0);
         }
@@ -5405,7 +5787,9 @@ impl Session {
         let mut keys = vec![(1, 1, false)];
         if lazy {
             // Shared by every state: captured once.
-            for key in (0..=self.s.lmax).flat_map(|t| [(t, 0, 1), (t, 1, 1)]) {
+            // KV-3: with a block pool also those of several conversations' rows.
+            let many = if self.merges() { &[1, SEGS_MAX as u32][..] } else { &[1] };
+            for key in (0..=self.s.lmax).flat_map(|t| many.iter().flat_map(move |&n| [(t, 0, n), (t, 1, n)])) {
                 if self.graph.level > 1 && !self.lazy.as_ref().is_some_and(|z| z.execs.iter().any(|(k, _)| *k == key)) {
                     self.capture_lazy(key)?;
                 }
@@ -5419,7 +5803,10 @@ impl Session {
             }
         }
         if let Some(d) = self.draft.as_mut().filter(|_| spec) {
-            d.warm_graph(&self.ops.gemv, &self.stream, &self.w.lm_head)?;
+            match self.taps.as_ref().filter(|_| self.dlazy) {
+                Some(tp) => d.warm_rows(&self.ops.gemv, &self.stream, &self.w.lm_head, &tp.cat)?,
+                None => d.warm_graph(&self.ops.gemv, &self.stream, &self.w.lm_head)?,
+            }
         }
         Ok(self.graph.execs.len() + self.lazy.as_ref().map_or(0, |z| z.execs.len()))
     }

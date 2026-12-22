@@ -94,6 +94,11 @@ impl Safetensors {
         self.tensors.keys().map(|s| s.as_str())
     }
 
+    /// The open file, for a mapping of it.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     pub fn read(&self, t: &StTensor) -> Result<Vec<u8>> {
         let mut v = vec![0u8; t.len as usize];
         self.read_range_into(t, 0, &mut v)?;

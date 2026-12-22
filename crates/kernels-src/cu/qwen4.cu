@@ -4718,15 +4718,17 @@ extern "C" __global__ void __launch_bounds__(32 * Q4D_WARPS) astral_q4d_attn(con
 // (serial) softmax updates, so the loads and the shuffle sums overlap instead of each key waiting on the last.
 #define Q4D_PS (4 + Q4D_HD)
 #define Q4D_U 8
-extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const float* __restrict__ q, unsigned q_stride, const float* __restrict__ kc,
-                                                                  const float* __restrict__ vc, float* __restrict__ part, const int* __restrict__ pos_p,
-                                                                  unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) { PDL_WAIT();
+template <bool TB>
+__device__ __forceinline__ void q4d_attn_part_b(const float* __restrict__ q, unsigned q_stride, const float* kc, const float* vc, float* __restrict__ part,
+                                                const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) {
     const unsigned warp = blockIdx.x, t = blockIdx.y, kh = blockIdx.z, lane = threadIdx.x & 31u;
     const unsigned g = heads / kv_heads;
     if ((threadIdx.x >> 5) >= g) return;
     const unsigned h = kh * g + (threadIdx.x >> 5), kvw = kv_heads * Q4D_HD;
-    const int hi = pos_p[0] + (int)t + 1;
+    const int hi = (int)row_pos<TB>(pos_p, t) + 1;
     const int lo = max(0, hi - (int)window);
+    kc = row_ptr<TB>(kc, pos_p, t);
+    vc = row_ptr<TB>(vc, pos_p, t);
     const float4 qv = *reinterpret_cast<const float4*>(q + (u64)t * q_stride + h * Q4D_HD + lane * 4);
     float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     // Q4D_U keys of the warp at a time: their loads and scores first (none depends on the running max), then the
@@ -4769,6 +4771,16 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const flo
     *reinterpret_cast<float4*>(pr + 4 + lane * 4) = make_float4(a0, a1, a2, a3);
 }
 
+extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part(const float* __restrict__ q, unsigned q_stride, const float* __restrict__ kc,
+                                                                  const float* __restrict__ vc, float* __restrict__ part, const int* __restrict__ pos_p,
+                                                                  unsigned heads, unsigned kv_heads, unsigned window, unsigned rows, float scale) { PDL_WAIT();
+    q4d_attn_part_b<false>(q, q_stride, kc, vc, part, pos_p, heads, kv_heads, window, rows, scale);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4d_attn_part_l(const float* __restrict__ q, unsigned q_stride, const float* kc, const float* vc,
+                                                                    float* __restrict__ part, const int* __restrict__ tab, unsigned heads, unsigned kv_heads,
+                                                                    unsigned window, unsigned rows, float scale) { PDL_WAIT();
+    q4d_attn_part_b<true>(q, q_stride, kc, vc, part, tab, heads, kv_heads, window, rows, scale);
+}
 extern "C" __global__ void __launch_bounds__(Q4D_HD) astral_q4d_attn_merge(const float* __restrict__ part, float* __restrict__ out, unsigned heads) { PDL_WAIT();
     const unsigned t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* pr = part + ((u64)t * heads + h) * Q4D_WARPS * Q4D_PS;
