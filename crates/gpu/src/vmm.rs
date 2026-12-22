@@ -4,7 +4,7 @@
 //! then map physical memory into it on demand. Addresses never move, which is what
 //! CUDA graphs need, and the range can grow without copying.
 
-use crate::{check, drv, sys, Context};
+use crate::{check, drv, sys, Context, PinnedBuffer, Stream};
 use astral_core::{AstralError, Result};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -296,15 +296,61 @@ impl PagedRange {
         Ok(true)
     }
 
+    /// KV-2: the device address of bytes `at .. at + bytes`, all of them in mapped blocks.
+    fn mapped_at(&self, at: usize, bytes: usize) -> Result<sys::CUdeviceptr> {
+        let blocks = lock(&self.blocks)?;
+        let g = self.pool.granule;
+        let end = at.checked_add(bytes).filter(|&e| e <= self.reserved);
+        if end.is_none_or(|e| blocks[at / g..e.div_ceil(g)].iter().any(Option::is_none)) {
+            return Err(AstralError::Invalid(format!("copy of {bytes} bytes at {at}: not mapped")));
+        }
+        Ok(self.base + at as u64)
+    }
+
+    /// KV-2: asynchronous copy of the range's bytes `at .. at + bytes` into the page-locked `dst[to..]`, ordered on `stream`. The blocks
+    /// stay mapped, and `dst` is neither read nor freed, until the stream has passed it.
+    pub fn copy_out_async(&self, at: usize, bytes: usize, dst: &mut PinnedBuffer<u8>, to: usize, stream: &Stream) -> Result<()> {
+        let src = self.mapped_at(at, bytes)?;
+        let host = dst.as_mut_slice().get_mut(to..to.saturating_add(bytes)).ok_or_else(|| AstralError::Invalid("copy past a host chunk".into()))?;
+        self.pool.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: both ranges were bounds-checked and the source is mapped; ordering is on `stream`.
+        check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(host.as_mut_ptr() as *mut c_void, src, bytes, stream.raw()) })
+    }
+
+    /// KV-2: [`PagedRange::copy_out_async`] the other way: `src[from..]` into the range.
+    pub fn copy_in_async(&self, at: usize, bytes: usize, src: &PinnedBuffer<u8>, from: usize, stream: &Stream) -> Result<()> {
+        let dst = self.mapped_at(at, bytes)?;
+        let host = src.as_slice().get(from..from.saturating_add(bytes)).ok_or_else(|| AstralError::Invalid("copy past a host chunk".into()))?;
+        self.pool.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: both ranges were bounds-checked and the destination is mapped; ordering is on `stream`.
+        check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(dst, host.as_ptr() as *const c_void, bytes, stream.raw()) })
+    }
+
     /// Gives blocks `first .. first + n` back to the pool (those not mapped are skipped) after the context's queued work ended;
     /// returns how many went.
     pub fn unmap(&self, first: usize, n: usize) -> Result<usize> {
+        self.unmap_after(first, n, true)
+    }
+
+    /// KV-2: [`PagedRange::unmap`] without the wait: for blocks no queued work uses (the caller waited for the last that did). Other
+    /// ranges' work goes on meanwhile.
+    pub fn unmap_idle(&self, first: usize, n: usize) -> Result<usize> {
+        self.unmap_after(first, n, false)
+    }
+
+    fn unmap_after(&self, first: usize, n: usize, wait: bool) -> Result<usize> {
         let mut blocks = lock(&self.blocks)?;
         let end = first.saturating_add(n).min(blocks.len());
         if first >= end || blocks[first..end].iter().all(Option::is_none) {
             return Ok(0);
         }
-        self.pool.ctx.synchronize()?;
+        if wait {
+            self.pool.ctx.synchronize()?;
+        } else {
+            self.pool.ctx.bind()?;
+        }
         let d = drv()?;
         let g = self.pool.granule;
         let mut free = lock(&self.pool.free)?;
@@ -313,7 +359,7 @@ impl PagedRange {
             if b.is_none() {
                 continue;
             }
-            // SAFETY: exactly one earlier cuMemMap of one granule at this address; nothing queued uses it (synchronised above).
+            // SAFETY: exactly one earlier cuMemMap of one granule at this address; nothing queued uses it (synchronised above, or by the caller).
             check("cuMemUnmap", unsafe { (d.fns.cuMemUnmap)(self.base + (i * g) as u64, g) })?;
             free.extend(b.take());
             gone += 1;

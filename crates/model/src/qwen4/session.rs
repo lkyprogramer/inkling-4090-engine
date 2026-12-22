@@ -77,6 +77,7 @@ use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
 use astral_loader::Gguf;
 use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1688,6 +1689,26 @@ impl StateSlot {
     }
 }
 
+/// KV-1: maps the K / V rows of `m` below `rows` (at most `cap`). False, with nothing changed, when the pool has too few free blocks.
+fn map_rows(p: &KvPool, m: &mut SlotMem, cap: u32, rows: usize) -> Result<bool> {
+    let rows = rows.min(cap as usize);
+    if rows <= m.rows {
+        return Ok(true);
+    }
+    let (sh, g) = (&p.shape, p.blocks.granule());
+    let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
+    if p.blocks.available() < 2 * sh.layers * (new - old) {
+        return Ok(false);
+    }
+    for r in 0..2 * sh.layers {
+        if !m.range.map(r * sh.region + old, new - old)? {
+            return Err(bad("the block pool ran short during a reservation".into()));
+        }
+    }
+    m.rows = (new * g / sh.row).min(cap as usize);
+    Ok(true)
+}
+
 /// KV-1: buffer lengths of one state and where its regions lie.
 struct SlotShape {
     /// Bytes of a K (or V) row of one layer, and blocks of one region at full capacity.
@@ -1817,6 +1838,91 @@ struct ToHost<'a> {
     got: Vec<HostPart>,
     /// Whether a new host chunk may be taken now ([`HostStore::alloc`]).
     grow: bool,
+    /// KV-2: the copies are listed here instead of queued ([`HostMove`]).
+    later: Option<VecDeque<Piece>>,
+}
+
+/// KV-2: one copy between a paged range and a host chunk, not queued yet.
+struct Piece {
+    range: Arc<PagedRange>,
+    at: usize,
+    chunk: usize,
+    off: usize,
+    bytes: usize,
+}
+
+/// KV-2: the largest single copy of a [`HostMove`]: a round's own small uploads and reads wait for the one under way. Measured beside
+/// decode: at 8 MiB a round, 64 KiB pieces cost a round 1-2%, 2 MiB ones 2-3%.
+const PIECE: usize = 64 << 10;
+
+/// The copy of elements `from .. from + elems` of `b` to or from byte `to` of extent `e`, in pieces.
+fn pieces<T: DeviceCopy>(v: &mut VecDeque<Piece>, b: &DeviceBuffer<T>, from: usize, elems: usize, e: Extent, to: usize) -> Result<()> {
+    let (range, base) = b.paged().ok_or_else(|| bad("a background copy of a buffer outside the block pool".into()))?;
+    let (w, total) = (size_of::<T>(), elems * size_of::<T>());
+    if from + elems > b.len() || to + total > e.len {
+        return Err(bad("a background copy past its buffer".into()));
+    }
+    let mut o = 0;
+    while o < total {
+        let bytes = PIECE.min(total - o);
+        v.push_back(Piece { range: range.clone(), at: base + from * w + o, chunk: e.chunk, off: e.off + to + o, bytes });
+        o += bytes;
+    }
+    Ok(())
+}
+
+/// KV-2: a state on its way to or from the host while others run: copies queued a few at a time ([`HostMove::pump`]). Neither end is
+/// freed, unmapped or written before it finished or was stopped.
+pub struct HostMove {
+    list: VecDeque<Piece>,
+    to_host: bool,
+    done: Event,
+    queued: bool,
+}
+
+impl HostMove {
+    /// Once the copies queued last have ended, queues up to `budget` more bytes on `st` (always the same stream). True when all are
+    /// done.
+    pub fn pump(&mut self, hs: &mut HostStore, st: &Stream, budget: usize) -> Result<bool> {
+        if self.queued && !self.done.query()? {
+            return Ok(false);
+        }
+        self.queued = false;
+        if self.list.is_empty() {
+            return Ok(true);
+        }
+        let mut left = budget.max(1);
+        while left > 0
+            && let Some(p) = self.list.pop_front()
+        {
+            // Queued from here on, also when this one fails: the ones before it run.
+            self.queued = true;
+            left = left.saturating_sub(p.bytes);
+            if self.to_host {
+                p.range.copy_out_async(p.at, p.bytes, hs.mem_mut(p.chunk)?, p.off, st)?;
+            } else {
+                p.range.copy_in_async(p.at, p.bytes, hs.mem(p.chunk)?, p.off, st)?;
+            }
+        }
+        self.done.record(st)?;
+        Ok(false)
+    }
+
+    /// The rest at once; returns when done.
+    pub fn flush(&mut self, hs: &mut HostStore, st: &Stream) -> Result<()> {
+        while !self.pump(hs, st, usize::MAX)? {
+            st.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Queues nothing more and waits for what is queued: either end may go then.
+    pub fn stop(&mut self, st: &Stream) -> Result<()> {
+        self.list.clear();
+        st.synchronize()?;
+        self.queued = false;
+        Ok(())
+    }
 }
 
 impl ToHost<'_> {
@@ -1824,7 +1930,10 @@ impl ToHost<'_> {
     fn put<T: DeviceCopy>(&mut self, b: &DeviceBuffer<T>, elems: usize) -> Result<bool> {
         let Some(e) = self.hs.alloc(elems * size_of::<T>(), self.grow) else { return Ok(false) };
         self.got.push(HostPart { e, elems });
-        b.copy_range_to_host_async(0, elems, self.hs.mem_mut(e.chunk)?, e.off, self.st)?;
+        match &mut self.later {
+            Some(v) => pieces(v, b, 0, elems, e, 0)?,
+            None => b.copy_range_to_host_async(0, elems, self.hs.mem_mut(e.chunk)?, e.off, self.st)?,
+        }
         Ok(true)
     }
 
@@ -1856,7 +1965,10 @@ impl ToHost<'_> {
             let ring = raw.len() / idim;
             for j in 0..open {
                 let p = sl.pos as usize - open + j;
-                raw.copy_range_to_host_async((p % ring) * idim, idim, self.hs.mem_mut(e.chunk)?, e.off + 4 * j * idim, self.st)?;
+                match &mut self.later {
+                    Some(v) => pieces(v, raw, (p % ring) * idim, idim, e, 4 * j * idim)?,
+                    None => raw.copy_range_to_host_async((p % ring) * idim, idim, self.hs.mem_mut(e.chunk)?, e.off + 4 * j * idim, self.st)?,
+                }
             }
         }
         for b in sl.ple_conv.iter().chain(&sl.ring.0).chain(&sl.ring.1) {
@@ -2013,6 +2125,11 @@ impl Held {
     /// The prompt-end checkpoint, when it holds one.
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
         self.ck.as_ref()
+    }
+
+    /// The prompt-end checkpoint back from the host.
+    pub fn put_checkpoint(&mut self, ck: Option<Checkpoint>) {
+        self.ck = ck;
     }
 }
 
@@ -3444,7 +3561,7 @@ impl Session {
         let ready = Event::new_untimed(&self.ctx)?;
         ready.record(&self.stream)?;
         copy.wait_event(&ready)?;
-        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow };
+        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow, later: None };
         match t.state(&p.ck, &layers, &self.w.spec.qsa, chain) {
             Ok(Some(h)) => Ok(Some(h)),
             r => {
@@ -3467,7 +3584,7 @@ impl Session {
             };
             layers.push((kv, bkeys));
         }
-        let mut t = ToHost { hs, st: &self.stream, got: Vec::new(), grow: true };
+        let mut t = ToHost { hs, st: &self.stream, got: Vec::new(), grow: true, later: None };
         let r = t.state(&ck, &layers, &self.w.spec.qsa, chain);
         // The copies read the live state and `ck`, which goes at the end of this call.
         let w = self.stream.synchronize();
@@ -3788,9 +3905,23 @@ impl Session {
     }
 
     /// KV-1: a state no conversation needs: its blocks go back, its addresses and graphs are kept for the next one.
-    pub fn release_state(&self, mut sl: StateSlot) -> Result<()> {
+    pub fn release_state(&self, sl: StateSlot) -> Result<()> {
+        self.release(sl, true)
+    }
+
+    /// KV-2: [`Session::release_state`] without waiting for the GPU: only for a state whose copy to the host, which came after all work on
+    /// it, has ended.
+    pub fn release_copied(&self, sl: StateSlot) -> Result<()> {
+        self.release(sl, false)
+    }
+
+    fn release(&self, mut sl: StateSlot, wait: bool) -> Result<()> {
         let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
-        sl.mem.range.unmap(0, usize::MAX)?;
+        if wait {
+            sl.mem.range.unmap(0, usize::MAX)?;
+        } else {
+            sl.mem.range.unmap_idle(0, usize::MAX)?;
+        }
         sl.mem.rows = 0;
         p.spare.lock().map_err(|_| bad("spare states poisoned".into()))?.push(sl);
         Ok(())
@@ -3805,22 +3936,13 @@ impl Session {
     /// too few free blocks.
     pub fn reserve_rows(&mut self, rows: usize) -> Result<bool> {
         let (Some(p), Some(m)) = (&self.kvp, self.mem.as_mut()) else { return Ok(true) };
-        let rows = rows.min(self.capacity as usize);
-        if rows <= m.rows {
-            return Ok(true);
-        }
-        let (sh, g) = (&p.shape, p.blocks.granule());
-        let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
-        if p.blocks.available() < 2 * sh.layers * (new - old) {
-            return Ok(false);
-        }
-        for r in 0..2 * sh.layers {
-            if !m.range.map(r * sh.region + old, new - old)? {
-                return Err(bad("the block pool ran short during a reservation".into()));
-            }
-        }
-        m.rows = (new * g / sh.row).min(self.capacity as usize);
-        Ok(true)
+        map_rows(p, m, self.capacity, rows)
+    }
+
+    /// KV-2: [`Session::reserve_rows`] for a state the session does not run on.
+    pub fn reserve_slot_rows(&self, sl: &mut StateSlot, rows: usize) -> Result<bool> {
+        let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
+        map_rows(p, &mut sl.mem, self.capacity, rows)
     }
 
     /// KV-1: gives back the current state's K / V blocks that hold no row below `rows`.
@@ -3842,6 +3964,29 @@ impl Session {
     /// [`Session::park_to_host`] does for a copied state; the caller waits on `copy` before it reads the copy or releases `sl`.
     /// None when `hs` has no room (nothing is held then).
     pub fn slot_to_host(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, grow: bool) -> Result<Option<HostParked>> {
+        Ok(self.slot_out(sl, chain, hs, copy, grow, None)?.map(|(h, _)| h))
+    }
+
+    /// KV-2: [`Session::slot_to_host`] as a [`HostMove`] on `copy`, nothing queued yet; no host chunk is taken for it. None also when the
+    /// checkpoint is outside the block pool.
+    pub fn slot_to_host_later(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream) -> Result<Option<(HostParked, HostMove)>> {
+        if chain.is_some_and(|c| c.parts().any(|b| b.paged().is_none())) {
+            return Ok(None);
+        }
+        let done = Event::new_untimed(&self.ctx)?;
+        Ok(self.slot_out(sl, chain, hs, copy, false, Some(VecDeque::new()))?.map(|(h, list)| (h, HostMove { list: list.unwrap_or_default(), to_host: true, done, queued: false })))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn slot_out(
+        &self,
+        sl: &StateSlot,
+        chain: Option<&Checkpoint>,
+        hs: &mut HostStore,
+        copy: &Stream,
+        grow: bool,
+        later: Option<VecDeque<Piece>>,
+    ) -> Result<Option<(HostParked, Option<VecDeque<Piece>>)>> {
         let mut layers = Vec::with_capacity(sl.qsa.len());
         for m in &sl.qsa {
             let MixState::Qsa { kv, bkeys, .. } = m else { return Err(bad("a GDN state among the QSA slots".into())) };
@@ -3852,19 +3997,114 @@ impl Session {
         ready.record(&self.stream)?;
         copy.wait_event(&ready)?;
         let q = &self.w.spec.qsa;
-        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow };
+        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow, later };
         let r = match t.slot_ck(sl, q) {
             Ok(Some(h)) => t.rows(h, &layers, q, chain),
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         };
         match r {
-            Ok(Some(h)) => Ok(Some(h)),
+            Ok(Some(h)) => Ok(Some((h, t.later))),
             r => {
                 t.undo();
-                r
+                r.map(|_| None)
             }
         }
+    }
+
+    /// KV-2: `h` into `sl`, a state the session does not run on whose rows are mapped past `h`'s boundary, as [`Session::unpark_host`] leaves
+    /// it, while others run: a [`HostMove`] and the conversation's prompt-end checkpoint to be, which [`Session::slot_arrived`] completes.
+    /// None when the pool has no room for that checkpoint.
+    pub fn slot_from_host_later(&self, sl: &StateSlot, h: &HostParked) -> Result<Option<(HostMove, Option<Checkpoint>)>> {
+        let q = &self.w.spec.qsa;
+        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
+        let n = h.ck.pos as usize;
+        let other = || bad(format!("a state at {n} from the host: not this session's"));
+        if n > sl.mem.rows || h.kv.len() != sl.qsa.len() || h.bkeys.len() != sl.qsa.len() {
+            return Err(other());
+        }
+        let ck = match &h.chain {
+            Some(c) => {
+                let Some(k) = self.pooled_checkpoint()? else { return Ok(None) };
+                if !same_shape(c, &k) || c.pos > h.ck.pos {
+                    return Err(other());
+                }
+                Some(k)
+            }
+            None => None,
+        };
+        let mut v = VecDeque::new();
+        let (e, s) = (n * kvh * hd, n * kvh);
+        let mut whole = |b: &DeviceBuffer<f32>, p: &HostPart, want: usize| if p.elems == want { pieces(&mut v, b, 0, want, p.e, 0) } else { Err(other()) };
+        let mut parts = h.ck.parts.iter();
+        let mut part = || parts.next().ok_or_else(other);
+        for m in &sl.gdn {
+            let MixState::Gdn { conv, ssm } = m else { return Err(other()) };
+            whole(conv, part()?, conv.len())?;
+            whole(ssm, part()?, ssm.len())?;
+        }
+        let tails = (0..sl.qsa.len()).map(|_| part()).collect::<Result<Vec<_>>>()?;
+        for b in sl.ple_conv.iter().chain(&sl.ring.0).chain(&sl.ring.1) {
+            whole(b, part()?, b.len())?;
+        }
+        if part().is_ok() {
+            return Err(other());
+        }
+        if let (Some(k), Some(c)) = (&ck, &h.chain) {
+            for (b, p) in k.parts().zip(&c.parts) {
+                whole(b, p, b.len())?;
+            }
+        }
+        for (m, (kvp, b)) in sl.qsa.iter().zip(h.kv.iter().zip(&h.bkeys)) {
+            let MixState::Qsa { kv, bkeys, .. } = m else { return Err(other()) };
+            whole(bkeys, b, b.elems.min(bkeys.len()))?;
+            if let (QsaKv::Fp8 { ks, vs, .. }, [_, _, c, d]) = (kv, kvp.as_slice()) {
+                whole(ks, c, s)?;
+                whole(vs, d, s)?;
+            }
+        }
+        let open = n % cmp;
+        for (m, p) in sl.qsa.iter().zip(tails) {
+            let MixState::Qsa { raw, .. } = m else { return Err(other()) };
+            let ring = raw.len() / idim;
+            if p.elems != (cmp - 1) * idim {
+                return Err(other());
+            }
+            for j in 0..open {
+                pieces(&mut v, raw, ((n - open + j) % ring) * idim, idim, p.e, 4 * j * idim)?;
+            }
+        }
+        for (m, kvp) in sl.qsa.iter().zip(&h.kv) {
+            let MixState::Qsa { kv, .. } = m else { return Err(other()) };
+            let ok = kvp.iter().take(2).all(|p| p.elems == e);
+            match (kv, kvp.as_slice()) {
+                (QsaKv::F16 { kc, vc }, [a, b]) if ok => {
+                    pieces(&mut v, kc, 0, e, a.e, 0)?;
+                    pieces(&mut v, vc, 0, e, b.e, 0)?;
+                }
+                (QsaKv::Fp8 { kc, vc, .. }, [a, b, _, _]) if ok => {
+                    pieces(&mut v, kc, 0, e, a.e, 0)?;
+                    pieces(&mut v, vc, 0, e, b.e, 0)?;
+                }
+                _ => return Err(other()),
+            }
+        }
+        Ok(Some((HostMove { list: v, to_host: false, done: Event::new_untimed(&self.ctx)?, queued: false }, ck)))
+    }
+
+    /// KV-2: after the [`HostMove`] of `h` into `sl` finished: the state is at `h`'s boundary, a run of its own, and `ck` its checkpoint.
+    pub fn slot_arrived(&mut self, sl: &mut StateSlot, h: &HostParked, ck: &mut Option<Checkpoint>) -> Result<()> {
+        self.runs += 1;
+        sl.resets = self.runs;
+        sl.ple_history.clone_from(&h.ck.ple_history);
+        sl.pos = h.ck.pos;
+        sl.txn.reset();
+        sl.txn.advance(u64::from(h.ck.pos)).map_err(txn_err)?;
+        if let (Some(k), Some(c)) = (ck.as_mut(), &h.chain) {
+            k.ple_history.clone_from(&c.ple_history);
+            (k.pos, k.resets) = (c.pos, sl.resets);
+        }
+        Ok(())
     }
 
     /// KV-1: makes `n` spare states and captures their graphs, so that a new conversation's first launches do not. Returns the

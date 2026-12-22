@@ -425,6 +425,13 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         Ok(Self { ptr: range.base() + off as u64, len, ctx: range.context().clone(), backing: Some(range.clone()), _t: PhantomData })
     }
 
+    /// KV-2: the paged range the buffer was carved from and its byte offset there; None for a buffer of its own.
+    pub fn paged(&self) -> Option<(Arc<PagedRange>, usize)> {
+        let r = self.backing.clone()?.downcast::<PagedRange>().ok()?;
+        let off = (self.ptr - r.base()) as usize;
+        Some((r, off))
+    }
+
     pub fn from_slice(ctx: &Arc<Context>, data: &[T]) -> Result<Self> {
         let mut b = Self::zeroed(ctx, data.len())?;
         b.copy_from_slice(data)?;
@@ -948,6 +955,10 @@ impl Stream {
 
     pub fn context(&self) -> &Arc<Context> {
         &self.ctx
+    }
+
+    pub(crate) fn raw(&self) -> sys::CUstream {
+        self.raw
     }
 
     /// The stream's handle as a number, to key per-stream state (it identifies the stream while it lives).
