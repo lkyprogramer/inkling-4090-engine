@@ -908,7 +908,7 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// `qwen4-prof <dir> <out> [--capacity n] [--tmax n] [--append n] [--decode n] [--verify 1,2,4,8] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
+/// `qwen4-prof <dir> <out> [--capacity n] [--tmax n] [--append n] [--decode n] [--verify 1,2,4,8] [--steps <ids|@file>] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
 /// LQ-P00, one session's phases laid out for a profiler's timeline (`nsys profile --trace=cuda`), P0, tmax 128 (`--tmax`
 /// sets the prefill launch size): `prefill` (the prompt in launches of tmax; with `--append n` all but its last n tokens, which
 /// an `append` phase then prefills onto that context), `decode` (`--decode` greedy steps, default 32, at least 1), one
@@ -924,7 +924,10 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// L0a: `ASTRAL_PROF_PHASES=decode,verify_8,..` runs the named phases inside `cuProfilerStart` / `cuProfilerStop`, for a
 /// profiler whose capture starts off (`ncu --profile-from-start off`, `nsys --capture-range=cudaProfilerApi`); a verify
 /// width's range starts after its first repetition. With `ASTRAL_Q4_ROUTE_LOG=1` each verify phase reports the distinct
-/// routed experts of its last launch per visit (`experts`; the log's copies add graph nodes, so time without it).
+/// routed experts of its last launch per visit (`experts`; the log's copies add graph nodes, so time without it), and with
+/// `ASTRAL_PROF_ROUTE_IDS=1` the decode phase reports each step's routed ids per visit (`route_ids`).
+/// `--steps`: every speculative step takes these tokens (repeated as needed) instead of the anchor and the decoded ones, so that
+/// a width can be timed with as many distinct experts as rows of several conversations route to.
 fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{LoopWeights, Session, Weights};
     use serde_json::json;
@@ -939,10 +942,12 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         Ok(v) => return Err(bad(format!("ASTRAL_PROF_VERIFY={v}: logits or greedy"))),
     };
     let (mut loop_dir, mut passes, mut draft_dir, mut i) = (None::<String>, None::<u32>, None::<String>, 0usize);
+    let mut steps = None::<Vec<u32>>;
     while i < args.len() && args[i].starts_with("--") {
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
+            "--steps" => steps = Some(read_ids(std::slice::from_ref(v))?),
             "--decode" => decode = v.parse().ok().filter(|&d| d > 0).ok_or_else(|| bad(format!("decode {v} (at least 1)")))?,
             "--tmax" => tmax = v.parse().ok().filter(|&t| t > 0).ok_or_else(|| bad(format!("tmax {v}")))?,
             "--append" => append = v.parse().map_err(|_| bad(format!("append {v}")))?,
@@ -1024,14 +1029,27 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     gap();
     range("decode", true)?;
     let t = Instant::now();
+    let want_ids = std::env::var("ASTRAL_PROF_ROUTE_IDS").as_deref() == Ok("1");
+    let mut route_ids = Vec::new();
     for _ in 0..decode {
         let next = argmax(&l);
         g.push(next);
         l = sess.step(next)?;
+        if want_ids {
+            route_ids.extend(sess.route_ids(1)?);
+        }
     }
     phases.push(json!({"name": "decode", "rows": 1, "launches": decode, "tokens": decode, "wall_ms": ms(t)}));
+    if !route_ids.is_empty() {
+        phases.last_mut().expect("just pushed")["route_ids"] = json!(route_ids);
+    }
     range("decode", false)?;
-    let step_of = |a: u32, k: usize| -> Vec<u32> { std::iter::once(a).chain(g.iter().copied().cycle().take(k - 1)).collect() };
+    let step_of = |a: u32, k: usize| -> Vec<u32> {
+        match &steps {
+            Some(s) => s.iter().copied().cycle().take(k).collect(),
+            None => std::iter::once(a).chain(g.iter().copied().cycle().take(k - 1)).collect(),
+        }
+    };
     let anchor = argmax(&l);
     if let Some(nd) = sess.draft().map(|d| d.spec.block - 1) {
         gap();

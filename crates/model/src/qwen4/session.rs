@@ -2914,26 +2914,28 @@ impl Session {
     /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`): per visit, the distinct routed experts of the last launch of `rows` rows (at most lmax);
     /// None without the log.
     pub fn route_distinct(&self, rows: usize) -> Result<Option<Vec<usize>>> {
+        let distinct = |mut e: Vec<i32>| {
+            e.sort_unstable();
+            e.dedup();
+            e.len()
+        };
+        Ok(self.route_ids(rows)?.map(|v| v.into_iter().map(distinct).collect()))
+    }
+
+    /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`): per visit, the routed ids of the last launch of `rows` rows (at most lmax), top-k a row in
+    /// row order; None without the log.
+    pub fn route_ids(&self, rows: usize) -> Result<Option<Vec<Vec<i32>>>> {
         let Some(rl) = self.s.route_log.as_ref() else {
             return Ok(None);
         };
         let (lm, k) = (self.s.lmax, self.w.spec.moe.top_k as usize);
         if rows == 0 || rows > lm {
-            return Err(bad(format!("route_distinct: {rows} rows (lmax {lm})")));
+            return Err(bad(format!("route log: {rows} rows (lmax {lm})")));
         }
         self.stream.synchronize()?;
         let v = rl.to_vec()?;
         let n = self.plan.visits.len().min(ROUTE_LOG_VISITS);
-        Ok(Some(
-            (0..n)
-                .map(|i| {
-                    let mut e = v[i * lm * k..i * lm * k + rows * k].to_vec();
-                    e.sort_unstable();
-                    e.dedup();
-                    e.len()
-                })
-                .collect(),
-        ))
+        Ok(Some((0..n).map(|i| v[i * lm * k..i * lm * k + rows * k].to_vec()).collect()))
     }
 
     /// Q4-18: copies the in-place state at the committed boundary into `ck` (its buffers allocated on first use).
