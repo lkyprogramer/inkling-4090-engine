@@ -154,9 +154,10 @@ impl GpuDraft {
     /// Loads the draft checkpoint in `dir` (`config.json`, `model.safetensors`; every tensor BF16
     /// with the shape the configuration implies, nothing else present) for a target of hidden size
     /// `target_hidden` whose LM head has `lm_rows` rows, launching up to `tmax` tokens at a time.
+    /// `own_ring` false (KV-1): the context ring is not allocated; it comes with each conversation's state ([`GpuDraft::exchange`]).
     /// `embed` gives the target's raw embedding row of a token (the mask rows). `reg` holds the kernel modules (the
     /// target's: Q4-17f, one copy on the device).
-    pub fn open(ctx: &Arc<Context>, reg: &KernelRegistry, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
+    pub fn open(ctx: &Arc<Context>, reg: &KernelRegistry, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, own_ring: bool, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
         let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
         let s = DraftSpec::from_value(&v)?;
         let (h, hd, kvw, qw) = (s.hidden, s.head_dim, s.kv_heads * s.head_dim, s.heads * s.head_dim);
@@ -256,8 +257,8 @@ impl GpuDraft {
         let parts = nd * (DF2_PARTS * DF2_TOPK) as usize;
         let q4 = Qwen4Ops::new(reg)?;
         let mut me = Self {
-            kc: (0..s.layers).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
-            vc: (0..s.layers).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
+            kc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
+            vc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
             ring: ring as u32,
             tmax,
             ctx_raw: z(tmax * h)?,
@@ -669,6 +670,20 @@ impl GpuDraft {
             d.copy_from_device_async(s, st)?;
         }
         Ok(())
+    }
+
+    /// KV-1: the context ring's buffers (each layer's K, then each layer's V) and their length.
+    pub fn ring_shape(&self) -> (usize, usize) {
+        (2 * self.spec.layers, self.ring as usize * self.spec.kv_heads * self.spec.head_dim)
+    }
+
+    /// KV-1: puts another conversation's context ring (K and V per layer) and the proposal graph captured on it in place of the
+    /// current ones, which `ring` and `graph` then hold.
+    pub fn exchange(&mut self, ring: &mut (Vec<DeviceBuffer<f32>>, Vec<DeviceBuffer<f32>>), graph: &mut Option<astral_gpu::GraphExec>) {
+        std::mem::swap(&mut self.kc, &mut ring.0);
+        std::mem::swap(&mut self.vc, &mut ring.1);
+        std::mem::swap(&mut self.graph.1, graph);
+        self.bank = None;
     }
 
     /// Device bytes of a [`GpuDraft::save_ring`] copy.

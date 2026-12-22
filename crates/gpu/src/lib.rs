@@ -34,7 +34,7 @@ pub mod sys;
 pub mod vmm;
 
 pub use graph::GraphExec;
-pub use vmm::VirtualRange;
+pub use vmm::{BlockPool, PagedRange, VirtualRange};
 
 use astral_core::{AstralError, Result};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -382,8 +382,9 @@ pub struct DeviceBuffer<T: DeviceCopy> {
     ptr: sys::CUdeviceptr,
     len: usize,
     ctx: Arc<Context>,
-    /// Q4-17e: the range the buffer was carved from (not freed on its own), or none (its own `cuMemAlloc`).
-    backing: Option<Arc<Bump>>,
+    /// Q4-17e / KV-1: the range ([`Bump`], [`PagedRange`]) the buffer was carved from, kept alive by it (the buffer is not freed on its
+    /// own), or none (its own `cuMemAlloc`).
+    backing: Option<Arc<dyn std::any::Any + Send + Sync>>,
     _t: PhantomData<T>,
 }
 
@@ -394,13 +395,14 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         ctx.bind()?;
         let d = drv()?;
         let mut ptr = 0;
-        let backing = if bytes > 0 { ctx.bump.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?.clone() } else { None };
-        if let Some(b) = &backing {
+        let bump = if bytes > 0 { ctx.bump.lock().map_err(|_| AstralError::Invalid("bump allocator poisoned".into()))?.clone() } else { None };
+        if let Some(b) = &bump {
             ptr = b.carve(bytes)?;
         } else if bytes > 0 {
             // SAFETY: out-pointer to a local; freed in Drop.
             check("cuMemAlloc_v2", unsafe { (d.fns.cuMemAlloc_v2)(&mut ptr, bytes) })?;
         }
+        let backing = bump.map(|b| b as Arc<dyn std::any::Any + Send + Sync>);
         let buf = Self { ptr, len, ctx: ctx.clone(), backing, _t: PhantomData };
         if bytes > 0 {
             // SAFETY: `ptr` is a live allocation of `bytes` bytes.
@@ -411,6 +413,16 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             sync_legacy_stream(d)?;
         }
         Ok(buf)
+    }
+
+    /// KV-1: `len` elements at byte `off` (a multiple of 256) of `range`. Nothing is written or mapped: the caller maps the blocks an
+    /// access reaches ([`PagedRange::map`]) before it, and carves no two live buffers over the same bytes.
+    pub fn in_range(range: &Arc<PagedRange>, off: usize, len: usize) -> Result<Self> {
+        let end = len.checked_mul(size_of::<T>()).and_then(|b| b.checked_add(off));
+        if !off.is_multiple_of(Bump::ALIGN) || end.is_none_or(|e| e > range.reserved()) {
+            return Err(AstralError::Invalid(format!("buffer of {len} elements at byte {off} of a range of {}", range.reserved())));
+        }
+        Ok(Self { ptr: range.base() + off as u64, len, ctx: range.context().clone(), backing: Some(range.clone()), _t: PhantomData })
     }
 
     pub fn from_slice(ctx: &Arc<Context>, data: &[T]) -> Result<Self> {

@@ -68,7 +68,7 @@ use super::ple_hash::PleHash;
 use super::ref_weights::{fused_expert_f32, mtp_expert_nvfp4};
 use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, DeviceCopy, Event, PinnedBuffer, Stream};
+use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, PagedRange, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
@@ -1034,6 +1034,17 @@ impl QsaKv {
         }
     }
 
+    /// KV-1: the FP8 scales to zero (the K / V rows themselves are blocks of a pool, zeroed when mapped).
+    fn zero_scales_async(&mut self, st: &Stream) -> Result<()> {
+        match self {
+            Self::F16 { .. } => Ok(()),
+            Self::Fp8 { ks, vs, .. } => {
+                ks.zero_async(st)?;
+                vs.zero_async(st)
+            }
+        }
+    }
+
     fn zero_async(&mut self, st: &Stream) -> Result<()> {
         match self {
             Self::F16 { kc, vc } => {
@@ -1635,6 +1646,107 @@ impl Parked {
     }
 }
 
+/// KV-1 (`ASTRAL_Q4_KVPOOL`): the state of one conversation at a committed boundary, in an address range of its own whose blocks come
+/// from the pool all conversations share: every QSA layer's K rows, then its V rows, each region mapped as far as the conversation
+/// reaches; then, always mapped while the state is in use, everything of fixed size (FP8 scales, indexer keys, GDN and PLE state,
+/// the draft's context ring). The session runs on one of them; another conversation runs by exchanging it for its own
+/// ([`Session::swap_state`]), which copies nothing. The graphs captured on its addresses go with it.
+pub struct StateSlot {
+    gdn: Vec<MixState>,
+    qsa: Vec<MixState>,
+    ple_conv: Vec<DeviceBuffer<f32>>,
+    ple_history: Vec<i64>,
+    ring: (Vec<DeviceBuffer<f32>>, Vec<DeviceBuffer<f32>>),
+    pos: u32,
+    txn: StateTxn,
+    resets: u64,
+    execs: Vec<((usize, usize, bool), astral_gpu::GraphExec)>,
+    draft_graph: Option<astral_gpu::GraphExec>,
+    mem: SlotMem,
+}
+
+/// KV-1: a state's address range and the K / V rows mapped in each of its regions.
+struct SlotMem {
+    range: Arc<PagedRange>,
+    rows: usize,
+    /// Counted by the pool: how many states exist.
+    _alive: Arc<()>,
+}
+
+impl StateSlot {
+    /// The boundary it holds.
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    /// Device bytes mapped for it.
+    pub fn bytes(&self) -> usize {
+        self.mem.range.mapped() * self.mem.range.granule()
+    }
+}
+
+/// KV-1: buffer lengths of one state and where its regions lie.
+struct SlotShape {
+    /// Bytes of a K (or V) row of one layer, and blocks of one region at full capacity.
+    row: usize,
+    region: usize,
+    layers: usize,
+    fp8: bool,
+    /// K / V elements and scales of one layer at full capacity.
+    kv: usize,
+    scales: usize,
+    raw: usize,
+    bkeys: usize,
+    gdn: Vec<(usize, usize)>,
+    ple: Vec<usize>,
+    /// The draft ring's buffers (K, then V) and their length.
+    ring: (usize, usize),
+    fixed_blocks: usize,
+}
+
+impl SlotShape {
+    /// Lengths (f32) of the fixed-size buffers in carving order.
+    fn fixed(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        for _ in 0..self.layers {
+            if self.fp8 {
+                v.extend([self.scales, self.scales]);
+            }
+            v.extend([self.raw, self.bkeys]);
+        }
+        v.extend(self.gdn.iter().flat_map(|&(c, s)| [c, s]));
+        v.extend(&self.ple);
+        v.extend(std::iter::repeat_n(self.ring.1, self.ring.0));
+        v
+    }
+
+    /// Blocks a region takes for `rows` rows.
+    fn blocks(&self, rows: usize, granule: usize) -> usize {
+        (rows * self.row).div_ceil(granule)
+    }
+
+    /// The first fixed block.
+    fn fixed_at(&self) -> usize {
+        2 * self.layers * self.region
+    }
+}
+
+/// Bytes of f32 buffers of `lens` carved one after another at 256-byte steps.
+fn carved_bytes(lens: &[usize]) -> usize {
+    lens.iter().map(|n| (4 * n).next_multiple_of(256)).sum()
+}
+
+/// KV-1: the blocks every conversation's state shares.
+struct KvPool {
+    blocks: Arc<BlockPool>,
+    shape: SlotShape,
+    /// States of no conversation (nothing mapped), kept for their addresses and graphs.
+    spare: std::sync::Mutex<Vec<StateSlot>>,
+    alive: Arc<()>,
+    /// The most states at a time, the session's included.
+    max: usize,
+}
+
 impl Checkpoint {
     /// The boundary it holds.
     pub fn pos(&self) -> u32 {
@@ -1723,12 +1835,48 @@ impl ToHost<'_> {
         Ok(Some(HostCk { pos: ck.pos, resets: ck.resets, ple_history: ck.ple_history.clone(), parts: self.got[k..].to_vec() }))
     }
 
+    /// KV-1: the in-place state of `sl` as [`Session::checkpoint`] and [`ToHost::ck`] would leave it on the host, read where it is.
+    fn slot_ck(&mut self, sl: &StateSlot, q: &QsaSpec) -> Result<Option<HostCk>> {
+        let k = self.got.len();
+        for m in &sl.gdn {
+            let MixState::Gdn { conv, ssm } = m else { return Err(bad("a QSA state among the GDN slots".into())) };
+            if !(self.put(conv, conv.len())? && self.put(ssm, ssm.len())?) {
+                return Ok(None);
+            }
+        }
+        let (cmp, idim) = (q.compress as usize, q.index_head_dim as usize);
+        let (tail, open) = ((cmp - 1) * idim, sl.pos as usize % cmp);
+        for m in &sl.qsa {
+            let MixState::Qsa { raw, .. } = m else { return Err(bad("a GDN state among the QSA slots".into())) };
+            let Some(e) = self.hs.alloc(4 * tail, self.grow) else { return Ok(None) };
+            self.got.push(HostPart { e, elems: tail });
+            let ring = raw.len() / idim;
+            for j in 0..open {
+                let p = sl.pos as usize - open + j;
+                raw.copy_range_to_host_async((p % ring) * idim, idim, self.hs.mem_mut(e.chunk)?, e.off + 4 * j * idim, self.st)?;
+            }
+        }
+        for b in sl.ple_conv.iter().chain(&sl.ring.0).chain(&sl.ring.1) {
+            if !self.put(b, b.len())? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(HostCk { pos: sl.pos, resets: sl.resets, ple_history: sl.ple_history.clone(), parts: self.got[k..].to_vec() }))
+    }
+
     /// A parked state: `ck`, then per QSA layer its K / V rows and block keys below `ck`'s boundary, then `chain`.
     fn state<'b>(&mut self, ck: &Checkpoint, layers: &[(&'b QsaKv, &'b DeviceBuffer<f32>)], q: &QsaSpec, chain: Option<&Checkpoint>) -> Result<Option<HostParked>> {
-        let n = ck.pos as usize;
+        match self.ck(ck)? {
+            Some(h) => self.rows(h, layers, q, chain),
+            None => Ok(None),
+        }
+    }
+
+    /// [`ToHost::state`] after its checkpoint `hck`.
+    fn rows<'b>(&mut self, hck: HostCk, layers: &[(&'b QsaKv, &'b DeviceBuffer<f32>)], q: &QsaSpec, chain: Option<&Checkpoint>) -> Result<Option<HostParked>> {
+        let n = hck.pos as usize;
         let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
         let (e, s) = (n * kvh * hd, n * kvh);
-        let Some(hck) = self.ck(ck)? else { return Ok(None) };
         let (mut kv, mut bkeys) = (Vec::with_capacity(layers.len()), Vec::with_capacity(layers.len()));
         for &(x, b) in layers {
             let k = self.got.len();
@@ -2526,8 +2674,13 @@ pub struct Session {
     ahead: Option<Ahead>,
     /// Q4-20: the captured one-token launch (`ASTRAL_Q4_GRAPH=1`).
     graph: DecodeGraph,
-    /// Q4-18: resets so far (a checkpoint taken before the last one no longer matches the QSA rows).
+    /// Q4-18: the run the state belongs to (a checkpoint of another run does not match the QSA rows): numbered from `runs`.
     resets: u64,
+    /// Runs begun so far on this session, by whichever state.
+    runs: u64,
+    /// KV-1 (`ASTRAL_Q4_KVPOOL`, [`Session::enable_pool`]): the block pool, and the current state's range.
+    kvp: Option<KvPool>,
+    mem: Option<SlotMem>,
 }
 
 impl Session {
@@ -2877,6 +3030,9 @@ impl Session {
             ahead: Ahead::from_env(ctx)?,
             graph: DecodeGraph::from_env()?,
             resets: 0,
+            runs: 0,
+            kvp: None,
+            mem: None,
         })
     }
 
@@ -2974,6 +3130,11 @@ impl Session {
         self.usable()?;
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("checkpoint: an open step, an MTP draft or a looped plan".into()));
+        }
+        if ck.is_none()
+            && let Some(c) = self.pooled_checkpoint()?
+        {
+            *ck = Some(c);
         }
         if ck.is_none() {
             let z = |b: &DeviceBuffer<f32>| DeviceBuffer::<f32>::zeroed(&self.ctx, b.len());
@@ -3170,7 +3331,7 @@ impl Session {
         }
         self.poisoned = false;
         self.load_checkpoint(&p.ck)?;
-        self.resets += 1;
+        self.new_run();
         if let Some(c) = also {
             if c.pos > p.ck.pos {
                 return Err(bad(format!("unpark: a checkpoint at {} past the parked boundary {}", c.pos, p.ck.pos)));
@@ -3254,6 +3415,9 @@ impl Session {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
         let (e, s) = (n * kvh * hd, n * kvh);
+        if !self.reserve_rows(n)? {
+            return Err(bad(format!("unpark at {n}: the block pool has no room")));
+        }
         // A failure part-way leaves the session poisoned (reset() clears it).
         self.poisoned = true;
         for (m, (parts, b)) in self.qsa.iter_mut().zip(h.kv.iter().zip(&h.bkeys)) {
@@ -3279,7 +3443,7 @@ impl Session {
         ck_from_host(&mut tmp, &h.ck, hs, &self.stream)?;
         self.poisoned = false;
         self.load_checkpoint(&tmp)?;
-        self.resets += 1;
+        self.new_run();
         *chain = match &h.chain {
             Some(c) => {
                 ck_from_host(&mut tmp, c, hs, &self.stream)?;
@@ -3291,12 +3455,318 @@ impl Session {
         Ok(())
     }
 
+    /// Q4-18 / KV-1: the state starts a run of its own: checkpoints of other runs do not match it from here.
+    fn new_run(&mut self) {
+        self.runs += 1;
+        self.resets = self.runs;
+    }
+
+    /// KV-1 (`ASTRAL_Q4_KVPOOL`): from now on conversations' states live in `bytes` of device memory shared block by block, at most
+    /// `max` of them at a time. Call it after the draft is attached (without a ring of its own) and before the first token: the
+    /// session's fixed state buffers are freed first, then the pool is made.
+    pub fn enable_pool(&mut self, bytes: usize, max: usize) -> Result<()> {
+        if self.pos != 0 || self.txn.committed() != 0 || self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() || self.kvp.is_some() || max < 2 {
+            return Err(bad("the block pool: before the first token, once, on the trunk plan without an MTP draft, for at least 2 states".into()));
+        }
+        let granule = astral_gpu::VirtualRange::granularity(&self.ctx)?;
+        let q = &self.w.spec.qsa;
+        let (kvh, hd, cap) = (q.kv_heads as usize, q.head_dim as usize, self.capacity as usize);
+        let row = kvh * hd * if self.kv8 { 1 } else { 2 };
+        let Some(MixState::Qsa { raw, bkeys, .. }) = self.qsa.first() else { return Err(bad("the block pool: a plan without QSA layers".into())) };
+        let mut shape = SlotShape {
+            row,
+            region: (cap * row).div_ceil(granule),
+            layers: self.qsa.len(),
+            fp8: self.kv8,
+            kv: cap * kvh * hd,
+            scales: cap * kvh,
+            raw: raw.len(),
+            bkeys: bkeys.len(),
+            gdn: self
+                .gdn
+                .iter()
+                .map(|m| match m {
+                    MixState::Gdn { conv, ssm } => Ok((conv.len(), ssm.len())),
+                    MixState::Qsa { .. } => Err(bad("a QSA state among the GDN slots".into())),
+                })
+                .collect::<Result<_>>()?,
+            ple: self.ple_conv.iter().map(DeviceBuffer::len).collect(),
+            ring: self.draft.as_ref().map_or((0, 0), GpuDraft::ring_shape),
+            fixed_blocks: 0,
+        };
+        shape.fixed_blocks = carved_bytes(&shape.fixed()).div_ceil(granule);
+        self.stream.synchronize()?;
+        self.graph.execs.clear();
+        self.snap = None;
+        (self.gdn, self.qsa, self.ple_conv) = (Vec::new(), Vec::new(), Vec::new());
+        let blocks = BlockPool::new(&self.ctx, bytes)?;
+        let ck = self.checkpoint_blocks(&shape, granule);
+        let full = shape.fixed_at() + shape.fixed_blocks + 2 * ck;
+        if blocks.total() < full {
+            return Err(bad(format!("a block pool of {} blocks: one conversation at full context takes {full} of {granule} bytes", blocks.total())));
+        }
+        self.kvp = Some(KvPool { blocks, shape, spare: Default::default(), alive: Arc::new(()), max });
+        let sl = self.fresh_state()?.ok_or_else(|| bad("the block pool: no room for the first state".into()))?;
+        let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, resets, execs, mut draft_graph, mem } = sl;
+        (self.gdn, self.qsa, self.ple_conv, self.ple_history) = (gdn, qsa, ple_conv, ple_history);
+        (self.pos, self.txn, self.resets, self.graph.execs, self.mem) = (pos, txn, resets, execs, Some(mem));
+        if let Some(d) = self.draft.as_mut() {
+            d.exchange(&mut ring, &mut draft_graph);
+        }
+        Ok(())
+    }
+
+    /// KV-1: whether states live in a block pool.
+    pub fn pooled(&self) -> bool {
+        self.kvp.is_some()
+    }
+
+    /// KV-1: (free bytes, all bytes) of the block pool.
+    pub fn pool_bytes(&self) -> (usize, usize) {
+        self.kvp.as_ref().map_or((0, 0), |p| (p.blocks.available() * p.blocks.granule(), p.blocks.total() * p.blocks.granule()))
+    }
+
+    /// KV-1: device bytes of a checkpoint and of a state's fixed part.
+    pub fn pool_fixed(&self) -> (usize, usize) {
+        self.kvp.as_ref().map_or((0, 0), |p| {
+            let g = p.blocks.granule();
+            (self.checkpoint_blocks(&p.shape, g) * g, p.shape.fixed_blocks * g)
+        })
+    }
+
+    fn checkpoint_blocks(&self, sh: &SlotShape, granule: usize) -> usize {
+        carved_bytes(&self.checkpoint_lens(sh)).div_ceil(granule)
+    }
+
+    /// The lengths of [`Checkpoint::parts`], in order.
+    fn checkpoint_lens(&self, sh: &SlotShape) -> Vec<usize> {
+        let q = &self.w.spec.qsa;
+        let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
+        let mut v: Vec<usize> = sh.gdn.iter().flat_map(|&(c, s)| [c, s]).collect();
+        v.extend(std::iter::repeat_n(tail, sh.layers));
+        v.extend(&sh.ple);
+        v.extend(std::iter::repeat_n(sh.ring.1, sh.ring.0));
+        v
+    }
+
+    /// KV-1: an empty checkpoint in blocks of the pool; None without a pool or when it has too few free (the caller then allocates
+    /// it on its own).
+    fn pooled_checkpoint(&self) -> Result<Option<Checkpoint>> {
+        let Some(p) = &self.kvp else { return Ok(None) };
+        let lens = self.checkpoint_lens(&p.shape);
+        let bytes = carved_bytes(&lens);
+        let range = p.blocks.range(bytes)?;
+        if !range.map(0, bytes.div_ceil(p.blocks.granule()))? {
+            return Ok(None);
+        }
+        let mut off = 0;
+        let mut b = Vec::with_capacity(lens.len());
+        for n in lens {
+            b.push(DeviceBuffer::<f32>::in_range(&range, off, n)?);
+            off += (4 * n).next_multiple_of(256);
+        }
+        let mut it = b.into_iter();
+        let gdn: Vec<_> = (0..p.shape.gdn.len()).filter_map(|_| Some((it.next()?, it.next()?))).collect();
+        let raw_tail: Vec<_> = it.by_ref().take(p.shape.layers).collect();
+        let ple_conv: Vec<_> = it.by_ref().take(p.shape.ple.len()).collect();
+        Ok(Some(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: it.collect() }))
+    }
+
+    /// KV-1: a state as after a reset: a spare one or a new one, its fixed part mapped. None when the pool has too few free blocks
+    /// or every state is in use.
+    pub fn fresh_state(&mut self) -> Result<Option<StateSlot>> {
+        let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
+        let sh = &p.shape;
+        if p.blocks.available() < sh.fixed_blocks {
+            return Ok(None);
+        }
+        let spare = p.spare.lock().map_err(|_| bad("spare states poisoned".into()))?.pop();
+        let mut sl = match spare {
+            Some(s) => s,
+            None if Arc::strong_count(&p.alive) > p.max => return Ok(None),
+            None => {
+                let g = p.blocks.granule();
+                let range = p.blocks.range((sh.fixed_at() + sh.fixed_blocks) * g)?;
+                let mut off = sh.fixed_at() * g;
+                let mut fixed = |n: usize| {
+                    let b = DeviceBuffer::<f32>::in_range(&range, off, n);
+                    off += (4 * n).next_multiple_of(256);
+                    b
+                };
+                let mut qsa = Vec::with_capacity(sh.layers);
+                for l in 0..sh.layers {
+                    let (k, v) = (2 * l * sh.region * g, (2 * l + 1) * sh.region * g);
+                    let kv = if sh.fp8 {
+                        QsaKv::Fp8 { kc: DeviceBuffer::in_range(&range, k, sh.kv)?, vc: DeviceBuffer::in_range(&range, v, sh.kv)?, ks: fixed(sh.scales)?, vs: fixed(sh.scales)? }
+                    } else {
+                        QsaKv::F16 { kc: DeviceBuffer::in_range(&range, k, sh.kv)?, vc: DeviceBuffer::in_range(&range, v, sh.kv)? }
+                    };
+                    qsa.push(MixState::Qsa { kv, raw: fixed(sh.raw)?, bkeys: fixed(sh.bkeys)? });
+                }
+                let gdn = sh.gdn.iter().map(|&(c, s)| -> Result<MixState> { Ok(MixState::Gdn { conv: fixed(c)?, ssm: fixed(s)? }) }).collect::<Result<_>>()?;
+                let ple_conv = sh.ple.iter().map(|&n| fixed(n)).collect::<Result<_>>()?;
+                let mut half = || (0..sh.ring.0 / 2).map(|_| fixed(sh.ring.1)).collect::<Result<Vec<_>>>();
+                let ring = (half()?, half()?);
+                StateSlot {
+                    gdn,
+                    qsa,
+                    ple_conv,
+                    ple_history: Vec::new(),
+                    ring,
+                    pos: 0,
+                    txn: StateTxn::new(u64::from(self.capacity)),
+                    resets: 0,
+                    execs: Vec::new(),
+                    draft_graph: None,
+                    mem: SlotMem { range, rows: 0, _alive: p.alive.clone() },
+                }
+            }
+        };
+        if !sl.mem.range.map(sh.fixed_at(), sh.fixed_blocks)? {
+            return Ok(None);
+        }
+        sl.ple_history = vec![i64::from(self.w.spec.eos[0]); (self.w.spec.ple.ngram - 1) as usize];
+        sl.pos = 0;
+        sl.txn.reset();
+        self.runs += 1;
+        sl.resets = self.runs;
+        Ok(Some(sl))
+    }
+
+    /// KV-1: runs on `sl` from here; returns the state it ran on, its blocks past the boundary given back. Copies nothing. The
+    /// checkpoints of either stay valid for it.
+    pub fn swap_state(&mut self, mut sl: StateSlot) -> Result<StateSlot> {
+        if self.txn.open_step().is_some() {
+            return Err(bad("swap of states with an open step".into()));
+        }
+        self.stream.synchronize()?;
+        self.trim_rows(self.pos as usize)?;
+        let Some(mem) = self.mem.as_mut() else { return Err(bad("no block pool".into())) };
+        std::mem::swap(mem, &mut sl.mem);
+        std::mem::swap(&mut self.gdn, &mut sl.gdn);
+        std::mem::swap(&mut self.qsa, &mut sl.qsa);
+        std::mem::swap(&mut self.ple_conv, &mut sl.ple_conv);
+        std::mem::swap(&mut self.ple_history, &mut sl.ple_history);
+        std::mem::swap(&mut self.pos, &mut sl.pos);
+        std::mem::swap(&mut self.txn, &mut sl.txn);
+        std::mem::swap(&mut self.resets, &mut sl.resets);
+        std::mem::swap(&mut self.graph.execs, &mut sl.execs);
+        if let Some(d) = self.draft.as_mut() {
+            d.exchange(&mut sl.ring, &mut sl.draft_graph);
+        }
+        self.pending.clear();
+        self.staged = None;
+        self.poisoned = false;
+        Ok(sl)
+    }
+
+    /// KV-1: a state no conversation needs: its blocks go back, its addresses and graphs are kept for the next one.
+    pub fn release_state(&self, mut sl: StateSlot) -> Result<()> {
+        let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
+        sl.mem.range.unmap(0, usize::MAX)?;
+        sl.mem.rows = 0;
+        p.spare.lock().map_err(|_| bad("spare states poisoned".into()))?.push(sl);
+        Ok(())
+    }
+
+    /// KV-1: the current state's K / V rows are mapped up to this row (all of them without a pool).
+    pub fn rows_ready(&self) -> usize {
+        self.mem.as_ref().map_or(usize::MAX, |m| m.rows)
+    }
+
+    /// KV-1: maps the current state's K / V rows below `rows` (at most the capacity). False, with nothing changed, when the pool has
+    /// too few free blocks.
+    pub fn reserve_rows(&mut self, rows: usize) -> Result<bool> {
+        let (Some(p), Some(m)) = (&self.kvp, self.mem.as_mut()) else { return Ok(true) };
+        let rows = rows.min(self.capacity as usize);
+        if rows <= m.rows {
+            return Ok(true);
+        }
+        let (sh, g) = (&p.shape, p.blocks.granule());
+        let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
+        if p.blocks.available() < 2 * sh.layers * (new - old) {
+            return Ok(false);
+        }
+        for r in 0..2 * sh.layers {
+            if !m.range.map(r * sh.region + old, new - old)? {
+                return Err(bad("the block pool ran short during a reservation".into()));
+            }
+        }
+        m.rows = (new * g / sh.row).min(self.capacity as usize);
+        Ok(true)
+    }
+
+    /// KV-1: gives back the current state's K / V blocks that hold no row below `rows`.
+    fn trim_rows(&mut self, rows: usize) -> Result<()> {
+        let (Some(p), Some(m)) = (&self.kvp, self.mem.as_mut()) else { return Ok(()) };
+        let (sh, g) = (&p.shape, p.blocks.granule());
+        let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
+        if new >= old {
+            return Ok(());
+        }
+        m.rows = (new * g / sh.row).min(self.capacity as usize);
+        for r in 0..2 * sh.layers {
+            m.range.unmap(r * sh.region + new, old - new)?;
+        }
+        Ok(())
+    }
+
+    /// KV-1: `sl` and its conversation's prompt-end checkpoint `chain` copied into host extents of `hs` on `copy`, as
+    /// [`Session::park_to_host`] does for a copied state; the caller waits on `copy` before it reads the copy or releases `sl`.
+    /// None when `hs` has no room (nothing is held then).
+    pub fn slot_to_host(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, grow: bool) -> Result<Option<HostParked>> {
+        let mut layers = Vec::with_capacity(sl.qsa.len());
+        for m in &sl.qsa {
+            let MixState::Qsa { kv, bkeys, .. } = m else { return Err(bad("a GDN state among the QSA slots".into())) };
+            layers.push((kv, bkeys));
+        }
+        // The copies start after the work queued so far on the session's stream (which wrote `sl` and `chain`).
+        let ready = Event::new_untimed(&self.ctx)?;
+        ready.record(&self.stream)?;
+        copy.wait_event(&ready)?;
+        let q = &self.w.spec.qsa;
+        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow };
+        let r = match t.slot_ck(sl, q) {
+            Ok(Some(h)) => t.rows(h, &layers, q, chain),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(Some(h)) => Ok(Some(h)),
+            r => {
+                t.undo();
+                r
+            }
+        }
+    }
+
+    /// KV-1: makes `n` spare states and captures their graphs, so that a new conversation's first launches do not. Returns the
+    /// device bytes taken beside the pool.
+    pub fn warm_states(&mut self, n: usize) -> Result<usize> {
+        let free0 = self.device_free()?;
+        let mut made = Vec::new();
+        for _ in 0..n {
+            let Some(sl) = self.fresh_state()? else { break };
+            made.push(self.swap_state(sl)?);
+            self.warm_graphs()?;
+        }
+        // The first one out is the session's own state: back in place, the others spare.
+        while let Some(sl) = made.pop() {
+            let s = self.swap_state(sl)?;
+            self.release_state(s)?;
+        }
+        Ok(free0.saturating_sub(self.device_free()?))
+    }
+
     /// Forget the request: zero every state, reset the PLE token history and the position.
     pub fn reset(&mut self) -> Result<()> {
-        self.resets += 1;
+        self.new_run();
         if let Some(d) = self.draft.as_mut() {
             d.drop_bank();
         }
+        // KV-1: the K / V blocks go back to the pool; those mapped later read as zeros.
+        self.trim_rows(0)?;
+        let pooled = self.mem.is_some();
         for mix in self.gdn.iter_mut().chain(self.qsa.iter_mut()) {
             match mix {
                 MixState::Gdn { conv, ssm } => {
@@ -3304,7 +3774,11 @@ impl Session {
                     ssm.zero_async(&self.stream)?;
                 }
                 MixState::Qsa { kv, raw, bkeys } => {
-                    kv.zero_async(&self.stream)?;
+                    if pooled {
+                        kv.zero_scales_async(&self.stream)?;
+                    } else {
+                        kv.zero_async(&self.stream)?;
+                    }
                     raw.zero_async(&self.stream)?;
                     bkeys.zero_async(&self.stream)?;
                 }
@@ -3643,6 +4117,12 @@ impl Session {
     /// on every launch copies the draft's taps and every committed token enters the draft's context.
     /// Returns the bytes the draft holds on the device (weights, context ring and buffers, taps).
     pub fn attach_draft(&mut self, dir: &Path) -> Result<u64> {
+        self.attach_draft_with(dir, true)
+    }
+
+    /// [`Session::attach_draft`]; `own_ring` false (KV-1): the draft's context ring comes with [`Session::enable_pool`], which must
+    /// follow before the first token.
+    pub fn attach_draft_with(&mut self, dir: &Path, own_ring: bool) -> Result<u64> {
         // Q4-20: graphs captured before hold no taps for the draft.
         self.graph.execs.clear();
         if self.lw.is_some() || self.draft.is_some() {
@@ -3655,7 +4135,7 @@ impl Session {
         // Q4-17f: with the weight arena (ASTRAL_Q4_ARENA=1) the draft's weights, ring, buffers and tap buffer are carved
         // from one more VMM range, as the trunk's weights are; the draft launches the trunk's kernel modules.
         let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
-        let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, &|t| self.embed_row(t))?;
+        let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, own_ring, &|t| self.embed_row(t))?;
         // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
         // L1 (v3.0.428, default same): ASTRAL_Q4_HEAD_DRAFT=q8 with the NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives the draft its
         // vocabulary rows in Q8_0, quantised from the checkpoint's BF16 rows as the Q8_0 head's rows are (only the drafts change).
@@ -4188,6 +4668,10 @@ impl Session {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
         }
         self.usable()?;
+        // KV-1: a kernel must not meet an unmapped row (the engine makes room before; this takes free blocks or refuses).
+        if !self.reserve_rows(self.pos as usize + t)? {
+            return Err(bad(format!("launch of {t} tokens at {}: the block pool has no room", self.pos)));
+        }
         // Cleared only when the launch completes: a failure past this point leaves the state undefined.
         self.poisoned = true;
         self.upload(tokens)?;

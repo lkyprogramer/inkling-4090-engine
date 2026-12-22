@@ -5,7 +5,7 @@
 
 use crate::{compare, ErrorStats, Rng};
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, DevMut, DeviceBuffer, Event, Stream, VirtualRange};
+use astral_gpu::{BlockPool, Context, DevMut, DeviceBuffer, Event, PinnedBuffer, Stream, VirtualRange};
 use astral_kernels::backend::{rmsnorm_chain, CpuBackend, CudaBackend};
 use astral_kernels::ops::{GemmMxfp4MmaF32, Gemv, GemvMatrix, GemvMxfp4F32, GemvType, QAct, RmsNormF32};
 use astral_kernels::{reference, KernelRegistry};
@@ -38,11 +38,12 @@ fn exact(kernel: &'static str, case: String, pass: bool, info: Option<String>) -
 /// A group of cases, named after its function.
 type Group = (&'static str, fn(&Arc<Context>, &mut Vec<CaseResult>) -> Result<()>);
 
-const GROUPS: [Group; 59] = [
+const GROUPS: [Group; 60] = [
     ("rmsnorm", rmsnorm_cases),
     ("backend", backend_cases),
     ("arena", arena_cases),
     ("bump", bump_cases),
+    ("block_pool", block_pool_cases),
     ("prefix_copy", prefix_copy_cases),
     ("graph", graph_cases),
     ("mxfp4", mxfp4_cases),
@@ -3477,6 +3478,57 @@ fn bump_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     ok &= ctx.bump_scope(1 << 20).and_then(|s| s.finish()).is_ok_and(|u| u == (0, 0));
     let info = format!("carved {carved} B, mapped {} KiB, granule {} KiB", mapped >> 10, g >> 10);
     out.push(exact("gpu: bump scope (Q4-17e weight arena)", "align/order/bytes/granules/scope".into(), ok, Some(info)));
+    Ok(())
+}
+
+/// KV-1: the block pool ([`BlockPool`]) and its ranges. A range takes and returns blocks; short of blocks a map changes nothing;
+/// copies (host, device, page-locked) cross block borders; a block that held other bytes reads as zeros when mapped again; the
+/// blocks beside an unmapped one keep their bytes; a buffer keeps its range alive, and a dropped range returns its blocks. Times
+/// a map and an unmap of 20 blocks.
+fn block_pool_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    let g = VirtualRange::granularity(ctx)?;
+    let pool = BlockPool::new(ctx, 24 * g)?;
+    let (a, b) = (pool.range(32 * g)?, pool.range(3 * g)?);
+    let mut ok = pool.total() == 24 && pool.available() == 24 && a.mapped() == 0;
+    ok &= a.map(0, 3)? && a.map(1, 3)? && a.mapped() == 4 && pool.available() == 20;
+    ok &= b.map(0, 3)? && pool.available() == 17;
+    ok &= !a.map(0, 32)? && a.mapped() == 4 && pool.available() == 17 && a.map(30, 3).is_err();
+    // From the middle of block 0 to the middle of block 3.
+    let n = 3 * g / 4;
+    let data: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2_654_435_761) | 1).collect();
+    let mut x = DeviceBuffer::<u32>::in_range(&a, g / 2, n)?;
+    ok &= x.to_vec()?.iter().all(|&v| v == 0);
+    x.copy_from_slice(&data)?;
+    let stream = Stream::new(ctx)?;
+    let mut y = DeviceBuffer::<u32>::in_range(&b, 0, n)?;
+    y.copy_range_from_async(0, &x, 0, n, &stream)?;
+    let mut pin = PinnedBuffer::<u32>::zeroed(ctx, n)?;
+    y.copy_to_pinned_async(&mut pin, 0, &stream)?;
+    stream.synchronize()?;
+    ok &= x.to_vec()? == data && y.to_vec()? == data && pin.as_slice() == data.as_slice();
+    // Block 1 out and back: zeros there, the rest as it was.
+    ok &= a.unmap(1, 1)? == 1 && a.unmap(1, 1)? == 0 && a.map(1, 1)?;
+    let got = x.to_vec()?;
+    let (lo, hi) = (g / 2 / 4, (g + g / 2) / 4);
+    ok &= got[..lo] == data[..lo] && got[lo..hi].iter().all(|&v| v == 0) && got[hi..] == data[hi..];
+    ok &= DeviceBuffer::<u32>::in_range(&a, 8, 1).is_err() && DeviceBuffer::<u32>::in_range(&a, 31 * g, g / 4 + 1).is_err();
+    drop(b);
+    ok &= y.to_vec()? == data;
+    drop(y);
+    let left = pool.available();
+    a.unmap(0, 32)?;
+    ok &= left == 20 && pool.available() == 24;
+    let mut ms = [f64::MAX; 2];
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        ok &= a.map(0, 20)?;
+        ms[0] = ms[0].min(t.elapsed().as_secs_f64() * 1e3);
+        let t = std::time::Instant::now();
+        ok &= a.unmap(0, 20)? == 20;
+        ms[1] = ms[1].min(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let info = format!("granule {} KiB; 20 blocks: map {:.2} ms, unmap {:.2} ms", g >> 10, ms[0], ms[1]);
+    out.push(exact("gpu: block pool (KV-1)", "map/short/copies/zeros/drop".into(), ok, Some(info)));
     Ok(())
 }
 

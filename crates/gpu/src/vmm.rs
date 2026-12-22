@@ -7,7 +7,7 @@
 use crate::{check, drv, sys, Context};
 use astral_core::{AstralError, Result};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn device_prop(ctx: &Context) -> sys::CUmemAllocationProp {
     sys::CUmemAllocationProp {
@@ -151,6 +151,185 @@ impl Drop for VirtualRange {
                 (d.fns.cuMemRelease)(handle);
             }
             (d.fns.cuMemAddressFree)(self.base, self.reserved);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
+    m.lock().map_err(|_| AstralError::Invalid("block pool poisoned".into()))
+}
+
+/// KV-1: physical device memory in blocks of one granule, all made at once ([`BlockPool::new`]) and handed to the
+/// [`PagedRange`]s that need them. A block belongs to the pool or to exactly one range; it goes back when the range unmaps it
+/// or drops, so no memory is made or freed while the pool is in use.
+pub struct BlockPool {
+    ctx: Arc<Context>,
+    granule: usize,
+    total: usize,
+    free: Mutex<Vec<sys::CUmemGenericAllocationHandle>>,
+}
+
+impl BlockPool {
+    /// `bytes / granule` blocks (an error, with nothing kept, when the device cannot hold them).
+    pub fn new(ctx: &Arc<Context>, bytes: usize) -> Result<Arc<Self>> {
+        let granule = VirtualRange::granularity(ctx)?;
+        let total = bytes / granule;
+        let pool = Self { ctx: ctx.clone(), granule, total, free: Mutex::new(Vec::with_capacity(total)) };
+        let d = drv()?;
+        let prop = device_prop(ctx);
+        for _ in 0..total {
+            let mut handle = 0;
+            // SAFETY: out-pointer to a local; the pool releases it in Drop (also when a later block fails).
+            check("cuMemCreate", unsafe { (d.fns.cuMemCreate)(&mut handle, granule, &prop, 0) })?;
+            lock(&pool.free)?.push(handle);
+        }
+        Ok(Arc::new(pool))
+    }
+
+    /// Bytes of one block.
+    pub fn granule(&self) -> usize {
+        self.granule
+    }
+
+    /// Blocks of the pool, mapped or not.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Blocks no range holds.
+    pub fn available(&self) -> usize {
+        self.free.lock().map_or(0, |f| f.len())
+    }
+
+    /// An address range of at least `bytes` whose blocks come from this pool; nothing is mapped yet.
+    pub fn range(self: &Arc<Self>, bytes: usize) -> Result<Arc<PagedRange>> {
+        self.ctx.bind()?;
+        let reserved = round_up(bytes.max(1), self.granule);
+        let d = drv()?;
+        let mut base = 0;
+        // SAFETY: out-pointer to a local; freed in the range's Drop.
+        check("cuMemAddressReserve", unsafe { (d.fns.cuMemAddressReserve)(&mut base, reserved, self.granule, 0, 0) })?;
+        Ok(Arc::new(PagedRange { pool: self.clone(), base, reserved, blocks: Mutex::new(vec![None; reserved / self.granule]) }))
+    }
+}
+
+impl Drop for BlockPool {
+    fn drop(&mut self) {
+        let Ok(d) = sys::driver() else { return };
+        let _ = self.ctx.bind();
+        // Every range holds the pool: they are gone, so every block is back and unmapped (one a failed unmap kept is leaked).
+        if let Ok(f) = self.free.get_mut() {
+            for h in f.drain(..) {
+                // SAFETY: made in new() and released once.
+                unsafe { (d.fns.cuMemRelease)(h) };
+            }
+        }
+    }
+}
+
+/// KV-1: an address range backed block by block from a [`BlockPool`]. Its addresses never move (captured graphs keep them); a
+/// kernel that touches an unmapped block faults and takes the context with it, so the caller maps what a launch reaches first.
+pub struct PagedRange {
+    pool: Arc<BlockPool>,
+    base: sys::CUdeviceptr,
+    reserved: usize,
+    blocks: Mutex<Vec<Option<sys::CUmemGenericAllocationHandle>>>,
+}
+
+impl PagedRange {
+    pub fn base(&self) -> sys::CUdeviceptr {
+        self.base
+    }
+
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    /// Bytes of one block.
+    pub fn granule(&self) -> usize {
+        self.pool.granule
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.pool.ctx
+    }
+
+    /// Blocks mapped now.
+    pub fn mapped(&self) -> usize {
+        self.blocks.lock().map_or(0, |b| b.iter().flatten().count())
+    }
+
+    /// Backs blocks `first .. first + n` (those already mapped stay as they are); the new ones read as zeros. False, with nothing
+    /// changed, when the pool has too few free blocks.
+    pub fn map(&self, first: usize, n: usize) -> Result<bool> {
+        let mut blocks = lock(&self.blocks)?;
+        let end = first.checked_add(n).filter(|&e| e <= blocks.len()).ok_or_else(|| AstralError::Invalid(format!("map of blocks {first} + {n} in a range of {}", blocks.len())))?;
+        let missing: Vec<usize> = (first..end).filter(|&i| blocks[i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        let mut free = lock(&self.pool.free)?;
+        if free.len() < missing.len() {
+            return Ok(false);
+        }
+        self.pool.ctx.bind()?;
+        let d = drv()?;
+        let g = self.pool.granule;
+        for &i in &missing {
+            let Some(h) = free.pop() else { return Ok(false) };
+            // SAFETY: block i lies in our reservation and is unmapped; h is a free block of one granule.
+            if let Err(e) = check("cuMemMap", unsafe { (d.fns.cuMemMap)(self.base + (i * g) as u64, g, 0, h, 0) }) {
+                free.push(h);
+                return Err(e);
+            }
+            blocks[i] = Some(h);
+        }
+        let access = sys::CUmemAccessDesc { location: device_prop(&self.pool.ctx).location, flags: sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+        for run in missing.chunk_by(|a, b| a + 1 == *b) {
+            let (at, len) = (self.base + (run[0] * g) as u64, run.len() * g);
+            // SAFETY: the run was just mapped; the descriptor outlives the call.
+            check("cuMemSetAccess", unsafe { (d.fns.cuMemSetAccess)(at, len, &access, 1) })?;
+            // SAFETY: mapped and writable since the call above; a block may hold another range's old bytes.
+            check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(at, 0, len) })?;
+        }
+        crate::sync_legacy_stream(d)?;
+        Ok(true)
+    }
+
+    /// Gives blocks `first .. first + n` back to the pool (those not mapped are skipped) after the context's queued work ended;
+    /// returns how many went.
+    pub fn unmap(&self, first: usize, n: usize) -> Result<usize> {
+        let mut blocks = lock(&self.blocks)?;
+        let end = first.saturating_add(n).min(blocks.len());
+        if first >= end || blocks[first..end].iter().all(Option::is_none) {
+            return Ok(0);
+        }
+        self.pool.ctx.synchronize()?;
+        let d = drv()?;
+        let g = self.pool.granule;
+        let mut free = lock(&self.pool.free)?;
+        let mut gone = 0;
+        for (i, b) in blocks.iter_mut().enumerate().take(end).skip(first) {
+            if b.is_none() {
+                continue;
+            }
+            // SAFETY: exactly one earlier cuMemMap of one granule at this address; nothing queued uses it (synchronised above).
+            check("cuMemUnmap", unsafe { (d.fns.cuMemUnmap)(self.base + (i * g) as u64, g) })?;
+            free.extend(b.take());
+            gone += 1;
+        }
+        Ok(gone)
+    }
+}
+
+impl Drop for PagedRange {
+    fn drop(&mut self) {
+        // A failed unmap keeps its blocks and the reservation (leaked): neither may be used again.
+        if self.unmap(0, usize::MAX).is_ok()
+            && let Ok(d) = sys::driver()
+        {
+            // SAFETY: our reservation, with nothing mapped in it, freed once.
+            unsafe { (d.fns.cuMemAddressFree)(self.base, self.reserved) };
         }
     }
 }
