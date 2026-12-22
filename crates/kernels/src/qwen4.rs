@@ -1921,8 +1921,14 @@ impl Qwen4Ops {
         need("sample_sel scratch", sel.dlen(), sample_sel_scratch(rows as usize))?;
         need("sample_sel out", out.dlen(), rows as usize * (3 + 2 * cap as usize))?;
         let grid = || Self::cfg((SAMPLE_SEL_B, rows, 1), 256, 0);
+        // The first kernel may follow a graph on the stream: it waits for all of it (no programmatic start), the others chain as usual.
+        let pdl = s.context().set_pdl(false);
+        let first = |r: Result<()>| {
+            s.context().set_pdl(pdl);
+            r
+        };
         let (mut px, mut nn, mut st, mut sp, mut c, mut kk, mut ps, mut po) = (x.dptr(), n, stride as u32, span, cap, k, sel.dptr(), out.dptr());
-        Self::go(&self.sel_max, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps)])?;
+        first(Self::go(&self.sel_max, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps)]))?;
         Self::go(&self.sel_count, s, grid(), &mut [param(&mut px), param(&mut nn), param(&mut st), param(&mut sp), param(&mut ps)])?;
         for pass in 1..=3u32 {
             let mut pp = pass;

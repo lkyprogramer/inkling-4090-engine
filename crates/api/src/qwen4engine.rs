@@ -2966,10 +2966,6 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
         parts[j].left = drafts[j].len() - k;
         parts[j].step.extend_from_slice(&drafts[j][..k]);
     }
-    let tv = Instant::now();
-    let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
-    let rows = s.verify_shares(&mut shares)?;
-    drop(shares);
     // Candidates for the widest span and top_k among them; each row's are then cut to its own request's.
     let sps = |a: &Active| match &a.ph {
         Phase::Decode(d) => d.sp.as_ref().map(|sp| (sp.span(), sp.top_k as usize)),
@@ -2978,6 +2974,13 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
     let asked: Vec<(f32, usize)> = order.iter().filter_map(|&j| sps(&run[parts[j].i])).collect();
     let span = asked.iter().map(|a| a.0).fold(0.0, f32::max);
     let top_k = if asked.iter().any(|a| a.1 == 0) { 0 } else { asked.iter().map(|a| a.1).max().unwrap_or(0) };
+    if gpu && !asked.is_empty() {
+        s.expect_cands(span, top_k);
+    }
+    let tv = Instant::now();
+    let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
+    let rows = s.verify_shares(&mut shares)?;
+    drop(shares);
     let found = if gpu && !asked.is_empty() { Some(s.cand_rows(rows, span, top_k)?) } else { None };
     let choice = if order.iter().any(|&j| sps(&run[parts[j].i]).is_none()) { s.choices(rows)? } else { Vec::new() };
     let mut r0 = 0;
@@ -3327,6 +3330,9 @@ impl Decode {
 /// Q4-21: a sampled speculative round's verify of `step` (the anchor, then the drafts) from position `c0`: how many drafts are accepted
 /// and the token after them.
 fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, step: &[u32], c0: u64) -> Result<(usize, u32)> {
+    if gpu {
+        s.expect_cands(sp.span(), sp.top_k as usize);
+    }
     let rows = s.verify_rows(step)?;
     let found = if gpu { Some(s.cand_rows(rows, sp.span(), sp.top_k as usize)?) } else { None };
     judge_found(s, st, sp, found.as_deref(), 0, step, c0)
@@ -3412,10 +3418,14 @@ impl Sampling {
     /// The distribution a row's candidates `(max, [(id, logit)])` give: by logit (ties by id), the first top_k, then the smallest
     /// prefix whose weight reaches top_p of theirs; (id, weight) and the weights' sum.
     fn dist(&self, (max, mut c): (f32, Vec<(u32, f32)>)) -> (Vec<(u32, f64)>, f64) {
-        c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 {
-            c.truncate(self.top_k as usize);
+        let by = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let k = self.top_k as usize;
+        if k > 0 && k < c.len() {
+            // The order is total, so the first k are the same as a full sort's.
+            c.select_nth_unstable_by(k, by);
+            c.truncate(k);
         }
+        c.sort_unstable_by(by);
         let inv = 1.0 / f64::from(self.temp);
         let mut w: Vec<(u32, f64)> = c.into_iter().map(|(i, x)| (i, ((f64::from(x) - f64::from(max)) * inv).exp())).collect();
         let total: f64 = w.iter().map(|p| p.1).sum();

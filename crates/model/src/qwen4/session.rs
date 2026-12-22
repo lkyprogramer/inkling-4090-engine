@@ -1218,7 +1218,11 @@ struct Scratch {
     /// S4-a (`ASTRAL_Q4_SAMPLE_SEL=1`, default off): [`Session::cand_rows`] through `Qwen4Ops::sample_sel` (one host round
     /// trip), and its scratch, output and row count, allocated at first use.
     sample_sel: bool,
-    cand_sel: Option<(DeviceBuffer<u32>, DeviceBuffer<u32>, usize)>,
+    cand_sel: Option<CandSel>,
+    /// `ASTRAL_Q4_CAND_AHEAD=1` (default off; needs `sample_sel`): a lazy verify launches the selection of its candidates behind
+    /// itself, so the device goes on without the host; `cand_ask`: the span and top_k asked for ([`Session::expect_cands`]).
+    cand_ahead: bool,
+    cand_ask: Option<(f32, usize)>,
     /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`, diagnostics, default off): `[ROUTE_LOG_VISITS][lmax][top_k]`, each visit's routed ids of
     /// the last launch of at most lmax rows, copied after the router ([`Session::route_distinct`]).
     route_log: Option<DeviceBuffer<i32>>,
@@ -2191,6 +2195,18 @@ fn same_shape(h: &HostCk, ck: &Checkpoint) -> bool {
 pub const SAMPLE_CAP: usize = 4096;
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most `astral_q4_sample_cand` launches [`Session::cand_rows`] makes.
 pub const SAMPLE_TRIES: usize = 10;
+/// S4-a: the selection's scratch and output for up to `rows` rows, the head of the output on the host (its first `3 rows` words and
+/// [`CAND_PAIRS`] pairs, copied behind the kernels), and what the last selection launched ahead was for (rows, span bits, top_k).
+struct CandSel {
+    sel: DeviceBuffer<u32>,
+    out: DeviceBuffer<u32>,
+    host: PinnedBuffer<u8>,
+    rows: usize,
+    ahead: Option<(usize, u32, usize)>,
+}
+/// Candidates copied with the heads: more are read in a second copy.
+const CAND_PAIRS: usize = 2048;
+
 /// S4-a: a row's largest finite logit and its candidates (None: read the row whole), as [`Session::cand_rows`] returns them.
 type RowCands = (f32, Option<Vec<(u32, f32)>>);
 
@@ -3348,6 +3364,8 @@ impl Session {
             cand: None,
             sample_sel: flag("ASTRAL_Q4_SAMPLE_SEL")?,
             cand_sel: None,
+            cand_ahead: flag("ASTRAL_Q4_CAND_AHEAD")?,
+            cand_ask: None,
             route_log: match flag("ASTRAL_Q4_ROUTE_LOG")? {
                 true => Some(DeviceBuffer::zeroed(ctx, ROUTE_LOG_VISITS * lmax * s.moe.top_k as usize)?),
                 false => None,
@@ -5076,6 +5094,7 @@ impl Session {
         z.tab.copy_prefix_from_slice(&rows_table(&[seg])?)?;
         let write = 1 - z.last;
         self.run_lazy((t, write, 1))?;
+        self.cands_ahead(t)?;
         self.stream.synchronize()?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         (z.last, z.nth, z.open, z.history) = (write, z.nth + 1, true, history);
@@ -5302,6 +5321,7 @@ impl Session {
             parts.push((r0, t, before.clone()));
             r0 += t;
         }
+        self.drop_cands();
         // From here a failure leaves the states undefined: their steps stay open, the session's own is poisoned.
         let own = shares.iter().any(|s| s.slot.is_none());
         self.poisoned = own;
@@ -5327,6 +5347,7 @@ impl Session {
         z.tab.copy_prefix_from_slice(&rows_table(&segs)?)?;
         let write = 1 - z.last;
         self.run_lazy((rows, write, SEGS_MAX as u32))?;
+        self.cands_ahead(rows)?;
         self.stream.synchronize()?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         (z.last, z.nth, z.parts) = (write, z.nth + 1, parts);
@@ -5541,6 +5562,7 @@ impl Session {
     /// no longer moves `tmax` rows. M4-E: PLE rows are read from parts located at load (no name built or looked up
     /// per row), a prefill launch's on up to `readers` threads; the bytes are the same whichever thread read them.
     fn upload(&mut self, tokens: &[u32]) -> Result<()> {
+        self.drop_cands();
         // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): a prefill launch may find its rows built while the previous launch ran; they are used
         // only for the same tokens after the same PLE history, so the bytes copied are those built here otherwise.
         let st = match self.staged.take() {
@@ -6222,19 +6244,17 @@ impl Session {
     /// over SAMPLE_CAP keeps, with top_k > 0, every logit at or above its top_k-th largest (the bisection's sets hold them too,
     /// so the ordered top_k is the same); the rows that still do not fit come back None.
     fn cand_rows_sel(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<RowCands>> {
-        let v = self.w.spec.vocab as usize;
-        if self.s.cand_sel.as_ref().is_none_or(|b| b.2 < rows) {
-            let n = self.s.lmax.max(rows);
-            self.s.cand_sel = Some((DeviceBuffer::zeroed(&self.ctx, astral_kernels::qwen4::sample_sel_scratch(n))?, DeviceBuffer::zeroed(&self.ctx, n * (3 + 2 * SAMPLE_CAP))?, n));
+        let ahead = self.s.cand_sel.as_mut().and_then(|b| b.ahead.take());
+        if ahead != Some((rows, span.to_bits(), top_k)) {
+            self.cand_launch(rows, span, top_k)?;
+            self.stream.synchronize()?;
         }
-        let (sel, buf, _) = self.s.cand_sel.as_mut().ok_or_else(|| bad("cand_rows_sel: no buffer".into()))?;
-        let k = u32::try_from(top_k).unwrap_or(u32::MAX);
-        self.ops.q4.sample_sel(&self.stream, &self.s.logits, v as u32, v, span, SAMPLE_CAP as u32, k, &mut *sel, &mut *buf, rows as u32)?;
-        self.stream.synchronize()?;
-        let head = buf.to_vec_range(0, 3 * rows)?;
+        let b = self.s.cand_sel.as_ref().ok_or_else(|| bad("cand_rows_sel: no buffer".into()))?;
+        let words = |from: usize, n: usize| b.host.as_slice()[4 * from..4 * (from + n)].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
+        let head = words(0, 3 * rows);
         let heads = head.as_chunks::<3>().0;
         let total: usize = heads.iter().filter(|h| h[1] != u32::MAX).map(|h| h[1] as usize).sum();
-        let body = if total == 0 { Vec::new() } else { buf.to_vec_range(3 * rows, 2 * total)? };
+        let body = if total <= CAND_PAIRS { words(3 * rows, 2 * total) } else { b.out.to_vec_range(3 * rows, 2 * total)? };
         heads
             .iter()
             .map(|h| {
@@ -6247,6 +6267,49 @@ impl Session {
                 Ok((max, Some(pairs.as_chunks::<2>().0.iter().map(|p| (p[0], f32::from_bits(p[1]))).collect())))
             })
             .collect()
+    }
+
+    /// The kernels of [`Session::cand_rows_sel`] on the last launch's rows and the copy of their first results, on the stream.
+    fn cand_launch(&mut self, rows: usize, span: f32, top_k: usize) -> Result<()> {
+        let v = self.w.spec.vocab as usize;
+        if self.s.cand_sel.as_ref().is_none_or(|b| b.rows < rows) {
+            let n = self.s.lmax.max(rows);
+            self.s.cand_sel = Some(CandSel {
+                sel: DeviceBuffer::zeroed(&self.ctx, astral_kernels::qwen4::sample_sel_scratch(n))?,
+                out: DeviceBuffer::zeroed(&self.ctx, n * (3 + 2 * SAMPLE_CAP))?,
+                host: PinnedBuffer::zeroed(&self.ctx, 4 * (3 * n + 2 * CAND_PAIRS))?,
+                rows: n,
+                ahead: None,
+            });
+        }
+        let CandSel { sel, out, host, .. } = self.s.cand_sel.as_mut().ok_or_else(|| bad("cand_launch: no buffer".into()))?;
+        let k = u32::try_from(top_k).unwrap_or(u32::MAX);
+        self.ops.q4.sample_sel(&self.stream, &self.s.logits, v as u32, v, span, SAMPLE_CAP as u32, k, &mut *sel, &mut *out, rows as u32)?;
+        out.copy_range_to_host_async(0, 3 * rows + 2 * CAND_PAIRS.min(rows * SAMPLE_CAP), host, 0, &self.stream)
+    }
+
+    /// The next verify's rows will be asked for their candidates within `span` ([`Session::cand_rows`] with the same span and top_k):
+    /// with `ASTRAL_Q4_CAND_AHEAD=1` a lazy verify selects them behind its own kernels. A hint: the candidates are the same without it.
+    pub fn expect_cands(&mut self, span: f32, top_k: usize) {
+        self.s.cand_ask = (self.s.cand_ahead && self.s.sample_sel).then_some((span, top_k));
+    }
+
+    /// Launches what [`Session::expect_cands`] asked for behind a verify of `rows` rows.
+    fn cands_ahead(&mut self, rows: usize) -> Result<()> {
+        if let Some((span, k)) = self.s.cand_ask.take() {
+            self.cand_launch(rows, span, k)?;
+            if let Some(b) = self.s.cand_sel.as_mut() {
+                b.ahead = Some((rows, span.to_bits(), k));
+            }
+        }
+        Ok(())
+    }
+
+    /// A selection launched ahead is of the launch before: not for the next one's rows.
+    fn drop_cands(&mut self) {
+        if let Some(b) = self.s.cand_sel.as_mut() {
+            b.ahead = None;
+        }
     }
 
     /// Q4-14: [`Session::step`] returning the greedy choice after the token.
