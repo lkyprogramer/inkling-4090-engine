@@ -16,6 +16,25 @@ pub struct GraphExec {
 // SAFETY: executable graph handles may be launched from any thread with the context current.
 unsafe impl Send for GraphExec {}
 
+/// A capture under way; dropped only when the captured closure unwinds.
+struct OpenCapture<'a> {
+    d: &'a sys::Driver,
+    stream: sys::CUstream,
+}
+
+impl Drop for OpenCapture<'_> {
+    fn drop(&mut self) {
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        // SAFETY: ends the capture this thread began on the live stream; a graph it gives is destroyed once.
+        unsafe {
+            (self.d.fns.cuStreamEndCapture)(self.stream, &mut graph);
+            if !graph.is_null() {
+                (self.d.fns.cuGraphDestroy)(graph);
+            }
+        }
+    }
+}
+
 impl Stream {
     /// Captures all work `f` enqueues on this stream into a graph, then instantiates it.
     /// Nothing runs during capture. Buffers used inside must outlive the returned graph.
@@ -24,7 +43,10 @@ impl Stream {
         let d = drv()?;
         // SAFETY: live stream; thread-local mode so other threads are unaffected.
         check("cuStreamBeginCapture_v2", unsafe { (d.fns.cuStreamBeginCapture_v2)(self.raw, sys::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) })?;
+        // Ends the capture when `f` panics too: a stream left capturing refuses all other work.
+        let open = OpenCapture { d, stream: self.raw };
         let body = f(self);
+        std::mem::forget(open);
         let mut graph: sys::CUgraph = std::ptr::null_mut();
         // SAFETY: always end the capture, even if `f` failed, so the stream is usable again.
         let end = check("cuStreamEndCapture", unsafe { (d.fns.cuStreamEndCapture)(self.raw, &mut graph) });

@@ -8,7 +8,7 @@
 use crate::ops::{GemvMatrix, GemvType, QAct};
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
-use astral_gpu::{param, Dev, DevMut, DeviceCopy, DevicePtr, Function, LaunchConfig, Stream};
+use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, DevicePtr, Function, LaunchConfig, Stream};
 
 fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
@@ -279,8 +279,34 @@ pub const AHEAD_SPANS: usize = 16;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct AheadSpans {
-    pub data: [u64; AHEAD_SPANS],
-    pub lines: [i64; AHEAD_SPANS],
+    data: [u64; AHEAD_SPANS],
+    lines: [i64; AHEAD_SPANS],
+}
+
+impl AheadSpans {
+    /// Sets span `i`.
+    pub fn set(&mut self, i: usize, s: AheadSpan) {
+        (self.data[i], self.lines[i]) = (s.first, s.lines);
+    }
+}
+
+/// The whole 128-byte lines of a device buffer: the only way to a span, so that none points outside an allocation.
+#[derive(Clone, Copy)]
+pub struct AheadSpan {
+    first: u64,
+    lines: i64,
+}
+
+impl AheadSpan {
+    /// None when `b` holds no whole line.
+    pub fn of<T: DeviceCopy>(b: &DeviceBuffer<T>) -> Option<Self> {
+        let (first, end) = (b.device_ptr().next_multiple_of(128), (b.device_ptr() + b.bytes() as u64) / 128 * 128);
+        (end > first).then(|| Self { first, lines: ((end - first) / 128) as i64 })
+    }
+
+    pub fn bytes(self) -> usize {
+        self.lines as usize * 128
+    }
 }
 
 fn grid1(n: u64) -> u32 {

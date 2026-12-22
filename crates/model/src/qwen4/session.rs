@@ -71,7 +71,7 @@ use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, DeviceCopy, Event, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
-use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
+use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
@@ -1336,19 +1336,17 @@ impl Ahead {
         if grid == 0 {
             return Ok(());
         }
-        let mut parts: Vec<(u64, usize)> = Vec::with_capacity(AHEAD_SPANS);
-        let mat = |m: &GemvMatrix, p: &mut Vec<(u64, usize)>| {
-            p.push((m.qs.device_ptr(), m.qs.bytes()));
-            if m.aux.bytes() > 0 {
-                p.push((m.aux.device_ptr(), m.aux.bytes()));
-            }
+        let mut parts: Vec<AheadSpan> = Vec::with_capacity(AHEAD_SPANS);
+        let mat = |m: &GemvMatrix, p: &mut Vec<AheadSpan>| {
+            p.extend(AheadSpan::of(&m.qs));
+            p.extend(AheadSpan::of(&m.aux));
         };
         if hc_only {
             mat(&tail.mlp_hc.dz, &mut parts);
-            parts.push((tail.mlp_hc.up.device_ptr(), tail.mlp_hc.up.bytes()));
+            parts.extend(AheadSpan::of(&tail.mlp_hc.up));
             if let Some(n) = head {
                 mat(&n.attn_hc.dz, &mut parts);
-                parts.push((n.attn_hc.up.device_ptr(), n.attn_hc.up.bytes()));
+                parts.extend(AheadSpan::of(&n.attn_hc.up));
             }
         } else {
             match &tail.mixer {
@@ -1357,7 +1355,7 @@ impl Ahead {
             }
             mat(&tail.mlp_hc.dz, &mut parts);
             if self.up {
-                parts.push((tail.mlp_hc.up.device_ptr(), tail.mlp_hc.up.bytes()));
+                parts.extend(AheadSpan::of(&tail.mlp_hc.up));
             }
             mat(&tail.moe.router, &mut parts);
             mat(&tail.moe.shared_gu, &mut parts);
@@ -1365,7 +1363,7 @@ impl Ahead {
             if let Some(n) = head {
                 mat(&n.attn_hc.dz, &mut parts);
                 if self.up {
-                    parts.push((n.attn_hc.up.device_ptr(), n.attn_hc.up.bytes()));
+                    parts.extend(AheadSpan::of(&n.attn_hc.up));
                 }
                 match &n.mixer {
                     Mixer::Gdn { wqkvz, wab, .. } => {
@@ -1378,20 +1376,13 @@ impl Ahead {
         }
         let mut s = AheadSpans::default();
         let (mut count, mut bytes) = (0usize, 0usize);
-        for (ptr, len) in parts {
-            // Whole lines inside the allocation.
-            let (first, end) = (ptr.next_multiple_of(128), (ptr + len as u64) / 128 * 128);
-            if end <= first {
-                continue;
-            }
-            let n = (end - first) as usize;
-            if count == AHEAD_SPANS || bytes + n > self.budget {
+        for p in parts {
+            if count == AHEAD_SPANS || bytes + p.bytes() > self.budget {
                 break;
             }
-            s.data[count] = first;
-            s.lines[count] = (n / 128) as i64;
+            s.set(count, p);
             count += 1;
-            bytes += n;
+            bytes += p.bytes();
         }
         if count == 0 {
             return Ok(());

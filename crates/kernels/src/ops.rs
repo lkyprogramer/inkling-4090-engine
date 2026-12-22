@@ -391,6 +391,14 @@ pub struct GemvMatrix {
     pub q6: bool,
 }
 
+impl GemvMatrix {
+    /// Whether `qs` / `aux` hold the rows of `ty` as its kernels read them: not a two-part or tensor-core LM head (those run
+    /// only through [`Gemv::launch`] and [`Gemv::launch_ids`]). The six-bit rows of [`GemvMatrix::q6`] are checked apart.
+    fn plain_rows(&self) -> bool {
+        self.split.is_none() && !self.tc_head
+    }
+}
+
 /// L1 (v3.0.428, `ASTRAL_Q4_HEAD=hybrid`): the rows `rows` (strictly increasing token ids) of an LM head in Q8_0 (`q8`) and
 /// every other row, in increasing order, in tensor-core NVFP4 (`nv`). A launch of up to 8 tokens runs `q8` into `ya` and `nv`
 /// into `yb`, then gemv.cu `astral_gemv_head_scatter` writes both to the token order (`map`: `rows`, then the others).
@@ -1640,7 +1648,7 @@ impl Gemv {
     /// Q4-14d: whether [`Gemv::launch_tf32`] takes `m` with rows `x_stride` floats apart: one BF16 or (Q4-17a) Q8_0
     /// matrix, `k % 32 == 0` and `x_stride % 4 == 0`.
     pub fn tf32_fits(m: &GemvMatrix, x_stride: u32) -> bool {
-        matches!(m.ty, GemvType::Bf16 | GemvType::Q8_0) && m.n_mats == 1 && m.k.is_multiple_of(32) && x_stride.is_multiple_of(4)
+        matches!(m.ty, GemvType::Bf16 | GemvType::Q8_0) && m.plain_rows() && m.n_mats == 1 && m.k.is_multiple_of(32) && x_stride.is_multiple_of(4)
     }
 
     /// Q4-14d: `y[t] = W x[t]` for `t < rows` of a BF16 matrix on tensor cores, TF32 activations and f32 sums
@@ -2000,7 +2008,7 @@ impl Gemv {
     /// quantised by [`Gemv::quantize`] (`x.k == m.k`); the outputs are bit for bit [`Gemv::launch_items`]'s. A b128 matrix
     /// ([`GemvMatrix::b128`]) takes `astral_gemm_q8_0_s8_g{2,4}` instead (activations from [`Gemv::quantize_b128`]; P1).
     pub fn launch_q8_s8_l(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, rows: u32, y: &mut impl DevMut<f32>) -> Result<()> {
-        if m.ty != GemvType::Q8_0 || m.n_mats != 1 || !m.k.is_multiple_of(32) || x.k != m.k || rows == 0 || rows > x.slots || (x.slots == 1 && rows > 1) {
+        if m.ty != GemvType::Q8_0 || !m.plain_rows() || m.n_mats != 1 || !m.k.is_multiple_of(32) || x.k != m.k || rows == 0 || rows > x.slots || (x.slots == 1 && rows > 1) {
             return Err(invalid(format!("gemm s8: {:?} x{} n {} k {}, activations k {} slots {}, {rows} rows", m.ty, m.n_mats, m.n, m.k, x.k, x.slots)));
         }
         if y.dlen() < rows as usize * m.n as usize {
@@ -2309,7 +2317,7 @@ impl Gemv {
     #[allow(clippy::too_many_arguments)]
     pub fn launch_sorted(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, order: &impl Dev<i32>, start: &impl Dev<i32>, slots: u32) -> Result<()> {
         let fs = match m.ty {
-            GemvType::Nvfp4 => &self.sorted,
+            GemvType::Nvfp4 if m.plain_rows() => &self.sorted,
             t if t.iq_block_bytes().is_some() => &self.sorted_iq[t.idx() - GemvType::Iq1M.idx()],
             _ => return Err(invalid(format!("gemv sorted: {:?} has no sorted kernel", m.ty))),
         };
@@ -2412,8 +2420,8 @@ impl Gemv {
         items: &DeviceBuffer<u32>,
         n_items: u32,
     ) -> Result<()> {
-        if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots || m.q6 {
-            return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix (six-bit {})", x.k, m.k, m.q6)));
+        if n_items == 0 || x_rows == 0 || y_rows == 0 || m.k != x.k || x_rows > x.max_slots || m.q6 || !m.plain_rows() {
+            return Err(invalid(format!("launch_items: {n_items} items, {x_rows} rows of k {} for a k {} matrix (six-bit {}, plain rows {})", x.k, m.k, m.q6, m.plain_rows())));
         }
         if items.len() < n_items as usize * QItem::WORDS || y.dlen() < y_rows as usize * m.n as usize {
             return Err(invalid("launch_items: items or y too small".into()));
@@ -2608,8 +2616,8 @@ impl Gemv {
             t if t.iq_block_bytes().is_some() => 2 + t.idx() - GemvType::Iq1M.idx(),
             t => return Err(invalid(format!("launch_mma: {t:?} has no tensor-core kernel"))),
         };
-        if m.q6 {
-            return Err(invalid("launch_mma: a six-bit matrix".into()));
+        if m.q6 || !m.plain_rows() {
+            return Err(invalid("launch_mma: a six-bit matrix or an LM head in parts or tiles".into()));
         }
         if fi >= 2 && (x.h.is_none() || !m.n.is_multiple_of(64)) {
             return Err(invalid(format!("launch_mma: {:?} needs f16 activations and n % 64 == 0 (n {})", m.ty, m.n)));
@@ -2796,6 +2804,8 @@ impl Gemv {
     /// `n_items` grid is big enough that `launch_mma` does not split K.
     pub fn q8_mma4_exact(&self, m: &GemvMatrix, x: &QAct, n_items: u32) -> bool {
         m.ty == GemvType::Q8_0
+            && !m.q6
+            && m.plain_rows()
             && x.h.is_some()
             && m.n.is_multiple_of(128)
             && m.k.is_multiple_of(64)
@@ -2824,7 +2834,18 @@ impl Gemv {
         idx_len: u32,
     ) -> Result<()> {
         let Some(h) = x.h.as_ref() else { return Err(invalid("launch_q8_mma4: activations have no f16 copy".into())) };
-        if m.ty != GemvType::Q8_0 || !m.n.is_multiple_of(128) || !m.k.is_multiple_of(64) || m.k != x.k || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || x_rows > x.max_slots {
+        if m.ty != GemvType::Q8_0
+            || m.q6
+            || !m.plain_rows()
+            || !m.n.is_multiple_of(128)
+            || !m.k.is_multiple_of(64)
+            || m.k != x.k
+            || n_items == 0
+            || x_rows == 0
+            || y_rows == 0
+            || idx_len == 0
+            || x_rows > x.max_slots
+        {
             return Err(invalid(format!("launch_q8_mma4: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
         }
         if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
@@ -2883,7 +2904,17 @@ impl Gemv {
         idx_len: u32,
     ) -> Result<()> {
         let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma4: activations have no f16 copy".into())) };
-        if m.ty != GemvType::Nvfp4 || !m.n.is_multiple_of(128) || !m.k.is_multiple_of(64) || m.k != x.k || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || x_rows > x.max_slots {
+        if m.ty != GemvType::Nvfp4
+            || !m.plain_rows()
+            || !m.n.is_multiple_of(128)
+            || !m.k.is_multiple_of(64)
+            || m.k != x.k
+            || n_items == 0
+            || x_rows == 0
+            || y_rows == 0
+            || idx_len == 0
+            || x_rows > x.max_slots
+        {
             return Err(invalid(format!("launch_mma4: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
         }
         if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
@@ -2953,6 +2984,7 @@ impl Gemv {
         let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma4_situ: activations have no f16 copy".into())) };
         let n_ff = out.k;
         if m.ty != GemvType::Nvfp4
+            || !m.plain_rows()
             || m.n != 2 * n_ff
             || !n_ff.is_multiple_of(64)
             || !m.k.is_multiple_of(64)
@@ -3117,7 +3149,7 @@ impl Gemv {
         let k = items.first().map_or(0, |it| it.m.k);
         (1..=8).contains(&ntok)
             && (1..=8).contains(&items.len())
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok)
+            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok)
     }
 
     /// [`Gemv::launch_q_multi_t`] on int8 tensor cores (`mma.sync m16n8k32`), for 1..=8 tokens:
@@ -3128,7 +3160,7 @@ impl Gemv {
         let ok = (1..=8).contains(&ntok)
             && (1..=8).contains(&items.len())
             && k.is_multiple_of(128)
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok);
+            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok);
         if !ok {
             return Err(invalid(format!("launch_q_multi_mma: {} products for {ntok} tokens do not qualify", items.len())));
         }
@@ -3172,7 +3204,7 @@ impl Gemv {
     /// `y_i[t] = W_i x_i[t]` (activation rows 0..ntok of each `x_i`, outputs token-major
     /// `[ntok][n_i]`). Each weight row is read once for all tokens. Check [`Gemv::multi_t_ok`].
     pub fn launch_q_multi_t(&self, stream: &Stream, items: &mut [MultiItem], ntok: u32) -> Result<()> {
-        if !Self::multi_t_ok(items, ntok) || items.iter().any(|it| it.m.q6) {
+        if !Self::multi_t_ok(items, ntok) {
             return Err(invalid(format!("launch_q_multi_t: {} products for {ntok} tokens do not qualify", items.len())));
         }
         let k = items[0].m.k;
@@ -3206,7 +3238,7 @@ impl Gemv {
     pub fn launch_q_multi(&self, stream: &Stream, items: &mut [MultiItem]) -> Result<()> {
         let k = items.first().map_or(0, |it| it.m.k);
         let fused = (1..=8).contains(&items.len())
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots == 1);
+            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots == 1);
         if !fused {
             for it in items.iter_mut() {
                 self.launch_q(stream, it.m, it.x, &mut *it.y, None)?;
@@ -3241,6 +3273,9 @@ impl Gemv {
     /// ids are given (one slot per id), else `s` over all `n_mats`. A `QAct` holding one vector
     /// is shared by every slot.
     pub fn launch_q(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, y: &mut (impl DevMut<f32> + ?Sized), ids: Option<&dyn Dev<i32>>) -> Result<()> {
+        if !m.plain_rows() {
+            return Err(invalid("launch_q: an LM head in parts or tiles (only launch and launch_ids read it)".into()));
+        }
         if m.q6 {
             return Err(invalid("launch_q: a six-bit matrix (only launch, launch_ids, launch_tf32 and the int8 GEMM read it)".into()));
         }
@@ -3623,7 +3658,7 @@ impl Gemv {
     pub fn launch_ids_grouped(&self, stream: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
         let slots = ids.dlen() as u32;
         let fg = match m.ty {
-            GemvType::Nvfp4 => &self.grouped,
+            GemvType::Nvfp4 if m.plain_rows() => &self.grouped,
             t if t.iq_block_bytes().is_some() => &self.grouped_iq[t.idx() - GemvType::Iq1M.idx()],
             _ => return self.launch_ids(stream, m, x, x_stride, y, ids),
         };
