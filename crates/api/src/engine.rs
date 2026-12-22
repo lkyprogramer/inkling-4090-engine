@@ -174,6 +174,9 @@ pub struct Job {
     pub top_k: u32,
     /// Set when the client is gone: the job is dropped before its prefill, or at the next token.
     pub cancel: Arc<AtomicBool>,
+    /// Set when the answer reached a stop string: the job ends at the next token as at a stop token (it is not cancelled: the
+    /// engine keeps the conversation and sends [`Event::Done`]).
+    pub halt: Arc<AtomicBool>,
     pub tx: Sender<Event>,
     pub trace: Option<RequestTrace>,
     /// Q4-25: its class, its prompt's [`prefix_marks`], when it was queued and how often it gave way.
@@ -205,6 +208,7 @@ impl Job {
             sampling: None,
             top_k: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            halt: Arc::default(),
             tx: mpsc::channel().0,
             trace: None,
             class,
@@ -287,9 +291,10 @@ impl JobQueue {
         if p.closed {
             return Err("engine stopped".into());
         }
-        if p.jobs.len() == self.capacity {
+        // A job that gave way comes back whatever the length ([`JobReceiver::requeue`]), so it can be past the capacity.
+        if p.jobs.len() >= self.capacity {
             p.jobs.retain(|j| !j.cancelled_in_queue());
-            if p.jobs.len() == self.capacity {
+            if p.jobs.len() >= self.capacity {
                 return Err("server busy: request queue is full".into());
             }
         }
@@ -564,7 +569,7 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
 fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Result<&'static str> {
     // Emits one token; false when the request is over (stop token, length or a cancel).
     let mut emit = |t: u32| -> Option<&'static str> {
-        if job.stop_ids.contains(&t) {
+        if job.stop_ids.contains(&t) || job.halt.load(Ordering::Relaxed) {
             return Some("stop");
         }
         if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
@@ -639,6 +644,7 @@ mod queue_tests {
             sampling: None,
             top_k: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            halt: Arc::default(),
             tx: mpsc::channel().0,
             trace: None,
             class: Class::Interactive,
@@ -837,6 +843,25 @@ mod sched_tests {
             let ahead: u64 = bg_runs.iter().filter(|&&(t, _)| t >= arrival && t < s).map(|&(_, ms)| ms).sum();
             assert!(s - arrival <= 60_000 + max_fg_ms + ahead, "background {b}: waited {} ms (cap {})", s - arrival, 60_000 + max_fg_ms + ahead);
         }
+    }
+
+    #[test]
+    fn a_requeued_job_does_not_lift_the_capacity() {
+        let job = |t: u32| Job::new_for_test(vec![t]);
+        let (q, rx) = JobQueue::bounded(2);
+        q.submit(job(1)).unwrap();
+        let running = rx.recv().unwrap();
+        q.submit(job(2)).unwrap();
+        q.submit(job(3)).unwrap();
+        rx.requeue(running);
+        for t in 4..8 {
+            assert!(q.submit(job(t)).is_err(), "{t}");
+        }
+        assert_eq!(rx.recv().unwrap().prompt, [1]);
+        assert!(q.submit(job(8)).is_err());
+        assert_eq!(rx.recv().unwrap().prompt, [2]);
+        q.submit(job(9)).unwrap();
+        assert_eq!((rx.recv().unwrap().prompt, rx.recv().unwrap().prompt), (vec![3], vec![9]));
     }
 
     #[test]

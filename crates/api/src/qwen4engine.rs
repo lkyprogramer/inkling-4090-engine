@@ -546,6 +546,45 @@ impl Drop for Park {
     }
 }
 
+/// [`switch`]'s first half: parks the session's conversation of `n` tokens (on the device, else on the host, else it is dropped).
+/// Returns what it did ("" for nothing).
+fn park_held(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, n: usize) -> Result<&'static str> {
+    let mut did = "";
+    // The budget counts the lanes without the target (its buffers go once it is unparked below), but until then they are still
+    // on the device: the copy must also fit in what the device has free now, with PARK_SLACK to spare. Lanes leave the device
+    // (Q4-24: to the host when it has a tier) only when that lets it fit (the budget first, then the free memory).
+    let need = s.park_bytes(n);
+    if need <= park.budget && s.device_free()? + park.bytes() >= need + PARK_SLACK {
+        park.make_room(s, need)?;
+        park.free_device(s, need + PARK_SLACK)?;
+    }
+    park.ver += 1;
+    let (ver, used, at) = (park.ver, park.clock, Instant::now());
+    if park.bytes() + need <= park.budget && s.device_free()? >= need + PARK_SLACK {
+        match s.park() {
+            Ok(p) => {
+                let chain = pc.take_chain()?;
+                park.lanes.push(Lane { chain, state: Tier::Dev { p, copy: None }, used, ver, at });
+                did = "parked";
+            }
+            Err(e) => eprintln!("astral: park of {n} tokens failed ({e}); the conversation is dropped"),
+        }
+    } else if park.host.is_some() {
+        let chain = pc.take_chain()?;
+        match park.park_direct(s, &chain) {
+            Ok(Some(h)) => {
+                let mut chain = chain;
+                drop(chain.take_checkpoint());
+                park.lanes.push(Lane { chain, state: Tier::Host(h), used, ver, at });
+                did = "parked-host";
+            }
+            Ok(None) => eprintln!("astral: no host room to park {n} tokens; the conversation is dropped"),
+            Err(e) => eprintln!("astral: host park of {n} tokens failed ({e}); the conversation is dropped"),
+        }
+    }
+    Ok(did)
+}
+
 /// Q4-23: before `prompt`'s prefix lookup. Unparks the parked conversation that `prompt` continues (when it skips more than the
 /// session's own state would), and first parks the session's conversation when the request would leave at least `min` of its
 /// tokens. Returns what it did ("" for nothing). Q4-24: a state that does not fit the device goes to the host tier instead of being
@@ -569,42 +608,24 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     let target = best.map(|(_, i)| park.lanes.remove(i));
     let mut did = "";
     if keep && let Some(n) = held {
-        // The budget counts the lanes without the target (its buffers go once it is unparked below), but until then they are still
-        // on the device: the copy must also fit in what the device has free now, with PARK_SLACK to spare. Lanes leave the device
-        // (Q4-24: to the host when it has a tier) only when that lets it fit (the budget first, then the free memory).
-        let need = s.park_bytes(n);
-        if need <= park.budget && s.device_free()? + park.bytes() >= need + PARK_SLACK {
-            park.make_room(s, need)?;
-            park.free_device(s, need + PARK_SLACK)?;
-        }
-        park.ver += 1;
-        let (ver, used, at) = (park.ver, park.clock, Instant::now());
-        if park.bytes() + need <= park.budget && s.device_free()? >= need + PARK_SLACK {
-            match s.park() {
-                Ok(p) => {
-                    let chain = pc.take_chain()?;
-                    park.lanes.push(Lane { chain, state: Tier::Dev { p, copy: None }, used, ver, at });
-                    did = "parked";
-                }
-                Err(e) => eprintln!("astral: park of {n} tokens failed ({e}); the conversation is dropped"),
-            }
-        } else if park.host.is_some() {
-            let chain = pc.take_chain()?;
-            match park.park_direct(s, &chain) {
-                Ok(Some(h)) => {
-                    let mut chain = chain;
-                    drop(chain.take_checkpoint());
-                    park.lanes.push(Lane { chain, state: Tier::Host(h), used, ver, at });
-                    did = "parked-host";
-                }
-                Ok(None) => eprintln!("astral: no host room to park {n} tokens; the conversation is dropped"),
-                Err(e) => eprintln!("astral: host park of {n} tokens failed ({e}); the conversation is dropped"),
+        match park_held(s, pc, park, n) {
+            Ok(d) => did = d,
+            Err(e) => {
+                // The target stays parked: only its unpark below takes its device or host memory over.
+                park.lanes.extend(target);
+                return Err(e);
             }
         }
     }
     if let Some(mut l) = target {
         // The session's own conversation (if not parked) is overwritten from here.
-        drop(pc.take_chain()?);
+        match pc.take_chain() {
+            Ok(c) => drop(c),
+            Err(e) => {
+                park.lanes.push(l);
+                return Err(e);
+            }
+        }
         match l.state {
             Tier::Dev { p, copy } => {
                 let r = s.unpark(&p, l.chain.checkpoint_mut());
@@ -1267,10 +1288,11 @@ fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut 
     accepted.len()
 }
 
-/// Sends one token; Some(finish) when the request is over (a stop token, a cancel or the length). v3.0.465: Some("budget") when
+/// Sends one token; Some(finish) when the request is over (a stop token, a stop string found by the client side ([`Job::halt`]:
+/// ended as at a stop token), a cancel or the length). v3.0.465: Some("budget") when
 /// it is the model's last token the thinking budget allows (sent; the request goes on through [`force_close`]).
 fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
-    if job.stop_ids.contains(&t) {
+    if job.stop_ids.contains(&t) || job.halt.load(Ordering::Relaxed) {
         return Some("stop");
     }
     if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
@@ -1840,6 +1862,7 @@ mod tests {
                 sampling: None,
                 top_k: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
+                halt: Arc::default(),
                 tx,
                 trace: None,
                 class,
@@ -1863,6 +1886,23 @@ mod tests {
     }
 
     #[test]
+    fn a_halted_request_ends_as_at_a_stop_token() {
+        // A stop string found by the client side: nothing more is sent, the round keeps nothing past what was sent, and the end is
+        // "stop" even when the client has gone since (the conversation is kept).
+        let (tx, rx) = mpsc::channel();
+        let mut job = Job::new_for_test(vec![1]);
+        (job.tx, job.max_tokens) = (tx, 100);
+        let (mut st, mut fin) = (Stats::default(), None);
+        assert_eq!((emit_round(&job, &mut st, &[1, 2], 3, &mut fin), fin), (2, None));
+        job.halt.store(true, std::sync::atomic::Ordering::Relaxed);
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((emit_round(&job, &mut st, &[4, 5], 6, &mut fin), fin), (0, Some("stop")));
+        assert_eq!(st.tokens, [1, 2, 3]);
+        drop(job);
+        assert_eq!(rx.iter().count(), 3);
+    }
+
+    #[test]
     fn a_round_keeps_only_the_tokens_it_sent() {
         // Q4-21 (HX17): a stop among the accepted drafts ends the request unsent and is not kept (nor the drafts after it); a
         // length end keeps the token that reached it; a round that does not end keeps every accepted draft.
@@ -1877,6 +1917,7 @@ mod tests {
                 sampling: None,
                 top_k: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
+                halt: Arc::default(),
                 tx,
                 trace: None,
                 class,

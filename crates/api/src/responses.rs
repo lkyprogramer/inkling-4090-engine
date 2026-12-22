@@ -797,6 +797,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         sampling: req.sampling,
         top_k: req.top_k,
         cancel,
+        halt: Arc::default(),
         tx,
         trace,
         class,

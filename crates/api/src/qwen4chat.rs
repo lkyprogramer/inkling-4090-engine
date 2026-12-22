@@ -766,6 +766,19 @@ impl Qwen4Parser {
             self.part = p;
             return tail;
         }
+        if tok == c.tool_open {
+            // Inside a call. Written after a whole call, it starts the next one (the close token was left out); inside a value it
+            // is text (the decoder would leave the control token out).
+            self.finish(tk);
+            let (text, closed) = self.calls.last_mut().expect("a call is open");
+            if text.trim_end().ends_with("</function>") {
+                *closed = true;
+                self.calls.push((String::new(), false));
+            } else {
+                text.push_str(TOOL_O);
+            }
+            return None;
+        }
         let delta = self.decoder.push(tok, tk)?;
         self.record(delta)
     }
@@ -1334,6 +1347,20 @@ mod tests {
         let msgs = json!([{"role": "user", "content": "go"}, {"role": "assistant", "reasoning_content": "plan", "content": "", "tool_calls": calls}]);
         let t = text(&q, &q.render(&msgs, Some(&tools), opt).unwrap());
         assert!(t.contains(&format!("[<tool_call>]{undeclared}[</tool_call>][<tool_call>]{valid}[</tool_call>][<tool_call>]{cut}[</tool_call>]")), "{t}");
+        // An open token inside a call: after a whole call it starts the next one, inside a value it stays in the text.
+        let mut p = q.parser(opt, Some(&json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"x": {"type": "string"}}}}}])));
+        p.push(q.c.think_close, &q.tok);
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n");
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=f>\n<parameter=x>\na ");
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, " b\n</parameter>\n</function>\n");
+        p.push(q.c.tool_close, &q.tok);
+        p.finish(&q.tok);
+        let calls = p.tool_calls("x").unwrap();
+        let args: Vec<&str> = calls.iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
+        assert_eq!(args, ["{\"x\":\"1\"}", "{\"x\":\"a <tool_call> b\"}"]);
         for bad in ["\n{\"name\": \"f\", \"arguments\": {}}\n", "\n<function=>\n</function>\n", "\nplain text\n"] {
             let mut p = q.parser(opt, Some(&tools));
             p.push(q.c.think_close, &q.tok);

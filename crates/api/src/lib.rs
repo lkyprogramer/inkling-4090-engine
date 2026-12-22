@@ -190,6 +190,8 @@ fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<(
         let Ok(mut stream) = conn else { continue };
         if open.fetch_add(1, Ordering::Relaxed) >= limit {
             open.fetch_sub(1, Ordering::Relaxed);
+            // Answered on the accepting thread: a client that does not read must not hold it up.
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
             let _ = http::respond_error(&mut stream, 503, "server busy: too many connections");
             continue;
         }
@@ -207,9 +209,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// How long a write may wait for a client that does not read before the client counts as gone.
+const WRITE_TIME: Duration = Duration::from_secs(120);
+
 fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let Some(req) = http::read_request(&stream)? else { return Ok(()) };
+    let _ = stream.set_write_timeout(Some(WRITE_TIME));
+    let req = match http::read_request(&stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
+        Err(http::ReadError::Io(e)) => return Err(e),
+    };
     if req.method == "OPTIONS" {
         return http::respond(&mut stream, 200, "text/plain", b"");
     }
@@ -439,6 +450,25 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// After a stop string ([`Job::halt`] set): waits for the engine to end the request, whose tokens still on their way are not part
+/// of the answer. The prompt tokens it reused (0 when it failed); None when the client is `gone` meanwhile.
+fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<usize> {
+    let mut checked = Instant::now();
+    loop {
+        match rx.recv_timeout(CLIENT_CHECK) {
+            Ok(Event::Done { cached, .. }) => return Some(cached),
+            Ok(Event::Error(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Some(0),
+            Ok(Event::Token(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if checked.elapsed() >= CLIENT_CHECK {
+            if gone() {
+                return None;
+            }
+            checked = Instant::now();
+        }
+    }
+}
+
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
 fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>)) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
@@ -499,6 +529,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let halt = Arc::new(AtomicBool::new(false));
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
@@ -523,6 +554,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         sampling,
         top_k,
         cancel,
+        halt: halt.clone(),
         tx,
         trace,
         class,
@@ -626,6 +658,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
                 if stopped {
                     full.truncate(end);
                     finish = "stop";
+                    halt.store(true, Ordering::Relaxed);
+                    let Some(c) = halted(&rx, || pending.client_disconnected(stream)) else { return Ok(()) };
+                    cached = c.min(prompt.len());
                     break;
                 }
             } else if send_delta(stream, part, &delta).is_err() {
@@ -1005,15 +1040,20 @@ mod tests {
     }
 
     fn stalled_completion(streaming: bool) -> (super::TcpStream, super::Job, super::mpsc::Receiver<std::io::Result<()>>) {
+        let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        stalled(tok, json!({"prompt": [1], "stream": streaming}))
+    }
+
+    /// A completion whose job the test answers.
+    fn stalled(tok: tokenizers::Tokenizer, body: Value) -> (super::TcpStream, super::Job, super::mpsc::Receiver<std::io::Result<()>>) {
         use std::io::Write;
         let (engine, jobs) = super::Engine::test_engine();
-        let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
         let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let app = super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
-        let body = json!({"prompt": [1], "stream": streaming}).to_string();
+        let body = body.to_string();
         write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let (exit_tx, exit_rx) = super::mpsc::channel();
@@ -1021,6 +1061,35 @@ mod tests {
             let _ = exit_tx.send(super::handle(&app, server));
         });
         (client, jobs.recv().unwrap(), exit_rx)
+    }
+
+    #[test]
+    fn a_stop_string_ends_the_job_without_cancelling_it() {
+        // The engine is told to stop, the tokens already on their way are left out, and its Done gives the cached tokens.
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+        for streaming in [false, true] {
+            let vocab = [("[UNK]".to_string(), 0u32), ("a".to_string(), 7), ("END".to_string(), 8)].into_iter().collect();
+            let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
+            let (mut client, job, exit) = stalled(tok, json!({"prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
+            for t in [7, 8] {
+                job.tx.send(super::Event::Token(t)).unwrap();
+            }
+            let until = super::Instant::now() + super::Duration::from_secs(3);
+            while !job.halt.load(Ordering::Relaxed) {
+                assert!(super::Instant::now() < until, "the job was not told to stop");
+                std::thread::sleep(super::Duration::from_millis(1));
+            }
+            assert!(!job.cancel.load(Ordering::Relaxed));
+            job.tx.send(super::Event::Token(7)).unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 3 }).unwrap();
+            let mut all = String::new();
+            client.read_to_string(&mut all).unwrap();
+            exit.recv_timeout(super::Duration::from_secs(3)).unwrap().unwrap();
+            assert!(all.starts_with("HTTP/1.1 200"), "{all}");
+            assert!(all.contains("\"cached_tokens\":3") && all.contains("\"completion_tokens\":2") && all.contains("\"finish_reason\":\"stop\""), "{all}");
+            assert!(!all.contains("END"), "{all}");
+        }
     }
 
     #[test]

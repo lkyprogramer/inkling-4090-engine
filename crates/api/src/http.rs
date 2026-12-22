@@ -5,6 +5,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 /// Largest request body accepted (prompts are text; 64 MB is far beyond any context).
 const MAX_BODY: usize = 64 << 20;
@@ -18,49 +19,121 @@ pub struct Request {
     pub subagent: Option<String>,
 }
 
-/// Reads one request. `Ok(None)` when the client closed the connection before sending one.
-pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
-    let mut r = BufReader::new(stream);
-    let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+/// Limits of a request's head: the bytes of one line, the header lines and the bytes of all lines.
+const MAX_LINE: usize = 16 << 10;
+const MAX_HEADERS: usize = 128;
+const MAX_HEAD: usize = 64 << 10;
+
+/// The longest a client may take to send its request.
+const READ_TIME: Duration = Duration::from_secs(120);
+
+/// Why no request was read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The connection failed or timed out: nothing to answer.
+    Io(io::Error),
+    /// Answered with this status and message.
+    Refused(u16, &'static str),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Reads from the stream until a deadline, however slowly the bytes come.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// One line of a request's head without its line break, its bytes taken off `room`; None at the end of the stream.
+fn head_line(r: &mut impl BufRead, room: &mut usize) -> Result<Option<String>, ReadError> {
+    let cap = MAX_LINE.min(*room);
+    let mut line = Vec::new();
+    let n = Read::take(&mut *r, cap as u64 + 1).read_until(b'\n', &mut line)?;
+    if n == 0 {
         return Ok(None);
     }
+    if n > cap {
+        return Err(ReadError::Refused(431, "the request head is too large"));
+    }
+    if line.pop() != Some(b'\n') {
+        return Err(ReadError::Refused(400, "the request head is cut off"));
+    }
+    *room -= n;
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map(Some).map_err(|_| ReadError::Refused(400, "the request head is not UTF-8"))
+}
+
+/// Reads one request. `Ok(None)` when the client closed the connection before sending one.
+pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
+    let refused = |status, msg| Err(ReadError::Refused(status, msg));
+    let mut r = BufReader::new(Timed { stream, until: Instant::now() + READ_TIME });
+    let mut room = MAX_HEAD;
+    let Some(line) = head_line(&mut r, &mut room)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
-    let (method, target) = match (parts.next(), parts.next()) {
-        (Some(m), Some(t)) => (m.to_string(), t.to_string()),
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line")),
-    };
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return refused(400, "bad request line") };
     let path = target.split('?').next().unwrap_or("").to_string();
-    let mut len = 0usize;
+    let mut len: Option<usize> = None;
     let (mut priority, mut subagent) = (None, None);
-    let keep = |v: &str| v.trim().chars().take(64).collect::<String>();
+    let keep = |v: &str| v.chars().take(64).collect::<String>();
+    let mut headers = 0;
     loop {
-        let mut h = String::new();
-        if r.read_line(&mut h)? == 0 {
-            break;
-        }
-        let h = h.trim_end();
+        let Some(h) = head_line(&mut r, &mut room)? else { return refused(400, "the request head is cut off") };
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
-            } else if k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked request bodies are not supported"));
-            } else if k.trim().eq_ignore_ascii_case("x-astral-priority") {
-                priority = Some(keep(v));
-            } else if k.trim().eq_ignore_ascii_case("x-openai-subagent") {
-                subagent = Some(keep(v));
+        headers += 1;
+        if headers > MAX_HEADERS {
+            return refused(431, "too many request headers");
+        }
+        let Some((k, v)) = h.split_once(':') else { return refused(400, "a header line without a colon") };
+        // RFC 9112 5.1: no whitespace around a field name (a folded line starts with some).
+        if k.is_empty() || k.contains(|c: char| c.is_ascii_whitespace()) {
+            return refused(400, "bad header name");
+        }
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("content-length") {
+            let n = if v.bytes().all(|b| b.is_ascii_digit()) { v.parse().ok() } else { None };
+            let Some(n) = n else { return refused(400, "bad content-length") };
+            if len.is_some_and(|l| l != n) {
+                return refused(400, "two different content-length headers");
             }
+            len = Some(n);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            return refused(501, "transfer-encoding is not supported: send the body with a content-length");
+        } else if k.eq_ignore_ascii_case("x-astral-priority") {
+            priority = Some(keep(v));
+        } else if k.eq_ignore_ascii_case("x-openai-subagent") {
+            subagent = Some(keep(v));
         }
     }
+    let len = len.unwrap_or(0);
     if len > MAX_BODY {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "request body too large"));
+        return refused(413, "request body too large");
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, body, priority, subagent }))
+    // The buffer grows with what arrives, not with what the header claims.
+    let mut body = Vec::with_capacity(len.min(1 << 20));
+    if r.take(len as u64).read_to_end(&mut body)? < len {
+        return refused(400, "the request body is cut off");
+    }
+    stream.set_read_timeout(None)?;
+    Ok(Some(Request { method: method.to_string(), path, body, priority, subagent }))
 }
 
 const STATUS_PREFIX: &str = "HTTP/1.1 ";
@@ -83,7 +156,7 @@ impl PendingResponse {
         if self.saw_eof {
             return false;
         }
-        if stream.set_read_timeout(Some(std::time::Duration::from_millis(1))).is_err() {
+        if stream.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
             return true;
         }
         let result = stream.peek(&mut [0; 1]);
@@ -116,7 +189,10 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "",
     }
@@ -160,8 +236,79 @@ pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<
 }
 
 pub fn sse_send(stream: &mut TcpStream, data: &str) -> io::Result<()> {
-    stream.write_all(b"data: ")?;
-    stream.write_all(data.as_bytes())?;
-    stream.write_all(b"\n\n")?;
+    stream.write_all(format!("data: {data}\n\n").as_bytes())?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// What a request of these bytes (then the end of the stream) reads as.
+    fn read(bytes: &[u8]) -> Result<Option<Request>, ReadError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let bytes = bytes.to_vec();
+        let sender = std::thread::spawn(move || {
+            // The server may refuse (and close) before the end.
+            let _ = client.write_all(&bytes);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            client
+        });
+        let r = read_request(&server);
+        drop(server);
+        sender.join().unwrap();
+        r
+    }
+
+    fn status(bytes: &[u8]) -> Option<u16> {
+        match read(bytes) {
+            Err(ReadError::Refused(s, _)) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_request_is_read_whole() {
+        let r = read(b"POST /v1/x?y=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\ncontent-length: 5\r\nX-Astral-Priority:  background \r\nEmpty:\r\n\r\nhelloMORE").unwrap().unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice(), r.priority.as_deref()), ("POST", "/v1/x", b"hello".as_slice(), Some("background")));
+        // Bare line feeds, no body.
+        let r = read(b"GET /health HTTP/1.1\nHost: a\n\n").unwrap().unwrap();
+        assert_eq!((r.method.as_str(), r.body.len()), ("GET", 0));
+        assert!(read(b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        for (name, head, want) in [
+            ("no target", "GET\r\n\r\n", 400),
+            ("cut in the request line", "GET / HT", 400),
+            ("cut in the head", "GET / HTTP/1.1\r\nHost: a\r\n", 400),
+            ("no colon", "GET / HTTP/1.1\r\nHost\r\n\r\n", 400),
+            ("space before the colon", "POST / HTTP/1.1\r\nContent-Length : 3\r\n\r\nabc", 400),
+            ("folded line", "GET / HTTP/1.1\r\nA: b\r\n c: d\r\n\r\n", 400),
+            ("signed length", "POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc", 400),
+            ("empty length", "POST / HTTP/1.1\r\nContent-Length:\r\n\r\nabc", 400),
+            ("two lengths", "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", 400),
+            ("short body", "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabc", 400),
+            ("chunked", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 501),
+            ("large body", "POST / HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n", 413),
+        ] {
+            assert_eq!(status(head.as_bytes()), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_head_is_bounded() {
+        let line = |n: usize| format!("GET / HTTP/1.1\r\nA: {}\r\n\r\n", "x".repeat(n));
+        assert!(read(line(MAX_LINE - 5).as_bytes()).unwrap().is_some());
+        assert_eq!(status(line(MAX_LINE - 4).as_bytes()), Some(431));
+        assert_eq!(status(&vec![b'x'; MAX_LINE + 1]), Some(431));
+        let lines = |n: usize, len: usize| format!("GET / HTTP/1.1\r\n{}\r\n", format!("A: {}\r\n", "x".repeat(len)).repeat(n));
+        assert!(read(lines(MAX_HEADERS, 1).as_bytes()).unwrap().is_some());
+        assert_eq!(status(lines(MAX_HEADERS + 1, 1).as_bytes()), Some(431));
+        assert_eq!(status(lines(5, MAX_LINE - 100).as_bytes()), Some(431));
+    }
 }
