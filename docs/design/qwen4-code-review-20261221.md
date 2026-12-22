@@ -2,22 +2,24 @@
 
 > **评审基线**：`main@ce70e3a`（2026-12-21），69,534 行（Rust + CUDA，16 个 workspace crate）。行号均指这一基线。
 > **核实**：2026-12-22 对初稿的 28 项逐项对照源码核实。不成立的已删除，部分成立的已改写，严重度按生产环境（单卡 RTX 4090、内网、nginx + gateway 之后）重新评定。
-> **标注**：未加标注的代码事实都是读源码确认的；[事实] = 有实测或实际运行；[推断] = 由代码或已有数据推出；[待验证] = 需要上卡或运行才能确定。**本文没有为任何一项新测过性能收益。**
+> **标注**：未加标注的代码事实都是读源码确认的；[事实] = 有实测或实际运行；[推断] = 由代码或已有数据推出；[待验证] = 需要上卡或运行才能确定。2026-12-22 完成 P0 和 P1 后，各项末尾补了**状态**。**性能实测见[回执](https://github.com/lkyprogramer/CodexGame/tree/4090-report/ledger/tools/q4/results/q4_p0p1_20261222)。**
 > **测试基线**：CI 运行 `cargo fmt --check` 和 `cargo test --workspace`，没有 clippy 门禁。[事实] 4090 上 `cargo clippy --release --workspace --all-targets` 退出码 0，去重后 65 条警告（31 条是常量 `chunks_exact` / `chunks_exact_mut`，12 条是复杂类型）。
 
 ---
 
 ## 执行摘要
 
-没有发现 Critical 或 High 问题。28 项中 13 项 Medium、15 项 Low：
+**进度（2026-12-22）**：P0 六项已修复并通过单测，**尚未部署**；P1 五项全部测完，**没有一项达到开工条件，均不改代码**；P2 未开始。
+
+没有发现 Critical 或 High 问题。28 项中 13 项 Medium、15 项 Low（严重度是评审时的评定）：
 
 | 维度 | Medium | Low | 结论 |
 |---|---|---|---|
-| Qwen4 推理性能 | PERF-3、6、9 | PERF-1、2、4、5、7、8、10 | decode 侧先量每轮 7 次同步上传；prefill 侧先消稀疏注意力和 indexer 的 bank conflict；其余多为每轮几微秒或只在特定请求出现 |
+| Qwen4 推理性能 | PERF-3、6、9 | PERF-1、2、4、5、7、8、10 | 已逐项实测：每轮 7 次上传共约 50 µs，最多省约 28 µs；bank conflict 不在瓶颈上；行块切小反而更慢 |
 | 安全与内存 | SEC-1、2、4，MEM-1、2、4 | SEC-3、5、6、7，MEM-3、5 | HTTP 缺少上限和超时；`switch()` 出错时泄漏 host 停放空间；混合 LM head 在评分路径上可能越界读 |
 | 正确性 | QUAL-1、2、4、5 | QUAL-3、6 | 队列上限判断、连续工具调用丢标记、`stop` 命中后丢前缀缓存，这三项改动小、应先修 |
 
-**建议顺序**：先修第四节 P0（小改动的正确性问题），再按 P1 测量并优化。
+**建议顺序**：部署 P0，然后做 P2。性能上只剩 PERF-2、4、7、8 这类很小的项，改到相关代码时顺手做。
 
 ---
 
@@ -49,7 +51,8 @@ flowchart LR
 - **现状**：共享内存为 `4 × (3328 + 1056·T) + 4096` B，T=4 时 34,304 B，T=7 时 46,976 B，T=8 时 51,200 B。两个 T=8 block 需要 102,400 B，比上限 101,376 B 多 1,024 B，所以 T=8 只能 1 block/SM（8 / 48 warp）。T=4–7 的实际占用取决于驱动选的 carveout [待验证]：代码只调了 `set_max_dynamic_shared`，没有调 `set_carveout`。
 - **为什么是 Low**：走这个 kernel 的主要矩阵只有 65 或 128 个行块（GDN out、attn out、共享专家），4090 有 128 个 SM，全部 block 本来就能同时驻留。只提高占用率不会增加并行度 [推断]。
 - **收益上限**：[事实] V1 实测 T=8 时 GDN out（30 次/轮）10.34 µs、attn out（10 次/轮）10.36 µs，流式下限 8.18 µs；共享专家与路由专家并行，不在关键路径上。所以上限约 87 µs/轮，约 1.1% [推断]。
-- **做法**：把 `red` 复用到 stage 缓冲（T=8 降到 47,104 B），**同时**把行块切小（例如 8 行/block），占用率才有用。x 占 T=8 共享内存的 66%；改为直接读 x 可以省下它，但 K=4096、T=8 时 x 有 128 KiB，L1 装不下，是否更快 [待验证]。
+- **做法**：把 `red` 复用到 stage 缓冲（T=8 降到 47,104 B），**同时**把行块切小（例如 8 行/block），占用率才有用。x 占 T=8 共享内存的 66%；改为直接读 x 可以省下它，但 K=4096、T=8 时 x 有 128 KiB，L1 装不下。
+- **状态：关闭，不做**。[事实] 微基准（2048 × 4096，逐位一致）：8 行/block 加 `red` 复用的 5 种形式在 T=2、4、5、8 都更慢；T=8 最好 13.35 µs（x 直接读），现行 10.14 µs，流式下限 8.24 µs。
 
 #### [Low] PERF-2：`ASTRAL_Q4_SAMPLE_SEL` 固定启动 7 次 kernel，非收窄行多扫一遍词表（A 类）
 - **位置**：[`qwen4.cu:4363-4499`](../../crates/kernels-src/cu/qwen4.cu#L4363-L4499)、[`qwen4.rs:1883-1907`](../../crates/kernels/src/qwen4.rs#L1883-L1907)
@@ -67,6 +70,7 @@ flowchart LR
   - 先做 1（A 类）。**不能只改步长**：64 B 会变成读写都 4-way；80 / 112 B 读无冲突但写 2-way，72 / 88 / 104 B 写无冲突但读 2-way。需要 XOR swizzle 之类的地址变换。注意 K 和 V 共用 `kvb`。
   - 再评估 2：把 scale 提到 split 外会改变舍入，是 B 类，要过质量门。
   - 3 单独做微基准，收益 [待验证]。
+- **状态：1、2 关闭，不做**。[事实] 去掉整个 PV 阶段的诊断 kernel 与完整 kernel 耗时相同（K=512、70 个 query：69.8 对 70.0 µs；8 split 时 77.2 对 75.0 µs），更早的诊断测得 PV 占 0.9%、QK 占 10.8%。时间花在读取 K/V 上，消 bank conflict 和外提 scale 都省不出时间。
 
 #### [Low] PERF-4：不同长度的 verify 图之间，read-ahead 的 turn 会误判，使第一次预取提前退出（A 类）
 - **位置**：[`session.rs:1399-1404`](../../crates/model/src/qwen4/session.rs#L1399-L1404)、[`session.rs:4253-4260`](../../crates/model/src/qwen4/session.rs#L4253-L4260)、[`qwen4.cu:4728-4747`](../../crates/kernels-src/cu/qwen4.cu#L4728-L4747)
@@ -74,7 +78,7 @@ flowchart LR
 - **做法**：每次 `launch_kernels` 开始时把 `launches` 置 0，各图用同一段 id（40→1 的差为 39，不会误判）。不需要 CAS。
 
 #### [Low] PERF-5：其他 kernel 的候选改进（收益均 [待验证]）
-- **Indexer 打分**（生产用 `astral_q4_idx_score_mma`，[`qwen4.cu:3288-3535`](../../crates/kernels-src/cu/qwen4.cu#L3288-L3535)）：成对的 32-bit store 有 2-way 写冲突，改成 `uint2` store 可消除（`mma16` 已这样写）；每个 `k0` 的 20 次标量 LDS 可换成 5 次 `ldmatrix`。A 类，只影响 prefill。
+- **Indexer 打分**（生产用 `astral_q4_idx_score_mma`，[`qwen4.cu:3288-3535`](../../crates/kernels-src/cu/qwen4.cu#L3288-L3535)）：成对的 32-bit store 有 2-way 写冲突，改成 `uint2` store 可消除（`mma16` 已这样写）；每个 `k0` 的 20 次标量 LDS 可换成 5 次 `ldmatrix`。A 类，只影响 prefill。**状态：关闭，不做**。[事实] 微基准（128 行 × 51,712 块，逐位一致）：现行 97.11 µs，`uint2` 97.38 µs，再加 `ldmatrix` 102.35 µs。
 - **Prefill 稠密 int8（`s8_lw`）**：[事实] 约为 mma 峰值的 22.5%，瓶颈尚未定位。代码注释记录的旧版本 `s8_lc` 受 L2 tag 请求限制（93%）。先用 ncu 定位，再决定改什么。
 - **单 token 的 Q6 GEMV**（[`gemv.cu:164-195`](../../crates/kernels-src/cu/gemv.cu#L164-L195)）：标量加载加 I2F 转换，只在 T=1 时使用，可以试向量化加载。
 - **MoE 排序**（[`gemv.cu:1004-1022`](../../crates/kernels-src/cu/gemv.cu#L1004-L1022)、[`gemv.cu:4406-4434`](../../crates/kernels-src/cu/gemv.cu#L4406-L4434)）：线程 0 串行扫描 256 个专家，只在 prefill 使用。
@@ -88,6 +92,7 @@ flowchart LR
 - **现状**：每次上传都是 pageable `cuMemcpyHtoD` 加 legacy stream 同步，这是修复上传乱序时有意加的。每轮 7 次：`propose` 的 `xin` / `pos` / `token`，`upload` 的 `emb` / `ple_rows` / `pos`，`ingest_rows` 的 `pos`。`xin` 有 64 KB，其中 56 KB 是不变的 `mask_row`，每轮重新拼接并上传。
 - **收益**：初稿估计每轮 100–250 µs，没有实测，可能偏高 [推断]：S4 第一步的 trace 显示 host 往返集中在采样阶段，draft 阶段 120.6 µs 中 109.7 µs 是 kernel。**先测量，每轮能省 ≥0.1 ms 再写代码。**
 - **做法**：`mask_row` 在 `GpuDraft::open` 时写一次，每轮只传第 0 行；小输入改用常驻 `PinnedBuffer`，异步排入 `self.stream`。复用 pinned 缓冲前必须确认上一轮的拷贝已完成。
+- **状态：关闭，不做**。[事实] 微基准测“上传 + 150 µs kernel + 同步”相对无上传多出的时间：`propose` 25.3 µs，`upload` 16.6 / 19.9 / 22.8 µs（t = 2 / 5 / 8），`ingest_rows` 5.1 µs，每轮合计约 50 µs。最快的写法（`cuMemcpyHtoDAsync` 直接从 pageable 内存拷到目标 stream，由驱动暂存）约 22 µs；pinned 异步反而更慢。每轮最多省约 28 µs，低于 0.1 ms 的开工条件。
 - **另**：`DeviceBuffer::from_slice` 先清零再覆盖，只影响加载时间。
 
 #### [Low] PERF-7：embedding 逐 token 单线程读取，`PleHash::ids` 每 token 分配一次
@@ -108,11 +113,12 @@ flowchart LR
   2. 新的共享前缀写入 prefix pool 时，锚点 prefill 也算 LM head 并把约 1 MiB logits 拷回后丢弃；只在首次建立前缀时发生。
   3. 采样时 `c.clone()` 复制候选；生产默认 `top_k` 为 20，量很小。
   4. `RequestTrace::record` 在持有 `pending` 锁时写日志并 flush（到页缓存，不是 fsync）。
-- **做法**：先测 1；若明显，让表随会话增量维护，或只索引最近一段。2 增加不取 logits 的 prefill；3 改为移动所有权；4 把记录移到锁外。
+- **状态：1 关闭，不做**。[事实] 建表加首次索引：8K 0.4 ms、50K 1.2 ms、100K 2.4 ms、200K 4.9 ms，每个请求只付一次；之后每轮约 0.1 µs。
+- **做法**：2 增加不取 logits 的 prefill；3 改为移动所有权；4 把记录移到锁外。
 
 #### [Low] PERF-10：API 层的零散 CPU 开销
 - **分词缓存**（[`qwen4chat.rs:319-409`](../../crates/api/src/qwen4chat.rs#L319-L409)）：FIFO 淘汰（命中不刷新）、最多 8 段、没有字节上限；在锁内比对前缀并克隆。可改为有总字节上限的 LRU，在锁外比对。
-- **SSE**（[`http.rs:162-167`](../../crates/api/src/http.rs#L162-L167)）：`sse_send` 在 `TCP_NODELAY` 下每帧 3 次 `write_all`，合并成一次即可（`sse_event` 已是一次）。[`lib.rs:557-576`](../../crates/api/src/lib.rs#L557-L576) 每 250 ms 做一次最长 1 ms 的断连检查。
+- **SSE**（[`http.rs:162-167`](../../crates/api/src/http.rs#L162-L167)）：`sse_send` 在 `TCP_NODELAY` 下每帧 3 次 `write_all`，合并成一次即可（`sse_event` 已是一次；**已合并**，[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)）。[`lib.rs:557-576`](../../crates/api/src/lib.rs#L557-L576) 每 250 ms 做一次最长 1 ms 的断连检查。
 - **每请求重复工作**：[`lib.rs:519`](../../crates/api/src/lib.rs#L519) 和 [`responses.rs:793`](../../crates/api/src/responses.rs#L793) 克隆整个 prompt；`budget_end` 每次重新分词；`/proc/self/io` 每次读取；请求结束时重算 `prefix_marks`；Responses 每 15 s keepalive 克隆 `base`。
 
 ---
@@ -127,6 +133,7 @@ flowchart LR
 - **位置**：[`http.rs:22-64`](../../crates/api/src/http.rs#L22-L64)、[`lib.rs:182-204`](../../crates/api/src/lib.rs#L182-L204)
 - **现状**：请求行和 header 用 `read_line` 读取，没有字节数和条数上限，一个不发换行的连接可以持续占用内存；连接没有读写超时，96 个（`queue + 32`）空闲连接就能占满名额；满载时的 503 在 accept 循环里同步写出，慢客户端会卡住 accept。
 - **修复**：请求行和单条 header 上限 8 KiB，header 最多 64 条、共 64 KiB；设置读写超时；503 用很短的写超时。流式响应的写超时要大于正常的 token 间隔。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。整个请求须在 120 s 内收完；单行上限 16 KiB、header 最多 128 条、共 64 KiB（比原建议宽，避免误拒 cookie 较长的客户端）；写超时 120 s，accept 循环里的 503 为 100 ms；body 缓冲随到达的数据增长，不按声明长度预分配。出错时返回 400 / 413 / 431 / 501，不再直接断开。
 
 #### [Medium] SEC-2：默认监听 `0.0.0.0`，CORS 为 `*`，不检查 Content-Type
 - **位置**：[`cli/src/main.rs:2790`](../../crates/cli/src/main.rs#L2790)、[`cli/src/main.rs:2861`](../../crates/cli/src/main.rs#L2861)、[`http.rs:131`](../../crates/api/src/http.rs#L131)、[`http.rs:152`](../../crates/api/src/http.rs#L152)
@@ -137,6 +144,7 @@ flowchart LR
 - **位置**：[`http.rs:28-63`](../../crates/api/src/http.rs#L28-L63)
 - **现状**：重复的 `Content-Length` 后者覆盖前者；允许 header 名与冒号间有空格；只拒绝 `chunked`，忽略其他 `Transfer-Encoding`；header 未结束就 EOF 时继续处理。每个连接只处理一个请求并关闭，实际难以构成请求走私。
 - **修复**：拒绝冲突的 `Content-Length` 和所有 `Transfer-Encoding`，截断的请求返回 400。可与 SEC-1 一起改。
+- **状态：已修复**（同上）。header 名含空白、无冒号的行、`Content-Length` 带符号或为空也返回 400。
 
 #### [Medium] SEC-4：Inkling 聊天模板会把用户文本编码成控制 token
 - **位置**：[`chat.rs:148-177`](../../crates/api/src/chat.rs#L148-L177)、[`lib.rs:358-375`](../../crates/api/src/lib.rs#L358-L375)
@@ -154,13 +162,14 @@ flowchart LR
 #### [Medium] MEM-1：异步拷贝和图重放是安全函数，但要求调用方保证缓冲存活
 - **位置**：[`gpu/src/lib.rs:708-787`](../../crates/gpu/src/lib.rs#L708-L787)、[`gpu/src/graph.rs:22-93`](../../crates/gpu/src/graph.rs#L22-L93)
 - **现状**：`copy_*_pinned_async` 和 `GraphExec::launch` 是安全的 `pub fn`，缓冲在完成前必须存活这一条件只写在注释里；捕获闭包 panic 时不会调用 `cuStreamEndCapture`。没有发现实际出错的生产路径，这是接口问题。
-- **修复**：标为 `unsafe fn` 并写明 `# Safety`；捕获用 Drop guard 收尾。应先于 PERF-6 完成，因为 PERF-6 会增加异步拷贝。
+- **修复**：原建议标为 `unsafe fn`，**行不通**：调用方 `astral-model` 等 14 个 crate 都声明了 `#![forbid(unsafe_code)]`。如果要做，应由 `PinnedBuffer` 记录未完成的拷贝，并在释放前等待。PERF-6 已关闭，不再有前置要求，降为 Low。
+- **状态：部分完成**（[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)）：`Stream::capture` 的闭包 panic 时会结束捕获。`begin_capture` / `end_capture` 这一对接口仍由调用方保证配对。
 
 #### [Medium] MEM-2：`switch()` 中途出错会泄漏 host 停放空间
 - **位置**：[`qwen4engine.rs:569-636`](../../crates/api/src/qwen4engine.rs#L569-L636)、[`session.rs:1669-1703`](../../crates/model/src/qwen4/session.rs#L1669-L1703)
 - **现状**：目标会话先从 `park.lanes` 移除，之后有几处 `?` 可能提前返回（查询空闲显存、腾空间、`take_chain`）。只在 CUDA 或内部错误时发生；届时目标会话丢失，它在 `HostStore` 中的空间不再归还，累计后停放容量变小。
 - **说明**：提前移除目标是有意设计（见 572-574 行注释：预算不计目标，但复制时仍要求放得下），不要改掉。在途 DMA 是否会访问已释放的显存 [待验证]：普通 `cuMemFree` 通常会等待 GPU 完成，但文档没有明确保证。
-- **修复**：用守卫持有目标，出错时经 `park.release()` 归还。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。停放当前会话的步骤移到 `park_held`；它或随后的 `take_chain` 出错时，目标放回 `park.lanes`，会话和空间都不丢。没有单测（需要真实 session），靠读代码确认。
 
 #### [Low] MEM-3：`astral_q4_idx_blocks{,16}` 没有按容量钳位
 - **位置**：[`qwen4.cu:416-449`](../../crates/kernels-src/cu/qwen4.cu#L416-L449)、[`qwen4.rs:1346-1385`](../../crates/kernels/src/qwen4.rs#L1346-L1385)
@@ -174,7 +183,8 @@ flowchart LR
   2. **有可达路径** [推断，未运行]：`ASTRAL_P1_PREFILL=all` 且一次取超过 8 行 logits 时，`mm()` 会把 LM head 交给 `launch_tf32`，按完整矩阵越界读取。`qwen4-turns --score` 把 `lmax` 设为 `tmax`（[`cli/src/main.rs:1190`](../../crates/cli/src/main.rs#L1190)），用生产开关运行时满足条件；线上服务的 `lmax` 是草稿块大小 8，不受影响。
   3. `tc_head` 不被 `launch_q` / `launch_mma` / `launch_items` 拒绝；`q6` 只在 `launch_q8_mma4`、`q8_mma4_exact`、`multi_t_ok` 漏检（其余入口已检查）。
   4. `read_ahead` 是安全函数，却接受裸设备地址（[`qwen4.rs:696-706`](../../crates/kernels/src/qwen4.rs#L696-L706)）。
-- **修复**：先在 `tf32_fits` 和各入口拒绝 `split` / `tc_head` / `q6`，让 `mm()` 回到 `launch_ids`；长期把这些布局做成独立的 `GemvType` 变体。`read_ahead` 标为 `unsafe`。
+- **修复**：先在 `tf32_fits` 和各入口拒绝 `split` / `tc_head` / `q6`，让 `mm()` 回到 `launch_ids`；长期把这些布局做成独立的 `GemvType` 变体。
+- **状态：已修复**（[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)、[`cc5dbb4`](https://github.com/lkyprogramer/inkling-4090-engine/commit/cc5dbb4)，未部署）。各入口都检查 `GemvMatrix::plain_rows` 和 `q6`。`read_ahead` 没有标 `unsafe`，改为只接受由 `DeviceBuffer` 构造的 `AheadSpan`，不再接受裸地址。[事实] selftest 新用例确认 TF32 入口拒绝 split 和 tile 两种 LM head；`qwen4-turns --score` 的完整路径未运行（要停生产）。
 
 #### [Low] MEM-5：`VirtualRange`、`Context::bump` 与 `PinnedBuffer` 的边界情况
 - **位置**：[`gpu/src/vmm.rs:80-107`](../../crates/gpu/src/vmm.rs#L80-L107)、[`gpu/src/lib.rs:213-268`](../../crates/gpu/src/lib.rs#L213-L268)、[`gpu/src/lib.rs:680-703`](../../crates/gpu/src/lib.rs#L680-L703)
@@ -205,6 +215,7 @@ flowchart LR
 - **位置**：[`engine.rs:290-295`](../../crates/api/src/engine.rs#L290-L295)、[`engine.rs:343-350`](../../crates/api/src/engine.rs#L343-L350)
 - **现状**：队列已满时，让出的请求经 `requeue` 放回，长度变成 `capacity + 1`，此后 `submit` 不再拒绝，直到长度回落到上限。
 - **修复**：两处 `==` 改为 `>=`，并加回归测试。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。[事实] 新测试在旧逻辑下失败。
 
 #### [Medium] QUAL-2：调度器选择与让出的标准不一致
 - **位置**：[`engine.rs:137-155`](../../crates/api/src/engine.rs#L137-L155)、[`qwen4engine.rs:1346-1380`](../../crates/api/src/qwen4engine.rs#L1346-L1380)
@@ -223,11 +234,13 @@ flowchart LR
   2. 历史消息里的参数是原始调用文本时，不检查其中的函数名与 `function.name` 是否一致（客户端本来就控制自己的历史，影响小）。
   3. `<parameter=K>` 后只接受 `\n`；函数名不检查换行和 `<`。解析失败时会原样返回给客户端，不会丢内容。
 - **修复**：在 `Part::ToolCall` 中遇到新的 `<tool_call>` 时，先结束当前调用再开始新的；补充三种情况的测试。
+- **状态：第 1 条已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。当前调用已写完 `</function>` 时开始下一个调用；否则标记在参数值里，按文本保留。[事实] 新测试在旧逻辑下失败。第 2、3 条影响小，未改。
 
 #### [Medium] QUAL-5：命中 `stop` 字符串后丢失前缀缓存
 - **位置**：[`lib.rs:620-635`](../../crates/api/src/lib.rs#L620-L635)、[`qwen4engine.rs:1226-1230`](../../crates/api/src/qwen4engine.rs#L1226-L1230)
 - **现状**：HTTP 线程命中 `stop` 后直接退出，引擎按取消处理并调用 `pc.forget()`，下一轮要从头 prefill；`cached_tokens` 报 0；在响应写完之前引擎还会继续生成。只影响发送 `stop` 的客户端。
 - **修复**：区分“命中 stop”和“客户端断开”；命中时立即通知引擎停止，保留已提交的前缀，并返回真实的 `cached_tokens`。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。新增 `Job::halt`：HTTP 端命中后置位，并等引擎的 `Done`；引擎按命中 stop token 处理。[事实] 引擎侧和 HTTP 侧两个新测试在旧逻辑下都失败。真实模型上的前缀复用要在部署门中确认。
 
 #### [Low] QUAL-6：边界输入处理
 - **量化**（[`quant/src/lib.rs:1397-1457`](../../crates/quant/src/lib.rs#L1397-L1457)）：`quantize_q8_0_into` 对最大绝对值不超过约 3.7e-37 的非零块报错；`quantize_q8_0_rows` 不拒绝 NaN，scale 为无穷时会产生 NaN；`quantize_nvfp4` 把 ±inf 编码为 0；`quantize_modelopt_nvfp4` 在 `v / d` 溢出时取 4.0 而不是 6.0（正常权重到不了）。
@@ -249,25 +262,25 @@ flowchart LR
 
 ## 四、改造路线
 
-### P0：小改动，先修
-1. **QUAL-1**：两处 `==` 改为 `>=`。
-2. **QUAL-4 第 1 条**：未关闭的工具调用后又开始新的调用。
-3. **QUAL-5**：命中 `stop` 时保留前缀缓存。
-4. **MEM-4**：拒绝不匹配的矩阵布局，先堵住评分路径。
-5. **MEM-2**：`switch()` 出错时归还停放空间。
-6. **SEC-1 / SEC-3**：HTTP 上限、超时和严格解析。
+### P0：小改动，先修（代码已完成，待部署）
+QUAL-1、QUAL-4 第 1 条、QUAL-5、MEM-4、MEM-2、SEC-1 / SEC-3 已进 `main`（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)、[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)、[`cc5dbb4`](https://github.com/lkyprogramer/inkling-4090-engine/commit/cc5dbb4)）。
 
-### P1：性能，先测后改
-| 顺序 | 项目 | 类别 | 影响 | 开工条件 |
-|---|---|---|---|---|
-| 1 | PERF-6 每轮同步上传 | A | decode | 测得每轮可省 ≥0.1 ms；先完成 MEM-1 |
-| 2 | PERF-9 Lookup 首轮建表 | A | 长会话首轮 | 先测 200K 时的建表耗时 |
-| 3 | PERF-3 `vt` 与 PERF-5 indexer 的 bank conflict | A | prefill | 微基准有收益 |
-| 4 | PERF-1 行块切小并复用 `red` | A | decode，上限约 1.1% | 微基准明显低于现有的 10.08 µs（2048 × 4096，T=8） |
-| 5 | PERF-3 scale 外提 | B | prefill | 第 3 项完成后再评估 |
-| 随手 | PERF-2、PERF-4、PERF-8 | A | 很小 | 改到相关代码时一起做 |
+- [事实] 4090 上 `cargo fmt --check` 和 clippy 退出码 0；`astral-api` 75 项、`astral-model` 77 项单测通过。
+- [事实] 生产运行时剩余显存约 1 GB，跑不下完整 selftest。用新增的 `ASTRAL_SELFTEST_ONLY=<组名,...>` 跑了 12 组：10 组共 40 个用例通过，`head_tc` 和 `q8_s8_l` 显存不足，没有跑成。
+- **部署前还要做**（需要停生产）：完整 selftest、`qwen4-turns --score` 用生产开关、Pi 回放逐 token 比对、HTTP 门（含 `stop` 后的前缀复用和工具调用）。
 
-**验收**：A 类先过 selftest 逐位比较，再用 Pi 回放集确认输出逐 token 相同；B 类另过质量门。是否部署看预先写定的服务器门：每轮耗时比 ≤0.985，且配对 95% 区间上界 <1；冷 prefill 比 ≤1.03。
+### P1：性能，先测后改（全部关闭）
+| 项目 | 开工条件 | 实测 | 结论 |
+|---|---|---|---|
+| PERF-6 每轮同步上传 | 每轮可省 ≥0.1 ms | 最多约 28 µs | 不做 |
+| PERF-9 Lookup 首轮建表 | 200K 时明显 | 4.9 ms，每请求一次 | 不做 |
+| PERF-3 `vt` bank conflict、scale 外提 | 微基准有收益 | PV 占 kernel 约 0.9% | 不做 |
+| PERF-5 indexer 的 `uint2` / `ldmatrix` | 微基准有收益 | +0.3% / +5.4%（变慢） | 不做 |
+| PERF-1 行块切小并复用 `red` | 明显低于 10.08 µs | 13.35 µs（现行 10.14 µs） | 不做 |
+
+数据和基准源码见[回执](https://github.com/lkyprogramer/CodexGame/tree/4090-report/ledger/tools/q4/results/q4_p0p1_20261222)。PERF-2、PERF-4、PERF-8 改到相关代码时一起做。
+
+**验收规则**（以后的性能改动沿用）：A 类先过 selftest 逐位比较，再用 Pi 回放集确认输出逐 token 相同；B 类另过质量门。是否部署看预先写定的服务器门：每轮耗时比 ≤0.985，且配对 95% 区间上界 <1；冷 prefill 比 ≤1.03。
 
 ### P2：工程治理
 1. SEC-2 默认监听地址与 CORS；SEC-4 Inkling 分段编码。
