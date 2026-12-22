@@ -5,13 +5,15 @@
 //! steps, a sampled one in plain steps drawn on the host (Q4-21: from candidates found on the GPU with ASTRAL_Q4_GPU_SAMPLE=1,
 //! in speculative rounds with ASTRAL_Q4_SPEC_SAMPLE=1). The prefill asks for a cancel before every launch, and a
 //! request ends at its first stop token: nothing runs after it.
+//! KV-2 (`ASTRAL_Q4_SESSIONS=<n>`, with the KV pool): up to n requests run at once, taking turns launch by launch and round by round
+//! ([`serve_turns`]), each on its own state; every one computes what it computes alone.
 
-use crate::engine::{prefix_marks, Class, Engine, Event, Job, JobReceiver, MARK};
+use crate::engine::{self, prefix_marks, Class, Engine, Event, Job, JobReceiver, Waiting, MARK};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Event as GpuEvent, Stream};
 use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
-use astral_model::qwen4::session::{Chain, HostParked, Parked, PrefixCache, Session, StateSlot, Weights, END_MARKS};
+use astral_model::qwen4::session::{Chain, Held, HostParked, Parked, PrefillRun, PrefixCache, Session, StateSlot, Weights, END_MARKS};
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
@@ -64,6 +66,8 @@ struct Backend {
     /// Q4-25: the prefix marks of the last [`KNOWN`] conversations (prompt and tokens held), published to the queue for the
     /// waiting jobs' costs.
     known: VecDeque<Vec<u64>>,
+    /// KV-2 (`ASTRAL_Q4_SESSIONS`): several requests take turns; None: one runs at a time.
+    turns: Option<Turns>,
 }
 
 /// Q4-25: conversations whose prefix marks the queue sees.
@@ -793,58 +797,81 @@ fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, keep: Opt
         }
         (None, None) => drop(old),
     }
-    if let Some(mut chain) = lane {
+    if let Some(chain) = lane {
         did = match (on_device, did.is_empty()) {
             (true, true) => "unparked",
             (true, false) => "switched",
             (false, true) => "unparked-host",
             (false, false) => "switched-host",
         };
-        if let Some(h) = from_host {
-            let t = Instant::now();
-            let mut ck = None;
-            let r = park.grow(s, h.pos() as usize).and_then(|()| match &park.host {
-                Some(ht) => s.unpark_host(&h, &ht.hs, &mut ck),
-                None => Err(AstralError::Invalid("host-parked lane without a host tier".into())),
-            });
-            park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
-            if let Some(ht) = park.host.as_mut() {
-                h.release(&mut ht.hs);
+        match from_host {
+            Some(h) => {
+                if !lane_back(s, pc, park, chain, h)? {
+                    return Ok("unpark-failed");
+                }
             }
-            if let Err(e) = r {
-                s.reset()?;
-                eprintln!("astral: unpark from the host failed ({e}); cold start");
-                return Ok("unpark-failed");
-            }
-            chain.put_checkpoint(ck);
+            None => pc.put_chain(chain)?,
         }
-        pc.put_chain(chain)?;
     } else if let Some(i) = shared {
-        // Q4-26: a copy of the shared prefix (it stays in the pool); the conversation continues from its end. Making room may drop
-        // shared prefixes, the least recently used first: this one is marked used before, and looked up again after.
-        let t = Instant::now();
-        park.pool[i].at = t;
-        let (tokens, rows) = (park.pool[i].tokens.clone(), park.pool[i].h.pos() as usize);
-        let room = park.grow(s, rows);
-        let mut ck = None;
-        let r = room.and_then(|()| match (park.pool.iter_mut().find(|e| e.tokens == tokens), &park.host) {
-            (Some(e), Some(ht)) => {
-                e.hits += 1;
-                s.unpark_host(&e.h, &ht.hs, &mut ck)
-            }
-            _ => Err(AstralError::Invalid("the shared prefix was dropped for room".into())),
-        });
-        park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
-        drop(ck);
-        if let Err(err) = r {
-            s.reset()?;
-            eprintln!("astral: shared prefix restore failed ({err}); cold start");
+        let tokens = park.pool[i].tokens.clone();
+        if !shared_back(s, pc, park, tokens)? {
             return Ok("unpark-failed");
         }
-        pc.put_chain(Chain::prefix(tokens))?;
         did = if did.is_empty() { "pool" } else { "switched-pool" };
     }
     Ok(did)
+}
+
+/// KV-1: the host-parked conversation `h` (its history `chain`) back into the session's state. False when that failed: the state is then
+/// an empty one.
+fn lane_back(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, mut chain: Chain, h: HostParked) -> Result<bool> {
+    let t = Instant::now();
+    let mut ck = None;
+    let r = park.grow(s, h.pos() as usize).and_then(|()| match &park.host {
+        Some(ht) => s.unpark_host(&h, &ht.hs, &mut ck),
+        None => Err(AstralError::Invalid("host-parked lane without a host tier".into())),
+    });
+    park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
+    if let Some(ht) = park.host.as_mut() {
+        h.release(&mut ht.hs);
+    }
+    if let Err(e) = r {
+        s.reset()?;
+        eprintln!("astral: unpark from the host failed ({e}); cold start");
+        return Ok(false);
+    }
+    chain.put_checkpoint(ck);
+    pc.put_chain(chain)?;
+    Ok(true)
+}
+
+/// Q4-26 / KV-1: a copy of the shared prefix `tokens` (it stays in the pool) into the session's state; the conversation continues from its
+/// end. False when that failed, as [`lane_back`]. Making room may drop shared prefixes, the least recently used first: this one is marked
+/// used before, and looked up again after.
+fn shared_back(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, tokens: Vec<u32>) -> Result<bool> {
+    let t = Instant::now();
+    let rows = tokens.len();
+    if let Some(e) = park.pool.iter_mut().find(|e| e.tokens == tokens) {
+        e.at = t;
+    }
+    let room = park.grow(s, rows);
+    let mut ck = None;
+    let r = room.and_then(|()| match (park.pool.iter_mut().find(|e| e.tokens == tokens), &park.host) {
+        (Some(e), Some(ht)) => {
+            e.hits += 1;
+            s.unpark_host(&e.h, &ht.hs, &mut ck)
+        }
+        _ => Err(AstralError::Invalid("the shared prefix was dropped for room".into())),
+    });
+    park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
+    drop(ck);
+    if let Err(err) = r {
+        s.reset()?;
+        eprintln!("astral: shared prefix restore failed ({err}); cold start");
+        return Ok(false);
+    }
+    pc.put_chain(Chain::prefix(tokens))?;
+    Ok(true)
 }
 
 /// KV-1: before a decode round: rows mapped past the boundary (nothing without a pool, or while enough are).
@@ -867,33 +894,31 @@ pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
             let (capacity, draft, k) = (b.s.capacity, b.s.draft().is_some(), b.block - 1);
             Ok((b, capacity, draft, k))
         },
-        |mut b, rx| loop {
-            // Q4-24: with a host tier, the queue is polled each minute so that host memory goes back while no request comes (each
-            // second while a host chunk is being taken or a copy is to be waited for).
-            let busy = b.park.as_ref().is_some_and(Park::busy);
-            let job = match rx.recv_timeout(Duration::from_secs(if busy { 1 } else { 60 })) {
-                Ok(Some(job)) => job,
-                Ok(None) => {
-                    if let Some(p) = b.park.as_mut() {
-                        p.upkeep(false);
-                        p.tidy();
-                    }
-                    continue;
-                }
-                Err(_) => break,
-            };
-            match run_job(&mut b, &job, &rx) {
-                // Q4-25: it gave way at a launch boundary; what it computed is held as a conversation like any other.
-                Ok(true) => rx.requeue(job),
-                Ok(false) => {}
-                Err(e) => {
-                    let _ = job.tx.send(Event::Error(e.to_string()));
+        |mut b, rx| {
+            if b.turns.is_some() {
+                return serve_turns(&mut b, &rx);
+            }
+            while let Ok(job) = wait_job(&mut b, &rx) {
+                if let Some(job) = job {
+                    run_job(&mut b, job, &rx);
+                    after_job(&mut b, &rx);
                 }
             }
-            after_job(&mut b);
-            rx.publish(b.known());
         },
     )
+}
+
+/// The next job, or None after a wait without one (Q4-24: with a host tier the queue is polled each minute so that host memory goes
+/// back while no request comes, each second while a host chunk is being taken or a copy is to be waited for). An error: the queue
+/// is closed.
+fn wait_job(b: &mut Backend, rx: &JobReceiver) -> std::result::Result<Option<Job>, std::sync::mpsc::RecvError> {
+    let busy = b.park.as_ref().is_some_and(Park::busy);
+    let job = rx.recv_timeout(Duration::from_secs(if busy { 1 } else { 60 }))?;
+    if let (None, Some(p)) = (&job, b.park.as_mut()) {
+        p.upkeep(false);
+        p.tidy();
+    }
+    Ok(job)
 }
 
 fn load(cfg: &Qwen4Config) -> Result<Backend> {
@@ -942,6 +967,13 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             || cfg.looped.is_some())
     {
         return Err(AstralError::Invalid("ASTRAL_Q4_KVPOOL takes ASTRAL_Q4_PARK and ASTRAL_Q4_HOST_PARK, no HOST_PARK_AHEAD, the trunk plan, 2..=8 states and fewer warm ones".into()));
+    }
+    // KV-2 (ASTRAL_Q4_SESSIONS=<n>, 2..=4, default off, with KVPOOL and REUSE; ASTRAL_Q4_SESSIONS_SHARE=<percent>, default 65): up to n
+    // requests take turns; while interactive and background ones both run, the interactive ones get that share of the time. Two
+    // states more than running requests, so that a finished conversation can stay on the device.
+    let (sessions, share) = (num("ASTRAL_Q4_SESSIONS", 1)?, num("ASTRAL_Q4_SESSIONS_SHARE", 65)?);
+    if sessions > 1 && (kvpool == 0 || sessions > 4 || pool_states < sessions + 2 || !(50..=90).contains(&share) || !std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1")) {
+        return Err(AstralError::Invalid("ASTRAL_Q4_SESSIONS takes 2..=4 with ASTRAL_Q4_KVPOOL (two states more than sessions) and ASTRAL_Q4_REUSE=1; _SHARE 50..=90".into()));
     }
     if let Some(d) = &cfg.draft {
         let bytes = s.attach_draft_with(d, kvpool == 0)?;
@@ -1003,7 +1035,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     };
     let mut pc = std::env::var_os("ASTRAL_Q4_REUSE")
         .is_some_and(|v| v == "1")
-        .then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in).with_end_inner_min(in_min));
+        .then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in).with_end_inner_min(in_min).with_cap(sessions > 1));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
@@ -1162,7 +1194,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             Some((n, min))
         }
     };
-    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup, known: VecDeque::new() })
+    let turns = (sessions > 1).then(|| Turns { max: sessions, share: share as f64 / 100.0, vt: [0.0; 2], ids: 0 });
+    if turns.is_some() {
+        eprintln!("astral: up to {sessions} requests take turns (at most {} of them background; interactive ones get {share}% of the time beside those)", sessions - 1);
+    }
+    Ok(Backend { s, block, pc, gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"), spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"), spec_lead, park, log_tokens, log_rounds, lookup, known: VecDeque::new(), turns })
 }
 
 /// What a request did, for its receipt.
@@ -1219,6 +1255,12 @@ struct Stats {
     think_left: Option<usize>,
     think_tokens: usize,
     think_forced: bool,
+    /// KV-2: the most requests running beside it (itself included), its own prefill and decode milliseconds, its turns, and how often
+    /// and how long (ms) it waited on the host for room.
+    sessions: usize,
+    own_ms: (f64, f64),
+    turns: usize,
+    suspends: (usize, f64),
 }
 
 /// v3.0.453: one speculative round for the lab request log: the committed position before it, the drafts, how many of them the
@@ -1350,8 +1392,9 @@ fn io_read_bytes() -> Option<u64> {
     t.lines().find_map(|l| l.strip_prefix("read_bytes:"))?.trim().parse().ok()
 }
 
-/// Q4-24: after a request (its answer sent): host copies of the newly device-parked states, then the host tier's upkeep.
-fn after_job(b: &mut Backend) {
+/// Q4-24: after a request (its answer sent): host copies of the newly device-parked states, then the host tier's upkeep. Q4-25: and
+/// the conversations now held, for the waiting jobs' costs.
+fn after_job(b: &mut Backend, rx: &JobReceiver) {
     if let Some(p) = b.park.as_mut() {
         p.upkeep(false);
         if let Err(e) = p.write_behind(&b.s) {
@@ -1360,92 +1403,229 @@ fn after_job(b: &mut Backend) {
         p.upkeep(false);
         p.tidy();
     }
+    rx.publish(b.known());
 }
 
-/// Runs `job`; true when it gave way to a waiting one (Q4-25, [`JobReceiver::should_yield`]) before its prefill ended: the
-/// state then holds the part of its prompt computed, and the job goes back to the queue.
-fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
-    let (log_tokens, log_rounds, lookup_on) = (b.log_tokens, b.log_rounds, b.lookup.is_some());
-    let end = |finish: &str, st: &Stats, committed: u64| {
-        if let Some(trace) = &job.trace {
-            let mut v = json!({
-                "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
-                "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
-                "rounds": st.rounds, "accepted": st.accepted, "tokens": if log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
-                "class": job.class.name(), "yields": job.yields, "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "grow_ms": st.grow_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
-                "anchors": job.anchors, "pool": st.pool, "pool_ms": st.pool_ms, "pool_entries": st.pool_n,
-            });
-            if lookup_on {
-                v["lookup_rounds"] = json!(st.lookups);
-                v["lookup_accepted"] = json!(st.lookup_accepted);
+/// A request the engine runs: its prefill, then its decode, one launch or one round at a time ([`advance`]).
+struct Active {
+    job: Job,
+    st: Stats,
+    ph: Phase,
+    io0: Option<u64>,
+    /// Whether the state was made its own ([`begin`] got that far).
+    began: bool,
+    /// KV-2: which of the running requests it is, where its state is, and its share of the turns ([`Turns`]).
+    id: u64,
+    place: Place,
+    vt: f64,
+    /// KV-2: since when it waits on the host.
+    since: Option<Instant>,
+}
+
+enum Phase {
+    Prefill(Prefill),
+    Decode(Decode),
+}
+
+/// KV-2: where the state of a running request is.
+enum Place {
+    /// The session runs on it.
+    Here,
+    /// On the device, between its turns.
+    Aside(Box<Kept>),
+    /// On the host, until the block pool has room for it again.
+    Host(Box<(HostParked, Held)>),
+}
+
+struct Kept {
+    slot: StateSlot,
+    held: Held,
+}
+
+/// What a round needs of the engine's settings.
+#[derive(Clone, Copy)]
+struct Knobs {
+    block: u64,
+    gpu_sample: bool,
+    spec_sample: bool,
+    spec_lead: usize,
+    lookup: Option<(usize, usize)>,
+}
+
+impl Active {
+    fn new(b: &Backend, job: Job) -> Self {
+        let st = Stats {
+            t_start: Some(Instant::now()),
+            round_log: b.log_rounds.then(Vec::new),
+            think_left: job.think.as_ref().map(|t| t.budget),
+            mode: if job.sampling.is_some() { "plain-sampled" } else { "" },
+            ..Stats::default()
+        };
+        // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
+        astral_model::qwen4::session::take_host_rows();
+        let ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &job, 0));
+        Active { job, st, ph, io0: io_read_bytes(), began: false, id: 0, place: Place::Here, vt: 0.0, since: None }
+    }
+}
+
+/// Whether `job` is over before it starts (nothing to compute, or its client left).
+fn over_already(b: &Backend, job: &Job) -> bool {
+    if job.prompt.is_empty() || job.max_tokens == 0 {
+        trace_end(b, job, "length", &Stats::default(), 0);
+        let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
+        return true;
+    }
+    job.cancelled_in_queue()
+}
+
+fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
+    if let Some(trace) = &job.trace {
+        let mut v = json!({
+            "phase": "worker", "finish": finish, "committed_end": committed, "worker_enqueued_tokens": st.emitted,
+            "mode": st.mode, "prompt_tokens": job.prompt.len(), "prefill_ms": st.prefill_ms, "decode_ms": st.decode_ms,
+            "rounds": st.rounds, "accepted": st.accepted, "tokens": if b.log_tokens { json!(st.tokens) } else { serde_json::Value::Null }, "reuse": st.reuse, "reused_tokens": st.reused, "marks": st.marks, "sample_full_rows": st.sample_full_rows,
+            "class": job.class.name(), "yields": job.yields, "begin_ms": st.begin_ms, "first_ms": st.first_ms, "park": st.park, "park_ms": st.park_ms, "parked": st.lanes, "host_parked": st.host, "park_moves": st.moves, "park_split_ms": st.split_ms, "grow_ms": st.grow_ms, "host_rows": st.host_rows, "io_read_bytes": st.io_read,
+            "anchors": job.anchors, "pool": st.pool, "pool_ms": st.pool_ms, "pool_entries": st.pool_n,
+        });
+        if b.lookup.is_some() {
+            v["lookup_rounds"] = json!(st.lookups);
+            v["lookup_accepted"] = json!(st.lookup_accepted);
+        }
+        if let Some(b) = &job.think {
+            v["think_budget"] = json!(b.budget);
+            v["think_tokens"] = json!(st.think_tokens);
+            v["think_forced"] = json!(st.think_forced);
+        }
+        if b.turns.is_some() {
+            v["sessions"] = json!(st.sessions);
+            v["own_ms"] = json!([st.own_ms.0, st.own_ms.1]);
+            v["turns"] = json!(st.turns);
+            v["aside"] = json!([st.suspends.0, st.suspends.1]);
+        }
+        if b.log_rounds {
+            v["prompt"] = json!(job.prompt);
+            v["max_tokens"] = json!(job.max_tokens);
+            v["round_log"] = st.round_log.as_deref().map_or(serde_json::Value::Null, round_log_json);
+        }
+        trace.record("request_end", v);
+    }
+}
+
+/// Makes the session's state the one `a`'s prefill continues (a parked conversation's, a shared prefix, or an empty one).
+fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
+    let (job, st) = (&a.job, &mut a.st);
+    let start = match b.pc.as_mut() {
+        Some(pc) => {
+            if let Some(park) = b.park.as_mut() {
+                let t = Instant::now();
+                st.park = switch(&mut b.s, pc, park, &job.prompt)?;
+                st.park_ms = t.elapsed().as_secs_f64() * 1e3;
+                (st.lanes, st.host) = park.stats();
+                st.moves = park.moves;
+                st.split_ms = park.split_ms;
+                park.bg = job.class == Class::Background;
             }
-            if let Some(b) = &job.think {
-                v["think_budget"] = json!(b.budget);
-                v["think_tokens"] = json!(st.think_tokens);
-                v["think_forced"] = json!(st.think_forced);
+            let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
+            if let Some(park) = b.park.as_mut().filter(|p| p.pooled) {
+                let t = Instant::now();
+                park.grow(&mut b.s, job.prompt.len() + ROWS_AHEAD)?;
+                st.grow_ms = t.elapsed().as_secs_f64() * 1e3;
+                ((st.lanes, st.host), st.moves) = (park.stats(), park.moves);
             }
-            if log_rounds {
-                v["prompt"] = json!(job.prompt);
-                v["max_tokens"] = json!(job.max_tokens);
-                v["round_log"] = st.round_log.as_deref().map_or(serde_json::Value::Null, round_log_json);
-            }
-            trace.record("request_end", v);
+            (st.reuse, st.reused) = (how, n);
+            st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+            n
+        }
+        None => {
+            b.s.reset()?;
+            0
         }
     };
-    if job.prompt.is_empty() || job.max_tokens == 0 {
-        end("length", &Stats::default(), 0);
-        let _ = job.tx.send(Event::Done { finish: "length", cached: 0 });
-        return Ok(false);
+    a.began = true;
+    a.ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &a.job, start));
+    Ok(())
+}
+
+/// One launch of `a`'s prefill or one round of its decode, on the session's state (its own); Some(finish) when it is over. Before a
+/// prefill launch `gate` is asked with the prompt tokens left: true ends the request there ("cancelled").
+fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
+    let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, lookup: b.lookup };
+    let (job, st) = (&a.job, &mut a.st);
+    let fin = match &mut a.ph {
+        Phase::Prefill(p) => match p.launch(&mut b.s, &mut b.pc, &mut b.park, job, st, gate)? {
+            Launched::More => return Ok(None),
+            Launched::Stopped => return Ok(Some("cancelled")),
+            Launched::Done => {
+                let d = Decode::start(&mut b.s, &mut b.pc, job, st, k, p.t0)?;
+                let r = (d.fin, d.td);
+                a.ph = Phase::Decode(d);
+                r
+            }
+        },
+        Phase::Decode(d) => {
+            d.round(&mut b.s, &mut b.park, job, st, k)?;
+            (d.fin, d.td)
+        }
+    };
+    if fin.0.is_some() {
+        st.decode_ms = fin.1.elapsed().as_secs_f64() * 1e3;
     }
-    if job.cancelled_in_queue() {
-        return Ok(false);
+    Ok(fin.0)
+}
+
+/// Ends `a`, whose state the session holds: what the cache keeps of it, its receipt, and the last event to its client.
+fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
+    let (job, st) = (&a.job, &mut a.st);
+    if let Some(pc) = b.pc.as_mut() {
+        match &result {
+            Ok(f) if *f != "cancelled" => pc.finished(&b.s, &job.prompt, &st.tokens),
+            _ => pc.forget(),
+        }
+        st.marks = pc.marks();
+    }
+    st.host_rows = astral_model::qwen4::session::take_host_rows();
+    st.pool_n = b.park.as_ref().map_or(0, |p| p.pool.len());
+    st.io_read = a.io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
+    trace_end(b, job, result.as_ref().ok().copied().unwrap_or("error"), st, if a.began { b.s.committed() } else { 0 });
+    match result {
+        Err(e) => {
+            let _ = job.tx.send(Event::Error(e.to_string()));
+        }
+        Ok("cancelled") => {}
+        Ok(finish) => {
+            let _ = job.tx.send(Event::Done { finish, cached: st.reused });
+            // Q4-25: the conversation the state now holds, for the waiting jobs' costs.
+            let mut held = job.prompt.clone();
+            held.extend_from_slice(&st.tokens);
+            held.truncate(b.s.committed() as usize);
+            b.remember(prefix_marks(&held));
+        }
+    }
+}
+
+/// Runs `job` to its end; when it gives way to a waiting one (Q4-25, [`JobReceiver::should_yield`]) before its prefill ended, the
+/// state holds the part of its prompt computed and the job goes back to the queue.
+fn run_job(b: &mut Backend, job: Job, rx: &JobReceiver) {
+    if over_already(b, &job) {
+        return;
     }
     // Q4-25: asked before each prefill launch with the prompt tokens left; true (the job gives way) is remembered.
     let yielded = Cell::new(false);
-    let gate = |left: usize| {
+    let gate = |job: &Job, left: usize| {
         let y = rx.should_yield(job, left);
         yielded.set(y);
         y
     };
-    let mut st = Stats { t_start: Some(Instant::now()), round_log: b.log_rounds.then(Vec::new), think_left: job.think.as_ref().map(|t| t.budget), ..Stats::default() };
-    // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
-    astral_model::qwen4::session::take_host_rows();
-    let io0 = io_read_bytes();
-    let mut reset = false;
-    let result = (|| {
-        let start = match b.pc.as_mut() {
-            Some(pc) => {
-                if let Some(park) = b.park.as_mut() {
-                    let t = Instant::now();
-                    st.park = switch(&mut b.s, pc, park, &job.prompt)?;
-                    st.park_ms = t.elapsed().as_secs_f64() * 1e3;
-                    (st.lanes, st.host) = park.stats();
-                    st.moves = park.moves;
-                    st.split_ms = park.split_ms;
-                    park.bg = job.class == Class::Background;
-                }
-                let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
-                if let Some(park) = b.park.as_mut().filter(|p| p.pooled) {
-                    let t = Instant::now();
-                    park.grow(&mut b.s, job.prompt.len() + ROWS_AHEAD)?;
-                    st.grow_ms = t.elapsed().as_secs_f64() * 1e3;
-                    ((st.lanes, st.host), st.moves) = (park.stats(), park.moves);
-                }
-                (st.reuse, st.reused) = (how, n);
-                st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                n
-            }
-            None => {
-                b.s.reset()?;
-                0
-            }
-        };
-        reset = true;
-        run_tokens(b, job, &mut st, start, &gate)
-    })();
-    if yielded.get() && matches!(result, Ok("cancelled")) && !job.cancel.load(Ordering::Relaxed) {
+    let mut a = Active::new(b, job);
+    let result = begin(b, &mut a).and_then(|()| loop {
+        if let Some(f) = advance(b, &mut a, &gate)? {
+            return Ok(f);
+        }
+    });
+    if yielded.get() && matches!(result, Ok("cancelled")) && !a.job.cancel.load(Ordering::Relaxed) {
         // Q4-25: the state holds the prompt's first `held` tokens; kept as that conversation's history, so that the switch of
         // the next request parks it and this job, back from the queue, continues it.
+        let (job, st) = (a.job, a.st);
         let held = b.s.committed() as usize;
         if let Some(pc) = b.pc.as_mut() {
             if held <= job.prompt.len() {
@@ -1464,29 +1644,555 @@ fn run_job(b: &mut Backend, job: &Job, rx: &JobReceiver) -> Result<bool> {
                 }),
             );
         }
+        rx.requeue(job);
+        return;
+    }
+    finish(b, &mut a, result);
+}
+
+/// KV-2: whose turn it is among the running requests. Time is shared by class first (interactive `share`, background the rest, while both
+/// have one that can run), then evenly within a class, a prefill counting half (its launch is some forty rounds long, and until its
+/// end its client sees nothing).
+struct Turns {
+    max: usize,
+    share: f64,
+    /// Time each class used over its share (interactive, background).
+    vt: [f64; 2],
+    ids: u64,
+}
+
+/// KV-2: a running request to choose from: its class, the time it used over its weight, and in its prefill the prompt tokens left and how
+/// long ago it was queued.
+struct Turn {
+    class: Class,
+    vt: f64,
+    prefill: Option<(usize, Duration)>,
+}
+
+impl Turns {
+    /// The index in `t` of the next one to run. One prefill per class goes on at a time, the one the queue's rule picks.
+    fn next(&mut self, t: &[Turn]) -> Option<usize> {
+        let has = |c: Class| t.iter().any(|x| x.class == c);
+        let class = match (has(Class::Interactive), has(Class::Background)) {
+            (true, true) if self.vt[0] <= self.vt[1] => Class::Interactive,
+            (_, true) => Class::Background,
+            (true, false) => Class::Interactive,
+            (false, false) => return None,
+        };
+        // A class with nothing to run saves up no time.
+        if !has(Class::Interactive) {
+            self.vt[0] = self.vt[0].max(self.vt[1]);
+        }
+        if !has(Class::Background) {
+            self.vt[1] = self.vt[1].max(self.vt[0]);
+        }
+        let of = |prefill: bool| t.iter().enumerate().filter(move |(_, x)| x.class == class && x.prefill.is_some() == prefill);
+        let (at, w): (Vec<usize>, Vec<Waiting>) = of(true).filter_map(|(i, x)| x.prefill.map(|(cost, waited)| (i, Waiting { class, cost, waited }))).unzip();
+        let first = engine::pick(&w).map(|k| at[k]);
+        first.into_iter().chain(of(false).map(|(i, _)| i)).min_by(|&a, &b| t[a].vt.total_cmp(&t[b].vt))
+    }
+
+    /// Counts `ms` of one of `class`; returns what its own time grows by.
+    fn charge(&mut self, class: Class, prefill: bool, ms: f64) -> f64 {
+        match class {
+            Class::Interactive => self.vt[0] += ms / self.share,
+            Class::Background => self.vt[1] += ms / (1.0 - self.share),
+        }
+        if prefill {
+            ms / 2.0
+        } else {
+            ms
+        }
+    }
+}
+
+fn no_pool() -> AstralError {
+    AstralError::Invalid("sessions taking turns need the KV pool, parking and the prefix cache".into())
+}
+
+/// KV-2 (`ASTRAL_Q4_SESSIONS`): runs the jobs, up to [`Turns::max`] at once. Every request keeps its state in the block pool and its part of
+/// the prefix cache; a turn is one prefill launch or one decode round on the session with that state exchanged in, so each computes
+/// exactly what it computes alone. Alone, a request exchanges nothing.
+fn serve_turns(b: &mut Backend, rx: &JobReceiver) {
+    let mut run: Vec<Active> = Vec::new();
+    loop {
+        if run.is_empty() {
+            let job = match wait_job(b, rx) {
+                Ok(Some(job)) => job,
+                Ok(None) => continue,
+                Err(_) => return,
+            };
+            if over_already(b, &job) {
+                continue;
+            }
+            let mut a = new_turn(b, &run, job);
+            match begin(b, &mut a) {
+                Ok(()) => run.push(a),
+                Err(e) => {
+                    finish(b, &mut a, Err(e));
+                    after_job(b, rx);
+                }
+            }
+        }
+        while let Some(id) = run.iter().find(|a| a.job.cancel.load(Ordering::Relaxed)).map(|a| a.id) {
+            end_turns(b, rx, &mut run, id, Ok("cancelled"));
+        }
+        back_from_host(b, rx, &mut run);
+        admit(b, rx, &mut run);
+        take_turn(b, rx, &mut run);
+    }
+}
+
+/// KV-2: `job` as a running request beside `run`: it starts level with the one of its class that used the least time.
+fn new_turn(b: &mut Backend, run: &[Active], job: Job) -> Active {
+    let mut a = Active::new(b, job);
+    if let Some(t) = b.turns.as_mut() {
+        t.ids += 1;
+        a.id = t.ids;
+    }
+    a.vt = level(run, a.job.class);
+    a
+}
+
+fn level(run: &[Active], class: Class) -> f64 {
+    run.iter().filter(|a| a.job.class == class && !matches!(a.place, Place::Host(_))).map(|a| a.vt).min_by(f64::total_cmp).unwrap_or(0.0)
+}
+
+fn index(run: &[Active], id: u64) -> Option<usize> {
+    run.iter().position(|a| a.id == id)
+}
+
+/// KV-2: the request `id` is over; the finished conversation is parked when another one's turn comes ([`enter`]).
+fn end_turns(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, id: u64, result: Result<&'static str>) {
+    if let Err(e) = &result {
+        eprintln!("astral: a request among {} failed: {e}", run.len());
+    }
+    if run.iter().any(|a| a.id == id && matches!(a.place, Place::Aside(_))) && !activate(b, run, id) {
+        return;
+    }
+    let Some(i) = index(run, id) else { return };
+    let mut a = run.remove(i);
+    if let Place::Host(p) = std::mem::replace(&mut a.place, Place::Here) {
+        let (h, held) = *p;
+        if let Some(ht) = b.park.as_mut().and_then(|p| p.host.as_mut()) {
+            h.release(&mut ht.hs);
+        }
+        if let Some(Err(e)) = b.pc.as_mut().map(|pc| pc.chain_of(held)) {
+            eprintln!("astral: {e}");
+        }
+        drop_turn(b, a, result);
+        return;
+    }
+    let failed = result.is_err();
+    if let Some(p) = b.park.as_mut() {
+        p.bg = a.job.class == Class::Background;
+    }
+    finish(b, &mut a, result);
+    if failed && let Err(e) = b.s.reset() {
+        // An open step or a poisoned state ends with it, so that another conversation can take the session over.
+        eprintln!("astral: reset after a failed request: {e}");
+    }
+    after_job(b, rx);
+    let next = run.iter().find(|a| matches!(a.place, Place::Aside(_))).map(|a| a.id);
+    if let Some(id) = next {
+        activate(b, run, id);
+    }
+}
+
+/// KV-2: ends a request whose state is gone or was never the session's.
+fn drop_turn(b: &Backend, a: Active, result: Result<&'static str>) {
+    trace_end(b, &a.job, result.as_ref().ok().copied().unwrap_or("error"), &a.st, 0);
+    if let Err(e) = result {
+        eprintln!("astral: a request failed without a state: {e}");
+        let _ = a.job.tx.send(Event::Error(e.to_string()));
+    }
+}
+
+/// KV-2: the session runs on `slot` and `held` from here. What it ran on waits aside when it is a running request's; a finished
+/// conversation's is parked where it is when a later request can continue it.
+fn enter(b: &mut Backend, run: &mut [Active], mut slot: StateSlot, mut held: Held) -> Result<()> {
+    let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
+    if let Some(a) = run.iter_mut().find(|a| matches!(a.place, Place::Here)) {
+        b.s.exchange_state(&mut slot)?;
+        pc.exchange(&mut held);
+        a.place = Place::Aside(Box::new(Kept { slot, held }));
+        return Ok(());
+    }
+    let keep = pc.parkable(&b.s).is_some() || pc.rewindable(&b.s);
+    let old = b.s.swap_state(slot)?;
+    pc.exchange(&mut held);
+    let chain = pc.chain_of(held)?;
+    if keep {
+        park.ver += 1;
+        park.lanes.push(Lane { chain, state: Tier::Slot(old), used: park.clock, ver: park.ver, at: Instant::now(), bg: park.bg });
+    } else {
+        drop(chain);
+        b.s.release_state(old)?;
+    }
+    Ok(())
+}
+
+/// KV-2: the session runs on the state of `id`, which is on the device. False when that failed: the request is then over (its client told).
+fn activate(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> bool {
+    let Some(i) = index(run, id) else { return false };
+    let mut a = run.remove(i);
+    let r = match std::mem::replace(&mut a.place, Place::Here) {
+        Place::Here => Ok(()),
+        Place::Aside(k) => enter(b, run, k.slot, k.held),
+        p @ Place::Host(_) => {
+            a.place = p;
+            run.push(a);
+            return false;
+        }
+    };
+    match r {
+        Ok(()) => {
+            run.push(a);
+            true
+        }
+        Err(e) => {
+            drop_turn(b, a, Err(e));
+            false
+        }
+    }
+}
+
+/// KV-2: the running request `id`, between its turns, leaves the device for the host until there is room again. False when the host has no
+/// room for it either (nothing changed then).
+fn set_aside(b: &mut Backend, run: &mut [Active], id: u64) -> Result<bool> {
+    let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
+    let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(false) };
+    let Place::Aside(k) = &a.place else { return Ok(false) };
+    let h = loop {
+        let Some(ht) = park.host.as_mut() else { return Ok(false) };
+        if let Some(h) = b.s.slot_to_host(&k.slot, k.held.checkpoint(), &mut ht.hs, &ht.copy, true)? {
+            ht.copy.synchronize()?;
+            break h;
+        }
+        match park.victim(false) {
+            Some(j) => park.discard(j),
+            None if park.drop_shared() => {}
+            None => return Ok(false),
+        }
+    };
+    if let Place::Aside(k) = std::mem::replace(&mut a.place, Place::Here) {
+        // The marks are of a run that ends here; the checkpoint is in the host copy.
+        let mut chain = pc.chain_of(k.held)?;
+        drop(chain.take_checkpoint());
+        a.place = Place::Host(Box::new((h, Held::of(chain))));
+        b.s.release_state(k.slot)?;
+    }
+    a.since = Some(Instant::now());
+    a.st.suspends.0 += 1;
+    Ok(true)
+}
+
+/// KV-2: the parked conversation that leaves the device last, after running background requests: the interactive one used last, while
+/// no interactive request runs.
+fn firm(park: &Park, run: &[Active]) -> Option<usize> {
+    let stay = |l: &Lane| l.on_device() && stays(park.clock, l.used, l.bg);
+    let idle = !run.iter().any(|a| a.job.class == Class::Interactive);
+    park.lanes.iter().enumerate().filter(|(_, l)| idle && stay(l)).max_by_key(|(_, l)| l.used).map(|(i, _)| i)
+}
+
+/// KV-2: one conversation off the device, for a request of the class: parked ones first ([`first_out`]) up to the [`firm`] one, then
+/// running background requests (the newest first), then the firm one, then, for an interactive request, the newest other
+/// interactive one. False when there is none.
+fn space(b: &mut Backend, run: &mut [Active], class: Class) -> Result<bool> {
+    let park = b.park.as_mut().ok_or_else(no_pool)?;
+    let lane = park.victim(true);
+    if lane.is_some() && lane != firm(park, run) {
+        return park.demote_one(&b.s);
+    }
+    let newest = |run: &[Active], c: Class| run.iter().filter(|a| a.job.class == c && matches!(a.place, Place::Aside(_))).map(|a| a.id).max();
+    if let Some(id) = newest(run, Class::Background)
+        && set_aside(b, run, id)?
+    {
         return Ok(true);
     }
-    if let Some(pc) = b.pc.as_mut() {
-        match &result {
-            Ok(f) if *f != "cancelled" => pc.finished(&b.s, &job.prompt, &st.tokens),
-            _ => pc.forget(),
+    if lane.is_some() {
+        return b.park.as_mut().ok_or_else(no_pool)?.demote_one(&b.s);
+    }
+    match newest(run, Class::Interactive).filter(|_| class == Class::Interactive) {
+        Some(id) => set_aside(b, run, id),
+        None => Ok(false),
+    }
+}
+
+/// KV-2: the session's K / V rows below `rows` mapped, others leaving the device for them ([`space`]); false when that does not suffice.
+fn make_rows(b: &mut Backend, run: &mut [Active], rows: usize, class: Class) -> Result<bool> {
+    while !b.s.reserve_rows(rows)? {
+        if !space(b, run, class)? {
+            return Ok(false);
         }
-        st.marks = pc.marks();
     }
-    st.host_rows = astral_model::qwen4::session::take_host_rows();
-    st.pool_n = b.park.as_ref().map_or(0, |p| p.pool.len());
-    st.io_read = io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
-    end(result.as_ref().ok().copied().unwrap_or("error"), &st, if reset { b.s.committed() } else { 0 });
-    let finish = result?;
-    if finish != "cancelled" {
-        let _ = job.tx.send(Event::Done { finish, cached: st.reused });
-        // Q4-25: the conversation the state now holds, for the waiting jobs' costs.
-        let mut held = job.prompt.clone();
-        held.extend_from_slice(&st.tokens);
-        held.truncate(b.s.committed() as usize);
-        b.remember(prefix_marks(&held));
+    Ok(true)
+}
+
+/// KV-2: pool room for the session's device checkpoint while it has none. Without it the checkpoint is made beside the pool, which
+/// works but takes device memory nobody counted: only when nothing can leave.
+fn make_checkpoint_room(b: &mut Backend, run: &mut [Active], class: Class) -> Result<()> {
+    while !b.pc.as_ref().is_some_and(PrefixCache::has_checkpoint) && b.s.pool_bytes().0 < b.s.pool_fixed().0 {
+        if !space(b, run, class)? {
+            eprintln!("astral: no pool room for a checkpoint; it is made beside the pool");
+            break;
+        }
     }
-    Ok(false)
+    Ok(())
+}
+
+/// KV-2: an empty state beside the others, as [`make_rows`].
+fn make_state(b: &mut Backend, run: &mut [Active], class: Class) -> Result<Option<StateSlot>> {
+    loop {
+        if let Some(sl) = b.s.fresh_state()? {
+            return Ok(Some(sl));
+        }
+        if !space(b, run, class)? {
+            return Ok(None);
+        }
+    }
+}
+
+/// KV-2: pool bytes a request of the class can get now: the free ones and those of what [`space`] would move for it, except that a new
+/// background request moves no running one and not the [`firm`] conversation; less what the running ones on the device still take: rows
+/// to grow by, and the checkpoint of one that has none yet (it is made in the prefill).
+fn room(b: &Backend, run: &[Active], class: Class) -> usize {
+    let Some(park) = b.park.as_ref() else { return 0 };
+    let any = class == Class::Interactive;
+    let last = firm(park, run).filter(|_| !any);
+    let lanes: usize = park.lanes.iter().enumerate().filter(|&(i, _)| Some(i) != last).map(|(_, l)| l.bytes()).sum();
+    let aside = |a: &Active| match &a.place {
+        Place::Aside(k) if any && a.job.class == Class::Background => k.slot.bytes(),
+        _ => 0,
+    };
+    let (ck, rows) = (b.s.pool_fixed().0, b.s.pool_need(ROWS_AHEAD) - b.s.pool_need(0));
+    let takes = |a: &Active| match &a.place {
+        Place::Here => rows + if b.pc.as_ref().is_some_and(PrefixCache::has_checkpoint) { 0 } else { ck },
+        Place::Aside(k) => rows + if k.held.checkpoint().is_some() { 0 } else { ck },
+        Place::Host(_) => 0,
+    };
+    let growth: usize = run.iter().map(takes).sum();
+    (b.s.pool_bytes().0 + lanes + run.iter().map(aside).sum::<usize>()).saturating_sub(growth)
+}
+
+/// KV-2: takes jobs from the queue while one may run beside those running: at most [`Turns::max`], a place always left for an
+/// interactive one, and only when its prompt has room.
+fn admit(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) {
+    let max = b.turns.as_ref().map_or(1, |t| t.max);
+    while !run.is_empty() && run.len() < max {
+        let bg = run.iter().filter(|a| a.job.class == Class::Background).count();
+        let rooms = [Class::Interactive, Class::Background].map(|c| room(b, run, c));
+        let fits = |j: &Job| {
+            let bgj = j.class == Class::Background;
+            !(bgj && bg + 1 >= max) && b.s.pool_need(j.prompt.len() + ROWS_AHEAD) <= rooms[usize::from(bgj)]
+        };
+        let Some(job) = rx.try_recv(fits) else { return };
+        if over_already(b, &job) {
+            continue;
+        }
+        let mut a = new_turn(b, run, job);
+        match begin_beside(b, run, &mut a) {
+            Ok(()) => run.push(a),
+            Err(e) if a.began => {
+                finish(b, &mut a, Err(e));
+                if let Err(e) = b.s.reset() {
+                    eprintln!("astral: reset after a failed request: {e}");
+                }
+                after_job(b, rx);
+            }
+            Err(e) => drop_turn(b, a, Err(e)),
+        }
+    }
+}
+
+/// KV-2: [`begin`] beside running requests: the session goes over to a state for `a` (the parked conversation its prompt continues, a
+/// shared prefix, or an empty one).
+fn begin_beside(b: &mut Backend, run: &mut [Active], a: &mut Active) -> Result<()> {
+    let t = Instant::now();
+    let class = a.job.class;
+    let none = || AstralError::Invalid("the KV pool has no room for the request".into());
+    let park = b.park.as_mut().ok_or_else(no_pool)?;
+    park.clock += 1;
+    (park.moves, park.split_ms) = ((0, 0), (0.0, 0.0));
+    park.upkeep(true);
+    let best = park.lanes.iter().map(|l| (l.hit(&a.job.prompt), l.ver)).filter(|&(h, _)| h > 0).max();
+    let shared = longest_prefix(park.pool.iter().map(|e| e.tokens.as_slice()), &a.job.prompt).filter(|&(h, _)| best.is_none_or(|(b, _)| h > b));
+    let shared = shared.map(|(_, i)| {
+        park.pool[i].at = t;
+        park.pool[i].tokens.clone()
+    });
+    let ver = best.map(|(_, v)| v).filter(|_| shared.is_none());
+    let find = |park: &Park| ver.and_then(|v| park.lanes.iter().position(|l| l.ver == v));
+    if let Some(i) = find(park) {
+        // Marked used, so that others leave the device before it.
+        (park.lanes[i].used, park.lanes[i].bg) = (park.clock, false);
+    }
+    let mut host = None;
+    let (slot, held) = match find(park).filter(|&i| matches!(park.lanes[i].state, Tier::Slot(_))).map(|i| park.lanes.remove(i)) {
+        Some(Lane { chain, state: Tier::Slot(sl), .. }) => {
+            a.st.park = "switched";
+            (sl, Held::of(chain))
+        }
+        _ => (make_state(b, run, class)?.ok_or_else(none)?, Held::default()),
+    };
+    enter(b, run, slot, held)?;
+    a.began = true;
+    let park = b.park.as_mut().ok_or_else(no_pool)?;
+    if let Some(l) = find(park).map(|i| park.lanes.remove(i)) {
+        match l {
+            Lane { chain, state: Tier::Host(h), .. } => host = Some((chain, h)),
+            l => park.lanes.push(l),
+        }
+    }
+    if let Some((chain, h)) = host {
+        let ok = make_rows(b, run, h.pos() as usize, class);
+        let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
+        if !matches!(ok, Ok(true)) {
+            if let Some(ht) = park.host.as_mut() {
+                h.release(&mut ht.hs);
+            }
+            return Err(ok.err().unwrap_or_else(none));
+        }
+        a.st.park = if lane_back(&mut b.s, pc, park, chain, h)? { "switched-host" } else { "unpark-failed" };
+    } else if let Some(tokens) = shared {
+        if !make_rows(b, run, tokens.len(), class)? {
+            return Err(none());
+        }
+        let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
+        a.st.park = if shared_back(&mut b.s, pc, park, tokens)? { "switched-pool" } else { "unpark-failed" };
+    }
+    a.st.park_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (n, how) = b.pc.as_mut().ok_or_else(no_pool)?.begin(&mut b.s, &a.job.prompt)?;
+    let t = Instant::now();
+    if !make_rows(b, run, a.job.prompt.len() + ROWS_AHEAD, class)? {
+        return Err(none());
+    }
+    let (st, park) = (&mut a.st, b.park.as_ref().ok_or_else(no_pool)?);
+    st.grow_ms = t.elapsed().as_secs_f64() * 1e3;
+    ((st.lanes, st.host), st.moves, st.split_ms) = (park.stats(), park.moves, park.split_ms);
+    (st.reuse, st.reused) = (how, n);
+    st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    a.ph = Phase::Prefill(Prefill::new(Some(park), &a.job, n));
+    Ok(())
+}
+
+/// KV-2: the longest waiting request on the host (interactive ones first) back on the device once it has room to go on, or, when no
+/// other is on the device, whatever has to leave for it.
+fn back_from_host(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) {
+    while let Some((class, id, pos)) = run
+        .iter()
+        .filter_map(|a| match &a.place {
+            // In its prefill it needs the rows of its whole prompt.
+            Place::Host(p) => Some((a.job.class, a.id, (p.0.pos() as usize).max(a.job.prompt.len()))),
+            _ => None,
+        })
+        .min()
+    {
+        let alone = run.iter().all(|a| matches!(a.place, Place::Host(_)));
+        if !alone && b.s.pool_need(pos + 2 * ROWS_AHEAD) > room(b, run, class) {
+            return;
+        }
+        if let Err(e) = resume(b, run, id) {
+            end_turns(b, rx, run, id, Err(e));
+        }
+    }
+}
+
+fn resume(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<()> {
+    let none = || AstralError::Invalid("the KV pool has no room for the request".into());
+    let Some(class) = index(run, id).map(|i| run[i].job.class) else { return Ok(()) };
+    let mut slot = make_state(b, run, class)?;
+    if slot.is_none() && !run.iter().any(|a| matches!(a.place, Place::Here)) {
+        // The conversation that just ended still holds the session's state: it goes rather than this one waits for ever.
+        b.pc.as_mut().ok_or_else(no_pool)?.forget();
+        b.s.reset()?;
+        slot = make_state(b, run, class)?;
+    }
+    let slot = slot.ok_or_else(none)?;
+    let Some(i) = index(run, id) else { return Ok(()) };
+    let mut a = run.remove(i);
+    let Place::Host(p) = std::mem::replace(&mut a.place, Place::Here) else {
+        run.push(a);
+        return Ok(());
+    };
+    let (h, held) = *p;
+    let r = enter(b, run, slot, held);
+    let entered = r.is_ok();
+    let r = r.and_then(|()| if make_rows(b, run, (h.pos() as usize).max(a.job.prompt.len()) + ROWS_AHEAD, class)? { Ok(()) } else { Err(none()) });
+    let mut ck = None;
+    let r = r.and_then(|()| match b.park.as_ref().and_then(|p| p.host.as_ref()) {
+        Some(ht) => b.s.unpark_host(&h, &ht.hs, &mut ck),
+        None => Err(no_pool()),
+    });
+    if let Some(ht) = b.park.as_mut().and_then(|p| p.host.as_mut()) {
+        h.release(&mut ht.hs);
+    }
+    if !entered {
+        drop_turn(b, a, r.map(|()| "error"));
+        return Ok(());
+    }
+    a.vt = level(run, class).max(a.vt);
+    a.st.suspends.1 += a.since.take().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    run.push(a);
+    r?;
+    b.pc.as_mut().ok_or_else(no_pool)?.put_checkpoint(ck)
+}
+
+/// KV-2: one launch or one round of the request whose turn it is.
+fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) {
+    let tmax = b.s.tmax();
+    let (ids, t): (Vec<u64>, Vec<Turn>) = run
+        .iter()
+        .filter(|a| !matches!(a.place, Place::Host(_)))
+        .map(|a| {
+            let prefill = match &a.ph {
+                Phase::Prefill(p) => Some((p.left(a.job.prompt.len(), tmax), a.job.queued.elapsed())),
+                Phase::Decode(_) => None,
+            };
+            (a.id, Turn { class: a.job.class, vt: a.vt, prefill })
+        })
+        .unzip();
+    let Some(id) = b.turns.as_mut().and_then(|x| x.next(&t)).map(|i| ids[i]) else { return };
+    if !activate(b, run, id) {
+        return;
+    }
+    let Some(i) = index(run, id) else { return };
+    let (class, prefill) = (run[i].job.class, matches!(run[i].ph, Phase::Prefill(_)));
+    let at = b.s.committed() as usize;
+    if !prefill && b.s.rows_ready() < (at + ROWS_ROUND).min(b.s.capacity as usize) {
+        match make_rows(b, run, at + ROWS_AHEAD, class) {
+            Ok(true) => {}
+            // No room to go on: another one's turn, and this one waits on the host.
+            Ok(false) => {
+                let next = run.iter().find(|a| matches!(a.place, Place::Aside(_))).map(|a| a.id);
+                let gone = next.is_some_and(|n| activate(b, run, n)) && matches!(set_aside(b, run, id), Ok(true));
+                if !gone {
+                    end_turns(b, rx, run, id, Err(AstralError::Invalid("the KV pool has no room for the request to go on".into())));
+                }
+                return;
+            }
+            Err(e) => return end_turns(b, rx, run, id, Err(e)),
+        }
+    }
+    if prefill && let Err(e) = make_checkpoint_room(b, run, class) {
+        return end_turns(b, rx, run, id, Err(e));
+    }
+    let n = run.len();
+    let Some(a) = run.iter_mut().find(|a| a.id == id) else { return };
+    let t = Instant::now();
+    let r = advance(b, a, &|_, _| false);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let st = &mut a.st;
+    (st.turns, st.sessions) = (st.turns + 1, st.sessions.max(n));
+    *(if prefill { &mut st.own_ms.0 } else { &mut st.own_ms.1 }) += ms;
+    if let Some(x) = b.turns.as_mut() {
+        a.vt += x.charge(class, prefill, ms);
+    }
+    match r {
+        Ok(None) => {}
+        Ok(Some(f)) => end_turns(b, rx, run, id, Ok(f)),
+        Err(e) => end_turns(b, rx, run, id, Err(e)),
+    }
 }
 
 /// Q4-21: sends a speculative round's accepted drafts and then `next` until the request ends; returns how many drafts the
@@ -1582,231 +2288,247 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
     Ok((next, fin))
 }
 
-fn run_tokens(b: &mut Backend, job: &Job, st: &mut Stats, start: usize, gate: &dyn Fn(usize) -> bool) -> Result<&'static str> {
-    let Backend { s, block, pc, park, gpu_sample, spec_sample, spec_lead, lookup, .. } = b;
-    let (gpu_sample, spec_sample, spec_lead, lookup) = (*gpu_sample, *spec_sample, *spec_lead, *lookup);
-    let block = *block as u64;
-    // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the prompt tokens left (launches of tmax).
-    let (launches, tmax) = (Cell::new(0usize), s.tmax());
-    let stop = || {
-        if job.cancel.load(Ordering::Relaxed) {
-            return true;
+/// What a prefill launch came to.
+enum Launched {
+    More,
+    Done,
+    /// Not made: a cancel, or the job gave way.
+    Stopped,
+}
+
+/// A request's prefill, one launch at a time.
+struct Prefill {
+    /// The prompt tokens the state held at the start, and the launches asked for since.
+    first: usize,
+    launches: usize,
+    /// Q4-26 (`ASTRAL_Q4_PREFIX_POOL`): a prompt is prefilled to each end of its leading system turns that the state does not hold
+    /// yet, one after another, and the state at each is stored as a shared prefix (when the pool has none of it), so that a new
+    /// conversation of the same client starts from the longest it shares. A request that starts from the pool prefills the rest in
+    /// the same launches as one that stored it.
+    anchors: Vec<usize>,
+    next: usize,
+    /// Where the part being prefilled starts, its launches, and whether it is the last part (the rest of the prompt).
+    start: usize,
+    run: Option<PrefillRun>,
+    rest: bool,
+    endp: Option<usize>,
+    t0: Instant,
+}
+
+impl Prefill {
+    /// Of `job`'s prompt after its first `start` tokens, which the state holds.
+    fn new(park: Option<&Park>, job: &Job, start: usize) -> Self {
+        let anchors = match park.filter(|p| p.pool_max > 0) {
+            Some(p) => job.anchors.iter().copied().filter(|&a| a >= p.pool_min && a < job.prompt.len()).collect(),
+            None => Vec::new(),
+        };
+        Prefill { first: start, launches: 0, anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() }
+    }
+
+    /// The prompt tokens left to prefill, as counted for the scheduler (launches of `tmax`).
+    fn left(&self, prompt: usize, tmax: usize) -> usize {
+        prompt.saturating_sub(self.first + self.launches * tmax)
+    }
+
+    fn plan(&mut self, s: &Session, pc: &Option<PrefixCache>, job: &Job) -> Result<PrefillRun> {
+        while self.anchors.get(self.next).is_some_and(|&a| a <= self.start) {
+            self.next += 1;
         }
-        let n = launches.get();
-        launches.set(n + 1);
-        gate(job.prompt.len().saturating_sub(start + n * tmax))
-    };
-    let t0 = Instant::now();
-    // Q4-26 (ASTRAL_Q4_PREFIX_POOL): a prompt is prefilled to each end of its leading system turns (`anchors`) that the state does
-    // not hold yet, one after another, and the state at each is stored as a shared prefix (when the pool has none of it), so that
-    // a new conversation of the same client starts from the longest it shares. A request that starts from the pool prefills the
-    // rest in the same launches as one that stored it.
-    let mut start = start;
-    if let Some(p) = park.as_mut().filter(|p| p.pool_max > 0) {
-        let min = p.pool_min;
-        let anchors: Vec<usize> = job.anchors.iter().copied().filter(|&a| a >= min && a < job.prompt.len()).collect();
-        for (i, &a) in anchors.iter().enumerate() {
-            if a <= start {
-                continue;
+        if let Some(&a) = self.anchors.get(self.next) {
+            return s.prefill_start(&job.prompt[self.start..a], &[]);
+        }
+        self.rest = true;
+        // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
+        // Q4-21 (ASTRAL_Q4_REUSE_END): and at the prefill's end point when it is not a grid point.
+        let (start, len) = (self.start, job.prompt.len());
+        let grid: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, len)).unwrap_or_default();
+        self.endp = pc.as_ref().and_then(|pc| pc.end_point(start, len)).filter(|p| !grid.contains(p));
+        let mut marks: Vec<usize> = grid.iter().copied().chain(self.endp).map(|m| m - start).collect();
+        marks.sort_unstable();
+        s.prefill_start(&job.prompt[start..], &marks)
+    }
+
+    fn launch(&mut self, s: &mut Session, pc: &mut Option<PrefixCache>, park: &mut Option<Park>, job: &Job, st: &mut Stats, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Launched> {
+        let mut run = match self.run.take() {
+            Some(r) => r,
+            None => self.plan(s, pc, job)?,
+        };
+        // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the prompt tokens left.
+        let left = self.left(job.prompt.len(), s.tmax());
+        if job.cancel.load(Ordering::Relaxed) || {
+            self.launches += 1;
+            gate(job, left)
+        } {
+            s.drop_staged();
+            return Ok(Launched::Stopped);
+        }
+        let mark = s.prefill_next(&mut run)?;
+        if let (Some(o), Some(pc)) = (mark.filter(|_| self.rest), pc.as_mut()) {
+            let at = self.start + o;
+            let r = pc.mark(s, &job.prompt[..at], self.endp == Some(at));
+            if r.is_err() {
+                s.drop_staged();
             }
-            if s.prefill_until_marked(&job.prompt[start..a], &[], stop, &mut |_: &mut Session, _: usize| Ok(()))?.is_none() {
-                return Ok("cancelled");
-            }
-            // The state at an anchor fewer than `min` tokens before the next is not stored (that one holds almost all of it); the
+            r?;
+        }
+        if !run.is_done() {
+            self.run = Some(run);
+            return Ok(Launched::More);
+        }
+        if self.rest {
+            return Ok(Launched::Done);
+        }
+        if let (Some(&a), Some(p)) = (self.anchors.get(self.next), park.as_mut()) {
+            // The state at an anchor fewer than `pool_min` tokens before the next is not stored (that one holds almost all of it); the
             // prefill is split there all the same, so that every path to the rest runs the same launches.
-            let keep = anchors.get(i + 1).is_none_or(|&n| n - a >= min);
+            let keep = self.anchors.get(self.next + 1).is_none_or(|&n| n - a >= p.pool_min);
             let t = Instant::now();
             let stored = keep && p.store(s, &job.prompt[..a])?;
             st.pool = if stored || st.pool == "stored" { "stored" } else { "split" };
             st.pool_ms += t.elapsed().as_secs_f64() * 1e3;
-            start = a;
+            self.start = a;
         }
+        Ok(Launched::More)
     }
-    let start = start;
-    // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
-    // Q4-21 (ASTRAL_Q4_REUSE_END): and at the prefill's end point when it is not a grid point.
-    let grid: Vec<usize> = pc.as_ref().map(|pc| pc.mark_points(start, job.prompt.len())).unwrap_or_default();
-    let endp = pc.as_ref().and_then(|pc| pc.end_point(start, job.prompt.len())).filter(|p| !grid.contains(p));
-    let mut marks: Vec<usize> = grid.iter().copied().chain(endp).map(|m| m - start).collect();
-    marks.sort_unstable();
-    let mut on_mark = |s: &mut Session, o: usize| match pc.as_mut() {
-        Some(pc) => pc.mark(s, &job.prompt[..start + o], endp == Some(start + o)),
-        None => Ok(()),
-    };
-    // Q4-18: the state already holds the prompt's first `start` tokens.
-    let rest = &job.prompt[start..];
-    let cap = u64::from(s.capacity);
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-    if let Some((temp, top_p, seed)) = job.sampling {
-        let sp = Sampling { temp, top_p, top_k: job.top_k, seed };
-        let span = sp.span();
-        st.mode = "plain-sampled";
-        let Some(l) = s.prefill_until_marked(rest, &marks, stop, &mut on_mark)? else { return Ok("cancelled") };
+}
+
+/// A request's decode, one round at a time: a plain step, or a speculative round (anchor and drafts verified in one launch).
+struct Decode {
+    /// The last token sent, not in the state yet; the finish once the request is over.
+    t: u32,
+    fin: Option<&'static str>,
+    /// None: greedy.
+    sp: Option<Sampling>,
+    spec: bool,
+    /// Plain steps still to make before the speculative rounds (Q4-21 `ASTRAL_Q4_SPEC_SAMPLE_LEAD`).
+    lead: usize,
+    lk: Option<Lookup>,
+    td: Instant,
+}
+
+impl Decode {
+    /// After the prefill's last launch (begun at `t0`): the first token.
+    fn start(s: &mut Session, pc: &mut Option<PrefixCache>, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
+        let sp = job.sampling.map(|(temp, top_p, seed)| Sampling { temp, top_p, top_k: job.top_k, seed });
+        let (greedy, row) = match &sp {
+            None => (s.greedy_last()?, Vec::new()),
+            Some(_) => (0, s.logits_row(0)?),
+        };
         if let Some(pc) = pc.as_mut() {
             pc.prefilled(s, &job.prompt)?;
         }
-        st.prefill_ms = ms(t0);
+        st.prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
         let td = Instant::now();
-        let (w, mass) = sp.dist(host_cands(&l, span));
-        let mut t = pick(&w, unit(seed, s.committed()) * mass);
+        let mut t = match &sp {
+            None => greedy,
+            Some(sp) => {
+                let (w, mass) = sp.dist(host_cands(&row, sp.span()));
+                pick(&w, unit(sp.seed, s.committed()) * mass)
+            }
+        };
         let mut fin = emit(job, st, t);
         if fin == Some("budget") {
-            (t, fin) = force_close(s, job, st, t, Some(&sp))?;
+            (t, fin) = force_close(s, job, st, t, sp.as_ref())?;
         }
-        if spec_sample && job.use_draft && s.draft().is_some() {
-            st.mode = "spec-sampled";
-            for _ in 0..spec_lead {
-                if fin.is_some() {
-                    break;
-                }
-                round_room(park, s)?;
-                if s.committed() >= cap {
-                    fin = Some("length");
-                    break;
-                }
-                t = sampled_step(s, st, &sp, gpu_sample, t)?;
-                fin = emit(job, st, t);
-                if fin == Some("budget") {
-                    (t, fin) = force_close(s, job, st, t, Some(&sp))?;
-                }
-            }
-            let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
-            while fin.is_none() {
-                round_room(park, s)?;
-                if s.committed() + block > cap {
-                    fin = Some("length");
-                    break;
-                }
-                let tp = st.round_log.is_some().then(Instant::now);
-                let hit = lk.as_mut().and_then(|l| l.propose(&st.tokens));
-                let looked = hit.is_some();
-                let drafts = match hit {
-                    Some(d) => d,
-                    None => s.propose(t, None)?,
-                };
-                let tv = tp.map(|_| Instant::now());
-                let mut step = Vec::with_capacity(drafts.len() + 1);
-                step.push(t);
-                step.extend_from_slice(&drafts);
-                let c0 = s.committed();
-                let rows = s.verify_rows(&step)?;
-                let found = if gpu_sample { Some(s.cand_rows(rows, span, sp.top_k as usize)?) } else { None };
-                let mut acc = 0;
-                let mut next = 0;
-                for i in 0..rows {
-                    let row = match &found {
-                        Some(f) => match &f[i] {
-                            (m, Some(c)) => (*m, c.clone()),
-                            (_, None) => {
-                                st.sample_full_rows += 1;
-                                host_cands(&s.logits_row(i)?, span)
-                            }
-                        },
-                        None => host_cands(&s.logits_row(i)?, span),
-                    };
-                    let (w, mass) = sp.dist(row);
-                    let pos = c0 + i as u64 + 1;
-                    match drafts.get(i) {
-                        Some(&d) => match judge(&w, mass, d, seed, pos) {
-                            None => acc += 1,
-                            Some(x) => {
-                                next = x;
-                                break;
-                            }
-                        },
-                        None => next = pick(&w, unit(seed, pos) * mass),
-                    }
-                }
-                t = next;
-                let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
-                s.commit(kept)?;
-                let spent = (fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { t });
-                st.rounds += 1;
-                st.accepted += acc;
-                log_round(st, c0, drafts, acc, kept, looked, tp, tv);
-                if let Some(last) = spent {
-                    (t, fin) = force_close(s, job, st, last, Some(&sp))?;
-                }
-            }
-            st.decode_ms = ms(td);
-            return Ok(fin.unwrap_or("length"));
-        }
-        while fin.is_none() {
-            round_room(park, s)?;
-            if s.committed() >= cap {
-                fin = Some("length");
-                break;
-            }
-            t = sampled_step(s, st, &sp, gpu_sample, t)?;
-            fin = emit(job, st, t);
-            if fin == Some("budget") {
-                (t, fin) = force_close(s, job, st, t, Some(&sp))?;
-            }
-        }
-        st.decode_ms = ms(td);
-        return Ok(fin.unwrap_or("length"));
+        let spec = job.use_draft && s.draft().is_some() && (sp.is_none() || k.spec_sample);
+        st.mode = match (sp.is_some(), spec) {
+            (true, true) => "spec-sampled",
+            (true, false) => "plain-sampled",
+            (false, true) => "spec",
+            (false, false) => "plain",
+        };
+        let limit = (job.prompt.len() + job.max_tokens).min(s.capacity as usize);
+        let lk = k.lookup.filter(|_| spec).map(|(n, min)| Lookup::new(n, min, (k.block - 1) as usize, &job.prompt, limit));
+        let lead = if spec && sp.is_some() { k.spec_lead } else { 0 };
+        Ok(Decode { t, fin, sp, spec, lead, lk, td })
     }
-    let Some(mut t) = s.prefill_greedy_until_marked(rest, &marks, stop, &mut on_mark)? else { return Ok("cancelled") };
-    if let Some(pc) = pc.as_mut() {
-        pc.prefilled(s, &job.prompt)?;
-    }
-    st.prefill_ms = ms(t0);
-    let td = Instant::now();
-    let mut fin = emit(job, st, t);
-    if fin == Some("budget") {
-        (t, fin) = force_close(s, job, st, t, None)?;
-    }
-    if job.use_draft && s.draft().is_some() {
-        st.mode = "spec";
-        let mut lk = lookup.map(|(n, min)| Lookup::new(n, min, (block - 1) as usize, &job.prompt, (job.prompt.len() + job.max_tokens).min(cap as usize)));
-        while fin.is_none() {
-            round_room(park, s)?;
-            if s.committed() + block > cap {
-                fin = Some("length");
-                break;
-            }
-            let c0 = s.committed();
-            let tp = st.round_log.is_some().then(Instant::now);
-            let hit = lk.as_mut().and_then(|l| l.propose(&st.tokens));
-            let looked = hit.is_some();
-            let drafts = match hit {
-                Some(d) => d,
-                None => s.propose(t, None)?,
-            };
-            let tv = tp.map(|_| Instant::now());
-            let mut step = Vec::with_capacity(drafts.len() + 1);
-            step.push(t);
-            step.extend_from_slice(&drafts);
-            let choice = s.verify_greedy(&step)?;
-            let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
-            t = choice[acc];
-            let kept = emit_round(job, st, &drafts[..acc], t, &mut fin);
-            s.commit(kept)?;
-            let spent = (fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { t });
-            st.rounds += 1;
-            st.accepted += acc;
-            log_round(st, c0, drafts, acc, kept, looked, tp, tv);
-            if let Some(last) = spent {
-                (t, fin) = force_close(s, job, st, last, None)?;
-            }
+
+    fn round(&mut self, s: &mut Session, park: &mut Option<Park>, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+        round_room(park, s)?;
+        let spec = self.spec && self.lead == 0;
+        if s.committed() + if spec { k.block } else { 1 } > u64::from(s.capacity) {
+            self.fin = Some("length");
+            return Ok(());
         }
-    } else {
-        st.mode = "plain";
-        while fin.is_none() {
-            round_room(park, s)?;
-            if s.committed() >= cap {
-                fin = Some("length");
-                break;
+        if spec {
+            return self.spec_round(s, job, st, k);
+        }
+        self.lead = self.lead.saturating_sub(1);
+        self.t = match &self.sp {
+            Some(sp) => sampled_step(s, st, sp, k.gpu_sample, self.t)?,
+            None => s.step_greedy(self.t)?,
+        };
+        self.fin = emit(job, st, self.t);
+        if self.fin == Some("budget") {
+            (self.t, self.fin) = force_close(s, job, st, self.t, self.sp.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn spec_round(&mut self, s: &mut Session, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+        let c0 = s.committed();
+        let tp = st.round_log.is_some().then(Instant::now);
+        let hit = self.lk.as_mut().and_then(|l| l.propose(&st.tokens));
+        let looked = hit.is_some();
+        let drafts = match hit {
+            Some(d) => d,
+            None => s.propose(self.t, None)?,
+        };
+        let tv = tp.map(|_| Instant::now());
+        let mut step = Vec::with_capacity(drafts.len() + 1);
+        step.push(self.t);
+        step.extend_from_slice(&drafts);
+        let (acc, next) = match &self.sp {
+            None => {
+                let choice = s.verify_greedy(&step)?;
+                let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
+                (acc, choice[acc])
             }
-            t = s.step_greedy(t)?;
-            fin = emit(job, st, t);
-            if fin == Some("budget") {
-                (t, fin) = force_close(s, job, st, t, None)?;
-            }
+            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &step, c0)?,
+        };
+        self.t = next;
+        let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);
+        s.commit(kept)?;
+        let spent = (self.fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { next });
+        st.rounds += 1;
+        st.accepted += acc;
+        log_round(st, c0, drafts, acc, kept, looked, tp, tv);
+        if let Some(last) = spent {
+            (self.t, self.fin) = force_close(s, job, st, last, self.sp.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+/// Q4-21: a sampled speculative round's verify of `step` (the anchor, then the drafts) from position `c0`: how many drafts are accepted
+/// and the token after them.
+fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, step: &[u32], c0: u64) -> Result<(usize, u32)> {
+    let (span, drafts) = (sp.span(), &step[1..]);
+    let rows = s.verify_rows(step)?;
+    let found = if gpu { Some(s.cand_rows(rows, span, sp.top_k as usize)?) } else { None };
+    let mut acc = 0;
+    for i in 0..rows {
+        let row = match &found {
+            Some(f) => match &f[i] {
+                (m, Some(c)) => (*m, c.clone()),
+                (_, None) => {
+                    st.sample_full_rows += 1;
+                    host_cands(&s.logits_row(i)?, span)
+                }
+            },
+            None => host_cands(&s.logits_row(i)?, span),
+        };
+        let (w, mass) = sp.dist(row);
+        let pos = c0 + i as u64 + 1;
+        match drafts.get(i) {
+            Some(&d) => match judge(&w, mass, d, sp.seed, pos) {
+                None => acc += 1,
+                Some(x) => return Ok((acc, x)),
+            },
+            None => return Ok((acc, pick(&w, unit(sp.seed, pos) * mass))),
         }
     }
-    st.decode_ms = ms(td);
-    Ok(fin.unwrap_or("length"))
+    Ok((acc, 0))
 }
 
 /// A uniform draw in [0, 1) from the seed and the position (SplitMix64).
@@ -1924,10 +2646,13 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_round, first_out, first_to_go, host_cands, judge, log_round, longest_prefix, oldest, pick, round_log_json, unit, CopyState, Lookup, Sampling, Stats, PARK_STALE};
+    use super::{
+        emit_round, first_out, first_to_go, host_cands, judge, log_round, longest_prefix, oldest, pick, round_log_json, unit, Class, CopyState, Lookup, Sampling, Stats, Turn, Turns, PARK_STALE,
+    };
     use crate::engine::{Event, Job};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     #[test]
     fn a_prompt_starts_from_the_longest_shared_prefix_it_extends() {
@@ -1942,6 +2667,41 @@ mod tests {
         let later = t + std::time::Duration::from_secs(1);
         assert_eq!(oldest([later, t, later].into_iter()), Some(1));
         assert_eq!(oldest(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn interactive_requests_get_their_share_of_the_turns() {
+        // KV-2: one interactive decode beside three background ones, rounds of 8 ms: it gets 65% of the time, they a third of the
+        // rest each; alone in its class, a class takes everything and saves up nothing meanwhile.
+        let run = |n: usize, class: &[Class], prefill: Option<usize>, x: &mut Turns| {
+            let mut used = vec![0.0; class.len()];
+            let mut vt = vec![0.0; class.len()];
+            for _ in 0..n {
+                let t: Vec<Turn> = class.iter().zip(&vt).enumerate().map(|(i, (&class, &vt))| Turn { class, vt, prefill: (prefill == Some(i)).then_some((100_000, Duration::ZERO)) }).collect();
+                let i = x.next(&t).unwrap();
+                let ms = if prefill == Some(i) { 330.0 } else { 8.0 };
+                vt[i] += x.charge(class[i], prefill == Some(i), ms);
+                used[i] += ms;
+            }
+            let sum: f64 = used.iter().sum();
+            used.into_iter().map(|u| u / sum).collect::<Vec<_>>()
+        };
+        let (it, bg) = (Class::Interactive, Class::Background);
+        let new = || Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0 };
+        let u = run(4000, &[bg, it, bg, bg], None, &mut new());
+        assert!((u[1] - 0.65).abs() < 0.01 && [0, 2, 3].iter().all(|&i: &usize| (u[i] - 0.35 / 3.0).abs() < 0.01), "{u:?}");
+        // A background prefill does not take the interactive decode's share.
+        let u = run(4000, &[it, bg], Some(1), &mut new());
+        assert!((u[0] - 0.65).abs() < 0.02, "{u:?}");
+        // Within a class a prefill gets two thirds beside a decode.
+        let u = run(4000, &[it, it], Some(0), &mut new());
+        assert!((u[0] - 2.0 / 3.0).abs() < 0.02, "{u:?}");
+        // After background work alone, a new interactive request does not make up for time it did not wait.
+        let mut x = new();
+        run(1000, &[bg], None, &mut x);
+        let u = run(1000, &[bg, it], None, &mut x);
+        assert!((u[1] - 0.65).abs() < 0.02, "{u:?}");
+        assert!(new().next(&[]).is_none());
     }
 
     #[test]

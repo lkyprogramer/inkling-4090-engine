@@ -1662,6 +1662,9 @@ pub struct StateSlot {
     resets: u64,
     execs: Vec<((usize, usize, bool), astral_gpu::GraphExec)>,
     draft_graph: Option<astral_gpu::GraphExec>,
+    /// KV-2: the snapshot's chunk lists for this state's addresses, and a prefill's next rows built ahead.
+    snap_batch: Option<SnapBatch>,
+    staged: Option<Staged>,
     mem: SlotMem,
 }
 
@@ -1987,6 +1990,30 @@ pub struct PrefixCache {
     pending: bool,
     /// Recorded on the session's stream after a mark's device checkpoint; the copy stream waits for it (no host wait).
     ready: Option<Event>,
+    /// KV-2: no block is allocated beyond the reserved ones: a mark that finds none free is left out ([`PrefixCache::with_cap`]).
+    capped: bool,
+}
+
+/// KV-2 (`ASTRAL_Q4_SESSIONS`): what a [`PrefixCache`] knows of one running conversation, kept while another has its turn. Given back
+/// through the cache ([`PrefixCache::chain_of`]), which waits for the copies its marks may still be in.
+#[derive(Default)]
+pub struct Held {
+    hist: Option<Vec<u32>>,
+    ck_prompt: Vec<u32>,
+    ck: Option<Checkpoint>,
+    kv: Vec<u32>,
+    marks: Vec<HostCheckpoint>,
+}
+
+impl Held {
+    pub fn of(c: Chain) -> Self {
+        Held { hist: c.hist, ck_prompt: c.ck_prompt, ck: c.ck, kv: c.kv, marks: Vec::new() }
+    }
+
+    /// The prompt-end checkpoint, when it holds one.
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.ck.as_ref()
+    }
 }
 
 /// Q4-23 (`ASTRAL_Q4_PARK`): a parked conversation's [`PrefixCache`] part (without marks).
@@ -2217,6 +2244,46 @@ impl PrefixCache {
         Ok(())
     }
 
+    /// KV-2: exchanges what the cache knows of its conversation for `h`. No wait: a mark's host copy may go on.
+    pub fn exchange(&mut self, h: &mut Held) {
+        std::mem::swap(&mut self.hist, &mut h.hist);
+        std::mem::swap(&mut self.ck_prompt, &mut h.ck_prompt);
+        std::mem::swap(&mut self.ck, &mut h.ck);
+        std::mem::swap(&mut self.kv, &mut h.kv);
+        std::mem::swap(&mut self.marks, &mut h.marks);
+    }
+
+    /// KV-2: `h` as a parked conversation's chain, its marks' blocks back.
+    pub fn chain_of(&mut self, h: Held) -> Result<Chain> {
+        let w = self.settle();
+        self.pool.extend(h.marks.into_iter().map(|m| m.buf));
+        w?;
+        Ok(Chain { hist: h.hist, ck_prompt: h.ck_prompt, ck: h.ck, kv: h.kv })
+    }
+
+    /// KV-2: the prompt-end checkpoint of the cache's conversation back from the host.
+    pub fn put_checkpoint(&mut self, ck: Option<Checkpoint>) -> Result<()> {
+        self.settle()?;
+        self.ck = ck;
+        Ok(())
+    }
+
+    /// KV-2: whether the state `s` runs on can still go back to its last prompt's end (its tokens past it need not be known).
+    pub fn rewindable(&self, s: &Session) -> bool {
+        !self.ck_prompt.is_empty() && self.ck.as_ref().is_some_and(|c| c.resets == s.resets && c.pos <= s.pos)
+    }
+
+    /// KV-2: whether the device checkpoint exists (the next one is written into it).
+    pub fn has_checkpoint(&self) -> bool {
+        self.ck.is_some()
+    }
+
+    /// KV-2: marks only in the blocks [`PrefixCache::reserve`] allocated: several running conversations share them.
+    pub fn with_cap(mut self, on: bool) -> Self {
+        self.capped = on;
+        self
+    }
+
     /// After `prompt`'s prefill: the checkpoint at its end.
     pub fn prefilled(&mut self, s: &mut Session, prompt: &[u32]) -> Result<()> {
         self.settle()?;
@@ -2240,6 +2307,9 @@ impl PrefixCache {
         if ntail >= self.tails {
             let old: Vec<u32> = self.marks.iter().filter(|m| m.tail).take(ntail + 1 - self.tails).map(|m| m.pos).collect();
             self.drop_marks(|p| !old.contains(&(p as u32)));
+        }
+        if self.capped && self.pool.is_empty() {
+            return Ok(());
         }
         let buf = match self.pool.pop() {
             Some(b) if b.len() == floats => b,
@@ -2335,6 +2405,9 @@ impl PrefixCache {
     pub fn mark(&mut self, s: &mut Session, held: &[u32], end: bool) -> Result<()> {
         if s.committed() != held.len() as u64 {
             return Err(bad(format!("mark at {} with {} tokens held", s.committed(), held.len())));
+        }
+        if self.capped && self.pool.is_empty() {
+            return Ok(());
         }
         self.settle()?;
         self.ck_prompt.clear();
@@ -2608,6 +2681,27 @@ static HOST_ROWS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomic
 pub fn take_host_rows() -> (u64, f64, f64) {
     let [n, ns, max] = HOST_ROWS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     (n, ns as f64 / 1e6, max as f64 / 1e6)
+}
+
+/// KV-2: a prefill as its launches ([`Session::prefill_start`]).
+pub struct PrefillRun {
+    tokens: Vec<u32>,
+    marks: Vec<usize>,
+    /// Where each launch ends; the next one; the next mark.
+    ends: Vec<usize>,
+    at: usize,
+    next: usize,
+    /// The boundary it began at.
+    start: usize,
+    need: Option<usize>,
+    last: bool,
+    nl0: bool,
+}
+
+impl PrefillRun {
+    pub fn is_done(&self) -> bool {
+        self.at == self.ends.len()
+    }
 }
 
 pub struct Session {
@@ -3507,7 +3601,7 @@ impl Session {
         }
         self.kvp = Some(KvPool { blocks, shape, spare: Default::default(), alive: Arc::new(()), max });
         let sl = self.fresh_state()?.ok_or_else(|| bad("the block pool: no room for the first state".into()))?;
-        let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, resets, execs, mut draft_graph, mem } = sl;
+        let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, resets, execs, mut draft_graph, mem, .. } = sl;
         (self.gdn, self.qsa, self.ple_conv, self.ple_history) = (gdn, qsa, ple_conv, ple_history);
         (self.pos, self.txn, self.resets, self.graph.execs, self.mem) = (pos, txn, resets, execs, Some(mem));
         if let Some(d) = self.draft.as_mut() {
@@ -3531,6 +3625,14 @@ impl Session {
         self.kvp.as_ref().map_or((0, 0), |p| {
             let g = p.blocks.granule();
             (self.checkpoint_blocks(&p.shape, g) * g, p.shape.fixed_blocks * g)
+        })
+    }
+
+    /// KV-2: pool bytes of a conversation that holds `rows` rows, its prompt-end checkpoint included.
+    pub fn pool_need(&self, rows: usize) -> usize {
+        self.kvp.as_ref().map_or(0, |p| {
+            let (sh, g) = (&p.shape, p.blocks.granule());
+            (self.checkpoint_blocks(sh, g) + sh.fixed_blocks + 2 * sh.layers * sh.blocks(rows.min(self.capacity as usize), g)) * g
         })
     }
 
@@ -3618,6 +3720,8 @@ impl Session {
                     resets: 0,
                     execs: Vec::new(),
                     draft_graph: None,
+                    snap_batch: None,
+                    staged: None,
                     mem: SlotMem { range, rows: 0, _alive: p.alive.clone() },
                 }
             }
@@ -3641,6 +3745,24 @@ impl Session {
         }
         self.stream.synchronize()?;
         self.trim_rows(self.pos as usize)?;
+        self.exchange(&mut sl)?;
+        (self.staged, sl.staged) = (None, None);
+        self.poisoned = false;
+        Ok(sl)
+    }
+
+    /// KV-2 (`ASTRAL_Q4_SESSIONS`): runs on `sl` from here, the state it ran on left in `sl` as it is: no wait, no block given back and
+    /// nothing copied, so that running conversations can take turns round by round. Work still queued for the old state stays ahead
+    /// of the new one's on the session's stream. Refused, with nothing changed, inside a speculative step or after a failure.
+    pub fn exchange_state(&mut self, sl: &mut StateSlot) -> Result<()> {
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("exchange of states with an open step".into()));
+        }
+        self.exchange(sl)
+    }
+
+    fn exchange(&mut self, sl: &mut StateSlot) -> Result<()> {
         let Some(mem) = self.mem.as_mut() else { return Err(bad("no block pool".into())) };
         std::mem::swap(mem, &mut sl.mem);
         std::mem::swap(&mut self.gdn, &mut sl.gdn);
@@ -3654,10 +3776,15 @@ impl Session {
         if let Some(d) = self.draft.as_mut() {
             d.exchange(&mut sl.ring, &mut sl.draft_graph);
         }
+        if let Some(s) = self.snap.as_mut() {
+            std::mem::swap(&mut s.batch, &mut sl.snap_batch);
+        }
+        // Rows built ahead are used only for the same tokens after the same history; those already on the device (PF_PIN) sit in
+        // the launch buffers every state shares, which the next launch overwrites.
+        let ahead = self.staged.take().filter(|s| !s.preloaded);
+        self.staged = std::mem::replace(&mut sl.staged, ahead);
         self.pending.clear();
-        self.staged = None;
-        self.poisoned = false;
-        Ok(sl)
+        Ok(())
     }
 
     /// KV-1: a state no conversation needs: its blocks go back, its addresses and graphs are kept for the next one.
@@ -4980,6 +5107,26 @@ impl Session {
     /// each offset of `marks`. Marks are multiples of `tmax` except perhaps the last (Q4-21 ASTRAL_Q4_REUSE_END_IN): the
     /// launches then restart there, the tokens after it in launches of `tmax` of their own.
     fn prefill_chunks(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, mut on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<bool> {
+        let mut run = self.prefill_start(tokens, marks)?;
+        while !run.is_done() {
+            if stop() {
+                self.staged = None;
+                return Ok(false);
+            }
+            if let Some(o) = self.prefill_next(&mut run)? {
+                let r = on_mark(self, o);
+                if r.is_err() {
+                    self.staged = None;
+                }
+                r?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// KV-2: the launches of [`Session::prefill_until_marked`] for `tokens` and `marks`, to be made one at a time
+    /// ([`Session::prefill_next`]).
+    pub fn prefill_start(&self, tokens: &[u32], marks: &[usize]) -> Result<PrefillRun> {
         if tokens.is_empty() {
             return Err(bad("empty prompt".into()));
         }
@@ -4989,51 +5136,69 @@ impl Session {
             return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
         }
         let split = marks.last().copied().filter(|m| m % tmax != 0).unwrap_or(tokens.len());
-        let chunks: Vec<&[u32]> = tokens[..split].chunks(tmax).chain(tokens[split..].chunks(tmax)).collect();
-        let mut done = 0;
-        // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
-        // window + block before it: a launch before them is not fed, the launch holding their start from there on.
-        let start = self.pos as usize;
-        let need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
-        // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
-        // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
-        // output) until its own prefill refills it.
-        let last = std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
-        // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
-        // an earlier launch's logits).
-        let nl0 = std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
-        let mut next = 0;
-        for (i, chunk) in chunks.iter().enumerate() {
-            if stop() {
-                self.staged = None;
-                return Ok(false);
-            }
-            let stop_at = if last && next < marks.len() { marks.len() - 1 } else { next };
-            let upto = start + marks.get(stop_at).copied().unwrap_or(tokens.len());
-            self.prefetch = chunks.get(i + 1).filter(|_| self.pf_overlap).map(|c| c.to_vec());
-            let first = need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
-            self.dfeed_skip = first >= chunk.len();
-            self.dfeed_first = first.min(chunk.len());
-            let nl = if nl0 && i + 1 < chunks.len() { 0 } else { 1 };
-            let r = self.plain(chunk, nl, None, None, None);
-            self.dfeed_skip = false;
-            self.dfeed_first = 0;
-            self.prefetch = None;
-            if r.is_err() {
-                self.staged = None;
-            }
-            r?;
-            done += chunk.len();
-            if marks.get(next) == Some(&done) {
-                next += 1;
-                let r = on_mark(self, done);
-                if r.is_err() {
-                    self.staged = None;
-                }
-                r?;
-            }
+        let ends = tokens[..split].chunks(tmax).chain(tokens[split..].chunks(tmax)).scan(0, |at, c| {
+            *at += c.len();
+            Some(*at)
+        });
+        Ok(PrefillRun {
+            ends: ends.collect(),
+            tokens: tokens.to_vec(),
+            marks: marks.to_vec(),
+            at: 0,
+            next: 0,
+            start: self.pos as usize,
+            // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
+            // window + block before it: a launch before them is not fed, the launch holding their start from there on.
+            need: self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows()),
+            // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
+            // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
+            // output) until its own prefill refills it.
+            last: std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1"),
+            // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
+            // an earlier launch's logits).
+            nl0: std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1"),
+        })
+    }
+
+    /// KV-2: the next launch of `run` on the state it was started on; Some(o) when it ended at the mark `o`. After the last one the
+    /// logits of the prompt's last token are there ([`Session::greedy_last`], [`Session::logits_row`]).
+    pub fn prefill_next(&mut self, run: &mut PrefillRun) -> Result<Option<usize>> {
+        let Some(&to) = run.ends.get(run.at) else { return Err(bad("a launch past the prefill's end".into())) };
+        let from = if run.at == 0 { 0 } else { run.ends[run.at - 1] };
+        if self.pos as usize != run.start + from {
+            return Err(bad(format!("prefill launch at {} on a state at {}", run.start + from, self.pos)));
         }
-        Ok(true)
+        let stop_at = if run.last && run.next < run.marks.len() { run.marks.len() - 1 } else { run.next };
+        let upto = run.start + run.marks.get(stop_at).copied().unwrap_or(run.tokens.len());
+        self.prefetch = run.ends.get(run.at + 1).filter(|_| self.pf_overlap).map(|&e| run.tokens[to..e].to_vec());
+        let first = run.need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
+        self.dfeed_skip = first >= to - from;
+        self.dfeed_first = first.min(to - from);
+        let nl = if run.nl0 && run.at + 1 < run.ends.len() { 0 } else { 1 };
+        let r = self.plain(&run.tokens[from..to], nl, None, None, None);
+        self.dfeed_skip = false;
+        self.dfeed_first = 0;
+        self.prefetch = None;
+        if r.is_err() {
+            self.staged = None;
+        }
+        r?;
+        run.at += 1;
+        if run.marks.get(run.next) == Some(&to) {
+            run.next += 1;
+            return Ok(Some(to));
+        }
+        Ok(None)
+    }
+
+    /// KV-2: rows built ahead for a prefill launch that will not come.
+    pub fn drop_staged(&mut self) {
+        self.staged = None;
+    }
+
+    /// Q4-14: the greedy choice after the last launch's prompt.
+    pub fn greedy_last(&mut self) -> Result<u32> {
+        Ok(self.greedy_rows(1)?[0])
     }
 
     /// One token; returns the logits after it.

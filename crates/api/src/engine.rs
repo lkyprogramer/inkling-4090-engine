@@ -258,15 +258,21 @@ struct Pending {
 impl Pending {
     /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
     fn take(&mut self) -> Option<Job> {
+        self.take_if(|_| true)
+    }
+
+    /// [`Pending::take`] among the jobs `ok` allows.
+    fn take_if(&mut self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
         self.jobs.retain(|j| !j.cancelled_in_queue());
+        let at: Vec<usize> = (0..self.jobs.len()).filter(|&i| ok(&self.jobs[i])).collect();
         let i = if self.sched {
             let now = Instant::now();
-            let w: Vec<Waiting> = self.jobs.iter().map(|j| j.waiting(&self.known, now)).collect();
+            let w: Vec<Waiting> = at.iter().map(|&i| self.jobs[i].waiting(&self.known, now)).collect();
             pick(&w)?
         } else {
             0
         };
-        self.jobs.remove(i)
+        self.jobs.remove(*at.get(i)?)
     }
 }
 
@@ -325,6 +331,11 @@ impl JobReceiver {
                 p = self.0.ready.wait(p).unwrap();
             }
         }
+    }
+
+    /// KV-2: the next job among those `ok` allows, if one waits now.
+    pub(super) fn try_recv(&self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
+        self.0.pending.lock().unwrap().take_if(ok)
     }
 
     /// Q4-25: the prefix marks of the recent conversations, for the waiting jobs' costs.
@@ -670,6 +681,19 @@ mod queue_tests {
         assert_eq!(rx.recv().unwrap().prompt, [3]);
         drop(rx);
         assert!(q.submit(job(4)).is_err());
+    }
+
+    #[test]
+    fn try_recv_takes_the_first_job_allowed_and_leaves_the_others() {
+        // KV-2: a job that may not run yet stays where it is in the queue.
+        let (q, rx) = JobQueue::bounded(4);
+        assert!(rx.try_recv(|_| true).is_none());
+        for t in 1..4 {
+            q.submit(job(t)).unwrap();
+        }
+        assert!(rx.try_recv(|_| false).is_none());
+        assert_eq!(rx.try_recv(|j| j.prompt[0] > 1).unwrap().prompt, [2]);
+        assert_eq!((rx.recv().unwrap().prompt, rx.recv().unwrap().prompt), (vec![1], vec![3]));
     }
 
     #[test]
