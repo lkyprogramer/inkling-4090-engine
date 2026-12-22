@@ -9,7 +9,7 @@
 
 ## 执行摘要
 
-**进度（2026-12-22）**：P0 六项已修复并通过单测，**尚未部署**；P1 五项全部测完，**没有一项达到开工条件，均不改代码**；P2 未开始。
+**进度（2026-12-22）**：P0 六项已修复，**当天已部署**（[回执](https://github.com/lkyprogramer/CodexGame/tree/4090-report/ledger/tools/q4/results/q4_p0_deploy_20261222)）；P1 五项全部测完，**没有一项达到开工条件，均不改代码**；P2 未开始。
 
 没有发现 Critical 或 High 问题。28 项中 13 项 Medium、15 项 Low（严重度是评审时的评定）：
 
@@ -19,7 +19,7 @@
 | 安全与内存 | SEC-1、2、4，MEM-1、2、4 | SEC-3、5、6、7，MEM-3、5 | HTTP 缺少上限和超时；`switch()` 出错时泄漏 host 停放空间；混合 LM head 在评分路径上可能越界读 |
 | 正确性 | QUAL-1、2、4、5 | QUAL-3、6 | 队列上限判断、连续工具调用丢标记、`stop` 命中后丢前缀缓存，这三项改动小、应先修 |
 
-**建议顺序**：部署 P0，然后做 P2。性能上只剩 PERF-2、4、7、8 这类很小的项，改到相关代码时顺手做。
+**建议顺序**：下一步做 P2。性能上只剩 PERF-2、4、7、8 这类很小的项，改到相关代码时顺手做。
 
 ---
 
@@ -133,7 +133,7 @@ flowchart LR
 - **位置**：[`http.rs:22-64`](../../crates/api/src/http.rs#L22-L64)、[`lib.rs:182-204`](../../crates/api/src/lib.rs#L182-L204)
 - **现状**：请求行和 header 用 `read_line` 读取，没有字节数和条数上限，一个不发换行的连接可以持续占用内存；连接没有读写超时，96 个（`queue + 32`）空闲连接就能占满名额；满载时的 503 在 accept 循环里同步写出，慢客户端会卡住 accept。
 - **修复**：请求行和单条 header 上限 8 KiB，header 最多 64 条、共 64 KiB；设置读写超时；503 用很短的写超时。流式响应的写超时要大于正常的 token 间隔。
-- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。整个请求须在 120 s 内收完；单行上限 16 KiB、header 最多 128 条、共 64 KiB（比原建议宽，避免误拒 cookie 较长的客户端）；写超时 120 s，accept 循环里的 503 为 100 ms；body 缓冲随到达的数据增长，不按声明长度预分配。出错时返回 400 / 413 / 431 / 501，不再直接断开。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，已部署）。整个请求须在 120 s 内收完；单行上限 16 KiB、header 最多 128 条、共 64 KiB（比原建议宽，避免误拒 cookie 较长的客户端）；写超时 120 s，accept 循环里的 503 为 100 ms；body 缓冲随到达的数据增长，不按声明长度预分配。出错时返回 400 / 413 / 431 / 501，不再直接断开。
 
 #### [Medium] SEC-2：默认监听 `0.0.0.0`，CORS 为 `*`，不检查 Content-Type
 - **位置**：[`cli/src/main.rs:2790`](../../crates/cli/src/main.rs#L2790)、[`cli/src/main.rs:2861`](../../crates/cli/src/main.rs#L2861)、[`http.rs:131`](../../crates/api/src/http.rs#L131)、[`http.rs:152`](../../crates/api/src/http.rs#L152)
@@ -169,7 +169,7 @@ flowchart LR
 - **位置**：[`qwen4engine.rs:569-636`](../../crates/api/src/qwen4engine.rs#L569-L636)、[`session.rs:1669-1703`](../../crates/model/src/qwen4/session.rs#L1669-L1703)
 - **现状**：目标会话先从 `park.lanes` 移除，之后有几处 `?` 可能提前返回（查询空闲显存、腾空间、`take_chain`）。只在 CUDA 或内部错误时发生；届时目标会话丢失，它在 `HostStore` 中的空间不再归还，累计后停放容量变小。
 - **说明**：提前移除目标是有意设计（见 572-574 行注释：预算不计目标，但复制时仍要求放得下），不要改掉。在途 DMA 是否会访问已释放的显存 [待验证]：普通 `cuMemFree` 通常会等待 GPU 完成，但文档没有明确保证。
-- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。停放当前会话的步骤移到 `park_held`；它或随后的 `take_chain` 出错时，目标放回 `park.lanes`，会话和空间都不丢。没有单测（需要真实 session），靠读代码确认。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，已部署）。停放当前会话的步骤移到 `park_held`；它或随后的 `take_chain` 出错时，目标放回 `park.lanes`，会话和空间都不丢。没有单测（需要真实 session），靠读代码确认。
 
 #### [Low] MEM-3：`astral_q4_idx_blocks{,16}` 没有按容量钳位
 - **位置**：[`qwen4.cu:416-449`](../../crates/kernels-src/cu/qwen4.cu#L416-L449)、[`qwen4.rs:1346-1385`](../../crates/kernels/src/qwen4.rs#L1346-L1385)
@@ -184,7 +184,7 @@ flowchart LR
   3. `tc_head` 不被 `launch_q` / `launch_mma` / `launch_items` 拒绝；`q6` 只在 `launch_q8_mma4`、`q8_mma4_exact`、`multi_t_ok` 漏检（其余入口已检查）。
   4. `read_ahead` 是安全函数，却接受裸设备地址（[`qwen4.rs:696-706`](../../crates/kernels/src/qwen4.rs#L696-L706)）。
 - **修复**：先在 `tf32_fits` 和各入口拒绝 `split` / `tc_head` / `q6`，让 `mm()` 回到 `launch_ids`；长期把这些布局做成独立的 `GemvType` 变体。
-- **状态：已修复**（[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)、[`cc5dbb4`](https://github.com/lkyprogramer/inkling-4090-engine/commit/cc5dbb4)，未部署）。各入口都检查 `GemvMatrix::plain_rows` 和 `q6`。`read_ahead` 没有标 `unsafe`，改为只接受由 `DeviceBuffer` 构造的 `AheadSpan`，不再接受裸地址。[事实] selftest 新用例确认 TF32 入口拒绝 split 和 tile 两种 LM head；`qwen4-turns --score` 的完整路径未运行（要停生产）。
+- **状态：已修复**（[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)、[`cc5dbb4`](https://github.com/lkyprogramer/inkling-4090-engine/commit/cc5dbb4)，已部署）。各入口都检查 `GemvMatrix::plain_rows` 和 `q6`。`read_ahead` 没有标 `unsafe`，改为只接受由 `DeviceBuffer` 构造的 `AheadSpan`，不再接受裸地址。[事实] selftest 新用例确认 TF32 入口拒绝 split 和 tile 两种 LM head；部署门里 `qwen4-turns --score` 用生产开关跑通了多行 LM head 路径，但须加 `ASTRAL_Q4_MOE_NOREP=0`：该开关只按 8 个 token 分配复制激活的缓冲，而 `p0_prefix` 对照要关掉 P1 跑整段，否则报 `qwen4 rep out` 退出（未修）。
 
 #### [Low] MEM-5：`VirtualRange`、`Context::bump` 与 `PinnedBuffer` 的边界情况
 - **位置**：[`gpu/src/vmm.rs:80-107`](../../crates/gpu/src/vmm.rs#L80-L107)、[`gpu/src/lib.rs:213-268`](../../crates/gpu/src/lib.rs#L213-L268)、[`gpu/src/lib.rs:680-703`](../../crates/gpu/src/lib.rs#L680-L703)
@@ -215,7 +215,7 @@ flowchart LR
 - **位置**：[`engine.rs:290-295`](../../crates/api/src/engine.rs#L290-L295)、[`engine.rs:343-350`](../../crates/api/src/engine.rs#L343-L350)
 - **现状**：队列已满时，让出的请求经 `requeue` 放回，长度变成 `capacity + 1`，此后 `submit` 不再拒绝，直到长度回落到上限。
 - **修复**：两处 `==` 改为 `>=`，并加回归测试。
-- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。[事实] 新测试在旧逻辑下失败。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，已部署）。[事实] 新测试在旧逻辑下失败。
 
 #### [Medium] QUAL-2：调度器选择与让出的标准不一致
 - **位置**：[`engine.rs:137-155`](../../crates/api/src/engine.rs#L137-L155)、[`qwen4engine.rs:1346-1380`](../../crates/api/src/qwen4engine.rs#L1346-L1380)
@@ -234,13 +234,13 @@ flowchart LR
   2. 历史消息里的参数是原始调用文本时，不检查其中的函数名与 `function.name` 是否一致（客户端本来就控制自己的历史，影响小）。
   3. `<parameter=K>` 后只接受 `\n`；函数名不检查换行和 `<`。解析失败时会原样返回给客户端，不会丢内容。
 - **修复**：在 `Part::ToolCall` 中遇到新的 `<tool_call>` 时，先结束当前调用再开始新的；补充三种情况的测试。
-- **状态：第 1 条已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。当前调用已写完 `</function>` 时开始下一个调用；否则标记在参数值里，按文本保留。[事实] 新测试在旧逻辑下失败。第 2、3 条影响小，未改。
+- **状态：第 1 条已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，已部署）。当前调用已写完 `</function>` 时开始下一个调用；否则标记在参数值里，按文本保留。[事实] 新测试在旧逻辑下失败。第 2、3 条影响小，未改。
 
 #### [Medium] QUAL-5：命中 `stop` 字符串后丢失前缀缓存
 - **位置**：[`lib.rs:620-635`](../../crates/api/src/lib.rs#L620-L635)、[`qwen4engine.rs:1226-1230`](../../crates/api/src/qwen4engine.rs#L1226-L1230)
 - **现状**：HTTP 线程命中 `stop` 后直接退出，引擎按取消处理并调用 `pc.forget()`，下一轮要从头 prefill；`cached_tokens` 报 0；在响应写完之前引擎还会继续生成。只影响发送 `stop` 的客户端。
 - **修复**：区分“命中 stop”和“客户端断开”；命中时立即通知引擎停止，保留已提交的前缀，并返回真实的 `cached_tokens`。
-- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，未部署）。新增 `Job::halt`：HTTP 端命中后置位，并等引擎的 `Done`；引擎按命中 stop token 处理。[事实] 引擎侧和 HTTP 侧两个新测试在旧逻辑下都失败。真实模型上的前缀复用要在部署门中确认。
+- **状态：已修复**（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)，已部署）。新增 `Job::halt`：HTTP 端命中后置位，并等引擎的 `Done`；引擎按命中 stop token 处理。[事实] 引擎侧和 HTTP 侧两个新测试在旧逻辑下都失败。[事实] 真实模型上，命中 `stop` 后的下一轮由复用 0 个 token 变为复用整个提示（约 5,300 个）。
 
 #### [Low] QUAL-6：边界输入处理
 - **量化**（[`quant/src/lib.rs:1397-1457`](../../crates/quant/src/lib.rs#L1397-L1457)）：`quantize_q8_0_into` 对最大绝对值不超过约 3.7e-37 的非零块报错；`quantize_q8_0_rows` 不拒绝 NaN，scale 为无穷时会产生 NaN；`quantize_nvfp4` 把 ±inf 编码为 0；`quantize_modelopt_nvfp4` 在 `v / d` 溢出时取 4.0 而不是 6.0（正常权重到不了）。
@@ -262,12 +262,12 @@ flowchart LR
 
 ## 四、改造路线
 
-### P0：小改动，先修（代码已完成，待部署）
+### P0：小改动，先修（已部署）
 QUAL-1、QUAL-4 第 1 条、QUAL-5、MEM-4、MEM-2、SEC-1 / SEC-3 已进 `main`（[`4057e1a`](https://github.com/lkyprogramer/inkling-4090-engine/commit/4057e1a)、[`3d2a4d7`](https://github.com/lkyprogramer/inkling-4090-engine/commit/3d2a4d7)、[`cc5dbb4`](https://github.com/lkyprogramer/inkling-4090-engine/commit/cc5dbb4)）。
 
 - [事实] 4090 上 `cargo fmt --check` 和 clippy 退出码 0；`astral-api` 75 项、`astral-model` 77 项单测通过。
 - [事实] 生产运行时剩余显存约 1 GB，跑不下完整 selftest。用新增的 `ASTRAL_SELFTEST_ONLY=<组名,...>` 跑了 12 组：10 组共 40 个用例通过，`head_tc` 和 `q8_s8_l` 显存不足，没有跑成。
-- **部署前还要做**（需要停生产）：完整 selftest、`qwen4-turns --score` 用生产开关、Pi 回放逐 token 比对、HTTP 门（含 `stop` 后的前缀复用和工具调用）。
+- **部署门**（2026-12-22，[回执](https://github.com/lkyprogramer/CodexGame/tree/4090-report/ledger/tools/q4/results/q4_p0_deploy_20261222)）：[事实] 完整 selftest 875/875；Pi 回放 102/102 与原生产相同，每轮耗时比 0.9981；真实客户端 HTTP 门和 `stop` 后的前缀复用通过；`--score` 加 `ASTRAL_Q4_MOE_NOREP=0` 后通过。[待验证] `switch()` 出错路径，以及真实模型上的连续工具调用。
 
 ### P1：性能，先测后改（全部关闭）
 | 项目 | 开工条件 | 实测 | 结论 |
