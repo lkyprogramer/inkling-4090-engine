@@ -1,332 +1,276 @@
-# `inkling-4090-engine` 全面代码评审报告（Qwen4 推理优先）
+# `inkling-4090-engine` 代码评审与优化改造清单（Qwen4 推理优先）
 
-> **评审基线**：`main@ce70e3a`（2026-12-21） · 代码总量 **69,534 行**（Rust + CUDA，16 个 workspace crate）
-> **评审重点**：代码质量与正确性、安全性（HTTP/API、Unsafe/FFI、Loader/Quant）、**Qwen4-35B-A3B（RTX 4090 / `sm_89`）端到端推理性能**
-> **静态/测试验证基线**：Rust `1.100.0`（Edition 2024）下 `cargo test --workspace` **全部通过**（200+ 单测 0 失败，1 项需本地资产 `ignored`）；`cargo clippy --workspace --all-targets -- -W clippy::all` 存在 **50+ 警告**（主要为复杂类型、常量 `chunks_exact`、大 enum 变体等）。
-
----
-
-## 执行摘要与整体评分
-
-`inkling-4090-engine` 展现了极高的底层工程水准与性能追求：在单张 RTX 4090（24 GiB，PCIe Gen3 x16）上实现了 Qwen4-35B-A3B + DFlash2 206K 上下文、~297–299 tok/s 投机解码和 ~13K tok/s prefill；`unsafe` 边界收缩纪律良好（[`astral-api`](../../crates/api/src/lib.rs#L15) 与 [`astral-kvcache`](../../crates/kvcache/src/lib.rs#L14) 启用 `#![forbid(unsafe_code)]`，无 `memmap2` 引发的 `SIGBUS` UB，Qwen4 聊天模板采用双 tokenizer 严格隔离控制 token）；所有关键数值优化均有严格的质量门禁与回归测试支撑。
-
-但随着 Qwen4 密集迭代（M0 → L4 / S4-a），代码在**安全边界、并发/内存生命周期、Qwen4 关键热路径性能以及可维护性**上积累了一批高价值隐患与优化空间：
-
-| 评审维度 | 评级 | Critical | High | Medium | Low | 核心结论 |
-|---|---:|---:|---:|---:|---:|---|
-| **Qwen4 推理性能（GPU + Host）** | B+ | 0 | 7 | 7 | 1 | `q6_mma_p` 仅 16.7% 占用率、`sample_sel` 7 次启动/4 次全词表扫描、稀疏注意力 PV 冗余 ALU + bank conflict、`read_ahead` 跨 Graph 提前中止、每轮 7 次同步 H2D 往返、`unpark_host` 多余全量拷贝、`Lookup` 首轮 8 MiB 卡顿 |
-| **安全性（网络 / FFI / 解析器）** | C+ | 3 | 9 | 5 | 1 | HTTP `read_line` 无上限 OOM/Slowloris、`0.0.0.0` + `CORS *`、安全 API 暴露异步 DMA / Graph UAF、`switch()` 异常路径 DMA UAF + 永久泄漏、GGUF/Safetensors 整数溢出、`idx_blocks` 越界写 `bkeys`、`ops.rs` 缺失 `split`/`q6`/`tc_head` 校验 |
-| **代码质量与正确性** | B- | 0 | 6 | 7 | 4 | `JobQueue::submit` `==` 致队列上限失效、`ASTRAL_SCHED` pick/yield 抖动、274 个 `ASTRAL_*` 环境变量失控、单文件高达 7K/5.3K 行、9 份复制粘贴稀疏注意力内核、`build.rs` 漏听 `.cu/.cuh` 改动且默认 `sm_80` |
-
-> [!IMPORTANT]
-> 本报告中所有 **Critical / High** 结论均已对照源码逐行二次核验，排除误报；文末第四节给出了按 **P0（立即修复）→ P1（高收益性能/架构改进）→ P2（中长期重构）** 排序的可执行路线图。
+> **评审基线**：`main@ce70e3a`（2026-12-21），69,534 行（Rust + CUDA，16 个 workspace crate）。行号均指这一基线。
+> **核实**：2026-12-22 对初稿的 28 项逐项对照源码核实。不成立的已删除，部分成立的已改写，严重度按生产环境（单卡 RTX 4090、内网、nginx + gateway 之后）重新评定。
+> **标注**：未加标注的代码事实都是读源码确认的；[事实] = 有实测或实际运行；[推断] = 由代码或已有数据推出；[待验证] = 需要上卡或运行才能确定。**本文没有为任何一项新测过性能收益。**
+> **测试基线**：CI 运行 `cargo fmt --check` 和 `cargo test --workspace`，没有 clippy 门禁。[事实] 4090 上 `cargo clippy --release --workspace --all-targets` 退出码 0，去重后 65 条警告（31 条是常量 `chunks_exact` / `chunks_exact_mut`，12 条是复杂类型）。
 
 ---
 
-## 一、Qwen4 推理性能深度分析（RTX 4090 / `sm_89` 优先）
+## 执行摘要
 
-在 [`docs/benchmarks/qwen4_35b_a3b_rtx4090.md`](../benchmarks/qwen4_35b_a3b_rtx4090.md#L63-L125) 中，当前生产配置在单张 RTX 4090 上：
-- 无草稿贪心 decode：**4.29–4.39 ms/tok**（8K）/ **4.85 ms/tok**（204K），达显存带宽下限的 **67–70%**（对比 NInfer 短上下文 3.73 ms/tok 仍有 15–18% 差距）；
-- 投机解码（DFlash2 + 采样）：**~7.82 ms/round**；
-- 冷 prefill（204K）：**12.6–13.0K tok/s**（对比 Seppia 17.7K tok/s 有 ~1.4× 差距）。
+没有发现 Critical 或 High 问题。28 项中 13 项 Medium、15 项 Low：
 
-下面沿 Qwen4 完整推理链路定位 **GPU Kernel** 与 **Host/Serving 协同** 两端最显著的真实性能瓶颈：
+| 维度 | Medium | Low | 结论 |
+|---|---|---|---|
+| Qwen4 推理性能 | PERF-3、6、9 | PERF-1、2、4、5、7、8、10 | decode 侧先量每轮 7 次同步上传；prefill 侧先消稀疏注意力和 indexer 的 bank conflict；其余多为每轮几微秒或只在特定请求出现 |
+| 安全与内存 | SEC-1、2、4，MEM-1、2、4 | SEC-3、5、6、7，MEM-3、5 | HTTP 缺少上限和超时；`switch()` 出错时泄漏 host 停放空间；混合 LM head 在评分路径上可能越界读 |
+| 正确性 | QUAL-1、2、4、5 | QUAL-3、6 | 队列上限判断、连续工具调用丢标记、`stop` 命中后丢前缀缓存，这三项改动小、应先修 |
+
+**建议顺序**：先修第四节 P0（小改动的正确性问题），再按 P1 测量并优化。
+
+---
+
+## 一、Qwen4 推理性能（RTX 4090 / `sm_89`）
+
+当前生产配置的实测值（[基准文档](../benchmarks/qwen4_35b_a3b_rtx4090.md)）：
+
+- 无草稿贪心 decode：8K 上下文 4.29–4.39 ms/tok，204K 为 4.85 ms/tok，约为显存带宽下限的 67–70%；NInfer 短上下文 3.73 ms/tok，仍有 15–18% 差距；
+- 投机解码（DFlash2 + 采样）：S4-a 之后 7.825 ms/轮（之前 7.990）；
+- 冷 prefill：12.6–13.1K tok/s；Seppia 17.75K tok/s，约 1.4 倍。
 
 ```mermaid
 flowchart LR
-    A["HTTP / Tokenizer<br/>(FIFO缓存锁竞争, 重复env读取)"] --> B["Scheduler & Park<br/>(锁内同步flush, unpark多拷150MiB)"]
-    B --> C["Host Prepare & Upload<br/>(4096次单线程pread, 7次sync H2D)"]
-    C --> D["GPU Prefill / Verify / Decode<br/>(q6_mma_p 16.7%占用, sparse8 2-way冲突,<br/>read_ahead跨图早退, GDN 8x冗余写)"]
-    D --> E["GPU Sampling (S4-a)<br/>(7次launch, 4-7次全词表扫描)"]
-    E --> F["SSE Stream & Lookup<br/>(Lookup首轮8MiB卡顿, 3次write_all, 1ms peek)"]
+    A["HTTP / Tokenizer<br/>PERF-10"] --> B["调度与停放<br/>PERF-8、PERF-9"]
+    B --> C["Host 准备与上传<br/>PERF-6、PERF-7"]
+    C --> D["Prefill<br/>PERF-3、PERF-5"]
+    C --> E["Draft / Verify / Decode<br/>PERF-1、PERF-4"]
+    D --> F["采样 S4-a<br/>PERF-2"]
+    E --> F
+    F --> G["SSE 与 Lookup<br/>PERF-9、PERF-10"]
 ```
 
-### 1.1 GPU Kernel 性能热点（CUDA / `sm_89`）
+数值类别：**A 类** = 输出逐位不变；**B 类** = 舍入会变，要过质量门。
 
-#### [High] PERF-1：`astral_gemv_q6_mma_p`（`ASTRAL_Q4_Q6MMA_PIPE=1`）在 `T=4..8` 时被锁死在 **1 block/SM（16.7% 占用率）**
-- **位置**：[`gemv.cu:5004-5089`](../../crates/kernels-src/cu/gemv.cu#L5004-L5089)、[`ops.rs:567-572, 1232-1236, 1755-1768`](../../crates/kernels/src/ops.rs#L1232-L1236)
-- **问题分析**：
-  最新上线的 A 类流水线 kernel（commit `9f075d4`）按阶段分配共享内存 `SB = 16 * 208 + 1056 * T`，4 级流水再加上末尾独立的 4,096 B 归约区 `red`：
-  - `T = 4..7` 需要 34.3–47.0 KB，但 [`ops.rs:1234`](../../crates/kernels/src/ops.rs#L1234) 只调了 `set_max_dynamic_shared(Q6P_MAX_SMEM)` 而**未调用 `set_carveout(100)`**，默认 64 KB carveout 下双 block 均超限，被锁在 1 block/SM；
-  - `T = 8`（DFlash2 满块 verify）总计 **51,200 B**，`2 × 51,200 = 102,400 B > 101,376 B`（`sm_89` 最大 99 KB 可用共享内存），**仅超出 512 字节**就导致即便 100% carveout 也只能跑 **1 block/SM（8 warps / 48 = 16.7%）**，对 129–255 行块的矩阵（如 QSA/GDN/PLE 投影）造成 2-wave 尾效应；
-  - 同时，用 `cp.async.cg`（绕过 L1）把 f32 `x` 搬入 smem 占用了 **71.8% 的 smem** 与 **71% 的 `cp.async` 指令数**，而 `x` 总大小仅 `<= 64 KB`，且在 128 个 SM 间完全广播复用。
-- **优化建议**：
-  1. **零数值风险立即可得**：在循环结束后执行 `cp_async_wait<0>(); __syncthreads();` 并将 `red`（4,096 B）复用在 `q6p_smem` 首部（与 `astral_gemv_bf16_mma_st` 一致），并在 [`ops.rs:1234`](../../crates/kernels/src/ops.rs#L1234) 增加 `x.set_carveout(100)?`。`T=8` smem 降至 **47,104 B**，占用率立刻翻倍至 **2 blocks/SM**；
-  2. **进一步提速**：不再将 `x` 通过 `cp.async.cg` 搬入 smem（改为直接 `__ldg` 命中 L1/L2 广播，或只存 f16 `x`），smem 降至 **13.3 KB**（4–6 blocks/SM），`cp.async` 发射量减少 3.5×。
+### 1.1 GPU kernel
 
-#### [High] PERF-2：`ASTRAL_Q4_SAMPLE_SEL`（S4-a）无条件启动 7 个 Kernel，常规路径多做 1–2 次全词表扫描
+#### [Low] PERF-1：`astral_gemv_q6_mma_p` 每个 SM 只能放 1 个 block（A 类）
+- **位置**：[`gemv.cu:5004-5089`](../../crates/kernels-src/cu/gemv.cu#L5004-L5089)、[`ops.rs:1232-1236`](../../crates/kernels/src/ops.rs#L1232-L1236)、[`ops.rs:1755-1768`](../../crates/kernels/src/ops.rs#L1755-L1768)
+- **现状**：共享内存为 `4 × (3328 + 1056·T) + 4096` B，T=4 时 34,304 B，T=7 时 46,976 B，T=8 时 51,200 B。两个 T=8 block 需要 102,400 B，比上限 101,376 B 多 1,024 B，所以 T=8 只能 1 block/SM（8 / 48 warp）。T=4–7 的实际占用取决于驱动选的 carveout [待验证]：代码只调了 `set_max_dynamic_shared`，没有调 `set_carveout`。
+- **为什么是 Low**：走这个 kernel 的主要矩阵只有 65 或 128 个行块（GDN out、attn out、共享专家），4090 有 128 个 SM，全部 block 本来就能同时驻留。只提高占用率不会增加并行度 [推断]。
+- **收益上限**：[事实] V1 实测 T=8 时 GDN out（30 次/轮）10.34 µs、attn out（10 次/轮）10.36 µs，流式下限 8.18 µs；共享专家与路由专家并行，不在关键路径上。所以上限约 87 µs/轮，约 1.1% [推断]。
+- **做法**：把 `red` 复用到 stage 缓冲（T=8 降到 47,104 B），**同时**把行块切小（例如 8 行/block），占用率才有用。x 占 T=8 共享内存的 66%；改为直接读 x 可以省下它，但 K=4096、T=8 时 x 有 128 KiB，L1 装不下，是否更快 [待验证]。
+
+#### [Low] PERF-2：`ASTRAL_Q4_SAMPLE_SEL` 固定启动 7 次 kernel，非收窄行多扫一遍词表（A 类）
 - **位置**：[`qwen4.cu:4363-4499`](../../crates/kernels-src/cu/qwen4.cu#L4363-L4499)、[`qwen4.rs:1883-1907`](../../crates/kernels/src/qwen4.rs#L1883-L1907)
-- **问题分析**：
-  最新提交 `b0399f7` 虽将采样候选筛选缩减至一次同步，但仍有明显冗余开销：
-  1. 注释称"five launches"，实际每次无条件发射 **7 个 kernel**（`sel_max`、`sel_count`、3×`sel_pass`、`sel_thresh`、`sel_emit`）。即便 `k == 0 || k > cap`（静态无需 narrow），仍发射 3 次 `sel_pass`；
-  2. 在 99% 常见非 narrow 路径（`total <= 4096`），`th == m - span == lo`，[`astral_q4_sel_thresh:4451-4455`](../../crates/kernels-src/cu/qwen4.cu#L4451-L4455) 却再次**全量重扫 248,320 个 logits（每行 ~1 MB，8 行 ~8 MB）**去重算已经存在于 `s.pcnt[blockIdx.x]` 中的完全相同的计数；
-  3. 全部 5 类 kernel 均用标量 `float s.l[i]` 加载而非 `float4` 向量化加载；`astral_q4_sel_emit`（L4472–4476）在每个 block 重复做 $O(R^2 B)$ 前缀和。
-- **优化建议**：
-  1. `k == 0 || k > cap` 时 Host 侧跳过 3 次 `sel_pass`；
-  2. `astral_q4_sel_thresh` 在 `!narrow && !over` 时直接 `if (threadIdx.x == 0) s.pcnt2[blockIdx.x] = s.pcnt[blockIdx.x];` 立即返回，直接省掉 1 次全词表 DRAM 读；
-  3. `stride % 4 == 0` 时改用 `float4` 向量化扫描；长远可在 `sel_count` 中乐观写出候选（溢出再回退 radix），将常见路径压缩至 **2 次 launch / 2 次扫描**。
+- **现状**：每次发射 `sel_max`、`sel_count`、3 次 `sel_pass`、`sel_thresh`、`sel_emit`，共 7 次（注释写的 "five launches" 要改）。不收窄的行里 `sel_pass` 会提前返回，但 `sel_thresh` 仍重扫整行，得到的计数与 `s.pcnt` 相同。
+- **收益**：[事实] S4 第一步测得约一半轮次需要收窄（3 次 launch 47.5%，4 次 2.1%），所以不收窄并非绝大多数情况。整个采样调用约 36 µs，能省的只有每轮几微秒 [推断]。
+- **做法**：`!narrow && !over` 时令 `pcnt2 = pcnt` 后返回；`k == 0 || k > cap` 时 host 跳过 `sel_pass`。可顺手改，不单独立项。
 
-#### [High] PERF-3：稀疏注意力 `astral_q4_attn_sparse8_mma_g1u` 存在 2-way Bank Conflict 与 5× 冗余 PV 反量化 ALU
-- **位置**：[`qwen4.cu:1648, 1653-1656, 2636-2848`](../../crates/kernels-src/cu/qwen4.cu#L2636-L2848)（生产配置：`ATTN_MMA=1, ATTN_NS=4, ATTN_KV1=1, ATTN_VT=3`）
-- **问题分析**：
-  1. **PV 阶段冗余乘 scale**：[`L2814-2822`](../../crates/kernels-src/cu/qwen4.cu#L2814-L2822) 对每个 `(kq, mi)` 的 4 个片段都调用 `q4_e4m3x2_scaled`（每线程每 split 64 次 × 6 指令 ≈ **384 条 ALU 指令**只为了服务 16 条 `mma.m16n8k16`）。而 `vss[s]` 仅依赖 slot `s`、与 256 维 `d` 无关，相当于把同一标量乘法重复了 256 次；
-  2. **`vt` 共享内存 2-way Bank Conflict**：`SPARSE_VST = 72` B（18 words）。当 `gq = 7, t4 = {2, 3}` 时 `(7 * 18 + t4) % 32 = {0, 1}`，与 `gq = 0, t4 = {0, 1}` 精确冲突，导致每次 PV 读 `vt` 全部触发 2-way conflict；
-  3. **同步加载 + 每 split 6 次 `__syncthreads()`**：`K` 和 `V` 均同步读取，无 `cp.async` 掩盖全局 gather 延迟。
-- **优化建议**：
-  - 每 split 求一次 `vmax = max(vss[s])`，将 `vss[s] / vmax` 提前乘入 `pt[hh][s]`（保持 `l` 不变），累加器跨 split 乘 `vmax_prev / vmax_cur`，PV 内部改用单指令 `q4_e4m3x2_h`（省 ~320 条 ALU 指令/split/thread，且避免 V 的 f16 二次舍入）；
-  - 将 `SPARSE_VST` 改为 64 B 并采用 16B XOR swizzle 彻底消除读写 bank conflict，同时缩小 `kvb` 共享内存；尝试对下个 split 的 `K` 用 `cp.async` 预取。
+#### [Medium] PERF-3：稀疏注意力 `astral_q4_attn_sparse8_mma_g1u` 的 bank conflict 与重复乘 scale（只影响 prefill）
+- **位置**：[`qwen4.cu:1648-1656`](../../crates/kernels-src/cu/qwen4.cu#L1648-L1656)、[`qwen4.cu:2636-2848`](../../crates/kernels-src/cu/qwen4.cu#L2636-L2848)。只在一次超过 16 个 token 的 launch 中使用，decode 和 verify 不走这里。
+- **现状**：
+  1. `SPARSE_VST = 72` B（18 个字）。`gq=7, t4=2/3` 与 `gq=0, t4=0/1` 落在同一 bank，PV 读 `vt` 时有 2-way 冲突。
+  2. PV 内层对每个片段都调 `q4_e4m3x2_scaled`，每线程每 split 64 次；scale 只与 slot 有关，与 256 维无关。
+  3. K 和 V 都是同步读取，没有 `cp.async`。
+- **做法**：
+  - 先做 1（A 类）。**不能只改步长**：64 B 会变成读写都 4-way；80 / 112 B 读无冲突但写 2-way，72 / 88 / 104 B 写无冲突但读 2-way。需要 XOR swizzle 之类的地址变换。注意 K 和 V 共用 `kvb`。
+  - 再评估 2：把 scale 提到 split 外会改变舍入，是 B 类，要过质量门。
+  - 3 单独做微基准，收益 [待验证]。
 
-#### [High] PERF-4：`astral_q4_read_ahead` 与 CUDA Graph 交互存在模 64 碰撞，跨 `t` 切换时导致 L2 预取首层失效
-- **位置**：[`session.rs:1399-1404, 4253-4260`](../../crates/model/src/qwen4/session.rs#L1399-L1404)、[`qwen4.cu:4728-4747`](../../crates/kernels-src/cu/qwen4.cu#L4728-L4747)
-- **问题分析**：
-  `warm_graphs()` 按顺序捕获 `t=1(false)`、`t=1(true)`、`t=2(true)`、`t=3(true)` 四个图，而 `Ahead::launches` 跨图持续递增，分别把字面量常量 `id = 1..40`、`41..80`、`81..120`、`121..160` 固化进了各个 CUDA Graph！
-  在 [`qwen4.cu:4731, 4740`](../../crates/kernels-src/cu/qwen4.cu#L4731-L4740) 中，只有 `self == 0`（block 0 thread 0）写 `*turn = id`，其余 15 个 block 在首轮循环即检查 `((seen - id) & 63u) - 1u < 31u`。在 DFlash2 + `DRAFT_FLOOR=0.35` 下，不同 verify 长度高频切换：
-  - `t=2`（末层留 `*turn = 120`）切到 `t=1`（首层 `id = 41`）：`((120 - 41) & 63) - 1 = 14 < 31` → **15/16 个 block 立刻提前 `yield` 退出**！
-  - `t=3` → `t=2`（`160 → 81`）、`t=1` → `t=3`（`80 → 121`）同样命中 `< 31`！
-  - 此外，`st.global.cg.u32 [turn], id` 非单调覆盖，两路流重叠时旧 launch 的 block 0 若晚执行还会把 `turn` 写回旧值。
-- **优化建议**：每次 `launch_kernels` 开始时（捕获与执行一致）将 `self.launches` 重置为 0（使所有图统一使用 `id = 1..40`，`40 → 1` 的差为 `39 >= 31` 永不碰撞），并将 `turn` 更新改为单调 CAS。
+#### [Low] PERF-4：不同长度的 verify 图之间，read-ahead 的 turn 会误判，使第一次预取提前退出（A 类）
+- **位置**：[`session.rs:1399-1404`](../../crates/model/src/qwen4/session.rs#L1399-L1404)、[`session.rs:4253-4260`](../../crates/model/src/qwen4/session.rs#L4253-L4260)、[`qwen4.cu:4728-4747`](../../crates/kernels-src/cu/qwen4.cu#L4728-L4747)
+- **现状**：捕获图时 `launches` 持续递增，每个图固化了不同的 id 段。从 t=2 的图切到 t=1 的图时，旧的 `turn` 落在 `((seen - id) & 63) - 1 < 31` 内，block 0 以外的 block 提前退出；t=3→2、t=1→3 同理。只涉及 t≤3（`AHEAD_VMAX=3`），而且每次 launch 约 40 次预取中只有第一次受影响。
+- **做法**：每次 `launch_kernels` 开始时把 `launches` 置 0，各图用同一段 id（40→1 的差为 39，不会误判）。不需要 CAS。
 
-#### [Medium] PERF-5：Prefill Dense Int8 MMA (`s8_lw`)、Decode Q6 GEMV、Indexer MMA 与 GDN/MoE 的额外可挖潜力
-- **Prefill Dense Int8 (`gemm_q8_0_s8_lw`, [`gemv.cu:5506-5628`](../../crates/kernels-src/cu/gemv.cu#L5506-L5628))**：每 16 条 `mma.m16n8k32.s8` 配 160 条 FP32 缩放 ALU 指令，在 `sm_89` 上严重受限于 FP32 发射管线（是 prefill 落后 Seppia 1.4× 的主因之一）；且生产用 2-stage `s8_lw` 而非 `s8_lws3` 或 `b128 + s8_g4`（每 128 共享 scale 可将 FP32 epilogue 压减 4×）。
-- **Indexer Scoring (`astral_q4_idx_score_mma*`, [`qwen4.cu:3288-3535`](../../crates/kernels-src/cu/qwen4.cu#L3288-L3535))**：`ksm`/`qs` 写入采用拆分的 32-bit store 引发 2-way conflict（合并为 64-bit `uint2` store 即可消除）；每 `k0` 步发 20 条标量 `LDS` 可替换为 5 条 `ldmatrix.m8n8.x4`；`mma3` 同时保活 `float2 fa[16], fb[16]` 导致高寄存器压力。
-- **Decode Q6 GEMV (`q6_load8`/`q6_dot8`, [`gemv.cu:164-195`](../../crates/kernels-src/cu/gemv.cu#L164-L195))**：每次标量 32b+16b 加载加 8 条 `I2F` 转换（`sm_89` 吞吐仅 `FFMA` 的 1/4），可向量化并用 float-bias 技巧避开 `I2F`。
-- **GDN 冗余写回与 MoE 串行前缀和**：[`qwen.cu:687`](../../crates/kernels-src/cu/qwen.cu#L687)（`astral_qw_gdn_recur8u5`，生产开启 `ASTRAL_GDN_R8U=5`）在 8-lane shuffle 归约后**全部 8 个 lane 重复写回同一全局地址 `ob[t * ostride]`**（30 层 GDN 全路径 8× 冗余 store，加 `if ((lane & 7u) == 0u)` 即可修复）；[`gemv.cu:1004-1022, 4406-4434`](../../crates/kernels-src/cu/gemv.cu#L1004-L1022) 中 `astral_moe_sort_slots` 和 `astral_moe_mma_items` 均由 `threadIdx.x == 0` 单线程串行扫描 256 专家，可改为 256 线程 warp-shuffle 并行 scan。
-- **构建默认架构陷阱 ([`build.rs:50`](../../crates/kernels-src/build.rs#L50))**：未设 `ASTRAL_CUDA_ARCHS` 时默认编 `sm_80`，导致所有 FP8 转换指令退化为多指令软件模拟而非 Ada 原生 1-cycle `cvt.rn.f16x2.e4m3x2`。
+#### [Low] PERF-5：其他 kernel 的候选改进（收益均 [待验证]）
+- **Indexer 打分**（生产用 `astral_q4_idx_score_mma`，[`qwen4.cu:3288-3535`](../../crates/kernels-src/cu/qwen4.cu#L3288-L3535)）：成对的 32-bit store 有 2-way 写冲突，改成 `uint2` store 可消除（`mma16` 已这样写）；每个 `k0` 的 20 次标量 LDS 可换成 5 次 `ldmatrix`。A 类，只影响 prefill。
+- **Prefill 稠密 int8（`s8_lw`）**：[事实] 约为 mma 峰值的 22.5%，瓶颈尚未定位。代码注释记录的旧版本 `s8_lc` 受 L2 tag 请求限制（93%）。先用 ncu 定位，再决定改什么。
+- **单 token 的 Q6 GEMV**（[`gemv.cu:164-195`](../../crates/kernels-src/cu/gemv.cu#L164-L195)）：标量加载加 I2F 转换，只在 T=1 时使用，可以试向量化加载。
+- **MoE 排序**（[`gemv.cu:1004-1022`](../../crates/kernels-src/cu/gemv.cu#L1004-L1022)、[`gemv.cu:4406-4434`](../../crates/kernels-src/cu/gemv.cu#L4406-L4434)）：线程 0 串行扫描 256 个专家，只在 prefill 使用。
+- **默认架构**（[`build.rs:50`](../../crates/kernels-src/build.rs#L50)）：不设 `ASTRAL_CUDA_ARCHS` 时编 `sm_80`，用不上 Ada 的原生 FP8 转换。安装文档已要求 4090 设 89；可在构建时打印警告。
+- **已测过、没有收益，不要重做**：[事实] `S8_LWS=3/4`、`IDX_MMA2`、`IDX_MMA3`、`IDX_PF`、`ASTRAL_Q4_DENSE=q8b`（每 128 个值共享 scale）。
 
----
+### 1.2 Host 与 serving
 
-### 1.2 Host / CPU-GPU 协同与 Serving 热路径瓶颈
+#### [Medium] PERF-6：每轮投机有 7 次同步上传（A 类，decode 侧首选）
+- **位置**：[`gpu/src/lib.rs:423-455`](../../crates/gpu/src/lib.rs#L423-L455)、[`draft.rs:580-590`](../../crates/model/src/qwen4/draft.rs#L580-L590)、[`draft.rs:381`](../../crates/model/src/qwen4/draft.rs#L381)、[`session.rs:4051-4058`](../../crates/model/src/qwen4/session.rs#L4051-L4058)
+- **现状**：每次上传都是 pageable `cuMemcpyHtoD` 加 legacy stream 同步，这是修复上传乱序时有意加的。每轮 7 次：`propose` 的 `xin` / `pos` / `token`，`upload` 的 `emb` / `ple_rows` / `pos`，`ingest_rows` 的 `pos`。`xin` 有 64 KB，其中 56 KB 是不变的 `mask_row`，每轮重新拼接并上传。
+- **收益**：初稿估计每轮 100–250 µs，没有实测，可能偏高 [推断]：S4 第一步的 trace 显示 host 往返集中在采样阶段，draft 阶段 120.6 µs 中 109.7 µs 是 kernel。**先测量，每轮能省 ≥0.1 ms 再写代码。**
+- **做法**：`mask_row` 在 `GpuDraft::open` 时写一次，每轮只传第 0 行；小输入改用常驻 `PinnedBuffer`，异步排入 `self.stream`。复用 pinned 缓冲前必须确认上一轮的拷贝已完成。
+- **另**：`DeviceBuffer::from_slice` 先清零再覆盖，只影响加载时间。
 
-#### [High] PERF-6：每轮 Qwen4 投机解码存在 **7 次同步 pageable H2D + `cuStreamSynchronize(0)`** 与冗余常量拷贝
-- **位置**：[`gpu/src/lib.rs:423-455`](../../crates/gpu/src/lib.rs#L423-L455)、[`draft.rs:580-590, 381`](../../crates/model/src/qwen4/draft.rs#L580-L590)、[`session.rs:4051-4058`](../../crates/model/src/qwen4/session.rs#L4051-L4058)
-- **问题分析**：
-  为修复 legacy stream 与 non-blocking stream 乱序，[`DeviceBuffer::copy_from_slice`](../../crates/gpu/src/lib.rs#L423-L437) 和 `copy_prefix_from_slice` 每次都执行 pageable `cuMemcpyHtoD_v2` + `cuStreamSynchronize(NULL)`。在 Qwen4 每轮投机解码（~7.8 ms）关键路径上连续发生 **7 次**：
-  1. `GpuDraft::propose`：`xin`（**64 KB，其中后 7 行 56 KB 是永不变的常量 `mask_row`！每次还 `Vec::with_capacity` 分配拼接**）、`pos`（4 B）、`token`（32 B）→ **3 次同步往返**；
-  2. `Session::upload`：`emb`、`ple_rows`、`pos` → **3 次同步往返**；
-  3. `GpuDraft::ingest_rows`：`pos`（4 B）→ **1 次同步往返**。
-  在 PCIe Gen3 x16 上预计每轮白白消耗 **~100–250 µs（约 1.5–3% 轮次延迟）**。此外 `DeviceBuffer::from_slice`（L416）先 `cuMemsetD8` 清零再全量覆盖，启动加载 20 GB 权重多做一倍清零开销。
-- **优化建议**：
-  - 将 `self.xin[1..nb]` 在 `GpuDraft::open` 时一次性写入 `mask_row`，每轮仅上传第 0 行（8 KB）；
-  - 为热路径小输入（`xin[0]`, `pos`, `token`, `emb`, `ple_rows`）预分配常驻 `PinnedBuffer`，通过 `copy_*_from_pinned_async(..., &self.stream)` 异步入队到 `self.stream`，**彻底消除每轮 7 次 `cuStreamSynchronize(0)`**；
-  - `DeviceBuffer::from_slice` 改为 `uninit` 分配后直接拷贝。
-
-#### [High] PERF-7：`Session::prepare` 单线程 4,096 次 `embed_tokens` 查表 + `pread`，以及 `PleHash::ids` 每 token 堆分配
+#### [Low] PERF-7：embedding 逐 token 单线程读取，`PleHash::ids` 每 token 分配一次
 - **位置**：[`session.rs:4110-4162`](../../crates/model/src/qwen4/session.rs#L4110-L4162)、[`ple_hash.rs:133-140`](../../crates/model/src/qwen4/ple_hash.rs#L133-L140)
-- **问题分析**：
-  - `PLE` 表的读取已在加载时用 `set.locate()` 缓存了 `TensorLoc` 并使用最多 8 线程并发读，但同一函数 [`Session::prepare:4114-4125`](../../crates/model/src/qwen4/session.rs#L4114-L4125) 读取 `embed_tokens.weight` 时，对每个 chunk 的 4,096 个 token 竟在**单线程循环内做 4,096 次 `BTreeMap` 字符串查找 + 4,096 次 `pread` 系统调用**；在 1–8 token decode/verify 关键路径上，每次也要同步执行 `1 + 16 = 17` 次/token 的 `pread`（8 token = 136 次系统调用）与 4–5 次 `Vec` 堆分配；
-  - [`PleHash::ids:135`](../../crates/model/src/qwen4/ple_hash.rs#L135) 在 token 循环内部执行 `let mut slot = vec![window[pos]; self.ngram];`，每个 4,096-token prefill chunk 触发 4,096 次堆分配；
-  - [`session.rs:4204-4217`](../../crates/model/src/qwen4/session.rs#L4204-L4217) 中 `ASTRAL_Q4_PF_PIN=1` 将下一块的 `emb`/`ple` 异步拷入排在主 `self.stream` 上所有 40 层算完之后、同步之前，实际未与计算重叠。
-- **优化建议**：缓存 `embed_tokens` 的 `TensorLoc`（甚至因 `embed_tokens` 仅 1.01 GiB，可在主机内存常驻只读 `Vec<u16>`，彻底消除 decode/verify 阶段的 embedding `pread` 与 `embed_row` 延迟）；将 `PleHash::ids` 的 `slot` 提到循环外或用栈数组 `[i64; 8]`；`PF_PIN` 使用独立 copy stream + Layer 1 完成后的 event 重叠 H2D 与 Layers 2..40。
+- **现状**：`embed_tokens` 每个 token 按名字查一次表、`pread` 一次；PLE 已缓存位置并多线程读取。
+- **收益**：[事实] 整个准备阶段每次 decode launch 约 0.1 ms，每个 4,096 token 的 prefill 块不超过 20 ms；`PF_OVERLAP=1` 下除第一块外都与 GPU 计算重叠。
+- **做法**：缓存 `embed_tokens` 的位置，或常驻内存（约 1 GiB，要先算主机内存）；`slot` 移到循环外。
 
-#### [High] PERF-8：`Session::unpark_host_copies` 每次恢复额外执行 ~150 MiB GPU 分配、全量 D2D 拷贝与同步
+#### [Low] PERF-8：`unpark_host_copies` 为分配缓冲多做一次整份状态拷贝
 - **位置**：[`session.rs:3231-3237`](../../crates/model/src/qwen4/session.rs#L3231-L3237)
-- **问题分析**：
-  为构造一个临时 `Checkpoint` 缓冲区，`unpark_host_copies` 调用了 `self.checkpoint(&mut tmp)?`——这不仅新分配 ~130–150 MiB 显存，还会把当前 GPU 上即将丢弃的全部 GDN/PLE/Draft 状态做一遍完整 D2D 拷贝并 `stream.synchronize()`，随即被 `ck_from_host` 全量覆盖！更糟的是，若 session 当前处于 `poisoned` 状态，`self.checkpoint` 会因 `self.usable()?` 直接报错，导致无法通过 `unpark_host` 恢复（而 `unpark` 本身不要求 `usable`）。
-- **优化建议**：提取 `Session::alloc_checkpoint(&self) -> Result<Checkpoint>` 仅分配空缓冲（或复用 `Session` 内部常驻 staging checkpoint），跳过无意义的 D2D 拷贝、同步与 `usable()` 检查。
+- **现状**：用 `self.checkpoint(&mut tmp)` 取得缓冲，把即将被覆盖的约 150 MiB 状态拷贝并同步一次。分配本身是需要的。拷贝约 0.2 ms [推断]，而一次恢复实测 19–35 ms。会话处于 `poisoned` 状态时，`checkpoint` 会先报错，请求退回冷启动。
+- **做法**：增加只分配、不拷贝的 `alloc_checkpoint`。
 
-#### [High] PERF-9：`Lookup::new` 首轮同步建表卡顿 + `qwen4engine` 锚点多余 1 MiB Logits 拷贝与 `RequestLog` 锁内刷盘
-- **位置**：
-  - [`qwen4engine.rs:1042-1104, 1428, 1514`](../../crates/api/src/qwen4engine.rs#L1042-L1104)
-  - [`qwen4engine.rs:1368`](../../crates/api/src/qwen4engine.rs#L1368) & [`qwen4engine.rs:1453`](../../crates/api/src/qwen4engine.rs#L1453)
-  - [`engine.rs:229-241, 257, 291, 296-304`](../../crates/api/src/engine.rs#L290-L305) & [`request_log.rs:39-56`](../../crates/model/src/request_log.rs#L39-L56)
-- **问题分析**：
-  1. **Prompt Lookup 首轮卡顿**：生产开启 `ASTRAL_Q4_LOOKUP=8`，每次请求都新建 `Lookup`（200K 上下文分配并清零 **8 MiB** 哈希表），并在第 1 轮投机时于 GPU 引擎主线程上同步对全部 200,000 个 token 计算 8-gram 哈希并随机写入（跨 L3 cache thrashing），导致即使 199K 前缀命中（TTFT 80 ms），首轮仍出现显著延迟尖峰；
-  2. **Prefix-Pool 锚点白算/白拷 logits**：[`qwen4engine.rs:1368`](../../crates/api/src/qwen4engine.rs#L1368) 对中间锚点调用 `prefill_until_marked`，不仅多跑一次 LM head，还同步 D2H 拷贝 ~1 MiB 全词表 logits 后直接丢弃；
-  3. **投机采样热路径克隆候选列表**：[`qwen4engine.rs:1453`](../../crates/api/src/qwen4engine.rs#L1453) 对拥有所有权的 `found` 借用后执行 `c.clone()`，每轮最多克隆 8 × 4096 对（256 KB）；
-  4. **调度器锁内同步磁盘 `flush()`**：`JobQueue::submit` / `Pending::take` 在持有 `pending` 全局互斥锁期间调用 `RequestTrace::record`，而后者持有 `RequestLog` 锁执行 JSON 序列化与 `out.flush()`，磁盘抖动会直接阻塞 GPU worker 与所有 HTTP 线程。
-- **优化建议**：
-  - 将 `Lookup` 表随会话前缀增量维护（或仅索引最近窗口如 32K + 异步建表）；
-  - 为 `Session` 提供 `prefill_no_logits` 供锚点 prefill 使用；
-  - 对 `found` 使用 `into_iter()` / `mem::take` 消除 `c.clone()`；
-  - 将 `RequestTrace::record` 移出 `pending` 锁作用域，并改为有界后台日志写线程批量刷盘。
+#### [Medium] PERF-9：每个请求首轮重建 Lookup 表，以及几处可省的工作（A 类）
+- **位置**：[`qwen4engine.rs:1042-1104`](../../crates/api/src/qwen4engine.rs#L1042-L1104)、[`qwen4engine.rs:1368`](../../crates/api/src/qwen4engine.rs#L1368)、[`qwen4engine.rs:1453`](../../crates/api/src/qwen4engine.rs#L1453)、[`engine.rs:290-305`](../../crates/api/src/engine.rs#L290-L305)、[`request_log.rs:39-56`](../../crates/model/src/request_log.rs#L39-L56)
+- **现状**：
+  1. `LOOKUP=8` 时每个请求新建哈希表（200K 上下文约 8 MiB），第一次 `propose` 在引擎线程上索引整个 prompt。前缀命中的长会话也要付这笔开销，耗时 [待验证]。
+  2. 新的共享前缀写入 prefix pool 时，锚点 prefill 也算 LM head 并把约 1 MiB logits 拷回后丢弃；只在首次建立前缀时发生。
+  3. 采样时 `c.clone()` 复制候选；生产默认 `top_k` 为 20，量很小。
+  4. `RequestTrace::record` 在持有 `pending` 锁时写日志并 flush（到页缓存，不是 fsync）。
+- **做法**：先测 1；若明显，让表随会话增量维护，或只索引最近一段。2 增加不取 logits 的 prefill；3 改为移动所有权；4 把记录移到锁外。
 
-#### [Medium] PERF-10：API/Serving 层其余 CPU 开销（Tokenizer 缓存、SSE、每请求冗余）
-- **Tokenizer 缓存（[`qwen4chat.rs:319-409`](../../crates/api/src/qwen4chat.rs#L319-L409)）**：`seg_cache` 使用 FIFO（命中不刷新热系统提示词，8 次大工具输出后即被淘汰）、无总字节上限（最多 8×64 MiB）、在持有全局 `Mutex` 期间对多 MB 字符串逐字节跑 LCP 与 `Vec` 克隆；且 `enc_cuts` 无视 `self.par=false` 仍 `thread::scope` 派生 16 个 OS 线程。建议改为带总字节上限的 LRU、`Arc` 共享、锁外比对与固定线程池。
-- **SSE 帧写放大与 1 ms 阻塞 `peek()`（[`http.rs:86-90, 162-167`](../../crates/api/src/http.rs#L86-L167)、[`lib.rs:557-576`](../../crates/api/src/lib.rs#L557-L576)）**：`TCP_NODELAY` 下 `sse_send` 每 token 触发 3 次 `write_all` 系统调用且每 token 构造 `serde_json::Value` 树；`client_disconnected` 每 250 ms 做一次 1 ms 超时的阻塞 `peek()`，即使在正常流式吐字期间也引入每秒 4 次 1 ms 抖动；`/v1/responses` 每 15 s keepalive 深克隆整个 `base`（含完整 `instructions` 与 `tools_given`）。建议单缓冲一次性 `write_all`、流式写成功时重置断连检查计时器（或使用非阻塞 `peek`）。
-- **每请求冗余工作**：[`lib.rs:519`](../../crates/api/src/lib.rs#L519) 与 [`responses.rs:793`](../../crates/api/src/responses.rs#L793) 克隆整份 `prompt: Vec<u32>`（高达 ~1 MiB）仅为了后面取 `.len()`；`budget_end()` 每请求重新 tokenize 常量串；每次请求重复读 `/proc/self/io`（即使 `trace.is_none()`）及多次 `std::env::var`；每次结束后无论是否开启 `ASTRAL_SCHED` 都整段重算 `prefix_marks(&held)`。
+#### [Low] PERF-10：API 层的零散 CPU 开销
+- **分词缓存**（[`qwen4chat.rs:319-409`](../../crates/api/src/qwen4chat.rs#L319-L409)）：FIFO 淘汰（命中不刷新）、最多 8 段、没有字节上限；在锁内比对前缀并克隆。可改为有总字节上限的 LRU，在锁外比对。
+- **SSE**（[`http.rs:162-167`](../../crates/api/src/http.rs#L162-L167)）：`sse_send` 在 `TCP_NODELAY` 下每帧 3 次 `write_all`，合并成一次即可（`sse_event` 已是一次）。[`lib.rs:557-576`](../../crates/api/src/lib.rs#L557-L576) 每 250 ms 做一次最长 1 ms 的断连检查。
+- **每请求重复工作**：[`lib.rs:519`](../../crates/api/src/lib.rs#L519) 和 [`responses.rs:793`](../../crates/api/src/responses.rs#L793) 克隆整个 prompt；`budget_end` 每次重新分词；`/proc/self/io` 每次读取；请求结束时重算 `prefix_marks`；Responses 每 15 s keepalive 克隆 `base`。
 
 ---
 
-## 二、全面安全审计
+## 二、安全与内存
 
-### 2.1 HTTP 服务器与 API 安全
+生产服务在内网，位于 nginx 和 gateway 之后。如果直接暴露端口，SEC-1 和 SEC-2 要提前处理。
 
-#### [Critical] SEC-1：HTTP 解析器无行长/头数上限、无 Socket 超时与提前预分配 64 MiB（OOM & Slowloris DoS）
-- **位置**：[`http.rs:10, 22-64`](../../crates/api/src/http.rs#L22-L64)、[`lib.rs:182-204`](../../crates/api/src/lib.rs#L182-L204)
-- **风险证明**：
-  1. `read_line(&mut line)` 和 header 循环中的 `read_line(&mut h)` **没有任何字节数或头数量限制**，单个恶意连接持续发送不含 `\n` 的字节即可耗尽主机全部内存（OOM 崩溃）；
-  2. `let mut body = vec![0u8; len]`（L61）在读取任何 body 字节前按 `Content-Length` 立即分配最高 64 MiB；96 个连接（默认 `queue + 32`）各发 50 字节头即可瞬间占用 **6 GiB RAM**；
-  3. 全链路未设置 `read_timeout` / `write_timeout`，96 个空连接永久占满连接槽导致 `/health`、`/ready` 及所有合法请求持续 503；且 `listen()` 主线程在 L193 同步写 503 错误响应，慢客户端可卡死整个 accept 循环。
-- **修复**：用 `Read::take` 限制请求行（如 8 KiB）、单条 header（8 KiB）、header 总数（64 条）和总头大小（64 KiB）；`body` 按 `len.min(64 KiB)` 初始容量增量读取；对连接设置读写超时，accept 满载时对 503 写设极短超时或直接关连。
+### 2.1 HTTP 与 API
 
-#### [High] SEC-2：无鉴权服务默认监听 `0.0.0.0` + 通配 `CORS: *` + 不校 `Content-Type`（浏览器本地劫持 / 内网未授权访问）
-- **位置**：[`cli/src/main.rs:2790, 2861`](../../crates/cli/src/main.rs#L2861)、[`http.rs:131, 152`](../../crates/api/src/http.rs#L131)
-- **风险证明**：尽管 [`SECURITY.md`](../../SECURITY.md#L9-L11) 声明服务无认证、不应暴露公网，但 `serve` 与 `serve-qwen4` 默认 `--host 0.0.0.0`；且所有响应硬编码 `Access-Control-Allow-Origin: *`，同时不校验 `Content-Type: application/json`。开发者本机浏览器访问的任意恶意网页可直接发起免预检（`text/plain`）跨域 `POST http://127.0.0.1:8000/v1/chat/completions`（甚至携带 `ignore_eos: true` 占满 200K 生成并读取响应或驱逐会话缓存）。
-- **修复**：默认 `--host` 改为 `127.0.0.1`；将 CORS 改为显式 opt-in（`--cors-origin`）；对 JSON `POST` 路由强制要求 `Content-Type: application/json`；建议提供可选 `--api-key` 鉴权及限制 `ignore_eos`。
+#### [Medium] SEC-1：HTTP 解析没有长度上限和超时
+- **位置**：[`http.rs:22-64`](../../crates/api/src/http.rs#L22-L64)、[`lib.rs:182-204`](../../crates/api/src/lib.rs#L182-L204)
+- **现状**：请求行和 header 用 `read_line` 读取，没有字节数和条数上限，一个不发换行的连接可以持续占用内存；连接没有读写超时，96 个（`queue + 32`）空闲连接就能占满名额；满载时的 503 在 accept 循环里同步写出，慢客户端会卡住 accept。
+- **修复**：请求行和单条 header 上限 8 KiB，header 最多 64 条、共 64 KiB；设置读写超时；503 用很短的写超时。流式响应的写超时要大于正常的 token 间隔。
 
-#### [High] SEC-3：HTTP/1.1 帧解析与请求走私（Request Smuggling）缺陷
+#### [Medium] SEC-2：默认监听 `0.0.0.0`，CORS 为 `*`，不检查 Content-Type
+- **位置**：[`cli/src/main.rs:2790`](../../crates/cli/src/main.rs#L2790)、[`cli/src/main.rs:2861`](../../crates/cli/src/main.rs#L2861)、[`http.rs:131`](../../crates/api/src/http.rs#L131)、[`http.rs:152`](../../crates/api/src/http.rs#L152)
+- **影响**：能访问该端口的浏览器里，任意网页都能跨域发请求并读取回答。
+- **修复**：默认 `--host 127.0.0.1`，CORS 改为显式开启，JSON 路由要求 `application/json`。会改变默认行为，改前检查部署脚本是否显式传 `--host`。
+
+#### [Low] SEC-3：HTTP 解析不够严格
 - **位置**：[`http.rs:28-63`](../../crates/api/src/http.rs#L28-L63)
-- **风险证明**：
-  - 重复的 `Content-Length` 静默覆盖（CL.CL 走私）；
-  - `k.trim()` 允许 header 名与 `:` 间含空白（违反 RFC 9112 §5.1）；
-  - `Transfer-Encoding` 仅拒绝包含 `"chunked"` 的值，忽略其余编码及 `TE+CL` 组合；
-  - 读到 header 末尾前遇 EOF（L39–40）直接 `break` 并继续处理截断请求。
-- **修复**：严格按 RFC 9112 拒绝重复不同的 `Content-Length`、拒绝任何 `Transfer-Encoding`、禁止 header 名含空白、要求空行终止 header 并在畸形请求时返回 HTTP 400/413/501（目前 [`lib.rs:212`](../../crates/api/src/lib.rs#L212) 直接断开无响应）。
+- **现状**：重复的 `Content-Length` 后者覆盖前者；允许 header 名与冒号间有空格；只拒绝 `chunked`，忽略其他 `Transfer-Encoding`；header 未结束就 EOF 时继续处理。每个连接只处理一个请求并关闭，实际难以构成请求走私。
+- **修复**：拒绝冲突的 `Content-Length` 和所有 `Transfer-Encoding`，截断的请求返回 400。可与 SEC-1 一起改。
 
-#### [High] SEC-4：Inkling 聊天模板存在控制 Token 注入（Prompt Injection）
+#### [Medium] SEC-4：Inkling 聊天模板会把用户文本编码成控制 token
 - **位置**：[`chat.rs:148-177`](../../crates/api/src/chat.rs#L148-L177)、[`lib.rs:358-375`](../../crates/api/src/lib.rs#L358-L375)
-- **风险证明**：Qwen4 在 [`qwen4chat.rs:228-235`](../../crates/api/src/qwen4chat.rs#L228-L235) 正确剥离了 `added_tokens` 防止数据段被编码为控制 token，但 Inkling 路径把模板标签与用户输入拼成一个字符串后调用 `app.tok.encode(text, false)`——在 HF `tokenizers` 中 `add_special_tokens=false` 仍会匹配文本里的 `added_tokens`，用户或工具输出中嵌入 `<|end_message|><|message_system|>...` 即可伪造系统角色与工具调用。
-- **修复**：在 Inkling `chat.rs` 中复用 Qwen4 的双 tokenizer 分段编码机制。
+- **现状**：模板和用户文本拼成一个字符串后编码，文本中的控制标记会成为真正的控制 token，可以伪造系统角色。只影响 Inkling；Qwen4 已把数据段用单独的分词器编码。
+- **修复**：复用 Qwen4 的分段编码。
 
-#### [Medium] SEC-5：算法复杂度 DoS、优先级头欺骗、日志洪水与敏感数据落盘
-- **复杂度 DoS**：`stop` 字符串数量与长度无上限，每 token 执行 $O(\sum |s|^2)$ 扫描（[`lib.rs:397-407`](../../crates/api/src/lib.rs#L397-L407)）；[`responses.rs:543-556`](../../crates/api/src/responses.rs#L543-L556) 与 [`qwen4chat.rs:686-731`](../../crates/api/src/qwen4chat.rs#L686-L731) 使用 `Vec` 线性查找构成 $O(N^2)$。
-- **优先级头欺骗 & 日志洪水**：任意客户端可发 `x-astral-priority: interactive` 抢占后台队列；[`responses.rs:242-244`](../../crates/api/src/responses.rs#L242-L244) 对每个未知 JSON 键无限制 `eprintln!`；内部 `Event::Error` 原文透传给客户端。
-- **请求日志权限与隐私**：[`request_log.rs:17`](../../crates/model/src/request_log.rs#L17) 以默认 umask（通常 `0644` 全局可读）且跟随符号链接打开日志文件，无大小上限/轮转；[`qwen4engine.rs:911`](../../crates/api/src/qwen4engine.rs#L911) 默认记录完整生成 token IDs（可还原明文回复）。建议 `0600` + `O_NOFOLLOW` + 轮转上限，默认关闭输出 token 记录。
+#### [Low] SEC-5：开销和日志没有上限
+- `stop` 的数量和长度没有上限，每个 token 都扫描（[`lib.rs:397-407`](../../crates/api/src/lib.rs#L397-L407)）；[`responses.rs:543-556`](../../crates/api/src/responses.rs#L543-L556) 和 [`qwen4chat.rs:686-731`](../../crates/api/src/qwen4chat.rs#L686-L731) 用线性查找，输入很多时是 O(N²)。
+- 每个未知 JSON 键打印一行日志（[`responses.rs:242-244`](../../crates/api/src/responses.rs#L242-L244)）。
+- 请求日志用默认权限创建，没有轮转（[`request_log.rs:17`](../../crates/model/src/request_log.rs#L17)）；默认记录输出 token，可用 `ASTRAL_REQUEST_LOG_TOKENS=0` 关闭（[`qwen4engine.rs:911`](../../crates/api/src/qwen4engine.rs#L911)）。
+- **修复**：给 `stop` 设上限；日志权限 0600，并按大小轮转。
 
----
+### 2.2 CUDA FFI 与显存
 
-### 2.2 Unsafe Rust、CUDA FFI 与 GPU 内存安全
+#### [Medium] MEM-1：异步拷贝和图重放是安全函数，但要求调用方保证缓冲存活
+- **位置**：[`gpu/src/lib.rs:708-787`](../../crates/gpu/src/lib.rs#L708-L787)、[`gpu/src/graph.rs:22-93`](../../crates/gpu/src/graph.rs#L22-L93)
+- **现状**：`copy_*_pinned_async` 和 `GraphExec::launch` 是安全的 `pub fn`，缓冲在完成前必须存活这一条件只写在注释里；捕获闭包 panic 时不会调用 `cuStreamEndCapture`。没有发现实际出错的生产路径，这是接口问题。
+- **修复**：标为 `unsafe fn` 并写明 `# Safety`；捕获用 Drop guard 收尾。应先于 PERF-6 完成，因为 PERF-6 会增加异步拷贝。
 
-#### [Critical] MEM-1：`astral-gpu` 安全 API 暴露异步 DMA 主机 UAF/竞态 UB 与 CUDA Graph UAF
-- **位置**：[`gpu/src/lib.rs:708-787, 669-703`](../../crates/gpu/src/lib.rs#L708-L787)、[`gpu/src/graph.rs:22-93`](../../crates/gpu/src/graph.rs#L22-L93)
-- **风险证明**：
-  1. `copy_*_pinned_async` / `copy_range_{to,from}_host_async` 均为**安全 `pub fn`**，但安全调用方在返回后可立即 `drop(pinned_buf)`（触发 `cuMemFreeHost`/`munmap`）或调用 `as_mut_slice()`（与 GPU DMA 并发读写同一主机内存），在纯安全 Rust 中构成 **Host DMA UAF 与数据竞争 UB**；
-  2. `GraphExec::launch` 为安全 `pub fn` 却未持有被捕获的 `DeviceBuffer`/`PinnedBuffer`，释放缓冲后重放图即触发 GPU/Host UAF；且 `Stream::capture`（[`graph.rs:26-30`](../../crates/gpu/src/graph.rs#L26-L30)）在闭包 panic 时不会调用 `cuStreamEndCapture`，导致流永久卡在捕获态。
-- **修复**：将异步 DMA 与 `GraphExec::launch` 标记为 `unsafe fn`（或通过持有所有权的 Transfer/Graph Guard 保证同步）；在 `Stream::capture` 中用 RAII Drop Guard 保证 panic 时必调 `cuStreamEndCapture` + `cuGraphDestroy`。
-
-#### [Critical] MEM-2：`qwen4engine::switch` 异常路径导致在途 DMA UAF 与数百 MiB 锁页内存永久泄漏
+#### [Medium] MEM-2：`switch()` 中途出错会泄漏 host 停放空间
 - **位置**：[`qwen4engine.rs:569-636`](../../crates/api/src/qwen4engine.rs#L569-L636)、[`session.rs:1669-1703`](../../crates/model/src/qwen4/session.rs#L1669-L1703)
-- **风险证明**：
-  [`switch()`](../../crates/api/src/qwen4engine.rs#L569) 在 L569 就先将 `target` 从 `park.lanes` 移除，随后执行多个可能以 `?` 提前返回的调用（L576 `device_free()?`、L577 `make_room()?`、L578 `free_device()?`、L585/592/607 `pc.take_chain()?`）。一旦其中任一调用失败退出：
-  - 若 `target` 为 `Tier::Dev { p, copy: Some(c) }`：`p` 的显存立即被 `cuMemFree` 释放，而 `ht.copy` 流上的异步 GPU→Host DMA 可能仍在读 `p`、写 `c.h` → **GPU DMA UAF / 内存破坏**，且 `c.h` 的 `HostStore` extent 永久泄漏；
-  - 若 `target` 为 `Tier::Host(h)`：`HostParked` 无 `Drop` 回收逻辑，数百 MiB 锁页 extent 永久从 `HostStore` 泄漏；
-  - 正常路径上，提前移除 `target` 但尚未释放其显存，还会让 `make_room` 误判可用空间，迫使其它活跃会话提前降级到 Host。
-- **修复**：不要在 `make_room`/`park` 之前移除 `target`（或在 `target` 外包 RAII 守卫确保异常时放回 `park.lanes` 或经 `park.release()` 安全回收）。
+- **现状**：目标会话先从 `park.lanes` 移除，之后有几处 `?` 可能提前返回（查询空闲显存、腾空间、`take_chain`）。只在 CUDA 或内部错误时发生；届时目标会话丢失，它在 `HostStore` 中的空间不再归还，累计后停放容量变小。
+- **说明**：提前移除目标是有意设计（见 572-574 行注释：预算不计目标，但复制时仍要求放得下），不要改掉。在途 DMA 是否会访问已释放的显存 [待验证]：普通 `cuMemFree` 通常会等待 GPU 完成，但文档没有明确保证。
+- **修复**：用守卫持有目标，出错时经 `park.release()` 归还。
 
-#### [High] MEM-3：`astral_q4_idx_blocks{,16}` 缺少 `capacity` 钳位导致 `bkeys` 越界写
+#### [Low] MEM-3：`astral_q4_idx_blocks{,16}` 没有按容量钳位
 - **位置**：[`qwen4.cu:416-449`](../../crates/kernels-src/cu/qwen4.cu#L416-L449)、[`qwen4.rs:1346-1385`](../../crates/kernels/src/qwen4.rs#L1346-L1385)
-- **风险证明**：[`qwen4.rs:5-6`](../../crates/kernels/src/qwen4.rs#L5-L6) 承诺设备端位置均由 kernel 钳位，`astral_q4_idx_store` 与所有下游 kernel 均对 `capacity` 钳位，唯独 `astral_q4_idx_blocks` / `astral_q4_idx_blocks16` 未传入 `nbmax = capacity / c`，一旦设备端 `pos_p[0] + ntok > capacity` 即发生 `bkeys` 全局显存越界写。
-- **修复**：传入 `nbmax = capacity / c` 并增加 `if (b >= nbmax || ...) return;`。
+- **现状**：与 [`qwen4.rs:5-6`](../../crates/kernels/src/qwen4.rs#L5-L6) 承诺的设备端钳位不一致。`Session::launch` 已检查 `pos + t <= capacity`，目前不可达，属于加固。
+- **修复**：传入 `nbmax`，增加 `b >= nbmax` 时返回。
 
-#### [High] MEM-4：`ops.rs` 缺失 `split` / `q6` / `tc_head` 布局校验，及 `qwen4.rs` 安全 `read_ahead` 接受裸 `u64` 指针
-- **位置**：[`ops.rs:449-532, 1650, 2002, 2402, 2591, 2797-2827, 3116-3244`](../../crates/kernels/src/ops.rs#L497-L532)、[`qwen4.rs:281-284, 696-706`](../../crates/kernels/src/qwen4.rs#L696-L706)
-- **风险证明**：
-  1. `GemvMatrix::upload_head_split`（生产 `ASTRAL_Q4_HEAD=hybrid`）将 `ty` 设为 `Q8_0` 并用 **1 字节占位缓冲** `qs`/`aux`，但 `launch_tf32`、`launch_q8_s8_l`、`launch_mma`、`launch_q8_mma4`、`launch_q_multi*`、`launch_q` 均未拒绝 `m.split.is_some()`，调用即越界读数 MB；
-  2. `upload_q6`（生产 `ASTRAL_Q4_DENSE_Q6=1`）显存小 25%，而 `launch_q8_mma4` / `q8_mma4_exact` / `multi_t_ok` 漏检 `!m.q6`；
-  3. `upload_head_tc`（`tc_head: true`）未被常规 NVFP4 启动器拒绝；
-  4. `Qwen4Ops::read_ahead` 是安全函数却直接解引用调用方传入的裸 `u64` 设备地址数组。
-- **修复**：在共享矩阵校验中统一拒绝不匹配标志（最佳方案是将 `Q6`、`HeadSplit`、`Nvfp4HeadTc` 拆为独立 `GemvType` 枚举变体由编译器穷举检查）；将 `read_ahead` 标为 `unsafe fn` 或仅接受 `&DeviceBuffer` 构造 `AheadSpans`。
+#### [Medium] MEM-4：部分 GEMV 入口不检查矩阵布局
+- **位置**：[`ops.rs:497-532`](../../crates/kernels/src/ops.rs#L497-L532)、[`ops.rs:1642-1680`](../../crates/kernels/src/ops.rs#L1642-L1680)、[`session.rs:4754-4758`](../../crates/model/src/qwen4/session.rs#L4754-L4758)
+- **现状**：
+  1. 混合 LM head（`ASTRAL_Q4_HEAD=hybrid`）的类型标为 `Q8_0`，而主缓冲只有 1 字节占位。`launch_tf32`、`launch_q8_s8_l`、`launch_mma`、`launch_q8_mma4`、`launch_q`、`launch_q_multi*` 都不检查 `split`。
+  2. **有可达路径** [推断，未运行]：`ASTRAL_P1_PREFILL=all` 且一次取超过 8 行 logits 时，`mm()` 会把 LM head 交给 `launch_tf32`，按完整矩阵越界读取。`qwen4-turns --score` 把 `lmax` 设为 `tmax`（[`cli/src/main.rs:1190`](../../crates/cli/src/main.rs#L1190)），用生产开关运行时满足条件；线上服务的 `lmax` 是草稿块大小 8，不受影响。
+  3. `tc_head` 不被 `launch_q` / `launch_mma` / `launch_items` 拒绝；`q6` 只在 `launch_q8_mma4`、`q8_mma4_exact`、`multi_t_ok` 漏检（其余入口已检查）。
+  4. `read_ahead` 是安全函数，却接受裸设备地址（[`qwen4.rs:696-706`](../../crates/kernels/src/qwen4.rs#L696-L706)）。
+- **修复**：先在 `tf32_fits` 和各入口拒绝 `split` / `tc_head` / `q6`，让 `mm()` 回到 `launch_ids`；长期把这些布局做成独立的 `GemvType` 变体。`read_ahead` 标为 `unsafe`。
 
-#### [High] MEM-5：`VirtualRange::map_up_to`、`Context::bump` 别名/环泄漏与 `PinnedBuffer::drop`
-- **位置**：[`gpu/src/vmm.rs:22-24, 80-107`](../../crates/gpu/src/vmm.rs#L80-L107)、[`gpu/src/lib.rs:198, 213-268, 680-703`](../../crates/gpu/src/lib.rs#L680-L703)
-- **风险证明**：
-  - `VirtualRange::map_up_to` 在 `cuMemSetAccess` 之前就更新 `self.mapped`，失败时留下无权限却被标为“已映射”的区域；`round_up` 乘法未检查溢出；
-  - `Context::bump` 为全局上下文级可变状态，跨线程 `DeviceBuffer::zeroed` 会静默切入他人 `BumpScope` 并被 `set_carved` 别名覆盖；且 `Context -> Mutex<Option<Arc<Bump>>> -> VirtualRange -> Arc<Context>` 形成引用环，锁毒化时 `BumpScope::drop` 静默跳过清理导致永久泄漏；
-  - `PinnedBuffer::drop` 忽略 `cuMemHostUnregister` 错误并无条件 `munmap`（且未加 `#[cfg(target_os = "linux")]` 破坏 Windows 链接）；
-  - [`session.rs:4208-4217`](../../crates/model/src/qwen4/session.rs#L4208-L4217) 若 `pf_pin` 第 2 次 `copy_prefix_from_pinned_async` 报错 `?` 早退，会跳过 L4217 同步，导致第 1 次 DMA 在途时 `PinnedBuffer` 被释放。
+#### [Low] MEM-5：`VirtualRange`、`Context::bump` 与 `PinnedBuffer` 的边界情况
+- **位置**：[`gpu/src/vmm.rs:80-107`](../../crates/gpu/src/vmm.rs#L80-L107)、[`gpu/src/lib.rs:213-268`](../../crates/gpu/src/lib.rs#L213-L268)、[`gpu/src/lib.rs:680-703`](../../crates/gpu/src/lib.rs#L680-L703)
+- **现状**：`map_up_to` 在 `cuMemSetAccess` 成功前就更新 `mapped`；bump 作用域是整个 context 级的，其他线程的分配也会进入，锁毒化时引用环不会解除；`PinnedBuffer::drop` 忽略注销错误。都只在出错或多线程分配时才有影响。
+- **修复**：成功后再更新 `mapped`；记录注销错误。
 
----
+### 2.3 模型文件解析
 
-### 2.3 模型文件解析器安全（`crates/loader`）
+两项都需要加载恶意或损坏的本地模型文件才会触发。
 
-#### [High] SEC-6：GGUF 解析器 `t.offset + t.n_bytes` 整数溢出 & 元数据内存放大 OOM
-- **位置**：[`loader/src/lib.rs:188-227, 276, 304-315, 377`](../../crates/loader/src/lib.rs#L304-L315)
-- **风险证明**：
-  - `t.offset + t.n_bytes` 未做溢出检查，构造对齐的 `offset = u64::MAX - 31, n_bytes = 128` 在 release 下回绕绕过重叠与 EOF 校验，并在 `read_tensor_range` 回绕读取文件头；
-  - `Reader::string` / `Gguf::open` 在验证文件剩余长度前即按 header 声明长度预分配最高 64 MiB/100 MiB；且 `MAX_KV`（65536）× 3 层嵌套 `Value::Array`（每个 1B 元素在内存中占 32B `Value`）可使数 MB 恶意 GGUF 放大至数十 GB OOM。
-- **修复**：全面采用 `checked_add`/`checked_mul`，分配前校验不超过剩余文件长度，并增加元数据全局内存/节点配额。
+#### [Low] SEC-6：GGUF 偏移相加没有溢出检查
+- **位置**：[`loader/src/lib.rs:304-315`](../../crates/loader/src/lib.rs#L304-L315)、[`loader/src/lib.rs:188-227`](../../crates/loader/src/lib.rs#L188-L227)
+- **现状**：`t.offset + t.n_bytes` 在 release 下会回绕，绕过重叠和 EOF 检查；元数据按声明的长度分配，没有先和剩余文件长度比较；没有张量且数据段起点超过文件尾时，`coverage()` 的减法也会下溢。
+- **修复**：用 `checked_add`；分配前检查剩余长度。
 
-#### [High] SEC-7：Safetensors 解析器整数溢出、未知 dtype 绕过与 `inkling_checkpoint` 路径穿越
-- **位置**：[`loader/src/safetensors.rs:68-84, 108`](../../crates/loader/src/safetensors.rs#L68-L84)、[`loader/src/inkling_checkpoint.rs:65-75, 530`](../../crates/loader/src/inkling_checkpoint.rs#L65-L75)、[`loader/src/safetensors_set.rs:46, 51-57`](../../crates/loader/src/safetensors_set.rs#L46-L57)
-- **风险证明**：
-  - `base + b > size` 与 `shape.iter().product()` 均未检查溢出，且未知 `dtype` 令 `esize = 0` 跳过全部字节数校验；
-  - `inkling_checkpoint::Source::open` 直接 `dir.join(f)` 拼接 `weight_map` 文件名，未拦截绝对路径或 `../` 路径穿越；`SafetensorsSet` 与 `inkling_checkpoint` 均无 JSON 文件大小上限且未防符号链接逃逸目录。
-- **修复**：Safetensors 全面用 checked 算术并拒绝未知 dtype / 校验 `data_offsets.len() == 2`；`inkling_checkpoint` 复用 `SafetensorsSet` 校验逻辑并校验 `canonicalize()` 落于目录内；限制 JSON 读取大小。
+#### [Low] SEC-7：Safetensors 校验不完整，`inkling_checkpoint` 不检查文件名
+- **位置**：[`loader/src/safetensors.rs:68-84`](../../crates/loader/src/safetensors.rs#L68-L84)、[`loader/src/inkling_checkpoint.rs:65-75`](../../crates/loader/src/inkling_checkpoint.rs#L65-L75)
+- **现状**：偏移和 shape 乘积没有溢出检查；未知 dtype 跳过字节数检查；不检查 `data_offsets` 的长度；`weight_map` 中的文件名直接拼接，可以指向目录之外（`SafetensorsSet` 已拒绝这类名字）。
+- **修复**：改用 checked 运算，拒绝未知 dtype，复用 `SafetensorsSet` 的文件名检查。
 
 ---
 
-## 三、代码质量、正确性与可维护性审计
+## 三、正确性与可维护性
 
-### 3.1 逻辑与并发正确性缺陷
+### 3.1 正确性
 
-#### [High] QUAL-1：`JobQueue::submit` 用 `==` 而非 `>=`，`requeue` 后队列容量上限永久失效
-- **位置**：[`engine.rs:290-295, 343-350`](../../crates/api/src/engine.rs#L290-L295)
-- **证据**：当队列已满（`len == capacity`）且运行中的请求通过 `rx.requeue(job)` 放回队头后，`p.jobs.len()` 变为 `capacity + 1`。此后 `submit()` 判断 `if p.jobs.len() == self.capacity` 恒为 `false`，导致队列上限被彻底突破、无限入队（同时 `/ready` 一直返回 `false`）。
-- **修复**：将 L290 与 L292 的 `==` 改为 `>=`。
+#### [Medium] QUAL-1：队列上限用 `==` 判断，重新入队后可能失效
+- **位置**：[`engine.rs:290-295`](../../crates/api/src/engine.rs#L290-L295)、[`engine.rs:343-350`](../../crates/api/src/engine.rs#L343-L350)
+- **现状**：队列已满时，让出的请求经 `requeue` 放回，长度变成 `capacity + 1`，此后 `submit` 不再拒绝，直到长度回落到上限。
+- **修复**：两处 `==` 改为 `>=`，并加回归测试。
 
-#### [High] QUAL-2：调度器 `ASTRAL_SCHED=1` 的 `pick` / `yields_to` 策略冲突致无谓抢占抖动
+#### [Medium] QUAL-2：调度器选择与让出的标准不一致
 - **位置**：[`engine.rs:137-155`](../../crates/api/src/engine.rs#L137-L155)、[`qwen4engine.rs:1346-1380`](../../crates/api/src/qwen4engine.rs#L1346-L1380)
-- **证据**：`pick()` 使用老化后得分 `cost - AGING * waited`，而 `yields_to()` 忽略老化直接比较原始 `x.cost * 4 < left`。一个等待 25s 的 100K 交互请求赢了 `pick()`，刚做完 `switch()`/`park()`/`unpark()` 就在第 0 块被 20K 新请求抢占，放回队列后又立刻赢 `pick()`，连续空转耗尽 `MAX_YIELDS = 2`。此外 `run_tokens` 用初始 `start + n * tmax` 估算 `left`，遇到 prefix-pool 锚点切块后会低估剩余 token。
-- **修复**：统一 `yields_to` 与 `pick` 的老化评分并在 `switch()` 之前检查抢占；用 `job.prompt.len() - s.committed()` 精确计算 `left`。
+- **现状**：`pick` 考虑等待时间，`yields_to` 只比较成本。等了较久的长请求被选中后，可能立刻让给新来的短请求，最多白切换 2 次（`MAX_YIELDS`）；prefill 按锚点切块后，剩余量会被低估。[事实] 生产请求重叠约 0.5%，影响有限。
+- **修复**：两处使用同一评分；剩余量按已提交位置计算。
 
-#### [High] QUAL-3：多处锁毒化 `.unwrap()` 可在 `Drop` 时引发双 Panic 进程中止
-- **位置**：[`engine.rs:286, 313, 320, 327, 333, 345, 355, 366, 374, 390, 447`](../../crates/api/src/engine.rs#L372-L393)、[`request_log.rs:40`](../../crates/model/src/request_log.rs#L40)
-- **证据**：`Drop for JobReceiver` 与 `Drop for Engine` 中直接 `lock().unwrap()`，一旦持锁期间 panic，栈展开调用 `Drop` 会直接触发 double-panic abort。
-- **修复**：`Drop` 及所有队列锁获取改用 `unwrap_or_else(|e| e.into_inner())` 或安全降级。
+#### [Low] QUAL-3：`Drop` 中对锁 `unwrap`
+- **位置**：[`engine.rs:372-393`](../../crates/api/src/engine.rs#L372-L393)、[`engine.rs:447`](../../crates/api/src/engine.rs#L447)
+- **现状**：持锁线程 panic 后，若另一次 panic 展开时执行到这些 `Drop`，进程会中止。
+- **修复**：`Drop` 中改用 `unwrap_or_else(|e| e.into_inner())`。
 
-#### [High] QUAL-4：Qwen4 工具调用解析与原始回退（`11f28ca`）存在名称绕过、嵌套丢 tag 与 CRLF 不一致
-- **位置**：[`qwen4chat.rs:536-554, 747-771, 823-891`](../../crates/api/src/qwen4chat.rs#L536-L554)
-- **证据**：
-  1. `tool_call()` 命中 `raw_call_text(args)` 时完全忽略 `tc.function.name`，客户端若传 `{"name":"read","arguments":"<function=exec>..."}` 会把 `<function=exec>` 注入提示词；
-  2. `Qwen4Parser::push` 在 `Part::ToolCall` 状态下收到第二个 `<tool_call>` 时走默认分支并被 `TokenDecoder` 静默丢弃，导致两条调用拼成一条损坏的原始调用；
-  3. `parse_call` 在 `<function=...>` 处接受 `\r\n`，但在 `<parameter=K>` 后只认 `\n`（L872）且 `CLOSE = "\n</parameter>"` 会把 `\r` 留在值尾部；函数名未像 `raw_call_name` 一样拒绝 `\n`/`\r`/`<`。
-- **修复**：回退路径要求 `raw_call_name(raw) == Some(name)`；处理 `Part::ToolCall` 内嵌套 `<tool_call>`；统一 `\r\n` 处理与函数名字符集校验。
+#### [Medium] QUAL-4：工具调用解析的三处问题
+- **位置**：[`qwen4chat.rs:536-554`](../../crates/api/src/qwen4chat.rs#L536-L554)、[`qwen4chat.rs:747-771`](../../crates/api/src/qwen4chat.rs#L747-L771)、[`qwen4chat.rs:823-891`](../../crates/api/src/qwen4chat.rs#L823-L891)
+- **现状**：
+  1. **主要问题**：模型没有先关闭上一个 `<tool_call>` 就开始下一个时，第二个标记被丢弃，两次调用拼成一条损坏的调用。
+  2. 历史消息里的参数是原始调用文本时，不检查其中的函数名与 `function.name` 是否一致（客户端本来就控制自己的历史，影响小）。
+  3. `<parameter=K>` 后只接受 `\n`；函数名不检查换行和 `<`。解析失败时会原样返回给客户端，不会丢内容。
+- **修复**：在 `Part::ToolCall` 中遇到新的 `<tool_call>` 时，先结束当前调用再开始新的；补充三种情况的测试。
 
-#### [High] QUAL-5：命中 `stop` 字符串时清空前缀缓存且 `cached_tokens` 归零
-- **位置**：[`lib.rs:553, 626-630, 667`](../../crates/api/src/lib.rs#L620-L635)、[`qwen4engine.rs:1226-1230`](../../crates/api/src/qwen4engine.rs#L1226-L1230)
-- **证据**：客户端 stop 字符串命中后 HTTP 线程直接 `break`，未收到 `Event::Done` 导致 `cached_tokens` 恒报 `0`；且丢弃 `rx` 触发 worker 报 `"cancelled"`，使 `qwen4engine` 调用 `pc.forget()` 彻底销毁整段对话 KV 缓存，同时 GPU 在响应序列化期间仍在白算。
-- **修复**：在预填完成时发送 `Event::Started { cached }`；命中 stop 立即 `cancel.store(true)`；区分正常 stop 截断与异常取消，保留已提交前缀。
+#### [Medium] QUAL-5：命中 `stop` 字符串后丢失前缀缓存
+- **位置**：[`lib.rs:620-635`](../../crates/api/src/lib.rs#L620-L635)、[`qwen4engine.rs:1226-1230`](../../crates/api/src/qwen4engine.rs#L1226-L1230)
+- **现状**：HTTP 线程命中 `stop` 后直接退出，引擎按取消处理并调用 `pc.forget()`，下一轮要从头 prefill；`cached_tokens` 报 0；在响应写完之前引擎还会继续生成。只影响发送 `stop` 的客户端。
+- **修复**：区分“命中 stop”和“客户端断开”；命中时立即通知引擎停止，保留已提交的前缀，并返回真实的 `cached_tokens`。
 
-#### [High] QUAL-6：量化边界数值 Bug、状态机与内存池边界缺陷
-- **Q8_0 亚正规数与 NaN/Inf（[`quant/src/lib.rs:1397-1406, 1441-1457`](../../crates/quant/src/lib.rs#L1397-L1457)、[`session.rs:182-211`](../../crates/model/src/qwen4/session.rs#L182-L211)）**：
-  - `quantize_q8_0_into` 对合法极小有限权重（`0 < amax <= 3.73e-37`）因 `1.0 / d` 溢出为 `inf` 而误报失败；
-  - `quantize_q8_0_rows` 吞掉 `NaN`、在 f16 scale 下溢时除 `0.0`，且在 scale 为 `+inf` 时生成 `0 * +inf = NaN` 块；
-  - `session.rs` 中 `bf16_rows_q8_0_b128` 漏检 `dh == 0x7c00 || !id.is_finite()` 且未 clamp；
-  - `quantize_nvfp4` 将 `±inf` 编码为 `0.0`，`quantize_modelopt_nvfp4` 在 `v/d` 溢出时选 `4.0` 而非 `6.0`。
-- **`SlabPool` ABA 与 `BudgetArbiter` Floor 违约（[`mem/src/slab.rs:8-11, 70-136`](../../crates/mem/src/slab.rs#L70-L136)、[`mem/src/arbiter.rs:62-94`](../../crates/mem/src/arbiter.rs#L62-L94)）**：`BlockId` 无代际计数，`trim()` + `grow()` 后旧 ID 会静默释放新活跃块；`BudgetArbiter` 仅按精确块大小复用无合并/分裂，会导致已承诺的 `floor` 配额分配失败。
-- **其余中等级正确性问题**：
-  - [`responses.rs:907-948`](../../crates/api/src/responses.rs#L907-L948)：`fail()` 未关闭流式中已打开的 `reasoning`/`message` item；`"reasoning"` 未校对象类型；`sampling()` 报错硬编码 `param: "temperature"`；忽略请求级 `thinking_token_budget`；[`lib.rs:459`](../../crates/api/src/lib.rs#L459) 与 [`responses.rs:747`](../../crates/api/src/responses.rs#L747) 在 `next_id.fetch_add` 前读 `next_id` 导致同秒并发请求默认 seed 碰撞；
-  - [`hostpark.rs:138-157, 259-318`](../../crates/model/src/qwen4/hostpark.rs#L138-L157)：`Arena::free` 未检查重叠/重复释放，`HostStore` 无 `Drop` 等待后台 `growing` 线程，且 `alloc` 在 `chunks + reserved == max` 时未尝试回收已完成的 `growing` 线程；
-  - [`qwen4.rs`](../../crates/kernels/src/qwen4.rs#L1346-L1955)：多个 launcher 缺少 `0` 维度校验（`idx_prep` `idim=0` host 除零、`idx_select` `c=0` GPU 除零 / `ih=0` 越界读）以及 `u32` 乘法先溢出再扩 `usize`（影响 1M 上下文扩展）；
-  - [`session.rs:4571-4666`](../../crates/model/src/qwen4/session.rs#L4571-L4666)：`pub fn cand_rows` / `logits_row` / `greedy_rows` 未校验 `rows <= self.s.lmax`；
-  - [`inkling_checkpoint.rs:388-396`](../../crates/loader/src/inkling_checkpoint.rs#L388-L396)：奇数 `n` 且 `split == true` 时 `src_row` 越界 panic；`Gguf::coverage` 在 0-tensor 文件上可能下溢。
+#### [Low] QUAL-6：边界输入处理
+- **量化**（[`quant/src/lib.rs:1397-1457`](../../crates/quant/src/lib.rs#L1397-L1457)）：`quantize_q8_0_into` 对最大绝对值不超过约 3.7e-37 的非零块报错；`quantize_q8_0_rows` 不拒绝 NaN，scale 为无穷时会产生 NaN；`quantize_nvfp4` 把 ±inf 编码为 0；`quantize_modelopt_nvfp4` 在 `v / d` 溢出时取 4.0 而不是 6.0（正常权重到不了）。
+- **Responses**（[`responses.rs:907-948`](../../crates/api/src/responses.rs#L907-L948)、[`responses.rs:298-309`](../../crates/api/src/responses.rs#L298-L309)）：出错时不关闭已打开的 item；`reasoning` 不是对象时被忽略而不是报错；采样参数出错时一律报 `temperature`；不支持请求级 thinking 预算（用服务器默认值，有注释说明）。
+- **随机种子**（[`lib.rs:459`](../../crates/api/src/lib.rs#L459)、[`responses.rs:747`](../../crates/api/src/responses.rs#L747)）：先读 `next_id` 再递增，同一秒的并发请求可能得到相同的默认种子。
+- **参数检查**：`idx_select` 不检查 `c == 0`，`idx_prep` 不检查 `idim == 0`；奇数行且 `split` 的 Inkling 权重会在 [`inkling_checkpoint.rs:388-396`](../../crates/loader/src/inkling_checkpoint.rs#L388-L396) 越界 panic。正常模型都不会触发。
+- **`astral-mem`**（[`slab.rs:70-136`](../../crates/mem/src/slab.rs#L70-L136)、[`arbiter.rs:62-94`](../../crates/mem/src/arbiter.rs#L62-L94)）：块 ID 没有代际，旧 ID 可能释放新块；仲裁器不合并或拆分空闲块。目前只有 selftest 使用，接入生产前再处理。
 
----
+### 3.2 可维护性
 
-### 3.2 架构与可维护性债务
-
-| 类别 | 量化指标 / 源码证据 | 影响与建议 |
+| 问题 | 证据 | 建议 |
 |---|---|---|
-| **环境变量爆炸与文档严重滞后** | 全仓库共 **274 个** `ASTRAL_*` 环境变量（其中 `ASTRAL_Q4_*` 占 **139 个**），[`qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh#L28-L54) 需导出 75+ 变量才能启动生产模式；而 [`environment_variables.md`](../configuration/environment_variables.md) 仅 28 行。各处 `std::env::var` 散落（有启动读、有每请求读、有 `OnceLock`、有静默忽略非法值、有报错）。 | 引入显式 `Qwen4Profile::Rtx4090Prod` 预设 + 集中式 `Qwen4RuntimeConfig` 结构体，启动时一次性校验所有开关与互斥组合，淘汰已证伪的实验开关。 |
-| **巨型单文件与海量复制粘贴 Kernel** | [`gemv.cu`](../../crates/kernels-src/cu/gemv.cu)（7,041 行）、[`session.rs`](../../crates/model/src/qwen4/session.rs)（5,346 行）、[`qwen4.cu`](../../crates/kernels-src/cu/qwen4.cu)（4,975 行）、[`ops.rs`](../../crates/kernels/src/ops.rs)（3,674 行）、[`cli/main.rs`](../../crates/cli/src/main.rs)（3,216 行）。`qwen4.cu` 含 9 份近乎相同的稀疏注意力拷贝（~1,600 行）和 5 份 `idx_score_mma`；`gemv.cu` 含 9+ 份 `s8`、14+ 份 `bf16`、16+ 份 `hc_mix`。 | 将 `session.rs` 按职责拆分为 `weights_load.rs`、`prefix_cache.rs`、`parking.rs`、`forward.rs`、`sampling.rs`；CUDA 内核用 C++17 `template` + `if constexpr` 合并同类变体，清理落选实验内核。 |
-| **构建脚本隐患 & 诊断内核进生产** | [`build.rs:43`](../../crates/kernels-src/build.rs#L43) 仅 `rerun-if-changed=cu`（Linux 下修改 `.cu/.cuh` 不更新目录 mtime，**`cargo build` 静默跳过 CUDA 重编**！）；[`qwen4.cu:2852, 3061`](../../crates/kernels-src/cu/qwen4.cu#L2852) 两个标明"DIAGNOSTIC ONLY, wrong results"的 kernel 与死代码 `astral_gemm_nvfp4_mma6` 被编入生产 fatbin 并在启动时加载。 | `build.rs` 逐文件输出 `cargo:rerun-if-changed=<file>`；默认 `ASTRAL_CUDA_ARCHS=89`；用 `#ifdef ASTRAL_DEV_KERNELS` 隔离诊断/基准 kernel，删除死 kernel。 |
-| **空壳/孤立 Crate & Clippy 债务** | `astral-sched`（7 行空壳）、`astral-runtime`（421 行完全未被引用）、`astral-mem`（仅 `selftest` 使用）；CLI 解析（[`cli/main.rs:2870`](../../crates/cli/src/main.rs#L2870)）先取 `a[i+1]` 再匹配选项且不支持 IPv6 `::1`；`clippy --all-targets` 存在 50+ 警告；`AstralError::source()` 未实现；`gpu/src/lib.rs:281` 直接判断 `major >= 9` 违反 `arch.rs` 规范。 | 归档或清理占位 crate；补齐 CLI 校验与 IPv6 绑定；纳入 CI `cargo clippy -- -D warnings` 门禁。 |
+| 环境变量过多，文档缺失 | 约 275 个 `ASTRAL_*`（其中 `ASTRAL_Q4_*` 139 个），[`environment_variables.md`](../configuration/environment_variables.md) 只有 28 行；读取时机和错误处理不统一 | 增加生产预设和集中的配置结构，启动时统一校验；先把[生产脚本](../../examples/qwen4_rtx4090_serve.sh)用到的变量写进文档 |
+| 文件过大，kernel 变体重复 | [`gemv.cu`](../../crates/kernels-src/cu/gemv.cu) 7,041 行、[`session.rs`](../../crates/model/src/qwen4/session.rs) 5,346 行、[`qwen4.cu`](../../crates/kernels-src/cu/qwen4.cu) 4,975 行、[`ops.rs`](../../crates/kernels/src/ops.rs) 3,674 行、[`cli/main.rs`](../../crates/cli/src/main.rs) 3,216 行；稀疏注意力 9 个变体，`idx_score_mma*` 5 个 | 先删除已证明没有收益的变体，再考虑拆分和模板化；每一步都用 selftest 确认逐位不变 |
+| 诊断和无用 kernel 进入生产 | [`qwen4.cu:2852`](../../crates/kernels-src/cu/qwen4.cu#L2852)、[`qwen4.cu:3061`](../../crates/kernels-src/cu/qwen4.cu#L3061) 是诊断专用（结果不正确）；`astral_gemm_nvfp4_mma6` 没有调用方 | 诊断 kernel 放到编译开关之后，删除 `mma6` |
+| 占位 crate 与小问题 | `astral-sched` 只有 7 行；`astral-runtime` 421 行，没有 crate 依赖它；`--host ::1` 绑定失败（`[::1]` 可以）；`AstralError` 没有实现 `source()`；[`gpu/src/lib.rs:281`](../../crates/gpu/src/lib.rs#L281) 直接比较架构主版本；65 条 clippy 警告 | 清理占位 crate；先修警告，再在 CI 中加 clippy 门禁 |
 
 ---
 
-## 四、分阶段整改与性能优化路线图
+## 四、改造路线
 
-### P0：立即修复（安全、内存破坏与静默错误）
-1. **HTTP 防护与帧合规**（[`http.rs`](../../crates/api/src/http.rs)、[`cli/src/main.rs`](../../crates/cli/src/main.rs)）：增加行长/头数限制、流式读 body、Socket 读写超时、RFC 9112 CL/TE 校验；默认 `--host 127.0.0.1`、关闭通配 CORS、强制校验 `Content-Type: application/json`。
-2. **修复 GPU / Host 内存安全漏洞**：
-   - [`qwen4engine.rs:569`](../../crates/api/src/qwen4engine.rs#L569)：修复 `switch()` 提前 `remove(target)` 引发的 DMA UAF 与 `HostParked` 泄漏；
-   - [`qwen4.cu:416-449`](../../crates/kernels-src/cu/qwen4.cu#L416-L449)：给 `astral_q4_idx_blocks{,16}` 增加 `b < nbmax` 边界钳位；
-   - [`ops.rs`](../../crates/kernels/src/ops.rs)：补齐 `m.split` / `m.q6` / `m.tc_head` 校验；将 [`gpu/src/lib.rs`](../../crates/gpu/src/lib.rs) 异步 DMA、`GraphExec::launch`、`read_ahead` 收紧 `unsafe` 边界并修复 `Stream::capture` panic 清理与 `VirtualRange::map_up_to` 回滚；
-   - [`build.rs`](../../crates/kernels-src/build.rs)：补齐逐文件 `rerun-if-changed`。
-3. **修复高危逻辑与解析器 Bug**：
-   - [`engine.rs:290, 292`](../../crates/api/src/engine.rs#L290-L292)：`==` 改为 `>=`，消除 `Drop` 锁 `unwrap()`；
-   - [`loader/src/lib.rs`](../../crates/loader/src/lib.rs) / [`safetensors.rs`](../../crates/loader/src/safetensors.rs) / [`inkling_checkpoint.rs`](../../crates/loader/src/inkling_checkpoint.rs)：修复整数溢出、未知 dtype 绕过与路径穿越；
-   - [`qwen4chat.rs`](../../crates/api/src/qwen4chat.rs)：修复工具回退函数名校验与嵌套 `<tool_call>`；[`chat.rs`](../../crates/api/src/chat.rs)：修复 Inkling 控制 token 注入；
-   - [`quant/src/lib.rs`](../../crates/quant/src/lib.rs)：修复 Q8_0 极小亚正规数与 NaN/Inf 处理。
+### P0：小改动，先修
+1. **QUAL-1**：两处 `==` 改为 `>=`。
+2. **QUAL-4 第 1 条**：未关闭的工具调用后又开始新的调用。
+3. **QUAL-5**：命中 `stop` 时保留前缀缓存。
+4. **MEM-4**：拒绝不匹配的矩阵布局，先堵住评分路径。
+5. **MEM-2**：`switch()` 出错时归还停放空间。
+6. **SEC-1 / SEC-3**：HTTP 上限、超时和严格解析。
 
-### P1：高性价比 Qwen4 RTX 4090 推理性能优化（优先上卡 A/B 验证）
-1. **`astral_gemv_q6_mma_p` 占用率翻倍（零数值变化，A 类）**：`red` 复用 `q6p_smem` + `set_carveout(100)`，再评估去除 `x` smem staging（目标：1 → 2 → 4+ blocks/SM）。
-2. **消除每轮投机 7 次 `cuStreamSynchronize(0)` 与 `mask_row` 重复拷贝（A 类）**：常驻 `PinnedBuffer` 异步入队 `self.stream` + `xin[1..nb]` 一次性初始化 + 缓存 `embed_tokens` `TensorLoc`（或常驻主机内存）。预计单轮省 **100–250 µs**。
-3. **`ASTRAL_Q4_SAMPLE_SEL` 减扫描（A 类）**：`!narrow` 时跳过 `sel_thresh` 全词表重扫、`k=0` 跳过 `sel_pass`、向量化 `float4` 扫描。
-4. **`astral_q4_attn_sparse8_mma_g1u` PV 缩放外提 + XOR Swizzle 消 Bank Conflict**：消除 ~320 条 ALU/split/thread 与 2-way conflict（需过数值门禁）。
-5. **快速低成本修复（均为 A 类）**：`qwen.cu:687` 消除 GDN 8× 冗余全局写；`read_ahead` 每 launch 重置 `launches=0` 消除跨图早退；`unpark_host_copies` 去掉多余 ~150 MiB D2D 拷贝与同步；`qwen4engine.rs:1368` 锚点 prefill 跳过 logits D2H；`RequestLog` 移出 `pending` 锁改后台写；`Lookup` 避免 200K 首轮全量重哈希；`stop` 字符串命中保留前缀缓存。
+### P1：性能，先测后改
+| 顺序 | 项目 | 类别 | 影响 | 开工条件 |
+|---|---|---|---|---|
+| 1 | PERF-6 每轮同步上传 | A | decode | 测得每轮可省 ≥0.1 ms；先完成 MEM-1 |
+| 2 | PERF-9 Lookup 首轮建表 | A | 长会话首轮 | 先测 200K 时的建表耗时 |
+| 3 | PERF-3 `vt` 与 PERF-5 indexer 的 bank conflict | A | prefill | 微基准有收益 |
+| 4 | PERF-1 行块切小并复用 `red` | A | decode，上限约 1.1% | 微基准明显低于现有的 10.08 µs（2048 × 4096，T=8） |
+| 5 | PERF-3 scale 外提 | B | prefill | 第 3 项完成后再评估 |
+| 随手 | PERF-2、PERF-4、PERF-8 | A | 很小 | 改到相关代码时一起做 |
 
-### P2：架构收敛与工程化治理
-1. **收敛 274 个环境变量**：固化 `Qwen4Profile` 生产预设与集中式配置校验，同步更新 [`environment_variables.md`](../configuration/environment_variables.md)。
-2. **拆分巨型文件与模板化 CUDA 内核**：拆分 `session.rs` / `cli/main.rs`，使用 C++17 模板收拢 `qwen4.cu` / `gemv.cu` 重复内核变体并隔离诊断 kernel。
-3. **补齐可观测与测试基线**：清理 `astral-sched` / `astral-runtime` 占位 crate，修复 `SlabPool` ABA 与 `BudgetArbiter` 合并分裂，推进 `cargo clippy --workspace --all-targets -- -D warnings` 及 `compute-sanitizer` 定期门禁。
+**验收**：A 类先过 selftest 逐位比较，再用 Pi 回放集确认输出逐 token 相同；B 类另过质量门。是否部署看预先写定的服务器门：每轮耗时比 ≤0.985，且配对 95% 区间上界 <1；冷 prefill 比 ≤1.03。
+
+### P2：工程治理
+1. SEC-2 默认监听地址与 CORS；SEC-4 Inkling 分段编码。
+2. 生产配置预设和环境变量文档。
+3. 删除无收益的 kernel 变体和占位 crate，再拆分大文件。
+4. 其余 Low 项随相关改动处理。
