@@ -72,6 +72,7 @@ use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, Paged
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
+use astral_kernels::qwen4_rows::{rows_table, AttnShape, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
@@ -1555,6 +1556,109 @@ struct Record {
     rows: usize,
 }
 
+/// KV-3 (`ASTRAL_Q4_LAZY=1`): verifies that never overwrite the recurrent state (GDN conv tails and recurrences, PLE conv histories) with
+/// their own rows. A commit only notes how many rows were kept; the next verify makes their updates from this record before its own
+/// rows, so a step takes no snapshot and a commit no restore and no second pass over the state. The operations and their order are
+/// those of a snapshot, a verify and a [`CommitMode::StateOnly`] commit: the same bits. Whatever else reads the state calls
+/// [`Session::settle`] first. State buffers reach the kernels as offsets from their state's base (in a table of the launch's rows), so the
+/// graphs fit every state of the block pool.
+struct Lazy {
+    rows: Qwen4Rows,
+    tab: DeviceBuffer<u64>,
+    /// The rows of the last verify, and those of the next.
+    rec: [LazyRec; 2],
+    last: usize,
+    /// Rows of `rec[last]` kept by the last commit whose updates the state still lacks.
+    kept: u32,
+    /// Set while a lazy launch's kernels are launched or captured: conversations in the table.
+    run: Option<u32>,
+    /// Keyed by (rows, 0 for [`Session::settle`]; the record written, or settled; conversations).
+    execs: Vec<((usize, usize, u32), astral_gpu::GraphExec)>,
+    /// The PLE token history before the open step.
+    history: Vec<i64>,
+    open: bool,
+}
+
+/// KV-3: the inputs of the recurrent updates of a verify's rows, per GDN visit and per PLE visit in plan order.
+struct LazyRec {
+    gdn: Vec<LazyGdn>,
+    ple: Vec<DeviceBuffer<f32>>,
+}
+
+/// KV-3: a GDN visit's projections (`[rows][qkv + z]`, `[rows][2 vh]`), then its prepared rows (`[rows][qkv]`, beta, g).
+struct LazyGdn {
+    qkvz: DeviceBuffer<f32>,
+    ab: DeviceBuffer<f32>,
+    qkv: DeviceBuffer<f32>,
+    beta: DeviceBuffer<f32>,
+    g: DeviceBuffer<f32>,
+}
+
+impl LazyGdn {
+    fn rows(&self) -> GdnRows<'_, DeviceBuffer<f32>> {
+        GdnRows { qkv: &self.qkv, beta: &self.beta, g: &self.g }
+    }
+}
+
+impl Lazy {
+    /// None without `ASTRAL_Q4_LAZY=1`.
+    fn from_env(ctx: &Arc<Context>, reg: &KernelRegistry, sp: &Qwen4Spec, plan: &ExecutionPlan, s: &Scratch, capacity: u32, kv8: bool, looped: bool) -> Result<Option<Self>> {
+        match std::env::var("ASTRAL_Q4_LAZY").as_deref() {
+            Err(_) | Ok("0") => return Ok(None),
+            Ok("1") => {}
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_LAZY={v} (0 or 1)"))),
+        }
+        let (x, kb) = (idx_shape(sp, capacity), sp.qsa.block_topk());
+        let nb = (capacity / sp.qsa.compress) as usize;
+        if !kv8 || looped || s.lmax > ROWS_MAX || !Qwen4Rows::idx_ok(x, kb) || s.scores.len() < s.lmax * nb || s.kept.len() < Qwen4Rows::kept_rows(x, kb, s.lmax as u32) * kb as usize {
+            return Err(bad(format!("ASTRAL_Q4_LAZY=1 needs ASTRAL_Q4_KV=fp8, the trunk plan, verifies of at most {ROWS_MAX} rows ({}) and room for their scores", s.lmax)));
+        }
+        let g = &sp.gdn;
+        let (vh, qkvw) = (g.value_heads as usize, ((2 * g.key_heads + g.value_heads) * g.key_dim) as usize);
+        let row = qkvw + (g.value_heads * g.value_dim) as usize;
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, ROWS_MAX * n);
+        let count = |f: &dyn Fn(&Visit) -> bool| plan.visits.iter().filter(|v| f(v)).count();
+        let (n_gdn, n_ple) = (count(&|v| v.kind == LayerKind::Gdn), count(&|v| v.ple_inject));
+        let rec = || -> Result<LazyRec> {
+            Ok(LazyRec {
+                gdn: (0..n_gdn).map(|_| Ok(LazyGdn { qkvz: z(row)?, ab: z(2 * vh)?, qkv: z(qkvw)?, beta: z(vh)?, g: z(vh)? })).collect::<Result<_>>()?,
+                ple: (0..n_ple).map(|_| z((sp.hidden * sp.hc.streams) as usize)).collect::<Result<_>>()?,
+            })
+        };
+        Ok(Some(Self {
+            rows: Qwen4Rows::new(reg)?,
+            tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
+            rec: [rec()?, rec()?],
+            last: 0,
+            kept: 0,
+            run: None,
+            execs: Vec::new(),
+            history: Vec::new(),
+            open: false,
+        }))
+    }
+}
+
+fn no_lazy() -> AstralError {
+    bad("no lazy verify set up".into())
+}
+
+fn idx_shape(sp: &Qwen4Spec, capacity: u32) -> IdxShape {
+    let q = &sp.qsa;
+    IdxShape { heads: q.index_heads, dim: q.index_head_dim, compress: q.compress, rotary: q.rotary_dim, theta: q.rope_theta as f32, eps: sp.rms_eps as f32, capacity }
+}
+
+/// KV-3: what a visit of a lazy verify needs: the kernels, the rows table, the state's base address, the conversations in the table, and
+/// the visit's part of the record it writes and of the one before.
+struct LazyVisit<'a> {
+    k: &'a Qwen4Rows,
+    tab: &'a DeviceBuffer<u64>,
+    base: u64,
+    segs: u32,
+    gdn: Option<(&'a mut LazyGdn, &'a LazyGdn)>,
+    ple: Option<(&'a mut DeviceBuffer<f32>, &'a DeviceBuffer<f32>)>,
+}
+
 /// Copies of the state a launch overwrites in place, taken by [`Session::verify`].
 struct Snapshot {
     /// Per GDN slot: conv tail, recurrence.
@@ -2892,6 +2996,7 @@ pub struct Session {
     /// KV-1 (`ASTRAL_Q4_KVPOOL`, [`Session::enable_pool`]): the block pool, and the current state's range.
     kvp: Option<KvPool>,
     mem: Option<SlotMem>,
+    lazy: Option<Lazy>,
 }
 
 impl Session {
@@ -3200,6 +3305,7 @@ impl Session {
         if w.q6_max > 0 {
             ops.gemv.reserve_q6_stream(&stream)?;
         }
+        let lazy = Lazy::from_env(ctx, &reg, &w.spec, &plan, &sc, capacity, kv8, lw.is_some())?;
         Ok(Self {
             w,
             stream,
@@ -3244,6 +3350,7 @@ impl Session {
             runs: 0,
             kvp: None,
             mem: None,
+            lazy,
         })
     }
 
@@ -3325,7 +3432,7 @@ impl Session {
         if let Some(b) = self.s.route_force.as_mut() {
             return b.copy_from_slice(&v);
         }
-        self.graph.execs.clear();
+        self.clear_graphs();
         self.s.route_force = Some(DeviceBuffer::from_slice(&self.ctx, &v)?);
         Ok(())
     }
@@ -3342,6 +3449,7 @@ impl Session {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("checkpoint: an open step, an MTP draft or a looped plan".into()));
         }
+        self.settle()?;
         if ck.is_none()
             && let Some(c) = self.pooled_checkpoint()?
         {
@@ -3419,6 +3527,7 @@ impl Session {
     /// Q4-18 / Q4-23: the in-place state of `ck` loaded (the caller checked that the QSA rows below its boundary are its run's).
     fn load_checkpoint(&mut self, ck: &Checkpoint) -> Result<()> {
         self.poisoned = true;
+        self.forget_kept();
         if let Some(d) = self.draft.as_mut() {
             d.drop_bank();
         }
@@ -3707,7 +3816,7 @@ impl Session {
         };
         shape.fixed_blocks = carved_bytes(&shape.fixed()).div_ceil(granule);
         self.stream.synchronize()?;
-        self.graph.execs.clear();
+        self.clear_graphs();
         self.snap = None;
         (self.gdn, self.qsa, self.ple_conv) = (Vec::new(), Vec::new(), Vec::new());
         let blocks = BlockPool::new(&self.ctx, bytes)?;
@@ -3860,6 +3969,11 @@ impl Session {
         if self.txn.open_step().is_some() {
             return Err(bad("swap of states with an open step".into()));
         }
+        // A state left by a failure is as good as gone: nothing to update.
+        if self.poisoned {
+            self.forget_kept();
+        }
+        self.settle()?;
         self.stream.synchronize()?;
         self.trim_rows(self.pos as usize)?;
         self.exchange(&mut sl)?;
@@ -3876,6 +3990,7 @@ impl Session {
         if self.txn.open_step().is_some() {
             return Err(bad("exchange of states with an open step".into()));
         }
+        self.settle()?;
         self.exchange(sl)
     }
 
@@ -4128,6 +4243,7 @@ impl Session {
     /// Forget the request: zero every state, reset the PLE token history and the position.
     pub fn reset(&mut self) -> Result<()> {
         self.new_run();
+        self.forget_kept();
         if let Some(d) = self.draft.as_mut() {
             d.drop_bank();
         }
@@ -4211,7 +4327,7 @@ impl Session {
             return Err(bad("P1 MoE prefill: the session was made without it".into()));
         }
         self.ops.gemv.set_p1_prefill(dense, moe);
-        self.graph.execs.clear();
+        self.clear_graphs();
         Ok(())
     }
 
@@ -4355,6 +4471,10 @@ impl Session {
         if t == 0 || t > self.s.lmax {
             return Err(bad(format!("verify of {t} tokens: 1..={} (lmax)", self.s.lmax)));
         }
+        if self.lazy_on() {
+            return self.verify_lazy(tokens);
+        }
+        self.settle()?;
         let step = self.txn.begin(t as u64 - 1).map_err(txn_err)?;
         if step.start != u64::from(self.pos) {
             self.poisoned = true;
@@ -4388,7 +4508,9 @@ impl Session {
         let c = self.txn.commit(accepted as u64).map_err(txn_err)?;
         let toks = std::mem::take(&mut self.pending);
         let n = (c.committed - c.committed_before) as usize;
-        if n < toks.len() {
+        if self.lazy.as_ref().is_some_and(|z| z.open) {
+            self.keep_rows(c.committed_before, &toks[..n])?;
+        } else if n < toks.len() {
             self.restore(c.committed_before)?;
             match (self.fault, self.commit_mode) {
                 (TxnFault::SkipReplay, _) => self.pos = c.committed as u32,
@@ -4491,7 +4613,7 @@ impl Session {
     /// follow before the first token.
     pub fn attach_draft_with(&mut self, dir: &Path, own_ring: bool) -> Result<u64> {
         // Q4-20: graphs captured before hold no taps for the draft.
-        self.graph.execs.clear();
+        self.clear_graphs();
         if self.lw.is_some() || self.draft.is_some() {
             return Err(bad("a draft needs the trunk plan and attaches once".into()));
         }
@@ -4576,7 +4698,7 @@ impl Session {
     /// anchor + drafts). Returns the device bytes (weights, state, buffers).
     pub fn attach_mtp(&mut self, norm: HNorm, depth: usize) -> Result<u64> {
         // Q4-20: graphs captured before hold no taps for the draft.
-        self.graph.execs.clear();
+        self.clear_graphs();
         if self.lw.is_some() || self.draft.is_some() || self.mtp.is_some() {
             return Err(bad("the MTP draft needs the trunk plan, no other draft, and attaches once".into()));
         }
@@ -4726,7 +4848,7 @@ impl Session {
         ops.q4.hc_inject(stream, &mut s.x, &m.ep, &m.ones, stn, h, nt)?;
         s.n_ready = false;
         s.route_visit = ROUTE_LOG_VISITS;
-        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None, None)?;
+        layer_forward(ops, stream, sp, &m.w.layer, &mut m.state, None, s, *capacity, nt, TapDst::None, None, None, None, None)?;
         m.selfh.copy_range_from_async(0, &s.x, (t - 1) * shw, shw, stream)?;
         if head {
             let hc = &m.w.head;
@@ -4812,7 +4934,166 @@ impl Session {
         self.usable()?;
         let s = self.txn.rollback().map_err(txn_err)?;
         self.pending.clear();
+        if self.lazy.as_ref().is_some_and(|z| z.open) {
+            return self.keep_rows(s.start, &[]);
+        }
         self.restore(s.start)
+    }
+
+    /// KV-3: whether a verify started now is a lazy one ([`Lazy`]).
+    fn lazy_on(&self) -> bool {
+        self.lazy.is_some() && self.commit_mode == CommitMode::StateOnly && self.fault == TxnFault::None && self.mtp.is_none() && self.lw.is_none()
+    }
+
+    /// KV-3: the address the state's buffers are offsets from.
+    fn state_base(&self) -> u64 {
+        self.mem.as_ref().map_or(0, |m| m.range.base())
+    }
+
+    /// KV-3: [`Session::verify_launch`] without a snapshot: the kept rows of the step before update the state first, the step's own do not.
+    fn verify_lazy(&mut self, tokens: &[u32]) -> Result<usize> {
+        let t = tokens.len();
+        if self.pos as usize + t > self.capacity as usize {
+            return Err(bad(format!("verify of {t} tokens at {} (capacity {})", self.pos, self.capacity)));
+        }
+        if !self.reserve_rows(self.pos as usize + t)? {
+            return Err(bad(format!("verify of {t} tokens at {}: the block pool has no room", self.pos)));
+        }
+        let step = self.txn.begin(t as u64 - 1).map_err(txn_err)?;
+        // Cleared only when the launch completes: a failure past this point leaves the state undefined.
+        self.poisoned = true;
+        if step.start != u64::from(self.pos) {
+            return Err(bad(format!("boundary {} but position {}", step.start, self.pos)));
+        }
+        self.pending.clear();
+        self.pending.extend_from_slice(tokens);
+        let history = self.ple_history.clone();
+        self.upload(tokens)?;
+        let base = self.state_base();
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.tab.copy_prefix_from_slice(&rows_table(&[Seg { base, pos: self.pos, n: t as u32, k0: 0, k: z.kept }])?)?;
+        let write = 1 - z.last;
+        self.run_lazy((t, write, 1))?;
+        self.stream.synchronize()?;
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        (z.last, z.kept, z.open, z.history) = (write, 0, true, history);
+        self.pos += t as u32;
+        self.poisoned = false;
+        Ok(t)
+    }
+
+    /// KV-3: ends the open lazy step at `start` plus the kept tokens `toks`: the state's updates are left to the next verify, the PLE
+    /// token history is brought up to date.
+    fn keep_rows(&mut self, start: u64, toks: &[u32]) -> Result<()> {
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        (z.open, z.kept) = (false, toks.len() as u32);
+        self.ple_history = std::mem::take(&mut z.history);
+        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()).filter(|_| !toks.is_empty()) {
+            let t: Vec<i64> = toks.iter().map(|&x| i64::from(x)).collect();
+            p.hash.ids(&mut self.ple_history, &t);
+        }
+        self.pos = u32::try_from(start).map_err(|_| bad(format!("boundary {start}")))? + toks.len() as u32;
+        Ok(())
+    }
+
+    /// Drops every captured graph (of this state; KV-3: and those shared by all states).
+    fn clear_graphs(&mut self) {
+        self.graph.execs.clear();
+        if let Some(z) = self.lazy.as_mut() {
+            z.execs.clear();
+        }
+    }
+
+    fn forget_kept(&mut self) {
+        if let Some(z) = self.lazy.as_mut() {
+            (z.kept, z.open) = (0, false);
+        }
+    }
+
+    /// KV-3: makes the state updates the last commit left to the next verify. A no-op without any.
+    fn settle(&mut self) -> Result<()> {
+        let base = self.state_base();
+        let pos = self.pos;
+        let Some(z) = self.lazy.as_mut().filter(|z| z.kept > 0) else { return Ok(()) };
+        let was = std::mem::replace(&mut self.poisoned, true);
+        z.tab.copy_prefix_from_slice(&rows_table(&[Seg { base, pos, n: 0, k0: 0, k: z.kept }])?)?;
+        let last = z.last;
+        self.run_lazy((0, last, 1))?;
+        self.stream.synchronize()?;
+        self.forget_kept();
+        self.poisoned = was;
+        Ok(())
+    }
+
+    /// KV-3: the kernels of `key` (see [`Lazy::execs`]) on the session's stream, from its graph when graphs are on.
+    fn run_lazy(&mut self, key: (usize, usize, u32)) -> Result<()> {
+        if self.graph.level > 1 && !self.lazy.as_ref().is_some_and(|z| z.execs.iter().any(|(k, _)| *k == key)) {
+            self.capture_lazy(key)?;
+        }
+        let z = self.lazy.as_ref().ok_or_else(no_lazy)?;
+        match z.execs.iter().find(|(k, _)| *k == key) {
+            Some((_, g)) => {
+                g.launch(&self.stream)?;
+                self.graph.replays += 1;
+                Ok(())
+            }
+            None => self.lazy_kernels(key),
+        }
+    }
+
+    fn capture_lazy(&mut self, key: (usize, usize, u32)) -> Result<()> {
+        self.stream.begin_capture()?;
+        let body = self.lazy_kernels(key);
+        let end = self.stream.end_capture();
+        match (body.and(end), self.lazy.as_mut()) {
+            (Ok(g), Some(z)) => z.execs.push((key, g)),
+            (Err(e), _) => {
+                eprintln!("qwen4: graph capture of a lazy verify of {} rows failed, launching eagerly from now on: {e}", key.0);
+                self.graph.level = 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn lazy_kernels(&mut self, (t, write, segs): (usize, usize, u32)) -> Result<()> {
+        if t == 0 {
+            return self.settle_kernels(write, segs);
+        }
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.run = Some(segs);
+        let last = std::mem::replace(&mut z.last, 1 - write);
+        let r = self.launch_kernels(t, t, None, None, None);
+        if let Some(z) = self.lazy.as_mut() {
+            (z.run, z.last) = (None, last);
+        }
+        r
+    }
+
+    /// KV-3: the recurrent updates of the kept rows of record `last` alone, in plan order.
+    fn settle_kernels(&mut self, last: usize, segs: u32) -> Result<()> {
+        let base = self.state_base();
+        let Session { w, stream, plan, gdn, ple_conv, s, lazy, .. } = self;
+        let z = lazy.as_ref().ok_or_else(no_lazy)?;
+        let (sp, rec) = (&w.spec, &z.rec[last]);
+        let g = &sp.gdn;
+        let qkvw = ((2 * g.key_heads + g.value_heads) * g.key_dim) as usize;
+        let row = qkvw + (g.value_heads * g.value_dim) as usize;
+        let (mut gi, mut pi) = (0, 0);
+        for v in &plan.visits {
+            if v.ple_inject {
+                let hist = (sp.ple.conv_kernel - 1) * sp.ple.dilation;
+                z.rows.ple_conv_state(stream, &rec.ple[pi], &z.tab, StateOff::of(&ple_conv[pi], base)?, sp.hidden * sp.hc.streams, hist, segs)?;
+                pi += 1;
+            }
+            if let MixState::Gdn { conv, ssm } = &gdn[if v.kind == LayerKind::Gdn { v.state_slot as usize } else { continue }] {
+                let r = &rec.gdn[gi];
+                gi += 1;
+                z.rows.conv_state(stream, &r.qkvz, row, &z.tab, StateOff::of(conv, base)?, qkvw as u32, segs)?;
+                z.rows.gdn_recur(stream, &r.rows(), &r.rows(), qkvw, &z.tab, StateOff::of(ssm, base)?, &mut s.core, g.key_heads, g.value_heads, 0, segs)?;
+            }
+        }
+        Ok(())
     }
 
     /// Copies the in-place state into the snapshot (allocated on first use), ordered on the stream
@@ -5035,6 +5316,7 @@ impl Session {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
         }
         self.usable()?;
+        self.settle()?;
         // KV-1: a kernel must not meet an unmapped row (the engine makes room before; this takes free blocks or refuses).
         if !self.reserve_rows(self.pos as usize + t)? {
             return Err(bad(format!("launch of {t} tokens at {}: the block pool has no room", self.pos)));
@@ -5115,12 +5397,20 @@ impl Session {
             return Ok(0);
         }
         let spec = self.draft.is_some() && self.graph.level > 1;
-        let state_only = spec && self.commit_mode == CommitMode::StateOnly;
+        let lazy = spec && self.lazy_on();
+        let state_only = spec && !lazy && self.commit_mode == CommitMode::StateOnly;
         if state_only {
             self.record_alloc()?;
         }
         let mut keys = vec![(1, 1, false)];
-        if spec {
+        if lazy {
+            // Shared by every state: captured once.
+            for key in (0..=self.s.lmax).flat_map(|t| [(t, 0, 1), (t, 1, 1)]) {
+                if self.graph.level > 1 && !self.lazy.as_ref().is_some_and(|z| z.execs.iter().any(|(k, _)| *k == key)) {
+                    self.capture_lazy(key)?;
+                }
+            }
+        } else if spec {
             keys.extend((1..=self.s.lmax.min(GRAPH_MAX_TOKENS)).map(|t| (t, t, state_only)));
         }
         for k in keys {
@@ -5131,12 +5421,18 @@ impl Session {
         if let Some(d) = self.draft.as_mut().filter(|_| spec) {
             d.warm_graph(&self.ops.gemv, &self.stream, &self.w.lm_head)?;
         }
-        Ok(self.graph.execs.len())
+        Ok(self.graph.execs.len() + self.lazy.as_ref().map_or(0, |z| z.execs.len()))
     }
 
     /// The kernels of [`Self::launch`] after its uploads, on `self.stream` (captured by Q4-20 for one-token launches).
     fn launch_kernels(&mut self, t: usize, nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, mut dump: Option<&mut [LayerDump]>) -> Result<()> {
-        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, .. } = self;
+        let base = self.state_base();
+        let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, lazy, .. } = self;
+        // KV-3: a lazy verify's kernels, tables and records (the one it writes, the one before).
+        let mut lz = match lazy.as_mut() {
+            Some(Lazy { rows, tab, rec: [a, b], last, run: Some(segs), .. }) => Some((&*rows, &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) })),
+            _ => None,
+        };
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
@@ -5251,8 +5547,21 @@ impl Session {
                 }
                 _ => (None, None),
             };
+            let visit = lz.as_mut().map(|(k, tab, segs, (cur, prev))| {
+                if v.kind == LayerKind::Gdn {
+                    gdn_rec += 1;
+                }
+                LazyVisit {
+                    k,
+                    tab,
+                    base,
+                    segs: *segs,
+                    gdn: if v.kind == LayerKind::Gdn { cur.gdn.get_mut(gdn_rec - 1).zip(prev.gdn.get(gdn_rec - 1)) } else { None },
+                    ple: if v.ple_inject { cur.ple.get_mut(ple_slot - 1).zip(prev.ple.get(ple_slot - 1)) } else { None },
+                }
+            });
             s.route_visit = vi;
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst)?;
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst, visit)?;
             s.route_visit = ROUTE_LOG_VISITS;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
@@ -5850,6 +6159,7 @@ fn layer_forward(
     next_attn: Option<&Hc>,
     gdn_rec: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
     ple_rec: Option<&mut DeviceBuffer<f32>>,
+    mut lz: Option<LazyVisit<'_>>,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -5864,15 +6174,23 @@ fn layer_forward(
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
         let xbf = s.xbf;
         // L4 (ASTRAL_Q4_REC_DIRECT=1): the gate writes the conv input straight into the record.
-        let (line, copy_to): (&mut DeviceBuffer<f32>, Option<&mut DeviceBuffer<f32>>) = match ple_rec {
-            Some(r) if s.rec_direct => (r, None),
-            other => (&mut s.line, other),
+        let mut kept = None;
+        let (line, copy_to): (&mut DeviceBuffer<f32>, Option<&mut DeviceBuffer<f32>>) = match (lz.as_mut().and_then(|z| z.ple.take()), ple_rec) {
+            (Some((cur, prev)), _) => {
+                kept = Some(prev);
+                (cur, None)
+            }
+            (None, Some(r)) if s.rec_direct => (r, None),
+            (None, other) => (&mut s.line, other),
         };
         match s.xb.as_ref().filter(|_| xbf) {
             Some(xb) => ops.q4.ple_gate(st, &s.n, xb, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut *line, stn, h, eps, nt)?,
             None => ops.q4.ple_gate(st, &s.n, &s.x, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut *line, stn, h, eps, nt)?,
         }
-        ops.q4.ple_conv(st, &mut s.y, &*line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?;
+        match (lz.as_ref(), kept) {
+            (Some(z), Some(prev)) => z.k.ple_conv(st, &mut s.y, &*line, prev, z.tab, StateOff::of(cst, z.base)?, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt, z.segs)?,
+            _ => ops.q4.ple_conv(st, &mut s.y, &*line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?,
+        }
         // LQ-PW05: a state-only verify keeps the conv input (in this phase: ASTRAL_Q4_SCRATCH_ALIAS reuses `line` later).
         if let Some(r) = copy_to {
             r.copy_range_from_async(0, &*line, 0, t * shw, st)?;
@@ -5897,10 +6215,16 @@ fn layer_forward(
             let qkvw = shape.qkv_width() as usize;
             let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
             let row = qkvw + zw;
-            // L4 (ASTRAL_Q4_REC_DIRECT=1): in a state-only verify the projections write the record, and the step reads it there.
-            let (qkvz, abuf, copy_to): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, _) = match gdn_rec {
-                Some((q, ab)) if s.rec_direct => (q, ab, None),
-                other => (&mut s.qkvz, &mut s.ab, other),
+            // L4 (ASTRAL_Q4_REC_DIRECT=1): in a state-only verify the projections write the record, and the step reads it there (KV-3: a
+            // lazy one's too, and its prepared rows).
+            let mut prepared = None;
+            let (qkvz, abuf, copy_to): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, _) = match (lz.as_mut().and_then(|z| z.gdn.take()), gdn_rec) {
+                (Some((LazyGdn { qkvz, ab, qkv, beta, g }, prev)), _) => {
+                    prepared = Some((qkv, beta, g, prev));
+                    (qkvz, ab, None)
+                }
+                (None, Some((q, ab))) if s.rec_direct => (q, ab, None),
+                (None, other) => (&mut s.qkvz, &mut s.ab, other),
             };
             // L1 (ASTRAL_Q4_PAR=1): wab on the second lane beside wqkvz.
             let par = s.par.as_ref().filter(|_| t <= 8);
@@ -5922,9 +6246,20 @@ fn layer_forward(
                 q.copy_range_from_async(0, &*qkvz, 0, t * row, st)?;
                 ab.copy_range_from_async(0, &*abuf, 0, t * 2 * vh, st)?;
             }
-            ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
             let (a, b) = (abuf.view(0, abuf.len())?, abuf.view(vh, abuf.len() - vh)?);
-            ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+            match (lz.as_ref(), prepared) {
+                (Some(z), Some((qkv, beta, gg, prev))) => {
+                    let tail = StateOff::of(cst, z.base)?;
+                    z.k.conv_silu(st, &*qkvz, &prev.qkvz, row, qkv, z.tab, tail, conv, qkvw as u32, nt)?;
+                    z.k.conv_state(st, &prev.qkvz, row, z.tab, tail, qkvw as u32, z.segs)?;
+                    ops.qw.gdn_prep(st, shape, qkv, &b, &a, 2 * vh, neg_a, dt_bias, beta, gg, nt)?;
+                    z.k.gdn_recur(st, &GdnRows { qkv: &*qkv, beta: &*beta, g: &*gg }, &prev.rows(), qkvw, z.tab, StateOff::of(ssm, z.base)?, &mut s.core, g.key_heads, g.value_heads, nt, z.segs)?;
+                }
+                _ => {
+                    ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
+                    ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+                }
+            }
             let z = qkvz.view(qkvw, qkvz.len() - qkvw)?;
             let gate = match g.output_gate {
                 GateKind::Sigmoid => NormGate::Sigmoid,
@@ -5941,7 +6276,7 @@ fn layer_forward(
             let q = &sp.qsa;
             let (heads, kvh, hd) = (q.heads, q.kv_heads, q.head_dim);
             let row = wqkvi.n as usize;
-            let off = ((2 * heads + 2 * kvh) * hd) as usize;
+            let off_qk = ((2 * heads + 2 * kvh) * hd) as usize;
             let theta = q.rope_theta as f32;
             let kb = q.block_topk();
             match s.mixq_fill.take() {
@@ -5957,13 +6292,27 @@ fn layer_forward(
                 }
                 None => st,
             };
+            if let Some(z) = lz.as_ref() {
+                let QsaKv::Fp8 { kc, vc, ks, vs } = kv else { return Err(bad("a lazy verify without FP8 K / V".into())) };
+                let off = Kv8 { kc: StateOff::of(kc, z.base)?, vc: StateOff::of(vc, z.base)?, ks: StateOff::of(ks, z.base)?, vs: StateOff::of(vs, z.base)? };
+                let (a, x, keys) = (AttnShape { heads, kv_heads: kvh, rotary: q.rotary_dim, theta, eps, capacity }, idx_shape(sp, capacity), StateOff::of(bkeys, z.base)?);
+                z.k.attn_prep8(pst, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, off, z.tab, a, nt)?;
+                z.k.idx_prep(st, &s.qkvi, row, off_qk, iq_norm, ik_norm, &mut s.qi, StateOff::of(raw, z.base)?, keys, z.tab, x, nt, z.segs)?;
+                z.k.idx_select(st, &s.qi, keys, &mut s.scores, &mut s.kept, &mut s.nkept, z.tab, x, kb, nt, z.segs)?;
+                if let Some(p) = par {
+                    p.join(st)?;
+                }
+                z.k.attn_sparse8(st, &s.q, off, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, z.tab, a, q.compress, nt)?;
+                ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
+                return mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids);
+            }
             match kv {
                 QsaKv::F16 { kc, vc } => ops.qw.attn_prep(pst, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?,
                 QsaKv::Fp8 { kc, vc, ks, vs } => {
                     ops.q4.attn_prep8(pst, &s.qkvi, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, ks, vs, &s.pos, heads, kvh, q.rotary_dim, theta, eps, capacity, nt)?
                 }
             }
-            ops.q4.idx_prep(st, &s.qkvi, row, off, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
+            ops.q4.idx_prep(st, &s.qkvi, row, off_qk, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
             ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
             if let Some(p) = par {
                 p.join(st)?;

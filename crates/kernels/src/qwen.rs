@@ -193,6 +193,53 @@ impl QwenOps {
         Self::go(&self.conv_state, s, LaunchConfig { grid: (channels.div_ceil(128), 1, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
+    /// KV-3: the prep of [`QwenOps::gdn`] alone, in place on the convolved `qkv` rows, with `beta` and `g`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_prep(
+        &self,
+        s: &Stream,
+        sh: GdnShape,
+        qkv: &mut impl DevMut<f32>,
+        b: &impl Dev<f32>,
+        a: &impl Dev<f32>,
+        ab_stride: usize,
+        neg_a: &impl Dev<f32>,
+        dt_bias: &impl Dev<f32>,
+        beta: &mut impl DevMut<f32>,
+        g: &mut impl DevMut<f32>,
+        ntok: u32,
+    ) -> Result<()> {
+        sh.check()?;
+        let (nt, vh) = (ntok as usize, sh.v_heads as usize);
+        if nt == 0 || ab_stride < vh {
+            return Err(invalid("gdn prep: need tokens > 0 and ab_stride >= v_heads".into()));
+        }
+        need("gdn qkv", qkv.dlen(), nt * sh.qkv_width() as usize)?;
+        need("gdn b", b.dlen(), (nt - 1) * ab_stride + vh)?;
+        need("gdn a", a.dlen(), (nt - 1) * ab_stride + vh)?;
+        need("gdn beta", beta.dlen(), nt * vh)?;
+        need("gdn g", g.dlen(), nt * vh)?;
+        need("gdn neg_a", neg_a.dlen(), vh)?;
+        need("gdn dt_bias", dt_bias.dlen(), vh)?;
+        let (mut pq, mut qs, mut pb, mut pa, mut abs, mut pn, mut pdt, mut pbe, mut pg, mut kh, mut dk, mut vhh) =
+            (qkv.dptr(), sh.qkv_width(), b.dptr(), a.dptr(), ab_stride as u32, neg_a.dptr(), dt_bias.dptr(), beta.dptr(), g.dptr(), sh.k_heads, sh.head_dim, sh.v_heads);
+        let mut p = [
+            param(&mut pq),
+            param(&mut qs),
+            param(&mut pb),
+            param(&mut pa),
+            param(&mut abs),
+            param(&mut pn),
+            param(&mut pdt),
+            param(&mut pbe),
+            param(&mut pg),
+            param(&mut kh),
+            param(&mut dk),
+            param(&mut vhh),
+        ];
+        Self::go(&self.gdn_prep, s, LaunchConfig { grid: (sh.k_heads, ntok, 1), block: (sh.head_dim, 1, 1), shared_mem_bytes: 0 }, &mut p)
+    }
+
     /// Gated DeltaNet prep (in place on the convolved qkv) and the recurrence over `ntok`
     /// tokens; `out` is `[t][v_heads][head_dim]`, `state` `[v_heads][head_dim][head_dim]`.
     #[allow(clippy::too_many_arguments)]

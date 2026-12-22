@@ -58,7 +58,7 @@ pub const IDX_G: u32 = 128;
 const IDXM2_SMEM: u32 = (64 + 128) * 136 * 2;
 /// Q4-21 (`ASTRAL_Q4_TOPK_SEG`): scores per segment, the most candidates the merge holds (keys and indexes in shared memory),
 /// and the largest group it takes.
-const TOPK_SEG_S: u32 = 4096;
+pub(crate) const TOPK_SEG_S: u32 = 4096;
 /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): blocks per row of `astral_q4_argmax_part`, and the most rows a session's partials hold.
 pub const ARGMAX_MB_P: u32 = 128;
 pub const ARGMAX_MB_ROWS: u32 = 64;
@@ -69,7 +69,7 @@ pub const SAMPLE_SEL_B: u32 = 64;
 pub fn sample_sel_scratch(rows: usize) -> usize {
     rows * (3 * SAMPLE_SEL_B as usize + 1024 + 16)
 }
-const TOPK_SEG_CAP: u32 = 8192;
+pub(crate) const TOPK_SEG_CAP: u32 = 8192;
 const TOPK_SEG_ROWS: u32 = 16;
 /// L4 (`ASTRAL_Q4_TOPK4`): dynamic shared memory of `astral_q4_idx_topk4`: 8,192 histogram bins and 8,192 candidate keys and
 /// indexes (u32 each).
