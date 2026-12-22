@@ -1211,6 +1211,8 @@ struct Scratch {
     route_log: Option<DeviceBuffer<i32>>,
     /// The visit layer_forward runs (set by the visit loop; ROUTE_LOG_VISITS outside it): its slot of `route_log`.
     route_visit: usize,
+    /// Diagnostics ([`Session::force_routes`]): routed ids, laid out as `route_log`, that replace the router's.
+    route_force: Option<DeviceBuffer<i32>>,
     /// L1 (`ASTRAL_Q4_PAR=1`): the second lane of [`layer_forward`] for launches of at most 8 tokens.
     par: Option<Par>,
     /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): the int8 activations of the IQ3_XXS / IQ3_S routed experts at most 8 tokens
@@ -2807,6 +2809,7 @@ impl Session {
                 false => None,
             },
             route_visit: ROUTE_LOG_VISITS,
+            route_force: None,
             par: if flag("ASTRAL_Q4_PAR")? { Some(Par::new(ctx)?) } else { None },
             iq_dq: if flag("ASTRAL_Q4_IQ_DQ")? { Some((QAct::new(ctx, h as u32, 8)?, QAct::new(ctx, inter as u32, (8 * k) as u32)?)) } else { None },
             router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
@@ -2936,6 +2939,28 @@ impl Session {
         let v = rl.to_vec()?;
         let n = self.plan.visits.len().min(ROUTE_LOG_VISITS);
         Ok(Some((0..n).map(|i| v[i * lm * k..i * lm * k + rows * k].to_vec()).collect()))
+    }
+
+    /// Diagnostics (cost measurements only: the outputs mean nothing): launches of at most lmax rows run these routed experts
+    /// (per visit, top-k a row in row order, repeated to lmax rows) with the router's weights. The first call drops the captured
+    /// graphs; later ones only write the buffer they read.
+    pub fn force_routes(&mut self, ids: &[Vec<i32>]) -> Result<()> {
+        let (lm, k, ex) = (self.s.lmax, self.w.spec.moe.top_k as usize, self.w.spec.moe.experts as i32);
+        let unfit = |v: &Vec<i32>| v.is_empty() || !v.len().is_multiple_of(k) || v.iter().any(|e| !(0..ex).contains(e));
+        if ids.len() != self.plan.visits.len() || ids.len() > ROUTE_LOG_VISITS || ids.iter().any(unfit) {
+            return Err(bad(format!("force_routes: {} visits, each needs rows of {k} ids below {ex}", ids.len())));
+        }
+        let mut v = vec![0i32; ROUTE_LOG_VISITS * lm * k];
+        for (dst, src) in v.chunks_mut(lm * k).zip(ids) {
+            dst.iter_mut().zip(src.iter().cycle()).for_each(|(d, s)| *d = *s);
+        }
+        self.stream.synchronize()?;
+        if let Some(b) = self.s.route_force.as_mut() {
+            return b.copy_from_slice(&v);
+        }
+        self.graph.execs.clear();
+        self.s.route_force = Some(DeviceBuffer::from_slice(&self.ctx, &v)?);
+        Ok(())
     }
 
     /// Q4-18: copies the in-place state at the committed boundary into `ck` (its buffers allocated on first use).
@@ -5119,6 +5144,9 @@ fn layer_forward(
         // L0 (ASTRAL_Q4_ROUTE_LOG=1): the routed ids of a launch of at most lmax rows into this visit's slot.
         if t <= s.lmax && s.route_visit < ROUTE_LOG_VISITS {
             let off = s.route_visit * s.lmax * k as usize;
+            if let Some(f) = s.route_force.as_ref() {
+                s.ids.copy_range_from_async(0, f, off, tk, st)?;
+            }
             if let Some(rl) = s.route_log.as_mut() {
                 rl.copy_range_from_async(off, &s.ids, 0, tk, st)?;
             }

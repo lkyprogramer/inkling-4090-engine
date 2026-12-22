@@ -908,7 +908,7 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// `qwen4-prof <dir> <out> [--capacity n] [--tmax n] [--append n] [--decode n] [--verify 1,2,4,8] [--steps <ids|@file>] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
+/// `qwen4-prof <dir> <out> [--capacity n] [--tmax n] [--append n] [--decode n] [--verify 1,2,4,8] [--steps <ids|@file>] [--force <json>] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file>`:
 /// LQ-P00, one session's phases laid out for a profiler's timeline (`nsys profile --trace=cuda`), P0, tmax 128 (`--tmax`
 /// sets the prefill launch size): `prefill` (the prompt in launches of tmax; with `--append n` all but its last n tokens, which
 /// an `append` phase then prefills onto that context), `decode` (`--decode` greedy steps, default 32, at least 1), one
@@ -927,7 +927,9 @@ fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
 /// routed experts of its last launch per visit (`experts`; the log's copies add graph nodes, so time without it), and with
 /// `ASTRAL_PROF_ROUTE_IDS=1` the decode phase reports each step's routed ids per visit (`route_ids`).
 /// `--steps`: every speculative step takes these tokens (repeated as needed) instead of the anchor and the decoded ones, so that
-/// a width can be timed with as many distinct experts as rows of several conversations route to.
+/// a width can be timed with as many distinct experts as rows of several conversations route to. `--force`: last, `--reps`
+/// verifies of each `{"name", "rows", "ids": [[..] per visit]}` of the file with these routed experts in place of the router's
+/// ([`Session::force_routes`]; the replacing copies are in the time: compare with a case of the session's own ids).
 fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     use astral_model::qwen4::session::{LoopWeights, Session, Weights};
     use serde_json::json;
@@ -942,12 +944,13 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
         Ok(v) => return Err(bad(format!("ASTRAL_PROF_VERIFY={v}: logits or greedy"))),
     };
     let (mut loop_dir, mut passes, mut draft_dir, mut i) = (None::<String>, None::<u32>, None::<String>, 0usize);
-    let mut steps = None::<Vec<u32>>;
+    let (mut steps, mut force) = (None::<Vec<u32>>, None::<String>);
     while i < args.len() && args[i].starts_with("--") {
         let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
         match args[i].as_str() {
             "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
             "--steps" => steps = Some(read_ids(std::slice::from_ref(v))?),
+            "--force" => force = Some(v.clone()),
             "--decode" => decode = v.parse().ok().filter(|&d| d > 0).ok_or_else(|| bad(format!("decode {v} (at least 1)")))?,
             "--tmax" => tmax = v.parse().ok().filter(|&t| t > 0).ok_or_else(|| bad(format!("tmax {v}")))?,
             "--append" => append = v.parse().map_err(|_| bad(format!("append {v}")))?,
@@ -1112,6 +1115,24 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     }
     phases.push(json!({"name": "commit", "rows": kmax, "kept": j + 1, "launches": reps * (1 + usize::from(replay)), "tokens": reps * (kmax + if replay { j + 1 } else { 0 }), "wall_ms": ms(t)}));
     range("commit", false)?;
+    if let Some(f) = &force {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(f)?).map_err(|e| bad(format!("{f}: {e}")))?;
+        for c in &cases {
+            let ids: Vec<Vec<i32>> = serde_json::from_value(c["ids"].clone()).map_err(|e| bad(format!("{f}: ids: {e}")))?;
+            let k = c["rows"].as_u64().filter(|k| (1..=kmax as u64).contains(k)).ok_or_else(|| bad(format!("{f}: rows (1..={kmax})")))? as usize;
+            sess.force_routes(&ids)?;
+            let toks = step_of(a, k);
+            let mut t = Instant::now();
+            for r in 0..=reps {
+                sess.verify_greedy(&toks)?;
+                sess.rollback()?;
+                if r == 0 {
+                    t = Instant::now();
+                }
+            }
+            phases.push(json!({"name": c["name"], "rows": k, "steady_wall_ms": ms(t), "steady_reps": reps, "timing_scope": "forced_routes_verify_greedy_plus_rollback"}));
+        }
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |key: &str| status.lines().find(|x| x.starts_with(key)).and_then(|x| x.split_whitespace().nth(1)).and_then(|x| x.parse::<u64>().ok());
     marks.push(("end", ctx.mem_info()?));
