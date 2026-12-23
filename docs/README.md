@@ -19,10 +19,11 @@ Astral Inference Server is an inference engine and OpenAI-compatible server for 
 - [Environment variables](configuration/environment_variables.md)
 - [Benchmarks: Inkling 2 Mini](benchmarks/inkling2_mini.md) (H100) and [on RTX 4090](benchmarks/inkling2_mini_rtx4090.md); [Qwen4-35B-A3B on RTX 4090](benchmarks/qwen4_35b_a3b_rtx4090.md)
 - [llama.cpp comparison tools](../bench/llamacpp_compare/README.md)
+- [Upstream README](UPSTREAM_README.md): original Synthetic Minds README (H100 benchmarks, editions, citation)
 
 ## Editions
 
-This is the Developer edition (Apache-2.0): one node, one or more GPUs. Multi-node serving, custom deployments and support are offered in the Enterprise edition; see the [README](../README.md#editions).
+This is the Developer edition (Apache-2.0): one node, one or more GPUs. Multi-node serving, custom deployments and support are offered in the Enterprise edition; see the [upstream README](UPSTREAM_README.md#editions).
 
 ## Design
 

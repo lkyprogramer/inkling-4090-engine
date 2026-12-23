@@ -25,7 +25,8 @@ astral serve <model> [options]
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check |
+| `GET` | `/health` | Liveness check (`200` `ok`) |
+| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the request queue is full |
 | `GET` | `/v1/models` | The served model and its context length |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
@@ -37,9 +38,13 @@ astral serve <model> [options]
 |---|---|---|
 | `messages` | chat | System, user, assistant and tool messages; text content parts |
 | `prompt` | completions | A string, a list of token ids, or a one-element list of either |
-| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16 |
+| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Values exceeding available context room return HTTP `400` unless `ASTRAL_CLAMP_MAX_TOKENS=1` is set, which clamps them to the remaining room (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
+| `temperature` | both | Number in `[0, 2]` (default `0`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-3` fall back to greedy decoding |
+| `top_p` | both | Number in `[0, 1]` (default `1`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-6` fall back to greedy decoding |
+| `top_k` | both | Positive integer applied before `top_p` when sampling (`0`, `-1`, or absent/null disables it); invalid values return HTTP `400` |
+| `seed` | both | Integer seed for reproducible sampling; non-integers return HTTP `400` |
 | `stream` | both | Server-Sent Events, as the OpenAI API |
-| `stream_options.include_usage` | both | A final chunk with token usage |
+| `stream_options.include_usage` | both | When `true`, emits a final streaming chunk with token `usage` (omitted from streams otherwise) |
 | `stop` | both | String or list of strings; the text stops before the first match |
 | `ignore_eos` | both | Keep generating past the end-of-answer token |
 | `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
@@ -47,13 +52,14 @@ astral serve <model> [options]
 | `tools` | chat | Function tools; calls come back in `tool_calls` |
 | `speculative` | both | `false` turns speculative decoding off for this request |
 
+Sampling is active for both Inkling 2 Mini (`astral serve`) and Qwen4-35B-A3B (`astral serve-qwen4`). Requests default to greedy decoding unless sampling is enabled (`temperature >= 1e-3` and `top_p >= 1e-6`; for Qwen4 chat, `ASTRAL_Q4_DEFAULT_SAMPLING=1` supplies the release defaults when sampling parameters are omitted).
+
 ## Responses
 
-Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Every response carries `usage`.
+Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Non-streaming responses always include `usage`; streaming responses emit a final `usage` chunk only when `stream_options.include_usage` is `true`.
 
 ## Current limitations
 
-- Decoding is greedy. `temperature`, `top_p` and `seed` are accepted and ignored.
 - Text input only; image parts are rejected.
 - Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
 

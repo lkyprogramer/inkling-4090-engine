@@ -6,12 +6,13 @@ The defaults are the fastest measured configuration. The variables below exist f
 
 | Variable | Default | Description |
 |---|---|---|
-| `ASTRAL_CUDA_ARCHS` | `80` | Comma-separated kernel targets, e.g. `80,90a` |
+| `ASTRAL_CUDA_ARCHS` | `80` | Comma-separated kernel targets, e.g. `89` for RTX 4090 (`sm_89`) or `80,90a` for Ampere/Hopper |
 
 ## Runtime
 
 | Variable | Default | Description |
 |---|---|---|
+| `ASTRAL_CLAMP_MAX_TOKENS` | off | `1` clamps `max_tokens` / `max_completion_tokens` exceeding available context room to the remaining room instead of returning HTTP `400` (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |
 | `ASTRAL_ATT_SPLITS` | `32` | Most attention splits in graph-captured multi-token passes |
