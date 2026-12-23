@@ -31,68 +31,259 @@
 
 #![forbid(unsafe_code)]
 
+mod help;
+
 use astral_core::Result;
+use help::CommandId;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] [--cors-allow-origin <origin>] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] [--cors-allow-origin <origin>] [--loop <dir> [--passes T]] | version>";
+enum CliError {
+    Usage { cmd: Option<&'static str>, msg: String },
+    Runtime(astral_core::AstralError),
+}
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("hw") => cmd_hw(if args.iter().any(|a| a == "--bench-fresh") {
-            astral_hw::BenchMode::Fresh
-        } else if args.iter().any(|a| a == "--bench") {
-            astral_hw::BenchMode::Cached
-        } else {
-            astral_hw::BenchMode::Skip
-        }),
-        Some("selftest") => cmd_selftest(),
-        Some("gguf-info") if args.len() >= 2 => cmd_gguf_info(&args[1], args.iter().any(|a| a == "--tensors")),
-        Some("qwen4-inspect") if args.len() >= 2 => cmd_qwen4_inspect(&args[1], &args[2..]),
-        Some("verify-embd") if args.len() >= 3 => cmd_verify_embd(&args[1], &args[2]),
-        Some("verify-model") if args.len() >= 3 => cmd_verify_model(&args[1], &args[2]),
-        Some("score") if args.len() >= 3 => cmd_score(&args[1], &args[2..]),
-        Some("dump-logits") if args.len() >= 4 => cmd_dump_logits(&args[1], &args[2], &args[3]),
-        Some("xm-score") if args.len() >= 4 => cmd_xm_score(&args[1], &args[2], &args[3]),
-        Some("qwen4-ref") if args.len() >= 4 => cmd_qwen4_ref(&args[1], &args[2], &args[3..]),
-        Some("qwen4-gpu") if args.len() >= 4 => cmd_qwen4_gpu(&args[1], &args[2], &args[3..]),
-        Some("qwen4-draft-ab") if args.len() >= 6 => cmd_qwen4_draft_ab(&args[1], &args[2], &args[3], &args[4], &args[5..]),
-        Some("qwen4-loop-ref") if args.len() >= 5 => cmd_qwen4_loop_ref(&args[1], &args[2], &args[3], &args[4..]),
-        Some("qwen4-txn") if args.len() >= 4 => cmd_qwen4_txn(&args[1], &args[2], &args[3..]),
-        Some("qwen4-prof") if args.len() >= 4 => cmd_qwen4_prof(&args[1], &args[2], &args[3..]),
-        Some("qwen4-spec") if args.len() >= 5 => cmd_qwen4_spec(&args[1], &args[2], &args[3], &args[4..]),
-        Some("qwen4-turns") if args.len() >= 5 => cmd_qwen4_turns(&args[1], &args[2], &args[3], &args[4..]),
-        Some("qwen4-mtp") if args.len() >= 4 => cmd_qwen4_mtp(&args[1], &args[2], &args[3..]),
-        Some("qwen4-mtp-ref") if args.len() >= 3 => cmd_qwen4_mtp_ref(&args[1], &args[2], &args[3..]),
-        Some("qwen-generate") if args.len() >= 4 => cmd_qwen_generate(&args[1], &args[2], &args[3..]),
-        Some("generate") if args.len() >= 4 => cmd_generate(&args[1], &args[2], &args[3..]),
-        Some("serve") if args.len() >= 2 => cmd_serve(&args[1..]),
-        Some("serve-qwen4") if args.len() >= 2 => cmd_serve_qwen4(&args[1..]),
-        Some("dump-final-logits") if args.len() >= 4 => cmd_dump_final_logits(&args[1], &args[2], &args[3]),
-        Some("trace") if args.len() >= 4 => cmd_trace(&args[1], &args[2], &args[3]),
-        Some("dump-verify-logits") if args.len() >= 6 => cmd_dump_verify_logits(&args[1], &args[2], &args[3], &args[4], &args[5]),
-        Some("cmp-prefill") if args.len() >= 3 => cmd_cmp_prefill(&args[1], &args[2..]),
-        Some("ls-diag") if args.len() >= 4 => cmd_ls_diag(&args[1], &args[2], &args[3..]),
-        Some("t45-diff") if args.len() >= 5 => cmd_t45_diff(&args[1], &args[2], &args[3], &args[4..]),
-        Some("spec-generate") if args.len() >= 6 => cmd_spec_generate(&args[1], &args[2], &args[3], &args[4], &args[5..]),
-        Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-gemv" => cmd_kbench_mxfp4(&args[2..], false),
-        Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma" => cmd_kbench_mxfp4(&args[2..], true),
-        Some("kbench") if args.len() >= 5 && args[1] == "mxfp4-mma-f16" => cmd_kbench_mxfp4_f16(&args[2..]),
-        Some("kbench") if args.len() >= 5 && args[1] == "nvfp4-items" => cmd_kbench_nvfp4_items(&args[2..]),
-        Some("kbench") if args.len() >= 2 && args[1] == "bf16-shared" => cmd_kbench_bf16_shared(&args[2..]),
-        Some("version") | Some("--version") | Some("-V") => {
+impl From<astral_core::AstralError> for CliError {
+    fn from(e: astral_core::AstralError) -> Self {
+        Self::Runtime(e)
+    }
+}
+
+fn usage_err(cmd: &'static str, msg: impl Into<String>) -> CliError {
+    CliError::Usage { cmd: Some(cmd), msg: msg.into() }
+}
+
+fn need_args(spec: &'static help::CommandSpec, rest: &[String], min: usize) -> std::result::Result<(), CliError> {
+    if rest.len() < min {
+        return Err(usage_err(spec.name, format!("'{}' requires at least {min} argument{}\nUsage: {}", spec.name, if min == 1 { "" } else { "s" }, spec.usage)));
+    }
+    Ok(())
+}
+
+fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::Result<bool, CliError> {
+    match spec.id {
+        CommandId::Hw => {
+            let mut mode = astral_hw::BenchMode::Skip;
+            for arg in rest {
+                match arg.as_str() {
+                    "--bench" => {
+                        if !matches!(mode, astral_hw::BenchMode::Fresh) {
+                            mode = astral_hw::BenchMode::Cached;
+                        }
+                    }
+                    "--bench-fresh" => mode = astral_hw::BenchMode::Fresh,
+                    other => return Err(usage_err("hw", format!("hw: unknown option {other}"))),
+                }
+            }
+            Ok(cmd_hw(mode)?)
+        }
+        CommandId::Selftest => {
+            if let Some(other) = rest.first() {
+                return Err(usage_err("selftest", format!("selftest: unexpected argument {other}")));
+            }
+            Ok(cmd_selftest()?)
+        }
+        CommandId::Version => {
+            if let Some(other) = rest.first() {
+                return Err(usage_err("version", format!("version: unexpected argument {other}")));
+            }
             cmd_version();
             Ok(true)
         }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
+        CommandId::Serve => {
+            need_args(spec, rest, 1)?;
+            cmd_serve(rest)
         }
+        CommandId::ServeQwen4 => {
+            need_args(spec, rest, 1)?;
+            cmd_serve_qwen4(rest)
+        }
+        CommandId::GgufInfo => {
+            need_args(spec, rest, 1)?;
+            Ok(cmd_gguf_info(&rest[0], rest[1..].iter().any(|a| a == "--tensors"))?)
+        }
+        CommandId::Qwen4Inspect => {
+            need_args(spec, rest, 1)?;
+            Ok(cmd_qwen4_inspect(&rest[0], &rest[1..])?)
+        }
+        CommandId::VerifyEmbd => {
+            need_args(spec, rest, 2)?;
+            Ok(cmd_verify_embd(&rest[0], &rest[1])?)
+        }
+        CommandId::VerifyModel => {
+            need_args(spec, rest, 2)?;
+            Ok(cmd_verify_model(&rest[0], &rest[1])?)
+        }
+        CommandId::Score => {
+            need_args(spec, rest, 2)?;
+            Ok(cmd_score(&rest[0], &rest[1..])?)
+        }
+        CommandId::DumpLogits => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_dump_logits(&rest[0], &rest[1], &rest[2])?)
+        }
+        CommandId::XmScore => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_xm_score(&rest[0], &rest[1], &rest[2])?)
+        }
+        CommandId::Qwen4Ref => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen4_ref(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Qwen4Gpu => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen4_gpu(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Qwen4DraftAb => {
+            need_args(spec, rest, 5)?;
+            Ok(cmd_qwen4_draft_ab(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
+        }
+        CommandId::Qwen4LoopRef => {
+            need_args(spec, rest, 4)?;
+            Ok(cmd_qwen4_loop_ref(&rest[0], &rest[1], &rest[2], &rest[3..])?)
+        }
+        CommandId::Qwen4Txn => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen4_txn(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Qwen4Prof => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen4_prof(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Qwen4Spec => {
+            need_args(spec, rest, 4)?;
+            Ok(cmd_qwen4_spec(&rest[0], &rest[1], &rest[2], &rest[3..])?)
+        }
+        CommandId::Qwen4Turns => {
+            need_args(spec, rest, 4)?;
+            Ok(cmd_qwen4_turns(&rest[0], &rest[1], &rest[2], &rest[3..])?)
+        }
+        CommandId::Qwen4Mtp => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen4_mtp(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Qwen4MtpRef => {
+            need_args(spec, rest, 2)?;
+            Ok(cmd_qwen4_mtp_ref(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::QwenGenerate => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_qwen_generate(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::Generate => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_generate(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::DumpFinalLogits => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_dump_final_logits(&rest[0], &rest[1], &rest[2])?)
+        }
+        CommandId::Trace => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_trace(&rest[0], &rest[1], &rest[2])?)
+        }
+        CommandId::DumpVerifyLogits => {
+            need_args(spec, rest, 5)?;
+            Ok(cmd_dump_verify_logits(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4])?)
+        }
+        CommandId::CmpPrefill => {
+            need_args(spec, rest, 2)?;
+            Ok(cmd_cmp_prefill(&rest[0], &rest[1..])?)
+        }
+        CommandId::LsDiag => {
+            need_args(spec, rest, 3)?;
+            Ok(cmd_ls_diag(&rest[0], &rest[1], &rest[2..])?)
+        }
+        CommandId::T45Diff => {
+            need_args(spec, rest, 4)?;
+            Ok(cmd_t45_diff(&rest[0], &rest[1], &rest[2], &rest[3..])?)
+        }
+        CommandId::SpecGenerate => {
+            need_args(spec, rest, 5)?;
+            Ok(cmd_spec_generate(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
+        }
+        CommandId::Kbench => match rest.first().map(String::as_str) {
+            None => Err(usage_err("kbench", format!("kbench: missing mode\nUsage: {}", spec.usage))),
+            Some("mxfp4-gemv") if rest.len() >= 4 => Ok(cmd_kbench_mxfp4(&rest[1..], false)?),
+            Some("mxfp4-mma") if rest.len() >= 4 => Ok(cmd_kbench_mxfp4(&rest[1..], true)?),
+            Some("mxfp4-mma-f16") if rest.len() >= 4 => Ok(cmd_kbench_mxfp4_f16(&rest[1..])?),
+            Some("nvfp4-items") if rest.len() >= 4 => Ok(cmd_kbench_nvfp4_items(&rest[1..])?),
+            Some("bf16-shared") => Ok(cmd_kbench_bf16_shared(&rest[1..])?),
+            Some(m @ ("mxfp4-gemv" | "mxfp4-mma" | "mxfp4-mma-f16" | "nvfp4-items")) => Err(usage_err("kbench", format!("kbench {m}: missing required dimension arguments"))),
+            Some(other) => Err(usage_err("kbench", format!("kbench: unknown mode '{other}'"))),
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        eprintln!("error: missing command");
+        eprintln!("Run 'astral --help' for usage.");
+        return ExitCode::from(2);
     };
-    match result {
+
+    if help::is_help_flag(first) {
+        print!("{}", help::render_root_help());
+        return ExitCode::SUCCESS;
+    }
+
+    if first == "help" {
+        return match args[1..].iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            [] | ["--help"] | ["-h"] => {
+                print!("{}", help::render_root_help());
+                ExitCode::SUCCESS
+            }
+            ["--all"] | ["-a"] => {
+                print!("{}", help::render_all_help());
+                ExitCode::SUCCESS
+            }
+            [cmd] => match help::find_command(cmd) {
+                Some(spec) => {
+                    print!("{}", help::render_command_help(spec));
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("error: unknown command '{cmd}'");
+                    eprintln!("Run 'astral --help' for core commands, or 'astral help --all' for all commands.");
+                    ExitCode::from(2)
+                }
+            },
+            _ => {
+                eprintln!("error: invalid arguments for 'help'");
+                eprintln!("Usage: astral help [--all | <command>]");
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    if first == "--version" || first == "-V" {
+        cmd_version();
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(spec) = help::find_command(first) else {
+        eprintln!("error: unknown command '{first}'");
+        eprintln!("Run 'astral --help' for core commands, or 'astral help --all' for all commands.");
+        return ExitCode::from(2);
+    };
+
+    if args[1..].iter().any(|a| help::is_help_flag(a)) {
+        print!("{}", help::render_command_help(spec));
+        return ExitCode::SUCCESS;
+    }
+
+    match dispatch(spec, &args[1..]) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
-        Err(e) => {
+        Err(CliError::Usage { cmd, msg }) => {
+            eprintln!("error: {msg}");
+            match cmd {
+                Some(name) => eprintln!("Run 'astral {name} --help' for more information."),
+                None => eprintln!("Run 'astral --help' for usage."),
+            }
+            ExitCode::from(2)
+        }
+        Err(CliError::Runtime(e)) => {
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
@@ -2821,8 +3012,12 @@ fn cmd_cmp_prefill(path: &str, ids: &[String]) -> Result<bool> {
 /// [--name S] [--queue N] [--cors-allow-origin O]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
 /// DSpark draft (used unless `--no-draft`); it defaults to `<model>` when that is a directory.
-fn cmd_serve(a: &[String]) -> Result<bool> {
-    let bad = |m: String| astral_core::AstralError::Invalid(m);
+fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
+    if a.iter().any(|arg| help::is_help_flag(arg)) {
+        print!("{}", help::render_command_help(help::find_command("serve").expect("serve registered")));
+        return Ok(true);
+    }
+    let bad = |m: String| usage_err("serve", m);
     let gguf = a.first().ok_or_else(|| bad("serve: missing model (a .gguf file or a checkpoint directory)".into()))?.clone();
     let mut draft_dir = None::<String>;
     let (mut alt_dir, mut alt_from) = (None::<String>, 4096usize);
@@ -2898,32 +3093,51 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
 /// [--queue N] [--cors-allow-origin O] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
-fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("serve-qwen4: {m}"));
-    let dir = std::path::PathBuf::from(&a[0]);
+fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
+    if a.iter().any(|arg| help::is_help_flag(arg)) {
+        print!("{}", help::render_command_help(help::find_command("serve-qwen4").expect("serve-qwen4 registered")));
+        return Ok(true);
+    }
+    let bad = |m: String| usage_err("serve-qwen4", format!("serve-qwen4: {m}"));
+    let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
     let (mut draft, mut no_draft, mut ctx, mut tmax) = (None::<String>, false, 8192u32, 128usize);
     let (mut host, mut port, mut name, mut queue) = ("0.0.0.0".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let mut cors_allowed_origins = Vec::new();
     let mut i = 1;
     while i < a.len() {
-        if a[i] == "--no-draft" {
-            no_draft = true;
-            i += 1;
-            continue;
-        }
-        let v = a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])))?;
+        let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
         match a[i].as_str() {
-            "--draft" => draft = Some(v.clone()),
-            "--ctx" => ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
-            "--host" => host = v.clone(),
-            "--port" => port = v.parse().map_err(|_| bad(format!("port {v}")))?,
-            "--name" => name = v.clone(),
-            "--queue" => queue = v.parse().map_err(|_| bad(format!("queue {v}")))?,
-            "--cors-allow-origin" => cors_allowed_origins.push(v.clone()),
-            "--loop" => loop_dir = Some(v.clone()),
-            "--passes" => passes = Some(v.parse().ok().filter(|&p: &u32| p > 0).ok_or_else(|| bad(format!("passes {v}")))?),
+            "--no-draft" => {
+                no_draft = true;
+                i += 1;
+                continue;
+            }
+            "--draft" => draft = Some(val(i)?.clone()),
+            "--ctx" => {
+                let v = val(i)?;
+                ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?;
+            }
+            "--tmax" => {
+                let v = val(i)?;
+                tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?;
+            }
+            "--host" => host = val(i)?.clone(),
+            "--port" => {
+                let v = val(i)?;
+                port = v.parse().map_err(|_| bad(format!("port {v}")))?;
+            }
+            "--name" => name = val(i)?.clone(),
+            "--queue" => {
+                let v = val(i)?;
+                queue = v.parse().map_err(|_| bad(format!("queue {v}")))?;
+            }
+            "--cors-allow-origin" => cors_allowed_origins.push(val(i)?.clone()),
+            "--loop" => loop_dir = Some(val(i)?.clone()),
+            "--passes" => {
+                let v = val(i)?;
+                passes = Some(v.parse().ok().filter(|&p: &u32| p > 0).ok_or_else(|| bad(format!("passes {v}")))?);
+            }
             o => return Err(bad(format!("unknown option {o}"))),
         }
         i += 2;
