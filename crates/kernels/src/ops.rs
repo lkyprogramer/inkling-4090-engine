@@ -939,6 +939,20 @@ impl QItem {
     }
 }
 
+/// Validated work-list pointers, matrix byte strides, and shared scalars for grouped MMA launchers.
+struct MmaWorkPtrs {
+    mq: u64,
+    ma: u64,
+    pi: DevicePtr,
+    pxi: DevicePtr,
+    pyi: DevicePtr,
+    il: u32,
+    xr: u32,
+    yr: u32,
+    psc: DevicePtr,
+    nm: u32,
+}
+
 /// `struct MultiQ8` of gemv.cu, passed by value.
 #[repr(C)]
 struct MultiQ8 {
@@ -2457,6 +2471,46 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
+    /// Validates shared grouped MMA counts, work-list lengths (and optional `y` length),
+    /// and extracts common device pointers, matrix byte strides, and scalar launch arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn mma_work(
+        what: &str,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+        y_len: Option<usize>,
+        extra_ok: bool,
+        count_err: impl FnOnce() -> String,
+        small_suffix: &str,
+    ) -> Result<MmaWorkPtrs> {
+        if !extra_ok || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots {
+            return Err(invalid(count_err()));
+        }
+        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y_len.is_some_and(|len| len < y_rows as usize * m.n as usize) {
+            return Err(invalid(format!("{what}: {small_suffix}")));
+        }
+        let (rq, ra) = m.ty.row_bytes(m.k);
+        Ok(MmaWorkPtrs {
+            mq: (rq * m.n as usize) as u64,
+            ma: (ra * m.n as usize) as u64,
+            pi: items.device_ptr(),
+            pxi: xidx.device_ptr(),
+            pyi: yidx.device_ptr(),
+            il: idx_len,
+            xr: x_rows,
+            yr: y_rows,
+            psc: m.mat_scale.as_ref().map_or(0, |b| b.device_ptr()),
+            nm: m.n_mats,
+        })
+    }
+
     /// L4 (`ASTRAL_Q4_PF_Y16=1`): [`Gemv::launch_mma`] of an IQ matrix on the t128w kernel (IQ_S8 + IQ_T128 + IQ_RAW + IQ_W8, not
     /// IQ_T256) with y stored in f16 (`astral_gemm_*_s8_t128wh`: each value the f32 kernel's, rounded to nearest even and saturated at
     /// +-65504). Only without split-K (at least 256 blocks); returns false, launching nothing, where that kernel would not run.
@@ -2481,18 +2535,10 @@ impl Gemv {
         if !(self.iq_t128 && self.iq_raw && self.iq_w8) || self.iq_t256w() || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) {
             return Ok(false);
         }
-        if n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots || !m.k.is_multiple_of(256) {
-            return Err(invalid(format!("launch_mma_y16: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
-            return Err(invalid("launch_mma_y16: work lists or y too small".into()));
-        }
-        let (rq, _) = m.ty.row_bytes(m.k);
+        let err = || format!("launch_mma_y16: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k);
+        let mut w = Self::mma_work("launch_mma_y16", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, Some(y.dlen()), m.k.is_multiple_of(256), err, "work lists or y")?;
         let (mut pq, mut px, mut pd, mut py, mut n, mut k) = (m.qs.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), y.dptr(), m.n, m.k);
-        let mut mq = (rq * m.n as usize) as u64;
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let (mut nm, mut ktps, mut partial) = (m.n_mats, m.k / 64, 0u32);
+        let (mut ktps, mut partial) = (m.k / 64, 0u32);
         let mut params = [
             param(&mut pq),
             param(&mut px),
@@ -2500,15 +2546,15 @@ impl Gemv {
             param(&mut py),
             param(&mut n),
             param(&mut k),
-            param(&mut mq),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
+            param(&mut w.mq),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
             param(&mut ktps),
             param(&mut partial),
         ];
@@ -2546,35 +2592,25 @@ impl Gemv {
         if !(self.iq_t128 && self.iq_raw && self.iq_w8) || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) || !units.is_multiple_of(32) || out.k != units {
             return Ok(false);
         }
-        if n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots || !m.k.is_multiple_of(256) {
-            return Err(invalid(format!("launch_mma_swq: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize {
-            return Err(invalid("launch_mma_swq: work lists too small".into()));
-        }
-        let (rq, _) = m.ty.row_bytes(m.k);
-        let (oq, od, oh) = out.planes_for(y_rows)?;
+        let err = || format!("launch_mma_swq: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k);
+        let mut w = Self::mma_work("launch_mma_swq", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, None, m.k.is_multiple_of(256), err, "work lists")?;
+        let (mut pq8, mut pd8, mut ph8) = out.planes_for(y_rows)?;
         let (mut pq, mut px, mut pd, mut n, mut k) = (m.qs.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), m.n, m.k);
-        let mut mq = (rq * m.n as usize) as u64;
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut nm = m.n_mats;
-        let (mut pq8, mut pd8, mut ph8) = (oq, od, oh);
         let mut params = [
             param(&mut pq),
             param(&mut px),
             param(&mut pd),
             param(&mut n),
             param(&mut k),
-            param(&mut mq),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
+            param(&mut w.mq),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
             param(&mut pq8),
             param(&mut pd8),
             param(&mut ph8),
@@ -2622,30 +2658,21 @@ impl Gemv {
         if fi >= 2 && (x.h.is_none() || !m.n.is_multiple_of(64)) {
             return Err(invalid(format!("launch_mma: {:?} needs f16 activations and n % 64 == 0 (n {})", m.ty, m.n)));
         }
-        if n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || m.k != x.k || x_rows > x.max_slots || !m.n.is_multiple_of(16) {
-            return Err(invalid(format!("launch_mma: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
-            return Err(invalid("launch_mma: work lists or y too small".into()));
-        }
-        let (rq, ra) = m.ty.row_bytes(m.k);
+        let err = || format!("launch_mma: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k);
+        let mut w = Self::mma_work("launch_mma", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, Some(y.dlen()), m.n.is_multiple_of(16), err, "work lists or y")?;
         let (mut pq, mut pa, mut px, mut pd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), y.dptr());
         let (mut n, mut k) = (m.n, m.k);
-        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
         // f16 path (dequantised weights, f16 activations) when the activations carry an f16 copy.
         if let Some(h) = x.h.as_ref().filter(|_| fi >= 2 || (m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_INT8").is_none())) {
             let mut ph = h.device_ptr();
-            let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-            let mut nm = m.n_mats;
             // Split K when the grid would be too small to fill the GPU (dense layers, short
             // prompts); partial sums are added atomically into a zeroed y.
             let kt = m.k / 64;
             let blocks = (m.n / 64) * n_items;
             let mut splits = if blocks >= 256 || std::env::var_os("ASTRAL_NO_SPLITK").is_some() { 1 } else { 256u32.div_ceil(blocks).min(kt).min(8) };
             let y_len = y_rows as u64 * m.n as u64;
-            if let Some(w) = self.split_ws.as_ref() {
-                splits = splits.min((w.len() as u64 / y_len).clamp(1, 8) as u32);
+            if let Some(ws) = self.split_ws.as_ref() {
+                splits = splits.min((ws.len() as u64 / y_len).clamp(1, 8) as u32);
             }
             let mut ktps = kt.div_ceil(splits);
             let splits = kt.div_ceil(ktps);
@@ -2653,7 +2680,7 @@ impl Gemv {
             // atomically into a zeroed y.
             let ws = self.split_ws.as_ref().filter(|_| splits > 1);
             let mut partial = ws.is_some() as u32;
-            let mut py = ws.map_or(py, |w| w.device_ptr());
+            let mut py = ws.map_or(py, |ws| ws.device_ptr());
             if splits > 1 {
                 let (mut pz, mut nz) = (py, splits as u64 * y_len);
                 if ws.is_none() {
@@ -2681,15 +2708,15 @@ impl Gemv {
                     param(&mut py),
                     param(&mut n),
                     param(&mut k),
-                    param(&mut mq),
-                    param(&mut pi),
-                    param(&mut pxi),
-                    param(&mut pyi),
-                    param(&mut il),
-                    param(&mut xr),
-                    param(&mut yr),
-                    param(&mut psc),
-                    param(&mut nm),
+                    param(&mut w.mq),
+                    param(&mut w.pi),
+                    param(&mut w.pxi),
+                    param(&mut w.pyi),
+                    param(&mut w.il),
+                    param(&mut w.xr),
+                    param(&mut w.yr),
+                    param(&mut w.psc),
+                    param(&mut w.nm),
                     param(&mut ktps),
                     param(&mut partial),
                 ];
@@ -2712,16 +2739,16 @@ impl Gemv {
                     param(&mut py),
                     param(&mut n),
                     param(&mut k),
-                    param(&mut mq),
-                    param(&mut ma),
-                    param(&mut pi),
-                    param(&mut pxi),
-                    param(&mut pyi),
-                    param(&mut il),
-                    param(&mut xr),
-                    param(&mut yr),
-                    param(&mut psc),
-                    param(&mut nm),
+                    param(&mut w.mq),
+                    param(&mut w.ma),
+                    param(&mut w.pi),
+                    param(&mut w.pxi),
+                    param(&mut w.pyi),
+                    param(&mut w.il),
+                    param(&mut w.xr),
+                    param(&mut w.yr),
+                    param(&mut w.psc),
+                    param(&mut w.nm),
                     param(&mut ktps),
                     param(&mut partial),
                 ];
@@ -2731,8 +2758,8 @@ impl Gemv {
                 // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
                 unsafe { f3.launch(cfg, stream, &mut params) }?;
             }
-            if let Some(w) = ws {
-                let (mut pw, mut po, mut nn, mut ns) = (w.device_ptr(), y.dptr(), y_len, splits);
+            if let Some(ws) = ws {
+                let (mut pw, mut po, mut nn, mut ns) = (ws.device_ptr(), y.dptr(), y_len, splits);
                 let mut sp = [param(&mut pw), param(&mut po), param(&mut nn), param(&mut ns)];
                 let sc = LaunchConfig { grid: ((y_len as u32).div_ceil(256).min(4096), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
                 // SAFETY: matches astral_sum_splits_f32; the workspace holds splits * y_len floats
@@ -2741,8 +2768,6 @@ impl Gemv {
             }
             return Ok(());
         }
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut nm = m.n_mats;
         let mut params = [
             param(&mut pq),
             param(&mut pa),
@@ -2751,16 +2776,16 @@ impl Gemv {
             param(&mut py),
             param(&mut n),
             param(&mut k),
-            param(&mut mq),
-            param(&mut ma),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
+            param(&mut w.mq),
+            param(&mut w.ma),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
         ];
         // The pipelined kernel needs whole 64-row tiles and 64-wide K stages.
         let v2 = m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_V1").is_none();
@@ -2814,6 +2839,57 @@ impl Gemv {
             && std::env::var_os("ASTRAL_MMA_INT8").is_none()
     }
 
+    /// Shared 128 x 128 tile mma4 launch path for [`Gemv::launch_q8_mma4`] and [`Gemv::launch_mma4`].
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mma4_with(
+        &self,
+        what: &str,
+        f: &Function,
+        mat_ok: bool,
+        stream: &Stream,
+        m: &GemvMatrix,
+        x: &QAct,
+        x_rows: u32,
+        y: &mut dyn DevMut<f32>,
+        y_rows: u32,
+        items: &DeviceBuffer<u32>,
+        n_items: u32,
+        xidx: &DeviceBuffer<u32>,
+        yidx: &DeviceBuffer<u32>,
+        idx_len: u32,
+    ) -> Result<()> {
+        let Some(h) = x.h.as_ref() else { return Err(invalid(format!("{what}: activations have no f16 copy"))) };
+        let ok = mat_ok && m.plain_rows() && m.n.is_multiple_of(128) && m.k.is_multiple_of(64);
+        let err = || format!("{what}: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k);
+        let mut w = Self::mma_work(what, m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, Some(y.dlen()), ok, err, "work lists or y")?;
+        let (mut pq, mut pa, mut ph, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr(), y.dptr());
+        let (mut n, mut k) = (m.n, m.k);
+        let mut params = [
+            param(&mut pq),
+            param(&mut pa),
+            param(&mut ph),
+            param(&mut py),
+            param(&mut n),
+            param(&mut k),
+            param(&mut w.mq),
+            param(&mut w.ma),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
+        ];
+        let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: params match astral_gemm_q8_0_mma4 / GEMM_MMA4_ENTRY (and their f16acc forms) in gemv.cu;
+        // planes validated at upload (Q8_0 scale rows of k / 16 bytes, 4-byte aligned since k % 64 == 0), the
+        // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, y covers
+        // y_rows, the kernel clamps every index; n % 128 and k % 64 checked above.
+        unsafe { f.launch(cfg, stream, &mut params) }
+    }
+
     /// K22-E: dense Q8_0 GEMM of prefill on the 128 x 128 tile (`astral_gemm_q8_0_mma4`), items of
     /// up to 128 tokens ([`MmaWork::push_chunked`]). Where [`Gemv::q8_mma4_exact`] holds for the
     /// same rows in 64-token items, the outputs equal [`Gemv::launch_mma`]'s bit for bit. Needs
@@ -2833,56 +2909,8 @@ impl Gemv {
         yidx: &DeviceBuffer<u32>,
         idx_len: u32,
     ) -> Result<()> {
-        let Some(h) = x.h.as_ref() else { return Err(invalid("launch_q8_mma4: activations have no f16 copy".into())) };
-        if m.ty != GemvType::Q8_0
-            || m.q6
-            || !m.plain_rows()
-            || !m.n.is_multiple_of(128)
-            || !m.k.is_multiple_of(64)
-            || m.k != x.k
-            || n_items == 0
-            || x_rows == 0
-            || y_rows == 0
-            || idx_len == 0
-            || x_rows > x.max_slots
-        {
-            return Err(invalid(format!("launch_q8_mma4: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
-            return Err(invalid("launch_q8_mma4: work lists or y too small".into()));
-        }
-        let (rq, ra) = m.ty.row_bytes(m.k);
-        let (mut pq, mut pa, mut ph, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr(), y.dptr());
-        let (mut n, mut k) = (m.n, m.k);
-        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut nm = m.n_mats;
-        let mut params = [
-            param(&mut pq),
-            param(&mut pa),
-            param(&mut ph),
-            param(&mut py),
-            param(&mut n),
-            param(&mut k),
-            param(&mut mq),
-            param(&mut ma),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
-        ];
-        let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
         let f = if self.f16acc_q8 { &self.q8_mma4h } else { &self.q8_mma4 };
-        // SAFETY: params match astral_gemm_q8_0_mma4 in gemv.cu; planes validated at upload (Q8_0 scale
-        // rows of k / 16 bytes, 4-byte aligned since k % 64 == 0), the f16 plane holds max_slots >= x_rows
-        // rows of k, the work lists cover n_items / idx_len, y covers y_rows, the kernel clamps every
-        // index; n % 128 and k % 64 checked above. astral_gemm_q8_0_mma4h takes the same parameters.
-        unsafe { f.launch(cfg, stream, &mut params) }
+        self.launch_mma4_with("launch_q8_mma4", f, m.ty == GemvType::Q8_0 && !m.q6, stream, m, x, x_rows, y, y_rows, items, n_items, xidx, yidx, idx_len)
     }
 
     /// Big-tile tensor-core GEMM for dense NVFP4 layers (prefill): like the f16 path of
@@ -2903,49 +2931,6 @@ impl Gemv {
         yidx: &DeviceBuffer<u32>,
         idx_len: u32,
     ) -> Result<()> {
-        let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma4: activations have no f16 copy".into())) };
-        if m.ty != GemvType::Nvfp4
-            || !m.plain_rows()
-            || !m.n.is_multiple_of(128)
-            || !m.k.is_multiple_of(64)
-            || m.k != x.k
-            || n_items == 0
-            || x_rows == 0
-            || y_rows == 0
-            || idx_len == 0
-            || x_rows > x.max_slots
-        {
-            return Err(invalid(format!("launch_mma4: {:?} n {} k {} (activations k {})", m.ty, m.n, m.k, x.k)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize || y.dlen() < y_rows as usize * m.n as usize {
-            return Err(invalid("launch_mma4: work lists or y too small".into()));
-        }
-        let (rq, ra) = m.ty.row_bytes(m.k);
-        let (mut pq, mut pa, mut ph, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr(), y.dptr());
-        let (mut n, mut k) = (m.n, m.k);
-        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut nm = m.n_mats;
-        let mut params = [
-            param(&mut pq),
-            param(&mut pa),
-            param(&mut ph),
-            param(&mut py),
-            param(&mut n),
-            param(&mut k),
-            param(&mut mq),
-            param(&mut ma),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
-        ];
-        let cfg = LaunchConfig { grid: (m.n / 128, n_items, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
         let f = if self.f16acc_fp4_32 {
             &self.mma4h32
         } else if self.f16acc {
@@ -2953,11 +2938,7 @@ impl Gemv {
         } else {
             &self.mma4
         };
-        // SAFETY: params match GEMM_MMA4_ENTRY in gemv.cu; planes validated at upload, the f16
-        // plane holds max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, y
-        // covers y_rows, the kernel clamps every index; n % 128 and k % 64 checked above. The f16acc
-        // form is the same macro instance with H = true.
-        unsafe { f.launch(cfg, stream, &mut params) }
+        self.launch_mma4_with("launch_mma4", f, m.ty == GemvType::Nvfp4, stream, m, x, x_rows, y, y_rows, items, n_items, xidx, yidx, idx_len)
     }
 
     /// K22-C: [`Gemv::launch_mma4`] on an NVFP4 gate_up matrix (`m.n = 2 * out.k`, gate rows first)
@@ -2983,32 +2964,12 @@ impl Gemv {
     ) -> Result<()> {
         let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma4_situ: activations have no f16 copy".into())) };
         let n_ff = out.k;
-        if m.ty != GemvType::Nvfp4
-            || !m.plain_rows()
-            || m.n != 2 * n_ff
-            || !n_ff.is_multiple_of(64)
-            || !m.k.is_multiple_of(64)
-            || m.k != x.k
-            || out.h.is_none()
-            || n_items == 0
-            || x_rows == 0
-            || y_rows == 0
-            || idx_len == 0
-            || x_rows > x.max_slots
-        {
-            return Err(invalid(format!("launch_mma4_situ: {:?} n {} k {} (activations k {}, out k {})", m.ty, m.n, m.k, x.k, n_ff)));
-        }
-        if items.len() < 3 * n_items as usize || xidx.len() < idx_len as usize || yidx.len() < idx_len as usize {
-            return Err(invalid("launch_mma4_situ: work lists too small".into()));
-        }
+        let ok = m.ty == GemvType::Nvfp4 && m.plain_rows() && m.n == 2 * n_ff && n_ff.is_multiple_of(64) && m.k.is_multiple_of(64) && out.h.is_some();
+        let err = || format!("launch_mma4_situ: {:?} n {} k {} (activations k {}, out k {})", m.ty, m.n, m.k, x.k, n_ff);
+        let mut w = Self::mma_work("launch_mma4_situ", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, None, ok, err, "work lists")?;
         let (mut oq, mut od, mut oh) = out.planes_for(y_rows)?;
-        let (rq, ra) = m.ty.row_bytes(m.k);
         let (mut pq, mut pa, mut ph) = (m.qs.device_ptr(), m.aux.device_ptr(), h.device_ptr());
-        let (mut n, mut k) = (n_ff, m.k);
-        let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let (mut nm, mut be, mut l) = (m.n_mats, beta, lb);
+        let (mut n, mut k, mut be, mut l) = (n_ff, m.k, beta, lb);
         let mut params = [
             param(&mut pq),
             param(&mut pa),
@@ -3018,16 +2979,16 @@ impl Gemv {
             param(&mut oh),
             param(&mut n),
             param(&mut k),
-            param(&mut mq),
-            param(&mut ma),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
+            param(&mut w.mq),
+            param(&mut w.ma),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
             param(&mut be),
             param(&mut l),
         ];
@@ -3066,24 +3027,15 @@ impl Gemv {
     ) -> Result<()> {
         let Some(h) = x.h.as_ref() else { return Err(invalid("launch_mma5: activations have no f16 copy".into())) };
         let Some((fq, fs)) = m.frag.as_ref() else { return Err(invalid("launch_mma5: matrix has no fragment layout".into())) };
-        if !m.n.is_multiple_of(128) || !m.k.is_multiple_of(64) || m.k != x.k || n_items == 0 || x_rows == 0 || y_rows == 0 || idx_len == 0 || x_rows > x.max_slots {
-            return Err(invalid(format!("launch_mma5: n {} k {} (activations k {})", m.n, m.k, x.k)));
-        }
+        let ok = m.n.is_multiple_of(128) && m.k.is_multiple_of(64);
+        let err = || format!("launch_mma5: n {} k {} (activations k {})", m.n, m.k, x.k);
+        let mut w = Self::mma_work("launch_mma5", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, Some(y.dlen()), ok, err, "planes, work lists or y")?;
         let plane = m.n_mats as usize * m.n as usize * m.k as usize;
-        if fq.len() < plane / 2
-            || fs.len() < plane / 16
-            || items.len() < 3 * n_items as usize
-            || xidx.len() < idx_len as usize
-            || yidx.len() < idx_len as usize
-            || y.dlen() < y_rows as usize * m.n as usize
-        {
+        if fq.len() < plane / 2 || fs.len() < plane / 16 {
             return Err(invalid("launch_mma5: planes, work lists or y too small".into()));
         }
         let (mut pq, mut pa, mut ph, mut py) = (fq.device_ptr(), fs.device_ptr(), h.device_ptr(), y.dptr());
         let (mut n, mut k) = (m.n, m.k);
-        let (mut pi, mut pxi, mut pyi, mut il, mut xr, mut yr) = (items.device_ptr(), xidx.device_ptr(), yidx.device_ptr(), idx_len, x_rows, y_rows);
-        let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
-        let mut nm = m.n_mats;
         // Split K when the grid is too small to fill the GPU (about 2 blocks per SM resident).
         let kc = m.k / 64;
         let blocks = (m.n / 128) * n_items;
@@ -3104,14 +3056,14 @@ impl Gemv {
             param(&mut py),
             param(&mut n),
             param(&mut k),
-            param(&mut pi),
-            param(&mut pxi),
-            param(&mut pyi),
-            param(&mut il),
-            param(&mut xr),
-            param(&mut yr),
-            param(&mut psc),
-            param(&mut nm),
+            param(&mut w.pi),
+            param(&mut w.pxi),
+            param(&mut w.pyi),
+            param(&mut w.il),
+            param(&mut w.xr),
+            param(&mut w.yr),
+            param(&mut w.psc),
+            param(&mut w.nm),
             param(&mut kcps),
         ];
         // SAFETY: params match astral_gemm_nvfp4_mma5; the fragment planes hold n_mats * n * k
