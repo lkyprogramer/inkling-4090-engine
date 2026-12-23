@@ -929,14 +929,18 @@ pub struct Nvfp4Planes {
 }
 
 /// Converts a ModelOpt NVFP4 matrix (`weight` U8 [n][k/2] with value 2i in the low nibble,
-/// `weight_scale` E4M3 [n][k/16], `weight_scale_2` F32) to [`Nvfp4Planes`]. Lossless: the E2M1
-/// codes only move between nibbles, a positive E4M3 byte decodes exactly as the UE4M3 byte of
-/// [`ue4m3_scale_ggml`] (times the 2 it removes against the doubled table), and
-/// `weight_scale_2` becomes `mat_scale`. Refuses negative or NaN block scales and a
-/// non-finite or non-positive `weight_scale_2` instead of guessing.
-pub fn modelopt_nvfp4_to_planes(weight: &[u8], weight_scale: &[u8], weight_scale_2: f32, n: usize, k: usize) -> Result<Nvfp4Planes> {
+/// `weight_scale` E4M3 [n][k/16], `weight_scale_2` F32) into caller-owned value and scale plane
+/// slices (`qs_out` of `n * k / 2` bytes, `aux_out` of `n * k / 16` bytes). Lossless: the E2M1
+/// codes only move between nibbles, and a positive E4M3 byte decodes exactly as the UE4M3 byte of
+/// [`ue4m3_scale_ggml`] (times the 2 it removes against the doubled table). Refuses invalid
+/// dimensions, mismatched output slice lengths, negative or NaN block scales, and a non-finite or
+/// non-positive `weight_scale_2` instead of guessing.
+pub fn modelopt_nvfp4_to_planes_into(weight: &[u8], weight_scale: &[u8], weight_scale_2: f32, n: usize, k: usize, qs_out: &mut [u8], aux_out: &mut [u8]) -> Result<()> {
     if !k.is_multiple_of(16) || weight.len() != n * k / 2 || weight_scale.len() != n * k / 16 {
         return Err(AstralError::Invalid(format!("modelopt nvfp4: n {n} k {k}: {} weight / {} scale bytes", weight.len(), weight_scale.len())));
+    }
+    if qs_out.len() != weight.len() || aux_out.len() != weight_scale.len() {
+        return Err(AstralError::Invalid(format!("modelopt nvfp4: n {n} k {k}: output buffer {} value / {} scale bytes", qs_out.len(), aux_out.len())));
     }
     if !(weight_scale_2.is_finite() && weight_scale_2 > 0.0) {
         return Err(AstralError::Invalid(format!("modelopt nvfp4: weight_scale_2 {weight_scale_2}")));
@@ -944,18 +948,31 @@ pub fn modelopt_nvfp4_to_planes(weight: &[u8], weight_scale: &[u8], weight_scale
     if let Some(i) = weight_scale.iter().position(|&x| x & 0x80 != 0 || x == 0x7f) {
         return Err(AstralError::Invalid(format!("modelopt nvfp4: block scale {i} is 0x{:02x} (negative or NaN)", weight_scale[i])));
     }
-    let mut qs = vec![0u8; weight.len()];
-    for (src, dst) in weight.as_chunks::<8>().0.iter().zip(qs.as_chunks_mut::<8>().0.iter_mut()) {
-        let mut vals = [0u8; 16];
-        for (i, &b) in src.iter().enumerate() {
-            vals[2 * i] = b & 0x0f;
-            vals[2 * i + 1] = b >> 4;
-        }
-        for j in 0..8 {
-            dst[j] = vals[j] | (vals[j + 8] << 4);
-        }
+    for (src, dst) in weight.as_chunks::<8>().0.iter().zip(qs_out.as_chunks_mut::<8>().0.iter_mut()) {
+        dst[0] = (src[0] & 0x0f) | ((src[4] & 0x0f) << 4);
+        dst[1] = (src[0] >> 4) | (src[4] & 0xf0);
+        dst[2] = (src[1] & 0x0f) | ((src[5] & 0x0f) << 4);
+        dst[3] = (src[1] >> 4) | (src[5] & 0xf0);
+        dst[4] = (src[2] & 0x0f) | ((src[6] & 0x0f) << 4);
+        dst[5] = (src[2] >> 4) | (src[6] & 0xf0);
+        dst[6] = (src[3] & 0x0f) | ((src[7] & 0x0f) << 4);
+        dst[7] = (src[3] >> 4) | (src[7] & 0xf0);
     }
-    Ok(Nvfp4Planes { qs, aux: weight_scale.to_vec(), mat_scale: weight_scale_2 })
+    aux_out.copy_from_slice(weight_scale);
+    Ok(())
+}
+
+/// Converts a ModelOpt NVFP4 matrix (`weight` U8 [n][k/2] with value 2i in the low nibble,
+/// `weight_scale` E4M3 [n][k/16], `weight_scale_2` F32) to [`Nvfp4Planes`]. Lossless: the E2M1
+/// codes only move between nibbles, a positive E4M3 byte decodes exactly as the UE4M3 byte of
+/// [`ue4m3_scale_ggml`] (times the 2 it removes against the doubled table), and
+/// `weight_scale_2` becomes `mat_scale`. Refuses negative or NaN block scales and a
+/// non-finite or non-positive `weight_scale_2` instead of guessing.
+pub fn modelopt_nvfp4_to_planes(weight: &[u8], weight_scale: &[u8], weight_scale_2: f32, n: usize, k: usize) -> Result<Nvfp4Planes> {
+    let mut qs = vec![0u8; weight.len()];
+    let mut aux = vec![0u8; weight_scale.len()];
+    modelopt_nvfp4_to_planes_into(weight, weight_scale, weight_scale_2, n, k, &mut qs, &mut aux)?;
+    Ok(Nvfp4Planes { qs, aux, mat_scale: weight_scale_2 })
 }
 
 /// Stacks matrices with the same `k` and `mat_scale` row-wise (ModelOpt's separate expert
@@ -1322,6 +1339,40 @@ mod modelopt_tests {
         assert_eq!((g.qs.len(), g.aux, g.mat_scale), (32, vec![0x38, 0x30, 0x40, 0x38], 0.5));
         let c = modelopt_nvfp4_to_planes(&w, &[0x38, 0x38], 0.25, 1, 32).unwrap();
         assert!(stack_nvfp4_rows(&[&a, &c]).is_err());
+    }
+
+    #[test]
+    fn to_planes_into_matches_and_validates() {
+        let (n, k) = (17usize, 64usize);
+        let mut s = 99u64;
+        let weight: Vec<u8> = (0..n * k / 2).map(|_| lcg(&mut s) as u8).collect();
+        let scales: Vec<u8> = (0..n * k / 16).map(|_| (lcg(&mut s) % 0x7f) as u8).collect();
+        let s2 = 1.25e-3f32;
+        let want = modelopt_nvfp4_to_planes(&weight, &scales, s2, n, k).unwrap();
+        let mut qs = vec![0xaa; n * k / 2];
+        let mut aux = vec![0xbb; n * k / 16];
+        modelopt_nvfp4_to_planes_into(&weight, &scales, s2, n, k, &mut qs, &mut aux).unwrap();
+        assert_eq!(qs, want.qs);
+        assert_eq!(aux, want.aux);
+
+        // Invalid dimensions and output buffer sizes.
+        let w = vec![0u8; 16];
+        let sc = [0x38u8, 0x38];
+        let (mut q_ok, mut a_ok) = (vec![0u8; 16], vec![0u8; 2]);
+        assert!(modelopt_nvfp4_to_planes_into(&w[..12], &[0x38], 1.0, 1, 24, &mut q_ok[..12], &mut a_ok[..1]).is_err());
+        assert!(modelopt_nvfp4_to_planes_into(&w[..8], &sc, 1.0, 1, 32, &mut q_ok, &mut a_ok).is_err());
+        assert!(modelopt_nvfp4_to_planes_into(&w, &sc[..1], 1.0, 1, 32, &mut q_ok, &mut a_ok).is_err());
+        assert!(modelopt_nvfp4_to_planes_into(&w, &sc, 1.0, 1, 32, &mut q_ok[..8], &mut a_ok).is_err());
+        assert!(modelopt_nvfp4_to_planes_into(&w, &sc, 1.0, 1, 32, &mut q_ok, &mut a_ok[..1]).is_err());
+
+        // Non-positive, NaN, or infinite weight_scale_2.
+        for bad_s2 in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(modelopt_nvfp4_to_planes_into(&w, &sc, bad_s2, 1, 32, &mut q_ok, &mut a_ok).is_err());
+        }
+
+        // Negative or NaN block scales.
+        assert!(modelopt_nvfp4_to_planes_into(&w, &[0x38, 0x80], 1.0, 1, 32, &mut q_ok, &mut a_ok).is_err());
+        assert!(modelopt_nvfp4_to_planes_into(&w, &[0x38, 0x7f], 1.0, 1, 32, &mut q_ok, &mut a_ok).is_err());
     }
 }
 

@@ -77,7 +77,7 @@ use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
 use astral_loader::Gguf;
-use astral_quant::{modelopt_nvfp4_to_planes, stack_nvfp4_rows};
+use astral_quant::{modelopt_nvfp4_to_planes, modelopt_nvfp4_to_planes_into};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
@@ -423,30 +423,10 @@ impl Load<'_> {
     /// The routed experts of one layer as two NVFP4 stacks: `gate_up` (`[gate inter | up inter][hidden]`
     /// per expert) and `down` (`[hidden][inter]`), each expert's `weight_scale_2` its matrix scale.
     fn experts(&mut self, base: &str, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
-        let planes = |l: &Self, name: &str, n: usize, k: usize| -> Result<astral_quant::Nvfp4Planes> {
-            let w = l.read(&format!("{name}.weight"))?.2;
-            let s = l.read(&format!("{name}.weight_scale"))?.2;
-            let s2 = l.read(&format!("{name}.weight_scale_2"))?.2;
-            let [a, b, c, d] = s2.as_slice() else { return Err(bad(format!("{name}.weight_scale_2: {} bytes", s2.len()))) };
-            modelopt_nvfp4_to_planes(&w, &s, f32::from_le_bytes([*a, *b, *c, *d]), n, k)
-        };
-        let (mut gq, mut ga, mut gs) = (Vec::with_capacity(experts * inter * hidden), Vec::new(), Vec::with_capacity(experts));
-        let (mut dq, mut da, mut ds) = (Vec::with_capacity(experts * inter * hidden / 2), Vec::new(), Vec::with_capacity(experts));
-        for e in 0..experts {
-            let b = format!("{base}.{e}");
-            let g = planes(self, &format!("{b}.gate_proj"), inter, hidden)?;
-            let u = planes(self, &format!("{b}.up_proj"), inter, hidden)?;
-            let gu = stack_nvfp4_rows(&[&g, &u])?;
-            gq.extend_from_slice(&gu.qs);
-            ga.extend_from_slice(&gu.aux);
-            gs.push(gu.mat_scale);
-            let d = planes(self, &format!("{b}.down_proj"), hidden, inter)?;
-            dq.extend_from_slice(&d.qs);
-            da.extend_from_slice(&d.aux);
-            ds.push(d.mat_scale);
-        }
-        let gate_up = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &gq, &ga, Some(&gs))?;
-        let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &dq, &da, Some(&ds))?;
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let p = load_experts_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads)?;
+        let gate_up = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &p.gq, &p.ga, Some(&p.gs))?;
+        let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &p.dq, &p.da, Some(&p.ds))?;
         self.bytes += gate_up.bytes() + down.bytes() + 8 * experts;
         Ok((gate_up, down))
     }
@@ -487,6 +467,166 @@ impl Load<'_> {
         self.bytes += gate_up.bytes() + down.bytes();
         Ok((gate_up, down))
     }
+}
+
+struct ExpertPlanes {
+    gq: Vec<u8>,
+    ga: Vec<u8>,
+    gs: Vec<f32>,
+    dq: Vec<u8>,
+    da: Vec<u8>,
+    ds: Vec<f32>,
+}
+
+const MAX_EXPERT_TENSOR_BYTES: u64 = 4 << 30;
+
+fn locate_with_overlay<'a>(set: &'a SafetensorsSet, overlay: Option<&'a SafetensorsSet>, overlaid: &mut Vec<String>, name: &str) -> Result<(&'a SafetensorsSet, TensorLoc)> {
+    let full = Load::full(name);
+    let base_loc = set.locate(&full).ok_or_else(|| bad(format!("missing tensor {full}")))?;
+    if let Some(o) = overlay
+        && let Some(ov_loc) = o.locate(&full)
+    {
+        let (vt, bt) = (ov_loc.tensor(), base_loc.tensor());
+        if vt.dtype != bt.dtype || vt.shape != bt.shape {
+            return Err(bad(format!("overlay {full}: {} {:?} where the checkpoint has {} {:?}", vt.dtype, vt.shape, bt.dtype, bt.shape)));
+        }
+        overlaid.push(full);
+        return Ok((o, ov_loc));
+    }
+    Ok((set, base_loc))
+}
+
+fn read_located_into(set: &SafetensorsSet, overlay: Option<&SafetensorsSet>, overlaid: &mut Vec<String>, name: &str, buf: &mut Vec<u8>) -> Result<()> {
+    let (src, loc) = locate_with_overlay(set, overlay, overlaid, name)?;
+    let len = loc.tensor().len;
+    if len > MAX_EXPERT_TENSOR_BYTES {
+        return Err(AstralError::Invalid(format!("safetensors set: {}: {len} bytes exceeds the {MAX_EXPERT_TENSOR_BYTES}-byte limit", loc.tensor().name)));
+    }
+    buf.resize(len as usize, 0);
+    src.read_located(&loc, 0, buf)
+}
+
+fn read_located_f32(set: &SafetensorsSet, overlay: Option<&SafetensorsSet>, overlaid: &mut Vec<String>, name: &str) -> Result<f32> {
+    let (src, loc) = locate_with_overlay(set, overlay, overlaid, name)?;
+    let len = loc.tensor().len;
+    if len != 4 {
+        return Err(bad(format!("{name}: {len} bytes")));
+    }
+    let mut b = [0u8; 4];
+    src.read_located(&loc, 0, &mut b)?;
+    Ok(f32::from_le_bytes(b))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_experts_planes(
+    set: &SafetensorsSet,
+    overlay: Option<&SafetensorsSet>,
+    overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    base: &str,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    threads: usize,
+) -> Result<ExpertPlanes> {
+    if experts == 0 {
+        return Ok(ExpertPlanes { gq: Vec::new(), ga: Vec::new(), gs: Vec::new(), dq: Vec::new(), da: Vec::new(), ds: Vec::new() });
+    }
+    if !hidden.is_multiple_of(16) || !inter.is_multiple_of(16) {
+        return Err(bad(format!("experts {base}: inter {inter} and hidden {hidden} must be multiples of 16")));
+    }
+    let proj_q = inter * hidden / 2;
+    let proj_a = inter * hidden / 16;
+    let gu_q = 2 * proj_q;
+    let gu_a = 2 * proj_a;
+    let mut gq = vec![0u8; experts * gu_q];
+    let mut ga = vec![0u8; experts * gu_a];
+    let mut gs = vec![0f32; experts];
+    let mut dq = vec![0u8; experts * proj_q];
+    let mut da = vec![0u8; experts * proj_a];
+    let mut ds = vec![0f32; experts];
+
+    let workers = threads.clamp(1, 16).min(experts);
+    let chunk = experts.div_ceil(workers);
+    let lost = || bad("experts load: a worker panicked".into());
+
+    let run_chunk = |e0: usize, gq_c: &mut [u8], ga_c: &mut [u8], gs_c: &mut [f32], dq_c: &mut [u8], da_c: &mut [u8], ds_c: &mut [f32]| -> Result<Vec<String>> {
+        let mut w_buf = Vec::with_capacity(proj_q);
+        let mut s_buf = Vec::with_capacity(proj_a);
+        let mut local_overlaid = Vec::new();
+        let count = gs_c.len();
+        for i in 0..count {
+            let e = e0 + i;
+            let b = format!("{base}.{e}");
+
+            let (gate_q, up_q) = gq_c[i * gu_q..(i + 1) * gu_q].split_at_mut(proj_q);
+            let (gate_a, up_a) = ga_c[i * gu_a..(i + 1) * gu_a].split_at_mut(proj_a);
+
+            let gp = format!("{b}.gate_proj");
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight"), &mut w_buf)?;
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale"), &mut s_buf)?;
+            let g_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale_2"))?;
+            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, g_s2, inter, hidden, gate_q, gate_a)?;
+
+            let up = format!("{b}.up_proj");
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight"), &mut w_buf)?;
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale"), &mut s_buf)?;
+            let u_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale_2"))?;
+            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, u_s2, inter, hidden, up_q, up_a)?;
+
+            if g_s2.to_bits() != u_s2.to_bits() {
+                return Err(AstralError::Invalid(format!("stack nvfp4: mat_scale {g_s2} and {u_s2} differ")));
+            }
+            gs_c[i] = g_s2;
+
+            let dp = format!("{b}.down_proj");
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight"), &mut w_buf)?;
+            read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale"), &mut s_buf)?;
+            let d_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale_2"))?;
+            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, d_s2, hidden, inter, &mut dq_c[i * proj_q..(i + 1) * proj_q], &mut da_c[i * proj_a..(i + 1) * proj_a])?;
+            ds_c[i] = d_s2;
+        }
+        Ok(local_overlaid)
+    };
+
+    let overlaid_chunks: Vec<Result<Vec<String>>> = if workers == 1 {
+        vec![run_chunk(0, &mut gq, &mut ga, &mut gs, &mut dq, &mut da, &mut ds)]
+    } else {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut gq_rest = gq.as_mut_slice();
+            let mut ga_rest = ga.as_mut_slice();
+            let mut gs_rest = gs.as_mut_slice();
+            let mut dq_rest = dq.as_mut_slice();
+            let mut da_rest = da.as_mut_slice();
+            let mut ds_rest = ds.as_mut_slice();
+            for e0 in (0..experts).step_by(chunk) {
+                let count = (experts - e0).min(chunk);
+                let (gq_c, r) = gq_rest.split_at_mut(count * gu_q);
+                gq_rest = r;
+                let (ga_c, r) = ga_rest.split_at_mut(count * gu_a);
+                ga_rest = r;
+                let (gs_c, r) = gs_rest.split_at_mut(count);
+                gs_rest = r;
+                let (dq_c, r) = dq_rest.split_at_mut(count * proj_q);
+                dq_rest = r;
+                let (da_c, r) = da_rest.split_at_mut(count * proj_a);
+                da_rest = r;
+                let (ds_c, r) = ds_rest.split_at_mut(count);
+                ds_rest = r;
+                handles.push(s.spawn(move || run_chunk(e0, gq_c, ga_c, gs_c, dq_c, da_c, ds_c)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
+        })
+    };
+
+    let mut all_overlaid = Vec::new();
+    for res in overlaid_chunks {
+        all_overlaid.extend(res?);
+    }
+    if !all_overlaid.is_empty() {
+        overlaid.lock().map_err(|_| bad("overlay lock".into()))?.extend(all_overlaid);
+    }
+    Ok(ExpertPlanes { gq, ga, gs, dq, da, ds })
 }
 
 /// Q4-13M: the MTP block on the device: its layer (the BF16 experts quantised to NVFP4 on load, one factor per expert
@@ -7056,5 +7196,329 @@ mod tests {
         assert!(bf16_rows_q8_0(&[0u8; 130], 64, &mut out).is_err());
         assert!(bf16_rows_q8_0(&[], 0, &mut out).is_err());
         assert!(out.is_empty());
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("astral-q4-experts-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn write_safetensors(dir: &std::path::Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        let mut off = 0usize;
+        for (name, dtype, shape, data) in tensors {
+            header.insert((*name).into(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [off, off + data.len()] }));
+            off += data.len();
+        }
+        let hb = serde_json::to_vec(&header).unwrap();
+        let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hb).unwrap();
+        for (_, _, _, data) in tensors {
+            f.write_all(data).unwrap();
+        }
+    }
+
+    fn make_expert_tensors(base: &str, experts: usize, inter: usize, hidden: usize, seed: u64) -> Vec<(String, &'static str, Vec<u64>, Vec<u8>)> {
+        let mut s = seed;
+        let mut next = || -> u64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 33
+        };
+        let mut out = Vec::with_capacity(experts * 9);
+        for e in 0..experts {
+            let gu_s2 = 1e-3f32 * (1.0 + (e % 7) as f32 * 0.25);
+            let d_s2 = 2e-3f32 * (1.0 + (e % 5) as f32 * 0.5);
+            for (proj, n, k, s2) in [("gate_proj", inter, hidden, gu_s2), ("up_proj", inter, hidden, gu_s2), ("down_proj", hidden, inter, d_s2)] {
+                let p = format!("{}{base}.{e}.{proj}", super::PREFIX);
+                let w: Vec<u8> = (0..n * k / 2).map(|_| next() as u8).collect();
+                let sc: Vec<u8> = (0..n * k / 16).map(|_| (next() % 0x7f) as u8).collect();
+                out.push((format!("{p}.weight"), "U8", vec![n as u64, (k / 2) as u64], w));
+                out.push((format!("{p}.weight_scale"), "F8_E4M3", vec![n as u64, (k / 16) as u64], sc));
+                out.push((format!("{p}.weight_scale_2"), "F32", vec![], s2.to_le_bytes().to_vec()));
+            }
+        }
+        out
+    }
+
+    fn serial_reference_experts(
+        set: &super::SafetensorsSet,
+        overlay: Option<&super::SafetensorsSet>,
+        overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+        base: &str,
+        experts: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> super::Result<super::ExpertPlanes> {
+        let read = |name: &str| -> super::Result<Vec<u8>> {
+            let full = super::Load::full(name);
+            let t = set.tensor(&full).ok_or_else(|| super::bad(format!("missing tensor {full}")))?;
+            if let Some(o) = overlay
+                && let Some(v) = o.tensor(&full)
+            {
+                if v.dtype != t.dtype || v.shape != t.shape {
+                    return Err(super::bad(format!("overlay {full}: {} {:?} where the checkpoint has {} {:?}", v.dtype, v.shape, t.dtype, t.shape)));
+                }
+                overlaid.lock().unwrap().insert(full.clone());
+                return o.read(&full, 4 << 30);
+            }
+            set.read(&full, 4 << 30)
+        };
+        let planes = |name: &str, n: usize, k: usize| -> super::Result<astral_quant::Nvfp4Planes> {
+            let w = read(&format!("{name}.weight"))?;
+            let s = read(&format!("{name}.weight_scale"))?;
+            let s2 = read(&format!("{name}.weight_scale_2"))?;
+            let [a, b, c, d] = s2.as_slice() else { return Err(super::bad(format!("{name}.weight_scale_2: {} bytes", s2.len()))) };
+            astral_quant::modelopt_nvfp4_to_planes(&w, &s, f32::from_le_bytes([*a, *b, *c, *d]), n, k)
+        };
+        let (mut gq, mut ga, mut gs) = (Vec::with_capacity(experts * inter * hidden), Vec::new(), Vec::with_capacity(experts));
+        let (mut dq, mut da, mut ds) = (Vec::with_capacity(experts * inter * hidden / 2), Vec::new(), Vec::with_capacity(experts));
+        for e in 0..experts {
+            let b = format!("{base}.{e}");
+            let g = planes(&format!("{b}.gate_proj"), inter, hidden)?;
+            let u = planes(&format!("{b}.up_proj"), inter, hidden)?;
+            let gu = astral_quant::stack_nvfp4_rows(&[&g, &u])?;
+            gq.extend_from_slice(&gu.qs);
+            ga.extend_from_slice(&gu.aux);
+            gs.push(gu.mat_scale);
+            let d = planes(&format!("{b}.down_proj"), hidden, inter)?;
+            dq.extend_from_slice(&d.qs);
+            da.extend_from_slice(&d.aux);
+            ds.push(d.mat_scale);
+        }
+        Ok(super::ExpertPlanes { gq, ga, gs, dq, da, ds })
+    }
+
+    #[test]
+    fn parallel_experts_match_serial_and_reserve_exact_capacities() {
+        let (experts, inter, hidden) = (13usize, 32usize, 64usize);
+        let base = "layers.0.mlp.experts";
+        let d = temp_dir("parity");
+        let owned = make_expert_tensors(base, experts, inter, hidden, 42);
+        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&d.0, &refs);
+        let set = super::SafetensorsSet::open(&d.0).unwrap();
+
+        let ref_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let want = serial_reference_experts(&set, None, &ref_ov, base, experts, inter, hidden).unwrap();
+
+        for threads in [1usize, 2, 4] {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let got = super::load_experts_planes(&set, None, &ov, base, experts, inter, hidden, threads).unwrap();
+            assert_eq!(got.gq, want.gq, "gq threads={threads}");
+            assert_eq!(got.ga, want.ga, "ga threads={threads}");
+            assert_eq!(got.gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "gs threads={threads}");
+            assert_eq!(got.dq, want.dq, "dq threads={threads}");
+            assert_eq!(got.da, want.da, "da threads={threads}");
+            assert_eq!(got.ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "ds threads={threads}");
+            assert_eq!(got.gq.capacity(), experts * inter * hidden);
+            assert_eq!(got.ga.capacity(), experts * inter * hidden / 8);
+            assert_eq!(got.gs.capacity(), experts);
+            assert_eq!(got.dq.capacity(), experts * inter * hidden / 2);
+            assert_eq!(got.da.capacity(), experts * inter * hidden / 16);
+            assert_eq!(got.ds.capacity(), experts);
+            assert!(ov.into_inner().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn parallel_experts_overlay_and_error_cases() {
+        let (experts, inter, hidden) = (8usize, 16usize, 32usize);
+        let base = "layers.3.mlp.experts";
+        let d_base = temp_dir("ov-base");
+        let owned = make_expert_tensors(base, experts, inter, hidden, 7);
+        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&d_base.0, &refs);
+        let set = super::SafetensorsSet::open(&d_base.0).unwrap();
+
+        // Valid overlay replacing expert 2's gate_proj weight and expert 5's down_proj weight_scale.
+        let d_ov = temp_dir("ov-good");
+        let ov_gate_name = format!("{}{base}.2.gate_proj.weight", super::PREFIX);
+        let ov_down_sc_name = format!("{}{base}.5.down_proj.weight_scale", super::PREFIX);
+        let ov_tensors = vec![
+            (ov_gate_name.as_str(), "U8", vec![inter as u64, (hidden / 2) as u64], vec![0x5a; inter * hidden / 2]),
+            (ov_down_sc_name.as_str(), "F8_E4M3", vec![hidden as u64, (inter / 16) as u64], vec![0x38; hidden * inter / 16]),
+        ];
+        write_safetensors(&d_ov.0, &ov_tensors);
+        let ov_set = super::SafetensorsSet::open(&d_ov.0).unwrap();
+
+        let ref_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let want = serial_reference_experts(&set, Some(&ov_set), &ref_ov, base, experts, inter, hidden).unwrap();
+        let par_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let got = super::load_experts_planes(&set, Some(&ov_set), &par_ov, base, experts, inter, hidden, 4).unwrap();
+        assert_eq!((got.gq, got.ga, got.dq, got.da), (want.gq, want.ga, want.dq, want.da));
+        assert_eq!(par_ov.into_inner().unwrap(), ref_ov.into_inner().unwrap());
+
+        // Mismatched overlay dtype/shape is rejected with the same error message.
+        let d_bad_ov = temp_dir("ov-bad");
+        write_safetensors(&d_bad_ov.0, &[(ov_gate_name.as_str(), "I8", vec![inter as u64, (hidden / 2) as u64], vec![0; inter * hidden / 2])]);
+        let bad_ov_set = super::SafetensorsSet::open(&d_bad_ov.0).unwrap();
+        let err = super::load_experts_planes(&set, Some(&bad_ov_set), &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).err().unwrap().to_string();
+        assert!(err.contains(&format!("overlay {ov_gate_name}: I8")), "{err}");
+
+        // Mismatched gate_proj / up_proj weight_scale_2 is rejected.
+        let d_mismatch = temp_dir("scale-mismatch");
+        let mut bad_owned = owned.clone();
+        let up_s2_name = format!("{}{base}.4.up_proj.weight_scale_2", super::PREFIX);
+        for (n, _, _, b) in &mut bad_owned {
+            if n == &up_s2_name {
+                *b = 9.5e-2f32.to_le_bytes().to_vec();
+            }
+        }
+        let bad_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = bad_owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&d_mismatch.0, &bad_refs);
+        let mismatch_set = super::SafetensorsSet::open(&d_mismatch.0).unwrap();
+        let err = super::load_experts_planes(&mismatch_set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).err().unwrap().to_string();
+        assert!(err.contains("stack nvfp4: mat_scale") && err.contains("differ"), "{err}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_qwen4_1layer_experts() {
+        use std::time::Instant;
+        let (experts, inter, hidden) = (256usize, 512usize, 2048usize);
+        let base = "layers.0.mlp.experts";
+        let d = temp_dir("bench");
+        let owned = make_expert_tensors(base, experts, inter, hidden, 12345);
+        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&d.0, &refs);
+        drop(refs);
+        drop(owned);
+        let set = super::SafetensorsSet::open(&d.0).unwrap();
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        // Warmup + bit-exact check
+        let ov0 = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let serial_ref = serial_reference_experts(&set, None, &ov0, base, experts, inter, hidden).unwrap();
+        let ov1 = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let par_ref = super::load_experts_planes(&set, None, &ov1, base, experts, inter, hidden, 4).unwrap();
+        assert_eq!(par_ref.gq, serial_ref.gq);
+        assert_eq!(par_ref.ga, serial_ref.ga);
+        assert_eq!(par_ref.gs, serial_ref.gs);
+        assert_eq!(par_ref.dq, serial_ref.dq);
+        assert_eq!(par_ref.da, serial_ref.da);
+        assert_eq!(par_ref.ds, serial_ref.ds);
+        drop(serial_ref);
+        drop(par_ref);
+
+        let iters = 5;
+        let mut serial_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let t0 = Instant::now();
+            let p = serial_reference_experts(&set, None, &ov, base, experts, inter, hidden).unwrap();
+            serial_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(p);
+        }
+
+        let mut par1_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let t0 = Instant::now();
+            let p = super::load_experts_planes(&set, None, &ov, base, experts, inter, hidden, 1).unwrap();
+            par1_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(p);
+        }
+
+        let mut par4_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let t0 = Instant::now();
+            let p = super::load_experts_planes(&set, None, &ov, base, experts, inter, hidden, 4).unwrap();
+            par4_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(p);
+        }
+
+        // Pure CPU repack benchmark (serial old vs 4-thread new modelopt_nvfp4_to_planes_into)
+        let proj_q = inter * hidden / 2;
+        let proj_a = inter * hidden / 16;
+        let raw_w = vec![0x5au8; proj_q];
+        let raw_s = vec![0x38u8; proj_a];
+        let mut repack_serial_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let (mut gq, mut ga, mut dq, mut da) = (Vec::with_capacity(experts * 2 * proj_q), Vec::new(), Vec::with_capacity(experts * proj_q), Vec::new());
+            for _ in 0..experts {
+                let g = astral_quant::modelopt_nvfp4_to_planes(&raw_w, &raw_s, 1e-3, inter, hidden).unwrap();
+                let u = astral_quant::modelopt_nvfp4_to_planes(&raw_w, &raw_s, 1e-3, inter, hidden).unwrap();
+                let gu = astral_quant::stack_nvfp4_rows(&[&g, &u]).unwrap();
+                gq.extend_from_slice(&gu.qs);
+                ga.extend_from_slice(&gu.aux);
+                let d = astral_quant::modelopt_nvfp4_to_planes(&raw_w, &raw_s, 1e-3, hidden, inter).unwrap();
+                dq.extend_from_slice(&d.qs);
+                da.extend_from_slice(&d.aux);
+            }
+            repack_serial_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box((gq, ga, dq, da));
+        }
+
+        let mut repack_par4_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut gq = vec![0u8; experts * 2 * proj_q];
+            let mut ga = vec![0u8; experts * 2 * proj_a];
+            let mut dq = vec![0u8; experts * proj_q];
+            let mut da = vec![0u8; experts * proj_a];
+            let chunk = experts.div_ceil(4);
+            std::thread::scope(|s| {
+                let mut gq_r = gq.as_mut_slice();
+                let mut ga_r = ga.as_mut_slice();
+                let mut dq_r = dq.as_mut_slice();
+                let mut da_r = da.as_mut_slice();
+                for e0 in (0..experts).step_by(chunk) {
+                    let count = (experts - e0).min(chunk);
+                    let (gq_c, r) = gq_r.split_at_mut(count * 2 * proj_q);
+                    gq_r = r;
+                    let (ga_c, r) = ga_r.split_at_mut(count * 2 * proj_a);
+                    ga_r = r;
+                    let (dq_c, r) = dq_r.split_at_mut(count * proj_q);
+                    dq_r = r;
+                    let (da_c, r) = da_r.split_at_mut(count * proj_a);
+                    da_r = r;
+                    let rw = &raw_w;
+                    let rs = &raw_s;
+                    s.spawn(move || {
+                        for i in 0..count {
+                            let (gq0, uq0) = gq_c[i * 2 * proj_q..(i + 1) * 2 * proj_q].split_at_mut(proj_q);
+                            let (ga0, ua0) = ga_c[i * 2 * proj_a..(i + 1) * 2 * proj_a].split_at_mut(proj_a);
+                            astral_quant::modelopt_nvfp4_to_planes_into(rw, rs, 1e-3, inter, hidden, gq0, ga0).unwrap();
+                            astral_quant::modelopt_nvfp4_to_planes_into(rw, rs, 1e-3, inter, hidden, uq0, ua0).unwrap();
+                            astral_quant::modelopt_nvfp4_to_planes_into(rw, rs, 1e-3, hidden, inter, &mut dq_c[i * proj_q..(i + 1) * proj_q], &mut da_c[i * proj_a..(i + 1) * proj_a]).unwrap();
+                        }
+                    });
+                }
+            });
+            repack_par4_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box((gq, ga, dq, da));
+        }
+
+        let s_med = median(serial_ms.clone());
+        let p1_med = median(par1_ms.clone());
+        let p4_med = median(par4_ms.clone());
+        let rs_med = median(repack_serial_ms.clone());
+        let rp4_med = median(repack_par4_ms.clone());
+        eprintln!("=== Qwen4-35B-A3B 1-layer benchmark (256 experts, inter=512, hidden=2048) ===");
+        eprintln!("End-to-end serial baseline : {s_med:.1} ms (runs: {serial_ms:.1?})");
+        eprintln!("End-to-end new (1 thread)  : {p1_med:.1} ms (runs: {par1_ms:.1?}, speedup: {:.2}x)", s_med / p1_med);
+        eprintln!("End-to-end new (4 threads) : {p4_med:.1} ms (runs: {par4_ms:.1?}, speedup: {:.2}x)", s_med / p4_med);
+        eprintln!("CPU repack serial baseline : {rs_med:.1} ms (runs: {repack_serial_ms:.1?})");
+        eprintln!("CPU repack new (4 threads) : {rp4_med:.1} ms (runs: {repack_par4_ms:.1?}, speedup: {:.2}x)", rs_med / rp4_med);
     }
 }
