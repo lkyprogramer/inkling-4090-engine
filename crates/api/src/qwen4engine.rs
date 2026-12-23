@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Synthetic Minds LTD
 //! Q4-15: the engine thread for Qwen4. One session, with an optional DFlash2 draft, runs one request at a time:
 //! a greedy request in speculative rounds (anchor and drafts verified in one launch, then committed) or in plain
-//! steps, a sampled one in plain steps drawn on the host (Q4-21: from candidates found on the GPU with ASTRAL_Q4_GPU_SAMPLE=1,
+//! steps, a sampled one in plain steps drawn on the host (Q4-21: from candidates found on the GPU by default, disable with ASTRAL_Q4_GPU_SAMPLE=0,
 //! in speculative rounds with ASTRAL_Q4_SPEC_SAMPLE=1). The prefill asks for a cancel before every launch, and a
 //! request ends at its first stop token: nothing runs after it.
 //! KV-2 (`ASTRAL_Q4_SESSIONS=<n>`, with the KV pool): up to n requests run at once, taking turns launch by launch and round by round
@@ -14,7 +14,7 @@ use astral_gpu::{Context, Event as GpuEvent, Stream};
 use astral_model::qwen4::draft::{Draw, Guess};
 use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
-use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS};
+use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS, SAMPLE_CAP};
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
@@ -46,7 +46,7 @@ struct Backend {
     block: usize,
     /// Q4-18 (`ASTRAL_Q4_REUSE=1`, default off): the computed prefix kept between requests.
     pc: Option<PrefixCache>,
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE=1`): a sampled row's candidates found on the GPU (the same draws as on the host).
+    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`, default on; `=0` disables): a sampled row's candidates found on the GPU (the same draws as on the host).
     gpu_sample: bool,
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE=1`): sampled requests in speculative rounds (the draft's tokens accepted with the target's
     /// probability, a rejected one replaced from the rest: the target's distribution).
@@ -72,6 +72,15 @@ struct Backend {
     known: VecDeque<Vec<u64>>,
     /// KV-2 (`ASTRAL_Q4_SESSIONS`): several requests take turns; None: one runs at a time.
     turns: Option<Turns>,
+    /// Reused host-side sampling buffers on the engine thread to avoid per-row heap allocations.
+    sample_scratch: SampleScratch,
+}
+
+/// Reused host-side sampling buffers on the engine thread.
+#[derive(Default)]
+struct SampleScratch {
+    cands: Vec<(u32, f32)>,
+    weights: Vec<(u32, f64)>,
 }
 
 /// Q4-25: conversations whose prefix marks the queue sees.
@@ -1349,7 +1358,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s,
         block,
         pc,
-        gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"),
+        gpu_sample: !std::env::var_os("ASTRAL_Q4_GPU_SAMPLE").is_some_and(|v| v == "0"),
         spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"),
         spec_lead,
         draft_temp,
@@ -1359,6 +1368,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         lookup,
         known: VecDeque::new(),
         turns,
+        sample_scratch: SampleScratch::default(),
     })
 }
 
@@ -1765,14 +1775,14 @@ fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) 
             Launched::More => return Ok(None),
             Launched::Stopped => return Ok(Some("cancelled")),
             Launched::Done => {
-                let d = Decode::start(&mut b.s, &mut b.pc, job, st, k, p.t0)?;
+                let d = Decode::start(&mut b.s, &mut b.pc, &mut b.sample_scratch, job, st, k, p.t0)?;
                 let r = (d.fin, d.td);
                 a.ph = Phase::Decode(d);
                 r
             }
         },
         Phase::Decode(d) => {
-            d.round(&mut b.s, &mut b.park, job, st, k)?;
+            d.round(&mut b.s, &mut b.park, &mut b.sample_scratch, job, st, k)?;
             (d.fin, d.td)
         }
     };
@@ -2910,7 +2920,7 @@ fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option
         settle_aside(b, run)?;
         let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
         if let Phase::Decode(d) = &mut a.ph {
-            (d.t, d.fin) = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref())?;
+            (d.t, d.fin) = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch)?;
         }
     }
     let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
@@ -3035,7 +3045,7 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
                 let acc = ds.iter().zip(c).take_while(|(d, c)| d == c).count();
                 (acc, c[acc])
             }
-            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &Round { step: &p.step, dist: &p.dist, c0: p.c0 })?,
+            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &Round { step: &p.step, dist: &p.dist, c0: p.c0 }, &mut b.sample_scratch)?,
         };
         d.t = next;
         let kept = emit_round(job, st, &ds[..acc], next, &mut d.fin);
@@ -3119,7 +3129,7 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
 /// v3.0.465: the thinking budget is spent at `t` (sent, not in the state yet): sends the closing text ([`crate::engine::ThinkBudget::end`]) and
 /// computes it after `t` in one prefill, then sends the answer's first token (greedy, or drawn with `sp`). Returns that token, and
 /// the request's finish when it ended.
-fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>) -> Result<(u32, Option<&'static str>)> {
+fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>, gpu: bool, scratch: &mut SampleScratch) -> Result<(u32, Option<&'static str>)> {
     let Some(b) = job.think.as_ref() else { return Ok((t, None)) };
     st.think_left = None;
     st.think_forced = true;
@@ -3140,13 +3150,12 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
             Some(x) => x,
             None => return Ok((t, Some("cancelled"))),
         },
-        Some(sp) => match s.prefill_until_marked(&seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
-            Some(l) => {
-                let (w, mass) = sp.dist(host_cands(&l, sp.span()));
-                pick(&w, unit(sp.seed, s.committed()) * mass)
+        Some(sp) => {
+            if !s.prefill_launch_until(&seq, stop)? {
+                return Ok((t, Some("cancelled")));
             }
-            None => return Ok((t, Some("cancelled"))),
-        },
+            draw_row0(s, st, sp, gpu, scratch)?
+        }
     };
     let fin = emit(job, st, next);
     Ok((next, fin))
@@ -3271,27 +3280,20 @@ struct Decode {
 
 impl Decode {
     /// After the prefill's last launch (begun at `t0`): the first token.
-    fn start(s: &mut Session, pc: &mut Option<PrefixCache>, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
+    fn start(s: &mut Session, pc: &mut Option<PrefixCache>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
         let sp = job.sampling.map(|(temp, top_p, seed)| Sampling { temp, top_p, top_k: job.top_k, seed });
-        let (greedy, row) = match &sp {
-            None => (s.greedy_last()?, Vec::new()),
-            Some(_) => (0, s.logits_row(0)?),
+        let mut t = match &sp {
+            None => s.greedy_last()?,
+            Some(sp) => draw_row0(s, st, sp, k.gpu_sample, scratch)?,
         };
         if let Some(pc) = pc.as_mut() {
             pc.prefilled(s, &job.prompt)?;
         }
         st.prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
         let td = Instant::now();
-        let mut t = match &sp {
-            None => greedy,
-            Some(sp) => {
-                let (w, mass) = sp.dist(host_cands(&row, sp.span()));
-                pick(&w, unit(sp.seed, s.committed()) * mass)
-            }
-        };
         let mut fin = emit(job, st, t);
         if fin == Some("budget") {
-            (t, fin) = force_close(s, job, st, t, sp.as_ref())?;
+            (t, fin) = force_close(s, job, st, t, sp.as_ref(), k.gpu_sample, scratch)?;
         }
         let spec = job.use_draft && s.draft().is_some() && (sp.is_none() || k.spec_sample);
         st.mode = match (sp.is_some(), spec) {
@@ -3306,7 +3308,7 @@ impl Decode {
         Ok(Decode { t, fin, sp, spec, lead, lk, td })
     }
 
-    fn round(&mut self, s: &mut Session, park: &mut Option<Park>, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+    fn round(&mut self, s: &mut Session, park: &mut Option<Park>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
         round_room(park, s)?;
         let spec = self.spec && self.lead == 0;
         if s.committed() + if spec { k.block } else { 1 } > u64::from(s.capacity) {
@@ -3314,21 +3316,21 @@ impl Decode {
             return Ok(());
         }
         if spec {
-            return self.spec_round(s, job, st, k);
+            return self.spec_round(s, scratch, job, st, k);
         }
         self.lead = self.lead.saturating_sub(1);
         self.t = match &self.sp {
-            Some(sp) => sampled_step(s, st, sp, k.gpu_sample, self.t)?,
+            Some(sp) => sampled_step(s, st, sp, k.gpu_sample, self.t, scratch)?,
             None => s.step_greedy(self.t)?,
         };
         self.fin = emit(job, st, self.t);
         if self.fin == Some("budget") {
-            (self.t, self.fin) = force_close(s, job, st, self.t, self.sp.as_ref())?;
+            (self.t, self.fin) = force_close(s, job, st, self.t, self.sp.as_ref(), k.gpu_sample, scratch)?;
         }
         Ok(())
     }
 
-    fn spec_round(&mut self, s: &mut Session, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+    fn spec_round(&mut self, s: &mut Session, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
         let c0 = s.committed();
         let tp = st.round_log.is_some().then(Instant::now);
         let hit = self.lk.as_mut().and_then(|l| l.propose(&st.tokens));
@@ -3348,7 +3350,7 @@ impl Decode {
                 let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
                 (acc, choice[acc])
             }
-            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0 })?,
+            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0 }, scratch)?,
         };
         self.t = next;
         let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);
@@ -3358,7 +3360,7 @@ impl Decode {
         st.accepted += acc;
         log_round(st, c0, drafts, acc, kept, looked, tp, tv);
         if let Some(last) = spent {
-            (self.t, self.fin) = force_close(s, job, st, last, self.sp.as_ref())?;
+            (self.t, self.fin) = force_close(s, job, st, last, self.sp.as_ref(), k.gpu_sample, scratch)?;
         }
         Ok(())
     }
@@ -3373,39 +3375,48 @@ struct Round<'a> {
 
 /// Q4-21: a sampled speculative round's verify of `step` (the anchor, then the drafts) from position `c0`: how many drafts are accepted
 /// and the token after them.
-fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, r: &Round<'_>) -> Result<(usize, u32)> {
+fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, r: &Round<'_>, scratch: &mut SampleScratch) -> Result<(usize, u32)> {
     if gpu {
         s.expect_cands(sp.span(), sp.top_k as usize);
     }
     let rows = s.verify_rows(r.step)?;
     let found = if gpu { Some(s.cand_rows(rows, sp.span(), sp.top_k as usize)?) } else { None };
-    judge_found(s, st, sp, found.as_deref(), 0, r)
+    judge_found(s, st, sp, found.as_deref(), 0, r, scratch)
 }
 
 /// [`judge_rows`] on the last verify's rows from `at` on, whose candidates are `found` (within the request's span or a wider one).
-fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, r: &Round<'_>) -> Result<(usize, u32)> {
+fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, r: &Round<'_>, scratch: &mut SampleScratch) -> Result<(usize, u32)> {
     let Round { step, dist, c0 } = *r;
-    let (span, drafts) = (sp.span(), &step[1..]);
+    let (span, top_k, drafts) = (sp.span(), sp.top_k as usize, &step[1..]);
     let mut acc = 0;
     for i in 0..step.len() {
-        let row = match found {
+        let m = match found {
             Some(f) => match &f[i] {
-                (m, Some(c)) => (*m, c.iter().copied().filter(|p| p.1 >= *m - span).collect()),
+                (m, Some(c)) => {
+                    let lo = *m - span;
+                    scratch.cands.clear();
+                    scratch.cands.extend(c.iter().copied().filter(|p| p.1 >= lo));
+                    *m
+                }
                 (_, None) => {
                     st.sample_full_rows += 1;
-                    host_cands(&s.logits_row(at + i)?, span)
+                    let logits = s.logits_row(at + i)?;
+                    host_cands_into(&logits, span, top_k, &mut scratch.cands)
                 }
             },
-            None => host_cands(&s.logits_row(at + i)?, span),
+            None => {
+                let logits = s.logits_row(at + i)?;
+                host_cands_into(&logits, span, top_k, &mut scratch.cands)
+            }
         };
-        let (w, mass) = sp.dist(row);
+        let mass = sp.dist_into(m, &mut scratch.cands, &mut scratch.weights);
         let pos = c0 + i as u64 + 1;
         match drafts.get(i) {
-            Some(&d) => match dist.get(i).map_or_else(|| judge(&w, mass, d, sp.seed, pos), |q| judge_drawn(&w, mass, d, q, sp.seed, pos)) {
+            Some(&d) => match dist.get(i).map_or_else(|| judge(&scratch.weights, mass, d, sp.seed, pos), |q| judge_drawn(&scratch.weights, mass, d, q, sp.seed, pos)) {
                 None => acc += 1,
                 Some(x) => return Ok((acc, x)),
             },
-            None => return Ok((acc, pick(&w, unit(sp.seed, pos) * mass))),
+            None => return Ok((acc, pick(&scratch.weights, unit(sp.seed, pos) * mass))),
         }
     }
     Ok((acc, 0))
@@ -3420,23 +3431,32 @@ fn unit(seed: u64, pos: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Q4-21: one plain step of a sampled request: consumes `t` and draws the next token (candidates on the GPU with `gpu`).
-fn sampled_step(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, t: u32) -> Result<u32> {
+/// Draws one token at `s.committed()` from row 0 of the last launch's logits (candidates on the GPU when `gpu` is active).
+fn draw_row0(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, scratch: &mut SampleScratch) -> Result<u32> {
     let span = sp.span();
-    let row = if gpu {
-        s.step_launch(t)?;
-        match s.cand_rows(1, span, sp.top_k as usize)?.pop() {
-            Some((m, Some(c))) => (m, c),
+    let top_k = sp.top_k as usize;
+    let mass = if gpu {
+        match s.cand_rows(1, span, top_k)?.pop() {
+            Some((m, Some(mut c))) => sp.dist_into(m, &mut c, &mut scratch.weights),
             _ => {
                 st.sample_full_rows += 1;
-                host_cands(&s.logits_row(0)?, span)
+                let logits = s.logits_row(0)?;
+                let m = host_cands_into(&logits, span, top_k, &mut scratch.cands);
+                sp.dist_into(m, &mut scratch.cands, &mut scratch.weights)
             }
         }
     } else {
-        host_cands(&s.step(t)?, span)
+        let logits = s.logits_row(0)?;
+        let m = host_cands_into(&logits, span, top_k, &mut scratch.cands);
+        sp.dist_into(m, &mut scratch.cands, &mut scratch.weights)
     };
-    let (w, mass) = sp.dist(row);
-    Ok(pick(&w, unit(sp.seed, s.committed()) * mass))
+    Ok(pick(&scratch.weights, unit(sp.seed, s.committed()) * mass))
+}
+
+/// Q4-21: one plain step of a sampled request: consumes `t` and draws the next token (candidates on the GPU with `gpu`).
+fn sampled_step(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, t: u32, scratch: &mut SampleScratch) -> Result<u32> {
+    s.step_launch(t)?;
+    draw_row0(s, st, sp, gpu, scratch)
 }
 
 /// Q4-21: a draw never takes a token whose weight exp((logit - max) / temperature) is below exp(-SAMPLE_NATS), about 2e-9
@@ -3472,8 +3492,8 @@ impl Sampling {
     }
 
     /// The distribution a row's candidates `(max, [(id, logit)])` give: by logit (ties by id), the first top_k, then the smallest
-    /// prefix whose weight reaches top_p of theirs; (id, weight) and the weights' sum.
-    fn dist(&self, (max, mut c): (f32, Vec<(u32, f32)>)) -> (Vec<(u32, f64)>, f64) {
+    /// prefix whose weight reaches top_p of theirs; writes `(id, weight)` into `w` and returns the weights' sum.
+    fn dist_into(&self, max: f32, c: &mut Vec<(u32, f32)>, w: &mut Vec<(u32, f64)>) -> f64 {
         let by = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         let k = self.top_k as usize;
         if k > 0 && k < c.len() {
@@ -3483,7 +3503,8 @@ impl Sampling {
         }
         c.sort_unstable_by(by);
         let inv = 1.0 / f64::from(self.temp);
-        let mut w: Vec<(u32, f64)> = c.into_iter().map(|(i, x)| (i, ((f64::from(x) - f64::from(max)) * inv).exp())).collect();
+        w.clear();
+        w.extend(c.iter().map(|&(i, x)| (i, ((f64::from(x) - f64::from(max)) * inv).exp())));
         let total: f64 = w.iter().map(|p| p.1).sum();
         if self.top_p < 1.0 {
             let goal = f64::from(self.top_p) * total;
@@ -3495,7 +3516,14 @@ impl Sampling {
                 w.truncate(k + 1);
             }
         }
-        let mass = w.iter().map(|p| p.1).sum();
+        w.iter().map(|p| p.1).sum()
+    }
+
+    /// Convenience wrapper over [`Sampling::dist_into`] returning an owned weights vector.
+    #[cfg(test)]
+    fn dist(&self, (max, mut c): (f32, Vec<(u32, f32)>)) -> (Vec<(u32, f64)>, f64) {
+        let mut w = Vec::with_capacity(c.len());
+        let mass = self.dist_into(max, &mut c, &mut w);
         (w, mass)
     }
 }
@@ -3503,15 +3531,89 @@ impl Sampling {
 /// A row's candidates from the device: its largest finite logit, and the (index, logit) pairs (None: too many).
 type Cands = (f32, Option<Vec<(u32, f32)>>);
 
-/// A row's candidates read on the host: its largest finite logit and every finite (index, logit) within `span` of it, the same
-/// set as `astral_q4_sample_cand` (the bound computed in f32 as there).
-fn host_cands(l: &[f32], span: f32) -> (f32, Vec<(u32, f32)>) {
+/// Whether candidate `a` ranks ahead of `b` in the sampling order (`logit desc, id asc`).
+#[inline]
+fn cand_better(a: (u32, f32), b: (u32, f32)) -> bool {
+    a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)).is_gt()
+}
+
+/// Restores the min-heap invariant (worst candidate at `heap[0]`) from `pos` downward.
+#[inline]
+fn sift_down(heap: &mut [(u32, f32)], mut pos: usize) {
+    let n = heap.len();
+    loop {
+        let left = 2 * pos + 1;
+        if left >= n {
+            break;
+        }
+        let right = left + 1;
+        let worst = if right < n && cand_better(heap[left], heap[right]) { right } else { left };
+        if !cand_better(heap[pos], heap[worst]) {
+            break;
+        }
+        heap.swap(pos, worst);
+        pos = worst;
+    }
+}
+
+/// A row's candidates read on the host into `out`: its largest finite logit and every finite `(index, logit)` within `span` of it
+/// (the bound computed in f32 as in `astral_q4_sample_cand`). When `0 < top_k <= SAMPLE_CAP`, maintains a bounded top-`k` set in a
+/// single pass so the host fallback avoids scanning twice or growing `out` past `top_k`.
+fn host_cands_into(l: &[f32], span: f32, top_k: usize, out: &mut Vec<(u32, f32)>) -> f32 {
+    out.clear();
+    if top_k > 0 && top_k <= SAMPLE_CAP {
+        if out.capacity() < top_k {
+            out.reserve(top_k);
+        }
+        let mut iter = l.iter().enumerate();
+        for (i, &x) in iter.by_ref() {
+            if x.is_finite() {
+                out.push((i as u32, x));
+                if out.len() == top_k {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            return f32::NEG_INFINITY;
+        }
+        if out.len() == top_k {
+            for p in (0..top_k / 2).rev() {
+                sift_down(out, p);
+            }
+            let mut min_val = out[0].1;
+            for (i, &x) in iter {
+                if x >= min_val && x.is_finite() {
+                    let cand = (i as u32, x);
+                    if cand_better(cand, out[0]) {
+                        out[0] = cand;
+                        sift_down(out, 0);
+                        min_val = out[0].1;
+                    }
+                }
+            }
+        }
+        let m = out.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        let lo = m - span;
+        out.retain(|p| p.1 >= lo);
+        return m;
+    }
     let m = l.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
     if !m.is_finite() {
-        return (m, Vec::new());
+        return m;
     }
     let lo = m - span;
-    (m, l.iter().enumerate().filter(|(_, x)| x.is_finite() && **x >= lo).map(|(i, &x)| (i as u32, x)).collect())
+    out.extend(l.iter().enumerate().filter(|(_, x)| x.is_finite() && **x >= lo).map(|(i, &x)| (i as u32, x)));
+    m
+}
+
+/// A row's candidates read on the host: its largest finite logit and every finite (index, logit) within `span` of it, the same
+/// set as `astral_q4_sample_cand` (the bound computed in f32 as there).
+#[cfg(test)]
+fn host_cands(l: &[f32], span: f32) -> (f32, Vec<(u32, f32)>) {
+    let mut c = Vec::new();
+    let m = host_cands_into(l, span, 0, &mut c);
+    (m, c)
 }
 
 /// The first token at which the running weight passes `target` (the last one if none does; 0 for none).
@@ -3534,12 +3636,28 @@ fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32
     if unit(seed ^ ACCEPT_SALT, pos) * mass < pd {
         return None;
     }
-    let rest: Vec<(u32, f64)> = w.iter().copied().filter(|p| p.0 != d).collect();
-    if rest.is_empty() {
-        return Some(d);
+    let mut rm = 0.0;
+    let mut last = None;
+    for &(i, p) in w {
+        if i != d {
+            rm += p;
+            last = Some(i);
+        }
     }
-    let rm: f64 = rest.iter().map(|p| p.1).sum();
-    Some(pick(&rest, unit(seed, pos) * rm))
+    let Some(last) = last else {
+        return Some(d);
+    };
+    let target = unit(seed, pos) * rm;
+    let mut c = 0.0;
+    for &(i, p) in w {
+        if i != d {
+            c += p;
+            if target < c {
+                return Some(i);
+            }
+        }
+    }
+    Some(last)
 }
 
 /// [`judge`] for a draft drawn from `q` (probabilities): accepted with probability min(1, p / q) for the target's p, else replaced by a
@@ -3557,8 +3675,7 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Prefill,
-        PrefillRun, PrefixCache, Sampling, Stats, Turn, Turns, PARK_STALE,
+        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
     };
     use crate::engine::{self, Event, Job};
     use std::cell::Cell;
@@ -4068,5 +4185,100 @@ mod tests {
         // Prefix reuse starts at 2000; anchor 1500 <= 2000 is skipped, anchor 3500 is prefilled in one 1500-token launch.
         let lefts = trace_prefill_left(16_000, 2_000, vec![1_500, 3_500], None, 4_096);
         assert_eq!(lefts, vec![14_000, 12_500, 8_404, 4_308, 212]);
+    }
+
+    #[test]
+    fn host_partial_selection_and_zero_alloc_judge_match_full_sort() {
+        // Original full-scan + full-sort distribution reference.
+        let ref_dist = |l: &[f32], sp: &Sampling| -> (Vec<(u32, f64)>, f64) {
+            let m = l.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            let mut c: Vec<(u32, f32)> = if m.is_finite() {
+                let lo = m - sp.span();
+                l.iter().enumerate().filter(|(_, x)| x.is_finite() && **x >= lo).map(|(i, &x)| (i as u32, x)).collect()
+            } else {
+                Vec::new()
+            };
+            c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            if sp.top_k > 0 {
+                c.truncate(sp.top_k as usize);
+            }
+            let inv = 1.0 / f64::from(sp.temp);
+            let mut w: Vec<(u32, f64)> = c.into_iter().map(|(i, x)| (i, ((f64::from(x) - f64::from(m)) * inv).exp())).collect();
+            let total: f64 = w.iter().map(|p| p.1).sum();
+            if sp.top_p < 1.0 {
+                let goal = f64::from(sp.top_p) * total;
+                let mut acc = 0.0;
+                if let Some(k) = w.iter().position(|p| {
+                    acc += p.1;
+                    acc >= goal
+                }) {
+                    w.truncate(k + 1);
+                }
+            }
+            let mass = w.iter().map(|p| p.1).sum();
+            (w, mass)
+        };
+        let ref_judge = |w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64| -> Option<u32> {
+            let pd = w.iter().find(|p| p.0 == d).map_or(0.0, |p| p.1);
+            if unit(seed ^ ACCEPT_SALT, pos) * mass < pd {
+                return None;
+            }
+            let rest: Vec<(u32, f64)> = w.iter().copied().filter(|p| p.0 != d).collect();
+            if rest.is_empty() {
+                return Some(d);
+            }
+            let rm: f64 = rest.iter().map(|p| p.1).sum();
+            Some(pick(&rest, unit(seed, pos) * rm))
+        };
+
+        // 1. Heavy ties across top_k boundary, signed zeros (-0.0 vs +0.0), and non-finite values.
+        let mut tied = vec![-0.0f32; 128];
+        for i in (0..128).step_by(3) {
+            tied[i] = 0.0;
+        }
+        tied[5] = f32::NAN;
+        tied[17] = f32::INFINITY;
+        tied[19] = f32::NEG_INFINITY;
+        tied[42] = 1.5;
+        tied[99] = 1.5;
+        tied[100] = 1.5;
+
+        // 2. All non-finite values.
+        let non_finite = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+
+        // 3. Single finite value (tests judge when rest is empty).
+        let single = vec![f32::NEG_INFINITY, f32::NAN, 3.25, f32::INFINITY];
+
+        // 4. Dense pseudo-random row larger than SAMPLE_CAP with interspersed NaN/inf and ties.
+        let mut dense: Vec<f32> = (0..(SAMPLE_CAP + 512)).map(|i| (((i * 2654435761) >> 16) % 257) as f32 * 0.125 - 16.0).collect();
+        dense[0] = f32::NAN;
+        dense[7] = f32::INFINITY;
+        dense[13] = f32::NEG_INFINITY;
+
+        // 5. Strictly ascending logits (worst case for bounded min-heap).
+        let ascending: Vec<f32> = (0..256).map(|i| i as f32 * 0.25 - 30.0).collect();
+
+        let rows: [&[f32]; 5] = [&tied, &non_finite, &single, &dense, &ascending];
+        let mut scratch = SampleScratch::default();
+
+        for (ri, row) in rows.iter().enumerate() {
+            for &top_k in &[0u32, 1, 20, 40, SAMPLE_CAP as u32, SAMPLE_CAP as u32 + 5] {
+                for &(temp, top_p) in &[(0.7f32, 0.9f32), (1.0, 0.95), (1.0, 1.0), (2.0, 0.8)] {
+                    let sp = Sampling { temp, top_p, top_k, seed: 42 + ri as u64 };
+                    let (rw, rmass) = ref_dist(row, &sp);
+                    let m = host_cands_into(row, sp.span(), sp.top_k as usize, &mut scratch.cands);
+                    let mass = sp.dist_into(m, &mut scratch.cands, &mut scratch.weights);
+                    assert_eq!(scratch.weights, rw, "row {ri} top_k={top_k} temp={temp} top_p={top_p}");
+                    assert_eq!(mass.to_bits(), rmass.to_bits(), "row {ri} top_k={top_k} temp={temp} top_p={top_p}");
+                    for pos in 0..16u64 {
+                        assert_eq!(pick(&scratch.weights, unit(sp.seed, pos) * mass), pick(&rw, unit(sp.seed, pos) * rmass));
+                        let drafts = [0u32, 2, rw.first().map_or(0, |p| p.0), rw.last().map_or(0, |p| p.0), 999_999];
+                        for d in drafts {
+                            assert_eq!(judge(&scratch.weights, mass, d, sp.seed, pos), ref_judge(&rw, rmass, d, sp.seed, pos));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
