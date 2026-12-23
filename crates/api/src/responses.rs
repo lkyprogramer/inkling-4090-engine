@@ -74,14 +74,22 @@ pub(crate) struct Responses {
 impl Responses {
     /// None unless ASTRAL_RESPONSES=1.
     pub(crate) fn from_env(model: &str) -> Result<Option<Self>, String> {
-        if !std::env::var_os("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
+        Self::from_env_with(model, |k| std::env::var_os(k))
+    }
+
+    /// Parse Responses settings from an environment lookup closure (testable without mutating process env).
+    pub(crate) fn from_env_with(model: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Option<Self>, String> {
+        if !env("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
             return Ok(None);
         }
-        let max_output = match std::env::var("ASTRAL_RESPONSES_MAX_OUTPUT") {
-            Ok(v) => v.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| format!("ASTRAL_RESPONSES_MAX_OUTPUT must be a positive integer, got {v:?}"))?,
-            Err(_) => DEFAULT_MAX_OUTPUT,
+        let max_output = match env("ASTRAL_RESPONSES_MAX_OUTPUT") {
+            Some(v) => {
+                let s = v.to_string_lossy();
+                s.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| format!("ASTRAL_RESPONSES_MAX_OUTPUT must be a positive integer, got {s:?}"))?
+            }
+            None => DEFAULT_MAX_OUTPUT,
         };
-        let catalog = std::env::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
+        let catalog = env("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
         Ok(Some(Self { max_output, catalog }))
     }
 }

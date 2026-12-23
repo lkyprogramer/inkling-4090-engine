@@ -989,12 +989,224 @@ fn round_room(park: &mut Option<Park>, s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Validated Qwen4 session and engine environment settings, parsed before GPU initialization.
+#[derive(Debug, Clone)]
+pub(crate) struct Qwen4EnvConfig {
+    pub(crate) kvpool: usize,
+    pub(crate) pool_states: usize,
+    pub(crate) pool_warm: usize,
+    pub(crate) sessions: usize,
+    pub(crate) share: usize,
+    pub(crate) pace: usize,
+    pub(crate) merge: usize,
+    pub(crate) side: usize,
+    pub(crate) reuse: bool,
+    pub(crate) every: usize,
+    pub(crate) tails: usize,
+    pub(crate) flag_in: bool,
+    pub(crate) in_min: usize,
+    pub(crate) end: usize,
+    pub(crate) ple_warm: bool,
+    pub(crate) row_map: bool,
+    pub(crate) drop_load_cache: bool,
+    pub(crate) gpu_sample: bool,
+    pub(crate) spec_sample: bool,
+    pub(crate) spec_lead: usize,
+    /// `(mib, min_tokens)` when `ASTRAL_Q4_PARK` is set (`mib == 0` keeps parking off).
+    pub(crate) park: Option<(usize, usize)>,
+    /// `(mib, floor, idle, ttl, ahead)` when `ASTRAL_Q4_HOST_PARK` is set and `mib > 0`.
+    pub(crate) host_park: Option<(usize, usize, usize, usize, bool)>,
+    /// `(pool_max, pool_min)` when `ASTRAL_Q4_PREFIX_POOL` is set and `> 0`.
+    pub(crate) prefix_pool: Option<(usize, usize)>,
+    pub(crate) log_tokens: bool,
+    pub(crate) log_rounds: bool,
+    pub(crate) lookup: Option<(usize, usize)>,
+    pub(crate) draft_temp: Option<f32>,
+}
+
+impl Qwen4EnvConfig {
+    /// Parses and validates all Qwen4 session/engine environment variables from the process environment.
+    pub(crate) fn from_env(cfg: &Qwen4Config) -> Result<Self> {
+        Self::parse(cfg, |k| std::env::var(k).ok())
+    }
+
+    /// Parses and validates all Qwen4 session/engine environment variables from a lookup closure.
+    pub(crate) fn parse(cfg: &Qwen4Config, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let flag = |k: &str| env(k).is_some_and(|v| v == "1");
+        let num = |name: &str, default: usize| -> Result<usize> {
+            match env(name) {
+                None => Ok(default),
+                Some(x) => x.parse::<usize>().map_err(|_| AstralError::Invalid(format!("{name}={x}: a number"))),
+            }
+        };
+        let reuse = flag("ASTRAL_Q4_REUSE");
+        if cfg.looped.is_some() && (cfg.draft.is_some() || reuse) {
+            return Err(AstralError::Invalid("a looped plan takes no draft and no ASTRAL_Q4_REUSE".into()));
+        }
+        // KV-1 (ASTRAL_Q4_KVPOOL=<MiB>, with PARK and HOST_PARK; ASTRAL_Q4_KVPOOL_STATES=<n>, default 6; _WARM=<n>, default 3).
+        let kvpool = num("ASTRAL_Q4_KVPOOL", 0)?.saturating_mul(1 << 20);
+        let (pool_states, pool_warm) = (num("ASTRAL_Q4_KVPOOL_STATES", 6)?, num("ASTRAL_Q4_KVPOOL_WARM", 3)?);
+        if kvpool > 0
+            && (num("ASTRAL_Q4_PARK", 0)? == 0
+                || num("ASTRAL_Q4_HOST_PARK", 0)? == 0
+                || num("ASTRAL_Q4_HOST_PARK_AHEAD", 0)? != 0
+                || !(2..=8).contains(&pool_states)
+                || pool_warm >= pool_states
+                || cfg.looped.is_some())
+        {
+            return Err(AstralError::Invalid("ASTRAL_Q4_KVPOOL takes ASTRAL_Q4_PARK and ASTRAL_Q4_HOST_PARK, no HOST_PARK_AHEAD, the trunk plan, 2..=8 states and fewer warm ones".into()));
+        }
+        // KV-2 (ASTRAL_Q4_SESSIONS=<n>, 2..=4, default off, with KVPOOL and REUSE; ASTRAL_Q4_SESSIONS_SHARE=<percent>, default 65).
+        let (sessions, share, pace) = (num("ASTRAL_Q4_SESSIONS", 1)?, num("ASTRAL_Q4_SESSIONS_SHARE", 65)?, num("ASTRAL_Q4_SESSIONS_MOVE", 4)?.clamp(1, 256));
+        if sessions > 1 && (kvpool == 0 || sessions > 4 || pool_states < sessions + 2 || !(50..=90).contains(&share) || !reuse) {
+            return Err(AstralError::Invalid("ASTRAL_Q4_SESSIONS takes 2..=4 with ASTRAL_Q4_KVPOOL (two states more than sessions) and ASTRAL_Q4_REUSE=1; _SHARE 50..=90".into()));
+        }
+        // KV-3 (ASTRAL_Q4_MERGE=<rows>, 2..=8, default off, with SESSIONS and ASTRAL_Q4_LAZY=1).
+        let (merge, side) = (num("ASTRAL_Q4_MERGE", 0)?, num("ASTRAL_Q4_MERGE_SIDE", 2)?);
+        if merge > 0 && (sessions < 2 || !(2..=8).contains(&merge) || !(1..=3).contains(&side) || !flag("ASTRAL_Q4_LAZY")) {
+            return Err(AstralError::Invalid("ASTRAL_Q4_MERGE takes 2..=8 with ASTRAL_Q4_SESSIONS and ASTRAL_Q4_LAZY=1; _SIDE 1..=3".into()));
+        }
+        // Q4-21 (ASTRAL_Q4_REUSE_CK, _TAIL, _END, _END_IN, _END_IN_MIN).
+        let every = match env("ASTRAL_Q4_REUSE_CK") {
+            None => 0,
+            Some(v) => v.parse::<usize>().ok().filter(|&e| e % cfg.tmax == 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_CK={v}: a multiple of tmax {}", cfg.tmax)))?,
+        };
+        let tails = match env("ASTRAL_Q4_REUSE_TAIL") {
+            None => 0,
+            Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 8 && (n == 0 || every > 0)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_TAIL={v}: 0..=8, with ASTRAL_Q4_REUSE_CK")))?,
+        };
+        let flag_in = flag("ASTRAL_Q4_REUSE_END_IN");
+        let in_min = match env("ASTRAL_Q4_REUSE_END_IN_MIN") {
+            None => 0,
+            Some(v) => v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END_IN_MIN={v}: tokens")))?,
+        };
+        let end = match env("ASTRAL_Q4_REUSE_END") {
+            None => 0,
+            Some(v) => v.parse::<usize>().ok().filter(|&n| n == 0 || every > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END={v}: tokens, with ASTRAL_Q4_REUSE_CK")))?,
+        };
+        let spec_lead = match env("ASTRAL_Q4_SPEC_SAMPLE_LEAD") {
+            None => 4,
+            Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
+        };
+        // Q4-23 (ASTRAL_Q4_PARK=<MiB>, with REUSE; ASTRAL_Q4_PARK_MIN=<tokens>).
+        let park = match env("ASTRAL_Q4_PARK") {
+            None => None,
+            Some(v) => {
+                let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PARK={v}: MiB")))?;
+                if !reuse {
+                    return Err(AstralError::Invalid("ASTRAL_Q4_PARK takes ASTRAL_Q4_REUSE=1".into()));
+                }
+                let min = match env("ASTRAL_Q4_PARK_MIN") {
+                    None => 8192,
+                    Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PARK_MIN={m}: tokens")))?,
+                };
+                Some((mib, min))
+            }
+        };
+        // Q4-24 (ASTRAL_Q4_HOST_PARK=<MiB>, with PARK; _FLOOR, _IDLE, _TTL, _AHEAD).
+        let host_park = match env("ASTRAL_Q4_HOST_PARK") {
+            None => None,
+            Some(v) => {
+                let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_HOST_PARK={v}: MiB")))?;
+                let (floor, idle, ttl) = (num("ASTRAL_Q4_HOST_PARK_FLOOR", 4096)?, num("ASTRAL_Q4_HOST_PARK_IDLE", 600)?, num("ASTRAL_Q4_HOST_PARK_TTL", 7200)?);
+                if mib > 0 {
+                    if !park.is_some_and(|(p_mib, _)| p_mib > 0) {
+                        return Err(AstralError::Invalid("ASTRAL_Q4_HOST_PARK takes ASTRAL_Q4_PARK".into()));
+                    }
+                    Some((mib, floor, idle, ttl, flag("ASTRAL_Q4_HOST_PARK_AHEAD")))
+                } else {
+                    None
+                }
+            }
+        };
+        // Q4-26 (ASTRAL_Q4_PREFIX_POOL=<n>, with the host tier; ASTRAL_Q4_PREFIX_MIN=<tokens>).
+        let prefix_pool = match env("ASTRAL_Q4_PREFIX_POOL") {
+            None => None,
+            Some(v) => {
+                let n = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_POOL={v}: prefixes")))?;
+                if n > 0 {
+                    if host_park.is_none() {
+                        return Err(AstralError::Invalid("ASTRAL_Q4_PREFIX_POOL takes ASTRAL_Q4_HOST_PARK".into()));
+                    }
+                    let pool_min = match env("ASTRAL_Q4_PREFIX_MIN") {
+                        None => 1024,
+                        Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_MIN={m}: tokens")))?,
+                    };
+                    Some((n, pool_min))
+                } else {
+                    None
+                }
+            }
+        };
+        let log_tokens = !env("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
+        let log_rounds = flag("ASTRAL_REQUEST_LOG_ROUNDS");
+        let lookup = match env("ASTRAL_Q4_LOOKUP") {
+            None => None,
+            Some(v) => {
+                let n = v.parse::<usize>().ok().filter(|n| (2..=64).contains(n)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP={v}: 2..=64 tokens")))?;
+                if cfg.draft.is_none() {
+                    return Err(AstralError::Invalid("ASTRAL_Q4_LOOKUP takes a draft (its rounds verify the proposals)".into()));
+                }
+                let min = match env("ASTRAL_Q4_LOOKUP_MIN") {
+                    None => 1,
+                    Some(m) => m.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP_MIN={m}: a positive integer")))?,
+                };
+                Some((n, min))
+            }
+        };
+        let draft_temp = match env("ASTRAL_Q4_DRAFT_TEMP") {
+            None => None,
+            Some(v) => {
+                let r = v.parse::<f32>().ok().filter(|r| (0.05..=2.0).contains(r)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_DRAFT_TEMP={v}: 0.05..=2.0")))?;
+                Some(r)
+            }
+        };
+        Ok(Self {
+            kvpool,
+            pool_states,
+            pool_warm,
+            sessions,
+            share,
+            pace,
+            merge,
+            side,
+            reuse,
+            every,
+            tails,
+            flag_in,
+            in_min,
+            end,
+            ple_warm: flag("ASTRAL_Q4_PLE_WARM"),
+            row_map: flag("ASTRAL_Q4_ROW_MAP"),
+            drop_load_cache: flag("ASTRAL_Q4_DROP_LOAD_CACHE"),
+            gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"),
+            spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"),
+            spec_lead,
+            park,
+            host_park,
+            prefix_pool,
+            log_tokens,
+            log_rounds,
+            lookup,
+            draft_temp,
+        })
+    }
+}
+
 /// Loads the model on a new engine thread and returns once it is ready to serve.
 pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
-    Engine::start_with(
+    let env_cfg = Qwen4EnvConfig::from_env(&cfg)?;
+    let request_log = engine::open_request_log_from_env()?;
+    start_with_preflight(cfg, env_cfg, request_log)
+}
+
+/// Loads the model on a new engine thread using pre-validated Qwen4 settings and a pre-opened request log.
+pub(crate) fn start_with_preflight(cfg: Qwen4Config, env_cfg: Qwen4EnvConfig, request_log: Option<astral_model::request_log::RequestLog>) -> Result<Arc<Engine>> {
+    Engine::start_with_log(
         cfg.queue,
+        request_log,
         move || {
-            let b = load(&cfg)?;
+            let b = load(&cfg, env_cfg)?;
             let (capacity, draft, k) = (b.s.capacity, b.s.draft().is_some(), b.block - 1);
             Ok((b, capacity, draft, k))
         },
@@ -1025,7 +1237,7 @@ fn wait_job(b: &mut Backend, rx: &JobReceiver) -> std::result::Result<Option<Job
     Ok(job)
 }
 
-fn load(cfg: &Qwen4Config) -> Result<Backend> {
+fn load(cfg: &Qwen4Config, env_cfg: Qwen4EnvConfig) -> Result<Backend> {
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
     let t = Instant::now();
     let w = Weights::load(&ctx, &cfg.dir, |_| {})?;
@@ -1041,9 +1253,6 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     let mut s = match &cfg.looped {
         None => Session::new(&ctx, w, capacity, cfg.tmax, block)?,
         Some((d, passes)) => {
-            if cfg.draft.is_some() || std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1") {
-                return Err(AstralError::Invalid("a looped plan takes no draft and no ASTRAL_Q4_REUSE".into()));
-            }
             let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
             let t = passes.unwrap_or(lr.cfg.num_passes);
             let lw = astral_model::qwen4::session::LoopWeights::upload_with(&ctx, &lr, t, Default::default())?;
@@ -1051,40 +1260,35 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             Session::new_looped(&ctx, w, lw, capacity, cfg.tmax, block, astral_model::qwen4::memory::INDEXER_SCORE_BYTES)?
         }
     };
-    // KV-1 (ASTRAL_Q4_KVPOOL=<MiB>, with PARK and HOST_PARK; ASTRAL_Q4_KVPOOL_STATES=<n>, default 6; _WARM=<n>, default 3): the
-    // conversations' states share one pool of device memory (PARK then only turns parking on); at most n states at a time, _WARM of
-    // them (beside the first) with their graphs captured at start.
-    let num = |name: &str, default: usize| -> Result<usize> {
-        match std::env::var(name).ok() {
-            None => Ok(default),
-            Some(x) => x.parse::<usize>().map_err(|_| AstralError::Invalid(format!("{name}={x}: a number"))),
-        }
-    };
-    let kvpool = num("ASTRAL_Q4_KVPOOL", 0)?.saturating_mul(1 << 20);
-    let (pool_states, pool_warm) = (num("ASTRAL_Q4_KVPOOL_STATES", 6)?, num("ASTRAL_Q4_KVPOOL_WARM", 3)?);
-    if kvpool > 0
-        && (num("ASTRAL_Q4_PARK", 0)? == 0
-            || num("ASTRAL_Q4_HOST_PARK", 0)? == 0
-            || num("ASTRAL_Q4_HOST_PARK_AHEAD", 0)? != 0
-            || !(2..=8).contains(&pool_states)
-            || pool_warm >= pool_states
-            || cfg.looped.is_some())
-    {
-        return Err(AstralError::Invalid("ASTRAL_Q4_KVPOOL takes ASTRAL_Q4_PARK and ASTRAL_Q4_HOST_PARK, no HOST_PARK_AHEAD, the trunk plan, 2..=8 states and fewer warm ones".into()));
-    }
-    // KV-2 (ASTRAL_Q4_SESSIONS=<n>, 2..=4, default off, with KVPOOL and REUSE; ASTRAL_Q4_SESSIONS_SHARE=<percent>, default 65): up to n
-    // requests take turns (ASTRAL_Q4_SESSIONS_MOVE=<MiB>, default 4: how much of a state is moved beside a round); while interactive and background ones both run, the interactive ones get that share of the time. Two
-    // states more than running requests, so that a finished conversation can stay on the device.
-    let (sessions, share, pace) = (num("ASTRAL_Q4_SESSIONS", 1)?, num("ASTRAL_Q4_SESSIONS_SHARE", 65)?, num("ASTRAL_Q4_SESSIONS_MOVE", 4)?.clamp(1, 256));
-    if sessions > 1 && (kvpool == 0 || sessions > 4 || pool_states < sessions + 2 || !(50..=90).contains(&share) || !std::env::var_os("ASTRAL_Q4_REUSE").is_some_and(|v| v == "1")) {
-        return Err(AstralError::Invalid("ASTRAL_Q4_SESSIONS takes 2..=4 with ASTRAL_Q4_KVPOOL (two states more than sessions) and ASTRAL_Q4_REUSE=1; _SHARE 50..=90".into()));
-    }
-    // KV-3 (ASTRAL_Q4_MERGE=<rows>, 2..=8, default off, with SESSIONS and ASTRAL_Q4_LAZY=1): the decoding requests' rounds go into one
-    // verify of up to that many rows; ASTRAL_Q4_MERGE_SIDE=<n> (1..=3, default 2): how many background ones beside an interactive one.
-    let (merge, side) = (num("ASTRAL_Q4_MERGE", 0)?, num("ASTRAL_Q4_MERGE_SIDE", 2)?);
-    if merge > 0 && (sessions < 2 || !(2..=8).contains(&merge) || !(1..=3).contains(&side) || !std::env::var_os("ASTRAL_Q4_LAZY").is_some_and(|v| v == "1")) {
-        return Err(AstralError::Invalid("ASTRAL_Q4_MERGE takes 2..=8 with ASTRAL_Q4_SESSIONS and ASTRAL_Q4_LAZY=1; _SIDE 1..=3".into()));
-    }
+    let Qwen4EnvConfig {
+        kvpool,
+        pool_states,
+        pool_warm,
+        sessions,
+        share,
+        pace,
+        merge,
+        side,
+        reuse,
+        every,
+        tails,
+        flag_in,
+        in_min,
+        end,
+        ple_warm,
+        row_map,
+        drop_load_cache,
+        gpu_sample,
+        spec_sample,
+        spec_lead,
+        park: park_cfg,
+        host_park: host_park_cfg,
+        prefix_pool: prefix_pool_cfg,
+        log_tokens,
+        log_rounds,
+        lookup: lookup_cfg,
+        draft_temp: draft_temp_cfg,
+    } = env_cfg;
     if let Some(d) = &cfg.draft {
         let bytes = s.attach_draft_with(d, kvpool == 0)?;
         eprintln!("astral: DFlash2 draft attached ({} MiB, block {block})", bytes >> 20);
@@ -1119,33 +1323,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s.commit(0)?;
         s.reset()?;
     }
-    // Q4-21 (ASTRAL_Q4_REUSE_CK=<tokens>, with REUSE): host checkpoints every so many prompt positions, a multiple of tmax so
-    // that a prefill split at them takes the launches of an unsplit one.
-    let every = match std::env::var("ASTRAL_Q4_REUSE_CK").ok() {
-        None => 0,
-        Some(v) => v.parse::<usize>().ok().filter(|&e| e % cfg.tmax == 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_CK={v}: a multiple of tmax {}", cfg.tmax)))?,
-    };
-    // Q4-21 (ASTRAL_Q4_REUSE_TAIL=<n>, with REUSE_CK; audit F5): also a host mark at each of the last n prompt ends.
-    let tails = match std::env::var("ASTRAL_Q4_REUSE_TAIL").ok() {
-        None => 0,
-        Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 8 && (n == 0 || every > 0)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_TAIL={v}: 0..=8, with ASTRAL_Q4_REUSE_CK")))?,
-    };
-    // Q4-21 (ASTRAL_Q4_REUSE_END=<tokens>, with REUSE_CK): also a host mark at the last launch boundary at least so many
-    // tokens before each prompt's end (the newest END_MARKS kept).
-    // Q4-21 (ASTRAL_Q4_REUSE_END_IN=1): a long prefill's end mark exactly REUSE_END tokens before the end, inside a launch.
-    let flag_in = std::env::var_os("ASTRAL_Q4_REUSE_END_IN").is_some_and(|v| v == "1");
-    // Q4-21 (ASTRAL_Q4_REUSE_END_IN_MIN=<tokens>): only prefills of at least so many tokens (the split costs about a launch).
-    let in_min = match std::env::var("ASTRAL_Q4_REUSE_END_IN_MIN").ok() {
-        None => 0,
-        Some(v) => v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END_IN_MIN={v}: tokens")))?,
-    };
-    let end = match std::env::var("ASTRAL_Q4_REUSE_END").ok() {
-        None => 0,
-        Some(v) => v.parse::<usize>().ok().filter(|&n| n == 0 || every > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_REUSE_END={v}: tokens, with ASTRAL_Q4_REUSE_CK")))?,
-    };
-    let mut pc = std::env::var_os("ASTRAL_Q4_REUSE")
-        .is_some_and(|v| v == "1")
-        .then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in).with_end_inner_min(in_min).with_cap(sessions > 1));
+    let mut pc = reuse.then(|| PrefixCache::with_marks(every, cfg.tmax).with_tails(tails).with_end(end).with_end_inner(flag_in).with_end_inner_min(in_min).with_cap(sessions > 1));
     if let Some(pc) = pc.as_mut()
         && every > 0
     {
@@ -1156,16 +1334,15 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         s.reset()?;
         eprintln!("astral: {n} host checkpoint blocks reserved (every {every} positions, {tails} at prompt ends, {ends} at {end} before them)");
     }
-    let flag = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
     // Q4-21 (ASTRAL_Q4_PLE_WARM=1; P-E): the embedding and PLE tables read into the page cache before the first request (their
     // rows are read from the files at every prefill; rows the cache lost to the load were disk reads in the first requests).
-    if flag("ASTRAL_Q4_PLE_WARM") {
+    if ple_warm {
         let t0 = std::time::Instant::now();
         let n = s.warm_host_tables(4)?;
         eprintln!("astral: embedding and PLE tables read ({:.2} GiB in {:.1} s)", n as f64 / f64::from(1u32 << 30), t0.elapsed().as_secs_f64());
     }
     // ASTRAL_Q4_ROW_MAP=1 (default off): the same tables mapped, for the few rows of a decode round.
-    if flag("ASTRAL_Q4_ROW_MAP") {
+    if row_map {
         let t0 = std::time::Instant::now();
         let ok = s.map_host_tables()?;
         eprintln!("astral: embedding and PLE tables mapped in {:.1} s{}", t0.elapsed().as_secs_f64(), if ok { "" } else { " (their pages not ahead)" });
@@ -1173,7 +1350,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     // Q4-24 (ASTRAL_Q4_DROP_LOAD_CACHE=1): the page cache of the files read only at load (their weights are on the device now: the
     // model's shards outside the host tables, the GGUF experts, the overlay, the draft) goes back to free memory, which the host
     // tier takes its chunks from; the host tables' ranges stay cached. The next start reads those files from disk again.
-    if flag("ASTRAL_Q4_DROP_LOAD_CACHE") {
+    if drop_load_cache {
         let t0 = std::time::Instant::now();
         let keep = s.host_table_ranges();
         let mut roots: Vec<PathBuf> = vec![cfg.dir.clone()];
@@ -1208,115 +1385,76 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             t0.elapsed().as_secs_f64()
         );
     }
-    let spec_lead = match std::env::var("ASTRAL_Q4_SPEC_SAMPLE_LEAD").ok() {
-        None => 4,
-        Some(v) => v.parse::<usize>().ok().filter(|&n| n <= 64).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_SPEC_SAMPLE_LEAD={v}: 0..=64")))?,
-    };
     // Q4-23 (ASTRAL_Q4_PARK=<MiB>, with REUSE; ASTRAL_Q4_PARK_MIN=<tokens>): parked conversations on the device.
-    let park = match std::env::var("ASTRAL_Q4_PARK").ok() {
-        None => None,
-        Some(v) => {
-            let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PARK={v}: MiB")))?;
-            if pc.is_none() {
-                return Err(AstralError::Invalid("ASTRAL_Q4_PARK takes ASTRAL_Q4_REUSE=1".into()));
-            }
-            let min = match std::env::var("ASTRAL_Q4_PARK_MIN").ok() {
-                None => 8192,
-                Some(m) => m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PARK_MIN={m}: tokens")))?,
-            };
-            eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
-            (mib > 0).then(|| Park {
-                lanes: Vec::new(),
-                budget: if kvpool > 0 { kvpool } else { mib << 20 },
-                min,
-                clock: 0,
-                ver: 0,
-                host: None,
-                moves: (0, 0),
-                split_ms: (0.0, 0.0),
-                retiring: Vec::new(),
-                pool: Vec::new(),
-                pool_max: 0,
-                pool_min: 1024,
-                pooled: kvpool > 0,
-                bg: false,
-                copies: Vec::new(),
-                out: None,
-            })
-        }
-    };
+    let mut park = park_cfg.and_then(|(mib, min)| {
+        eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
+        (mib > 0).then(|| Park {
+            lanes: Vec::new(),
+            budget: if kvpool > 0 { kvpool } else { mib << 20 },
+            min,
+            clock: 0,
+            ver: 0,
+            host: None,
+            moves: (0, 0),
+            split_ms: (0.0, 0.0),
+            retiring: Vec::new(),
+            pool: Vec::new(),
+            pool_max: 0,
+            pool_min: 1024,
+            pooled: kvpool > 0,
+            bg: false,
+            copies: Vec::new(),
+            out: None,
+        })
+    });
     // Q4-24 (ASTRAL_Q4_HOST_PARK=<MiB>, with PARK; ASTRAL_Q4_HOST_PARK_FLOOR=<MiB>, ASTRAL_Q4_HOST_PARK_IDLE / _TTL=<s>): parked
     // conversations in page-locked host memory below the device ones, taken as needed.
-    let mut park = park;
-    if let Ok(v) = std::env::var("ASTRAL_Q4_HOST_PARK") {
-        let mib = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_HOST_PARK={v}: MiB")))?;
-        let num = |name: &str, default: usize| -> Result<usize> {
-            match std::env::var(name).ok() {
-                None => Ok(default),
-                Some(x) => x.parse::<usize>().map_err(|_| AstralError::Invalid(format!("{name}={x}: a number"))),
-            }
-        };
-        let (floor, idle, ttl) = (num("ASTRAL_Q4_HOST_PARK_FLOOR", 4096)?, num("ASTRAL_Q4_HOST_PARK_IDLE", 600)?, num("ASTRAL_Q4_HOST_PARK_TTL", 7200)?);
-        if mib > 0 {
-            let Some(p) = park.as_mut() else { return Err(AstralError::Invalid("ASTRAL_Q4_HOST_PARK takes ASTRAL_Q4_PARK".into())) };
-            // Chunks are taken only from free memory (MemFree above the floor): the embedding and PLE tables (about 20 GiB) are read
-            // through the page cache at every launch, and a chunk taken by evicting page cache evicts them too (v3.0.460). Under
-            // real shortage (MemAvailable, which counts their cache, under the floor plus them) host-parked conversations go.
-            let tables = usize::try_from(s.host_table_bytes()).unwrap_or(usize::MAX);
-            let ahead = flag("ASTRAL_Q4_HOST_PARK_AHEAD");
-            p.host = Some(HostTier {
-                hs: HostStore::new(&ctx, mib << 20, floor << 20),
-                copy: Stream::new(&ctx)?,
-                back: Stream::new(&ctx)?,
-                ctx: ctx.clone(),
-                idle: Duration::from_secs(idle as u64),
-                ttl: Duration::from_secs(ttl as u64),
-                press: (floor << 20).saturating_add(tables),
-                ahead,
-            });
-            eprintln!(
-                "astral: host tier for parked conversations up to {mib} MiB, taken as needed from free memory (kept above {floor} MiB free; shrunk below {floor} MiB available besides {} MiB of host tables; {}; empty chunks back after {idle} s, unused conversations dropped after {ttl} s)",
-                tables >> 20,
-                if ahead { "copies written after each request" } else { "copies made on demotion" }
-            );
-        }
+    if let (Some((mib, floor, idle, ttl, ahead)), Some(p)) = (host_park_cfg, park.as_mut()) {
+        // Chunks are taken only from free memory (MemFree above the floor): the embedding and PLE tables (about 20 GiB) are read
+        // through the page cache at every launch, and a chunk taken by evicting page cache evicts them too (v3.0.460). Under
+        // real shortage (MemAvailable, which counts their cache, under the floor plus them) host-parked conversations go.
+        let tables = usize::try_from(s.host_table_bytes()).unwrap_or(usize::MAX);
+        p.host = Some(HostTier {
+            hs: HostStore::new(&ctx, mib << 20, floor << 20),
+            copy: Stream::new(&ctx)?,
+            back: Stream::new(&ctx)?,
+            ctx: ctx.clone(),
+            idle: Duration::from_secs(idle as u64),
+            ttl: Duration::from_secs(ttl as u64),
+            press: (floor << 20).saturating_add(tables),
+            ahead,
+        });
+        eprintln!(
+            "astral: host tier for parked conversations up to {mib} MiB, taken as needed from free memory (kept above {floor} MiB free; shrunk below {floor} MiB available besides {} MiB of host tables; {}; empty chunks back after {idle} s, unused conversations dropped after {ttl} s)",
+            tables >> 20,
+            if ahead { "copies written after each request" } else { "copies made on demotion" }
+        );
     }
     // Q4-26 (ASTRAL_Q4_PREFIX_POOL=<n>, with the host tier; ASTRAL_Q4_PREFIX_MIN=<tokens>): shared prefixes.
-    if let Ok(v) = std::env::var("ASTRAL_Q4_PREFIX_POOL") {
-        let n = v.parse::<usize>().map_err(|_| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_POOL={v}: prefixes")))?;
-        if n > 0 {
-            let Some(p) = park.as_mut().filter(|p| p.host.is_some()) else { return Err(AstralError::Invalid("ASTRAL_Q4_PREFIX_POOL takes ASTRAL_Q4_HOST_PARK".into())) };
-            if let Ok(m) = std::env::var("ASTRAL_Q4_PREFIX_MIN") {
-                p.pool_min = m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_MIN={m}: tokens")))?;
-            }
-            p.pool_max = n;
-            eprintln!("astral: shared prefix pool: up to {n} prefixes (a prompt's leading system turns, at least {} tokens) on the host tier", p.pool_min);
-        }
+    if let (Some((n, pool_min)), Some(p)) = (prefix_pool_cfg, park.as_mut()) {
+        p.pool_min = pool_min;
+        p.pool_max = n;
+        eprintln!("astral: shared prefix pool: up to {n} prefixes (a prompt's leading system turns, at least {} tokens) on the host tier", p.pool_min);
     }
-    let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
-    let log_rounds = flag("ASTRAL_REQUEST_LOG_ROUNDS");
     if log_rounds {
         eprintln!("astral: the request log records prompts and speculative rounds (ASTRAL_REQUEST_LOG_ROUNDS=1, lab only)");
     }
-    let lookup = match std::env::var("ASTRAL_Q4_LOOKUP").ok() {
+    let lookup = match lookup_cfg {
         None => None,
-        Some(v) => {
-            let n = v.parse::<usize>().ok().filter(|n| (2..=64).contains(n)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP={v}: 2..=64 tokens")))?;
+        Some((n, min)) => {
             if s.draft().is_none() || block < 2 {
                 return Err(AstralError::Invalid("ASTRAL_Q4_LOOKUP takes a draft (its rounds verify the proposals)".into()));
             }
-            let min = match std::env::var("ASTRAL_Q4_LOOKUP_MIN").ok() {
-                None => 1,
-                Some(m) => m.parse::<usize>().ok().filter(|m| (1..block).contains(m)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP_MIN={m}: 1..={}", block - 1)))?,
-            };
+            if !(1..block).contains(&min) {
+                return Err(AstralError::Invalid(format!("ASTRAL_Q4_LOOKUP_MIN={min}: 1..={}", block - 1)));
+            }
             eprintln!("astral: prompt lookup in place of the draft's proposal (the last {n} tokens recurring, {min}..={} tokens after them)", block - 1);
             Some((n, min))
         }
     };
-    let draft_temp = match std::env::var("ASTRAL_Q4_DRAFT_TEMP").ok() {
+    let draft_temp = match draft_temp_cfg {
         None => None,
-        Some(v) => {
-            let r = v.parse::<f32>().ok().filter(|r| (0.05..=2.0).contains(r)).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_DRAFT_TEMP={v}: 0.05..=2.0")))?;
+        Some(r) => {
             if !s.proposes_shares() {
                 return Err(AstralError::Invalid("ASTRAL_Q4_DRAFT_TEMP takes ASTRAL_Q4_LAZY_DRAFT".into()));
             }
@@ -1345,21 +1483,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     if turns.is_some() {
         eprintln!("astral: up to {sessions} requests take turns (at most {} of them background; interactive ones get {share}% of the time beside those)", sessions - 1);
     }
-    Ok(Backend {
-        s,
-        block,
-        pc,
-        gpu_sample: flag("ASTRAL_Q4_GPU_SAMPLE"),
-        spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"),
-        spec_lead,
-        draft_temp,
-        park,
-        log_tokens,
-        log_rounds,
-        lookup,
-        known: VecDeque::new(),
-        turns,
-    })
+    Ok(Backend { s, block, pc, gpu_sample, spec_sample, spec_lead, draft_temp, park, log_tokens, log_rounds, lookup, known: VecDeque::new(), turns })
 }
 
 /// What a request did, for its receipt.

@@ -408,6 +408,16 @@ impl Drop for Engine {
     }
 }
 
+/// Opens `ASTRAL_REQUEST_LOG` if set in the process environment.
+pub(crate) fn open_request_log_from_env() -> Result<Option<RequestLog>> {
+    open_request_log(std::env::var_os("ASTRAL_REQUEST_LOG").as_deref())
+}
+
+/// Opens a request log from an optional path (validated before GPU init).
+pub(crate) fn open_request_log(path: Option<&std::ffi::OsStr>) -> Result<Option<RequestLog>> {
+    path.map(|path| RequestLog::open(std::path::Path::new(path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()
+}
+
 impl Engine {
     #[cfg(test)]
     pub(super) fn test_engine() -> (Arc<Self>, JobReceiver) {
@@ -417,9 +427,16 @@ impl Engine {
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
+        let request_log = open_request_log_from_env()?;
+        Self::start_with_request_log(cfg, request_log)
+    }
+
+    /// Loads the model on a new engine thread with a pre-opened request log.
+    pub(crate) fn start_with_request_log(cfg: EngineConfig, request_log: Option<RequestLog>) -> Result<Arc<Engine>> {
         let queue = cfg.queue;
-        Self::start_with(
+        Self::start_with_log(
             queue,
+            request_log,
             move || {
                 let s = load(&cfg)?;
                 let (capacity, draft) = (s.capacity(), s.spec_enabled());
@@ -429,15 +446,14 @@ impl Engine {
         )
     }
 
-    /// Starts an engine thread: `load` builds the backend there and gives its context capacity, whether it
-    /// drafts and its drafts per round; `serve` then runs the jobs until the queue closes.
-    pub(crate) fn start_with<B: 'static>(
+    /// Starts an engine thread with a pre-opened request log: `load` builds the backend there and gives its
+    /// context capacity, whether it drafts and its drafts per round; `serve` then runs the jobs until the queue closes.
+    pub(crate) fn start_with_log<B: 'static>(
         queue: usize,
+        request_log: Option<RequestLog>,
         load: impl FnOnce() -> Result<(B, u32, bool, usize)> + Send + 'static,
         serve: impl FnOnce(B, JobReceiver) + Send + 'static,
     ) -> Result<Arc<Engine>> {
-        let request_log =
-            std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
         let (tx, rx) = JobQueue::bounded(queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
         std::thread::Builder::new()

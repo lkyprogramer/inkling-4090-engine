@@ -125,14 +125,36 @@ fn boot_id() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
+/// Validates `ASTRAL_Q4_THINKING_BUDGET` from an environment lookup closure (None if unset, Some(n) if valid positive integer).
+fn validate_thinking_budget_with(env: impl Fn(&str) -> Option<String>) -> Result<Option<usize>> {
+    match env("ASTRAL_Q4_THINKING_BUDGET") {
+        None => Ok(None),
+        Some(v) => v.parse::<usize>().ok().filter(|&n| n >= 1).map(Some).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
+    }
+}
+
+/// Validates `ASTRAL_Q4_THINKING_BUDGET` from the process environment.
+fn validate_thinking_budget() -> Result<Option<usize>> {
+    validate_thinking_budget_with(|k| std::env::var(k).ok())
+}
+
+/// Binds the server's TCP listener before GPU initialization so port conflicts fail immediately.
+fn bind_listener(host: &str, port: u16) -> Result<(TcpListener, String)> {
+    let addr = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
+    Ok((listener, addr))
+}
+
 /// Loads the model and serves until the process is stopped.
 pub fn serve(cfg: ServerConfig) -> Result<()> {
+    let (listener, addr) = bind_listener(&cfg.host, cfg.port)?;
+    let request_log = engine::open_request_log_from_env()?;
     let tok = tokenizers::Tokenizer::from_file(cfg.tokenizer_dir.join("tokenizer.json")).map_err(|e| AstralError::Invalid(format!("tokenizer: {e}")))?;
     let sp = Specials::from_tokenizer(&tok).map_err(AstralError::Invalid)?;
-    let engine = Engine::start(cfg.engine.clone())?;
+    let engine = Engine::start_with_request_log(cfg.engine.clone(), request_log)?;
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
     let app = App { engine, tok, proto: Proto::Inkling(sp), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+    listen(app, listener, &addr, cfg.engine.queue, &what)
 }
 
 #[derive(Debug, Clone)]
@@ -147,24 +169,26 @@ pub struct Qwen4ServerConfig {
 
 /// Q4-15: loads Qwen4 and serves until the process is stopped.
 pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
-    let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
-    let engine = qwen4engine::start(cfg.engine.clone())?;
-    let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
+    // Pre-GPU preflight: validate all API/session/log settings and bind the TCP port before loading weights.
     let responses = responses::Responses::from_env(&cfg.model_name).map_err(AstralError::Invalid)?;
+    let think_budget = validate_thinking_budget()?;
+    let q4_env = qwen4engine::Qwen4EnvConfig::from_env(&cfg.engine)?;
+    let (listener, addr) = bind_listener(&cfg.host, cfg.port)?;
+    let request_log = engine::open_request_log_from_env()?;
+    let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
+    let engine = qwen4engine::start_with_preflight(cfg.engine.clone(), q4_env, request_log)?;
+    let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
     if let Some(r) = &responses {
         eprintln!("astral: POST /v1/responses on{}", if r.catalog.is_some() { ", Codex model catalog at GET /v1/codex/models" } else { "" });
     }
     if default_sampling() {
         eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
     }
-    if let Ok(v) = std::env::var("ASTRAL_Q4_THINKING_BUDGET") {
-        match default_think_budget() {
-            Some(n) => eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)"),
-            None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
-        }
+    if let Some(n) = think_budget {
+        eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)");
     }
     let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+    listen(app, listener, &addr, cfg.engine.queue, &what)
 }
 
 /// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
@@ -179,10 +203,8 @@ impl Drop for Slot {
     }
 }
 
-fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
+fn listen(app: App, listener: TcpListener, addr: &str, queue: usize, what: &str) -> Result<()> {
     let app = Arc::new(app);
-    let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
     let limit = queue.saturating_add(SPARE_CONNECTIONS);
     let open = Arc::new(AtomicUsize::new(0));
@@ -1264,5 +1286,127 @@ mod tests {
         let bad = json!({"temperature": 3});
         let (f, _) = crate::responses::release_sampling(|k| bad.get(k));
         assert!(sampling(&f, || 7).is_err());
+    }
+
+    #[test]
+    fn serve_and_serve_qwen4_fail_immediately_on_occupied_port() {
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+
+        let err = super::serve(super::ServerConfig {
+            engine: super::EngineConfig { gguf: PathBuf::from("/nonexistent/model.gguf"), draft: None, draft_alt: None, k: 6, ctx: 8192, queue: 4 },
+            tokenizer_dir: PathBuf::from("/nonexistent"),
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "test".into(),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bind 127.0.0.1:"), "expected bind error before tokenizer/GPU init, got: {err}");
+
+        let err_q4 = super::serve_qwen4(super::Qwen4ServerConfig {
+            engine: super::qwen4engine::Qwen4Config { dir: PathBuf::from("/nonexistent"), draft: None, ctx: 8192, tmax: 128, queue: 4, looped: None },
+            tokenizer: PathBuf::from("/nonexistent/tokenizer.json"),
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "qwen4-35b-a3b".into(),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err_q4.contains("bind 127.0.0.1:"), "expected bind error before tokenizer/GPU init, got: {err_q4}");
+    }
+
+    #[test]
+    fn preflight_validates_api_and_request_log_settings() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        fn lookup<'a>(m: &'a BTreeMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
+            move |k: &str| m.get(k).map(|v| (*v).to_string())
+        }
+        fn lookup_os<'a>(m: &'a BTreeMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<OsString> + 'a {
+            move |k: &str| m.get(k).map(OsString::from)
+        }
+
+        // Thinking budget
+        assert_eq!(super::validate_thinking_budget_with(lookup(&BTreeMap::new())).unwrap(), None);
+        assert_eq!(super::validate_thinking_budget_with(lookup(&BTreeMap::from([("ASTRAL_Q4_THINKING_BUDGET", "16384")]))).unwrap(), Some(16384));
+        for bad in ["0", "-1", "abc", ""] {
+            let err = super::validate_thinking_budget_with(lookup(&BTreeMap::from([("ASTRAL_Q4_THINKING_BUDGET", bad)]))).unwrap_err().to_string();
+            assert!(err.contains("ASTRAL_Q4_THINKING_BUDGET"), "{err}");
+        }
+
+        // Responses::from_env_with
+        assert!(super::responses::Responses::from_env_with("m", lookup_os(&BTreeMap::new())).unwrap().is_none());
+        assert!(super::responses::Responses::from_env_with("m", lookup_os(&BTreeMap::from([("ASTRAL_RESPONSES", "1")]))).unwrap().is_some());
+        for bad in ["0", "abc"] {
+            let env = BTreeMap::from([("ASTRAL_RESPONSES", "1"), ("ASTRAL_RESPONSES_MAX_OUTPUT", bad)]);
+            let err = super::responses::Responses::from_env_with("m", lookup_os(&env)).err().unwrap();
+            assert!(err.contains("ASTRAL_RESPONSES_MAX_OUTPUT"), "{err}");
+        }
+        let missing_cat = BTreeMap::from([("ASTRAL_RESPONSES", "1"), ("ASTRAL_CODEX_CATALOG", "/nonexistent/astral_missing_catalog.json")]);
+        assert!(super::responses::Responses::from_env_with("m", lookup_os(&missing_cat)).is_err());
+
+        // Request log
+        let bad_log = super::engine::open_request_log(Some(std::ffi::OsStr::new("/nonexistent_astral_dir_xyz/req.jsonl"))).err().unwrap().to_string();
+        assert!(bad_log.contains("ASTRAL_REQUEST_LOG"), "{bad_log}");
+    }
+
+    #[test]
+    fn preflight_validates_qwen4_session_env_settings() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let cfg_with_draft = super::qwen4engine::Qwen4Config { dir: PathBuf::from("/m"), draft: Some(PathBuf::from("/d")), ctx: 206_848, tmax: 4096, queue: 64, looped: None };
+        let cfg_no_draft = super::qwen4engine::Qwen4Config { draft: None, ..cfg_with_draft.clone() };
+        let parse = |cfg: &super::qwen4engine::Qwen4Config, pairs: &[(&str, &str)]| {
+            let map: BTreeMap<&str, &str> = pairs.iter().copied().collect();
+            super::qwen4engine::Qwen4EnvConfig::parse(cfg, |k| map.get(k).map(|v| (*v).to_string()))
+        };
+
+        // Full RTX 4090 baseline passes preflight cleanly.
+        let ok = parse(
+            &cfg_with_draft,
+            &[
+                ("ASTRAL_Q4_REUSE", "1"),
+                ("ASTRAL_Q4_REUSE_CK", "8192"),
+                ("ASTRAL_Q4_REUSE_TAIL", "2"),
+                ("ASTRAL_Q4_REUSE_END", "256"),
+                ("ASTRAL_Q4_REUSE_END_IN", "1"),
+                ("ASTRAL_Q4_REUSE_END_IN_MIN", "65536"),
+                ("ASTRAL_Q4_PARK", "3400"),
+                ("ASTRAL_Q4_HOST_PARK", "30720"),
+                ("ASTRAL_Q4_PREFIX_POOL", "12"),
+                ("ASTRAL_Q4_LOOKUP", "8"),
+            ],
+        )
+        .unwrap();
+        assert!(ok.reuse);
+        assert_eq!(ok.every, 8192);
+        assert_eq!(ok.park, Some((3400, 8192)));
+        assert_eq!(ok.prefix_pool, Some((12, 1024)));
+        assert_eq!(ok.lookup, Some((8, 1)));
+
+        // Invalid ASTRAL_Q4_REUSE_CK (not a multiple of tmax 4096).
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_REUSE", "1"), ("ASTRAL_Q4_REUSE_CK", "5000")]).unwrap_err().to_string().contains("ASTRAL_Q4_REUSE_CK"));
+        // ASTRAL_Q4_REUSE_TAIL without REUSE_CK.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_REUSE", "1"), ("ASTRAL_Q4_REUSE_TAIL", "2")]).unwrap_err().to_string().contains("ASTRAL_Q4_REUSE_TAIL"));
+        // ASTRAL_Q4_PARK without ASTRAL_Q4_REUSE=1.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_PARK", "3400")]).unwrap_err().to_string().contains("ASTRAL_Q4_PARK"));
+        // ASTRAL_Q4_PARK non-numeric.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_REUSE", "1"), ("ASTRAL_Q4_PARK", "big")]).unwrap_err().to_string().contains("ASTRAL_Q4_PARK"));
+        // ASTRAL_Q4_HOST_PARK without ASTRAL_Q4_PARK.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_HOST_PARK", "1024")]).unwrap_err().to_string().contains("ASTRAL_Q4_HOST_PARK"));
+        // ASTRAL_Q4_PREFIX_POOL without ASTRAL_Q4_HOST_PARK.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_PREFIX_POOL", "4")]).unwrap_err().to_string().contains("ASTRAL_Q4_PREFIX_POOL"));
+        // ASTRAL_Q4_KVPOOL without PARK and HOST_PARK.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_KVPOOL", "1024")]).unwrap_err().to_string().contains("ASTRAL_Q4_KVPOOL"));
+        // ASTRAL_Q4_LOOKUP out of range or without draft.
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_LOOKUP", "1")]).unwrap_err().to_string().contains("ASTRAL_Q4_LOOKUP"));
+        assert!(parse(&cfg_no_draft, &[("ASTRAL_Q4_LOOKUP", "8")]).unwrap_err().to_string().contains("ASTRAL_Q4_LOOKUP"));
+        assert!(parse(&cfg_with_draft, &[("ASTRAL_Q4_LOOKUP", "8"), ("ASTRAL_Q4_LOOKUP_MIN", "0")]).unwrap_err().to_string().contains("ASTRAL_Q4_LOOKUP_MIN"));
     }
 }

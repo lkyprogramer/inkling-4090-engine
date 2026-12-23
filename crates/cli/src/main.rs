@@ -31,10 +31,12 @@
 
 #![forbid(unsafe_code)]
 
+mod profiles;
+
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] [--loop <dir> [--passes T]] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--profile rtx4090-qwen4] [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] [--responses] [--codex-catalog <path>] [--sched] [--default-sampling] [--thinking-budget <n>] [--clamp-max-tokens] [--request-log <path>] [--loop <dir> [--passes T]] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2890,51 +2892,37 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-/// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
-/// [--queue N] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
+/// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--profile rtx4090-qwen4] [--ctx N] [--tmax N] [--host H]
+/// [--port P] [--name S] [--queue N] [--responses] [--codex-catalog <path>] [--sched] [--default-sampling]
+/// [--thinking-budget N] [--clamp-max-tokens] [--request-log <path>] [--loop <dir> [--passes T]]`:
+/// the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
 fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("serve-qwen4: {m}"));
-    let dir = std::path::PathBuf::from(&a[0]);
-    let (mut draft, mut no_draft, mut ctx, mut tmax) = (None::<String>, false, 8192u32, 128usize);
-    let (mut host, mut port, mut name, mut queue) = ("0.0.0.0".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
-    let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
-    let mut i = 1;
-    while i < a.len() {
-        if a[i] == "--no-draft" {
-            no_draft = true;
-            i += 1;
-            continue;
+    let caller_env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let plan = profiles::parse_serve_qwen4(a, &caller_env)?;
+    if !plan.env_updates.is_empty() {
+        let exe = std::env::current_exe().map_err(|e| astral_core::AstralError::Invalid(format!("serve-qwen4: current_exe: {e}")))?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(std::env::args_os().skip(1));
+        for (k, v) in &plan.env_updates {
+            cmd.env(k, v);
         }
-        let v = a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])))?;
-        match a[i].as_str() {
-            "--draft" => draft = Some(v.clone()),
-            "--ctx" => ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?,
-            "--tmax" => tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
-            "--host" => host = v.clone(),
-            "--port" => port = v.parse().map_err(|_| bad(format!("port {v}")))?,
-            "--name" => name = v.clone(),
-            "--queue" => queue = v.parse().map_err(|_| bad(format!("queue {v}")))?,
-            "--loop" => loop_dir = Some(v.clone()),
-            "--passes" => passes = Some(v.parse().ok().filter(|&p: &u32| p > 0).ok_or_else(|| bad(format!("passes {v}")))?),
-            o => return Err(bad(format!("unknown option {o}"))),
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            return Err(astral_core::AstralError::Invalid(format!("serve-qwen4: exec: {err}")));
         }
-        i += 2;
+        #[cfg(not(unix))]
+        {
+            let status = cmd.status().map_err(|e| astral_core::AstralError::Invalid(format!("serve-qwen4: spawn: {e}")))?;
+            return Ok(status.success());
+        }
     }
-    if no_draft == draft.is_some() {
-        return Err(bad("give one of --draft <dir> and --no-draft".into()));
+    if let Some(summary) = &plan.summary {
+        eprintln!("{summary}");
     }
-    // LQ-R03: the looped trunk (no draft).
-    if loop_dir.is_some() && draft.is_some() {
-        return Err(bad("--loop takes --no-draft".into()));
-    }
-    if passes.is_some() && loop_dir.is_none() {
-        return Err(bad("--passes needs --loop".into()));
-    }
-    let looped = loop_dir.map(|d| (std::path::PathBuf::from(d), passes));
-    let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
-    let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name })?;
+    astral_api::serve_qwen4(plan.server)?;
     Ok(true)
 }
 
