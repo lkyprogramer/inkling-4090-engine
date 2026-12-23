@@ -40,8 +40,11 @@ impl FileMap {
 
     /// Maps the pages of a range now (MADV_POPULATE_READ, Linux 5.14), so that later reads do not fault. False when the kernel cannot.
     pub fn populate(&self, at: usize, len: usize) -> bool {
+        if len == 0 || at >= self.len {
+            return false;
+        }
         const PAGE: usize = 4096;
-        let (from, to) = (at.min(self.len) / PAGE * PAGE, at.saturating_add(len).min(self.len));
+        let (from, to) = (at / PAGE * PAGE, at.saturating_add(len).min(self.len));
         // SAFETY: a page-aligned range inside the mapping; the advice only reads.
         to > from && unsafe { madvise(self.ptr.add(from).cast_mut().cast(), to - from, 22) } == 0
     }
