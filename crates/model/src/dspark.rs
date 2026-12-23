@@ -738,6 +738,10 @@ pub struct Spec {
     pub(crate) part_v: DeviceBuffer<f32>,
     pub(crate) part_i: DeviceBuffer<u32>,
     pub(crate) work_pf: DevWork,
+    /// Row count currently uploaded in `work_pf` (`0` before the first upload).
+    pub(crate) work_pf_rows: usize,
+    /// Cached CUDA graph for full `tmax`-row draft context ingest (`store_ctx`).
+    pub(crate) prefill_ctx_graph: Option<GraphExec>,
     /// Round graphs by the number of drafts verified (index k, 1..=self.k).
     pub(crate) rounds: Vec<Option<GraphExec>>,
     /// Round graphs of the other chance mode, swapped with `rounds` when a request changes mode.
@@ -794,6 +798,8 @@ impl Spec {
             part_v: z(8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
             part_i: DeviceBuffer::zeroed(ctx, 8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
             work_pf: DevWork::new(ctx, tmax.div_ceil(astral_kernels::ops::MMA_TOKENS), tmax)?,
+            work_pf_rows: 0,
+            prefill_ctx_graph: None,
             rounds: (0..=k).map(|_| None).collect(),
             rounds_other: (0..=k).map(|_| None).collect(),
             first: None,

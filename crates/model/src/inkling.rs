@@ -704,6 +704,38 @@ impl PrefillObservation<'_> {
     }
 }
 
+/// Runs one chunk of draft context ingest: skips uploading `work_pf` when `work_pf_rows`
+/// already matches `t`, and caches/replays the full-chunk graph when `reuse_enabled && t == tmax`.
+#[allow(clippy::too_many_arguments)]
+fn run_draft_ctx_chunk<S, G>(
+    state: &mut S,
+    t: usize,
+    tmax: usize,
+    reuse_enabled: bool,
+    work_pf_rows: fn(&mut S) -> &mut usize,
+    cached_graph: fn(&mut S) -> &mut Option<G>,
+    upload: impl FnOnce(&mut S, usize) -> Result<()>,
+    capture: impl FnOnce(&mut S) -> Result<G>,
+    mut launch_and_sync: impl FnMut(&G) -> Result<()>,
+) -> Result<()> {
+    if *work_pf_rows(state) != t {
+        *work_pf_rows(state) = 0;
+        upload(state, t)?;
+        *work_pf_rows(state) = t;
+    }
+    let draft_reuse = reuse_enabled && t == tmax;
+    if draft_reuse && let Some(g) = cached_graph(state).as_ref() {
+        launch_and_sync(g)?;
+    } else {
+        let g = capture(state)?;
+        launch_and_sync(&g)?;
+        if draft_reuse {
+            *cached_graph(state) = Some(g);
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn new(ctx: &Arc<Context>, w: Weights, capacity: u32) -> Result<Self> {
         if capacity == 0 || capacity > MAX_CONTEXT_KV8 {
@@ -1026,15 +1058,14 @@ impl Session {
                     Err(e) => Err(e),
                 }
             } else {
-                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), &mut spec_io(active_draft.as_deref_mut()))
+                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), &mut spec_io(active_draft.as_deref_mut())).and_then(|_| stream.synchronize())
             };
             DIAG_LIMIT.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
             r?;
-            stream.synchronize()?;
             if let Some(obs) = obs.as_mut() {
                 obs.target = Some((if graph { "graph" } else { "eager" }, micros(obs.started)));
             }
-            // Speculative decoding: the draft's context K/V for this chunk (one-off graph).
+            // Speculative decoding: the draft's context K/V for this chunk (cached graph for full chunks).
             if let Some(sp) = active_draft {
                 if !block.enter("draft", &cancelled) {
                     if let Some(obs) = obs {
@@ -1043,15 +1074,27 @@ impl Session {
                     return Ok(None);
                 }
                 let draft_started = obs.as_ref().map(|_| std::time::Instant::now());
-                let mut wk = MmaWork::default();
-                wk.push(0, &(0..t as u32).map(|r| (r, r)).collect::<Vec<_>>());
-                sp.work_pf.upload(&wk)?;
-                let at = DevIndex::of(&s.pos, 0)?;
-                let prev = stream.context().set_pdl(false);
-                let g = stream.capture(|st| sp.store_ctx(st, gemv, t, at, false));
-                stream.context().set_pdl(prev);
-                g?.launch(stream)?;
-                stream.synchronize()?;
+                run_draft_ctx_chunk(
+                    sp,
+                    t,
+                    s.tmax,
+                    prefill_reuse(),
+                    |sp| &mut sp.work_pf_rows,
+                    |sp| &mut sp.prefill_ctx_graph,
+                    |sp, rows| {
+                        let mut wk = MmaWork::default();
+                        wk.push(0, &(0..rows as u32).map(|r| (r, r)).collect::<Vec<_>>());
+                        sp.work_pf.upload(&wk)
+                    },
+                    |sp| {
+                        let at = DevIndex::of(&s.pos, 0)?;
+                        let prev = stream.context().set_pdl(false);
+                        let g = stream.capture(|st| sp.store_ctx(st, gemv, t, at, false));
+                        stream.context().set_pdl(prev);
+                        g
+                    },
+                    |g| g.launch(stream).and_then(|_| stream.synchronize()),
+                )?;
                 sp.last_rows = t;
                 if let (Some(obs), Some(started)) = (obs.as_mut(), draft_started) {
                     obs.draft = Some(micros(started));
@@ -2562,5 +2605,129 @@ mod prefill_tests {
         assert!(!block.enter("draft", &cancelled));
         assert!(!block.enter("complete", &cancelled));
         assert!(!block.enter("target", &cancelled));
+    }
+
+    #[derive(Default)]
+    struct MockDraft {
+        work_pf_rows: usize,
+        prefill_ctx_graph: Option<usize>,
+        uploads: Vec<usize>,
+        captures: Vec<usize>,
+        launches: Vec<usize>,
+        next_graph_id: usize,
+    }
+
+    fn run_mock(d: &mut MockDraft, t: usize, tmax: usize, reuse_enabled: bool) -> Result<()> {
+        let mut launched = None;
+        run_draft_ctx_chunk(
+            d,
+            t,
+            tmax,
+            reuse_enabled,
+            |s| &mut s.work_pf_rows,
+            |s| &mut s.prefill_ctx_graph,
+            |s, rows| {
+                s.uploads.push(rows);
+                Ok(())
+            },
+            |s| {
+                s.next_graph_id += 1;
+                let id = s.next_graph_id;
+                s.captures.push(t);
+                Ok(id)
+            },
+            |&id| {
+                launched = Some(id);
+                Ok(())
+            },
+        )?;
+        d.launches.push(launched.expect("launch_and_sync called"));
+        Ok(())
+    }
+
+    #[test]
+    fn draft_ctx_reuses_full_chunk_graph_and_skips_work_pf_uploads() {
+        let mut d = MockDraft::default();
+        let tmax = 2048;
+        // Simulate a 32K prompt (16 full chunks of 2048 tokens).
+        for _ in 0..16 {
+            run_mock(&mut d, tmax, tmax, true).unwrap();
+        }
+        assert_eq!(d.uploads, vec![2048]);
+        assert_eq!(d.captures, vec![2048]);
+        assert_eq!(d.launches, vec![1; 16]);
+        assert_eq!(d.prefill_ctx_graph, Some(1));
+        assert_eq!(d.work_pf_rows, 2048);
+    }
+
+    #[test]
+    fn draft_ctx_partial_tail_preserves_cached_graph_and_reuploads_on_next_full_chunk() {
+        let mut d = MockDraft::default();
+        let tmax = 2048;
+        run_mock(&mut d, tmax, tmax, true).unwrap();
+        run_mock(&mut d, tmax, tmax, true).unwrap();
+        // Partial tail chunk updates work_pf for 512 rows and runs a one-off graph without
+        // overwriting the cached full-chunk graph (id 1).
+        run_mock(&mut d, 512, tmax, true).unwrap();
+        assert_eq!(d.work_pf_rows, 512);
+        assert_eq!(d.prefill_ctx_graph, Some(1));
+        assert_eq!(d.uploads, vec![2048, 512]);
+        assert_eq!(d.captures, vec![2048, 512]);
+        assert_eq!(d.launches, vec![1, 1, 2]);
+
+        // Next full chunk after a partial tail re-uploads 2048 rows and replays cached graph 1.
+        run_mock(&mut d, tmax, tmax, true).unwrap();
+        assert_eq!(d.work_pf_rows, 2048);
+        assert_eq!(d.prefill_ctx_graph, Some(1));
+        assert_eq!(d.uploads, vec![2048, 512, 2048]);
+        assert_eq!(d.captures, vec![2048, 512]);
+        assert_eq!(d.launches, vec![1, 1, 2, 1]);
+    }
+
+    #[test]
+    fn draft_ctx_respects_prefill_reuse_disabled() {
+        let mut d = MockDraft::default();
+        let tmax = 2048;
+        run_mock(&mut d, tmax, tmax, false).unwrap();
+        run_mock(&mut d, tmax, tmax, false).unwrap();
+        assert_eq!(d.uploads, vec![2048]);
+        assert_eq!(d.captures, vec![2048, 2048]);
+        assert_eq!(d.launches, vec![1, 2]);
+        assert_eq!(d.prefill_ctx_graph, None);
+    }
+
+    #[test]
+    fn draft_ctx_errors_do_not_leave_stale_work_rows_or_broken_graph() {
+        let mut d = MockDraft::default();
+        let tmax = 2048;
+        run_mock(&mut d, tmax, tmax, true).unwrap();
+        assert_eq!(d.work_pf_rows, 2048);
+        assert_eq!(d.prefill_ctx_graph, Some(1));
+
+        // Upload failure resets work_pf_rows to 0 so the next chunk will re-upload.
+        let err = run_draft_ctx_chunk(&mut d, 512, tmax, true, |s| &mut s.work_pf_rows, |s| &mut s.prefill_ctx_graph, |_, _| Err(bad("upload failed".into())), |_| unreachable!(), |_| unreachable!());
+        assert!(err.is_err());
+        assert_eq!(d.work_pf_rows, 0);
+        assert_eq!(d.prefill_ctx_graph, Some(1));
+
+        // Launch failure on a fresh draft does not cache the broken graph.
+        let mut fresh = MockDraft::default();
+        let err = run_draft_ctx_chunk(
+            &mut fresh,
+            tmax,
+            tmax,
+            true,
+            |s| &mut s.work_pf_rows,
+            |s| &mut s.prefill_ctx_graph,
+            |s, rows| {
+                s.uploads.push(rows);
+                Ok(())
+            },
+            |_| Ok(99),
+            |_| Err(bad("launch failed".into())),
+        );
+        assert!(err.is_err());
+        assert_eq!(fresh.work_pf_rows, 2048);
+        assert_eq!(fresh.prefill_ctx_graph, None);
     }
 }
