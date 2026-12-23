@@ -2138,7 +2138,7 @@ fn cmd_dump_logits(path: &str, base: &str, out: &str) -> Result<bool> {
     let (n_ctx, n_vocab, n_chunk) = (n_ctx as usize, n_vocab as usize, n_chunk as usize);
     let mut tb = vec![0u8; n_ctx * n_chunk * 4];
     f.read_exact(&mut tb).map_err(|e| bad(format!("{base}: tokens: {e}")))?;
-    let tokens: Vec<u32> = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let tokens: Vec<u32> = tb.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut s = load_session(path, n_ctx as u32 + 1)?;
     // ASTRAL_DUMP_FIRST=k scores positions k..n_ctx-2 instead of the second half (dense
     // long-document diagnosis, T25); the record count then tells readers the first position.

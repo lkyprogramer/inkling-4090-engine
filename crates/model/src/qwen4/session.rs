@@ -153,7 +153,7 @@ pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u
     let start = blocks.len();
     blocks.resize(start + b.len() / (2 * k) * (k / 32 * 34), 0u8);
     let m = f32::from(max);
-    for (bi, (out, src)) in blocks[start..].chunks_exact_mut(34).zip(b.chunks_exact(64)).enumerate() {
+    for (bi, (out, src)) in blocks[start..].as_chunks_mut::<34>().0.iter_mut().zip(b.as_chunks::<64>().0).enumerate() {
         let mut g = [0f32; 32];
         for (v, c) in g.iter_mut().zip(src.as_chunks::<2>().0) {
             *v = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
@@ -188,7 +188,7 @@ pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> R
     let start = blocks.len();
     blocks.resize(start + b.len() / (2 * k) * (k / 32 * 34), 0u8);
     let mut g = [0f32; 128];
-    for (gi, (out, src)) in blocks[start..].chunks_exact_mut(4 * 34).zip(b.chunks_exact(2 * 128)).enumerate() {
+    for (gi, (out, src)) in blocks[start..].as_chunks_mut::<{ 4 * 34 }>().0.iter_mut().zip(b.as_chunks::<{ 2 * 128 }>().0).enumerate() {
         for (v, c) in g.iter_mut().zip(src.as_chunks::<2>().0) {
             *v = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
         }
@@ -202,7 +202,7 @@ pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> R
         let d = amax / 127.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         let dh = astral_quant::f32_to_f16(d);
-        for (blk, vs) in out.chunks_exact_mut(34).zip(g.chunks_exact(32)) {
+        for (blk, vs) in out.as_chunks_mut::<34>().0.iter_mut().zip(g.as_chunks::<32>().0) {
             blk[..2].copy_from_slice(&dh.to_le_bytes());
             for (byte, &v) in blk[2..].iter_mut().zip(vs) {
                 *byte = ((v * id).round() as i8) as u8;
@@ -6226,7 +6226,7 @@ impl Session {
                 let (max, n) = (f32::from_bits(head[2 * r]), head[2 * r + 1] as usize);
                 if n <= SAMPLE_CAP && (t == 0 || n >= top_k) {
                     let body = if n == 0 { Vec::new() } else { buf.to_vec_range(2 * rows + 2 * SAMPLE_CAP * r, 2 * n)? };
-                    out[r] = Some((max, Some(body.chunks_exact(2).map(|p| (p[0], f32::from_bits(p[1]))).collect())));
+                    out[r] = Some((max, Some(body.as_chunks::<2>().0.iter().map(|p| (p[0], f32::from_bits(p[1]))).collect())));
                 } else if top_k == 0 || t + 1 == SAMPLE_TRIES {
                     out[r] = Some((max, None));
                 } else {

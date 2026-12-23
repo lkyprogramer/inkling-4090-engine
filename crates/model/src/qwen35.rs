@@ -269,7 +269,7 @@ impl Weights {
             return Err(bad(format!("embed_tokens: {} {:?}", et.dtype, et.shape)));
         }
         let raw = st.read(&et)?;
-        let e16: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let e16: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         let embed = DeviceBuffer::from_slice(ctx, &e16)?;
         l.bytes += raw.len();
         drop((raw, e16));

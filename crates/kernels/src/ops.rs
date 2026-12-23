@@ -3627,14 +3627,14 @@ impl Gemv {
         // L4 (v3.0.436): IQ3_S under ASTRAL_Q4_IQ_DQ3, by window 41: gate_up-like (k >= 1024) a at 9..=32 slots, b above, the dq
         // kernel up to 8; down-like (k < 1024) a at 9..=16 slots, c otherwise. a / b: 16 rows a block, c: 32 (n must divide).
         // L4 (v3.0.441): IQ3_XXS under ASTRAL_Q4_IQ_DQ3X with the same choice.
-        let v3 = if ((fi == 1 && self.iq_dq3) || (fi == 0 && self.iq_dq3x)) && m.k % 512 == 0 {
+        let v3 = if ((fi == 1 && self.iq_dq3) || (fi == 0 && self.iq_dq3x)) && m.k.is_multiple_of(512) {
             match (m.k >= 1024, slots) {
                 (true, 0..=8) => None,
                 (true, 9..=32) | (false, 9..=16) => Some((0usize, 16u32)),
                 (true, _) => Some((1, 16)),
                 (false, _) => Some((2, 32)),
             }
-            .filter(|&(_, rows)| m.n % rows == 0)
+            .filter(|&(_, rows)| m.n.is_multiple_of(rows))
         } else {
             None
         };
