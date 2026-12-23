@@ -73,36 +73,6 @@ extern "C" __global__ void astral_ink_embed_q8_0(const u8* __restrict__ qs, cons
 }
 
 // ---------------------------------------------------------------------------------------------
-// clip(): per head of `hd` values, optional per-channel scale, then cap the L2 norm at thr:
-//   x *= scale; n = sqrt(sum x^2) + 1e-6; x *= clamp(thr / n, 0, 1).   One warp per head.
-extern "C" __global__ void astral_ink_clip_heads(float* __restrict__ x, const float* __restrict__ scale,
-                                                 unsigned heads, unsigned hd, float thr) { PDL_WAIT();
-    const unsigned h = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
-    if (h >= heads) return;
-    float* xh = x + (u64)h * hd;
-    float ss = 0.0f;
-    for (unsigned i = lane; i < hd; i += 32u) {
-        const float v = scale ? xh[i] * scale[(u64)h * hd + i] : xh[i];
-        ss += v * v;
-    }
-    ss = warp_sum(ss);
-    const float n = sqrtf(ss) + 1e-6f;
-    const float f = fminf(fmaxf(thr / n, 0.0f), 1.0f);
-    for (unsigned i = lane; i < hd; i += 32u) {
-        const float v = scale ? xh[i] * scale[(u64)h * hd + i] : xh[i];
-        xh[i] = v * f;
-    }
-}
-
-// x *= tau, tau = 1 + alpha * log(max(1, (pos + 1) / floor)): the log-length scale applied to
-// q and r on global layers, computed from the position on the device.
-extern "C" __global__ void astral_ink_scale_tau(float* __restrict__ x, unsigned n, const int* __restrict__ pos,
-                                                float floor_len, float alpha) { PDL_WAIT();
-    const float tau = 1.0f + alpha * logf(fmaxf(((float)pos[0] + 1.0f) / floor_len, 1.0f));
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] *= tau;
-}
-
-// ---------------------------------------------------------------------------------------------
 // mix(): attention over depth. States = blocks[idx[0..depth)] (rows of `bank`) followed by `cur`.
 // Each state is RMS-normalised (no weight, eps 1e-6); for every query q_j (rows of `query`,
 // nq of them): p = softmax_depth(states . q_j / sqrt(dim)); out_j = sum p * normalised state.
@@ -280,59 +250,6 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix_rms_q8(const f
 }
 
 // ---------------------------------------------------------------------------------------------
-// Loop controller pieces. gate = concat(rms(cur), rms(msg)) (each weight-less, eps 1e-6).
-extern "C" __global__ void __launch_bounds__(256) astral_ink_concat_rms2(const float* __restrict__ a, const float* __restrict__ b,
-                                                                         float* __restrict__ out, unsigned dim) { PDL_WAIT();
-    float sa = 0.0f, sb = 0.0f;
-    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) { sa += a[i] * a[i]; sb += b[i] * b[i]; }
-    sa = block_sum(sa);
-    sb = block_sum(sb);
-    const float ra = rsqrtf(sa / (float)dim + 1e-6f), rb = rsqrtf(sb / (float)dim + 1e-6f);
-    for (unsigned i = threadIdx.x; i < dim; i += blockDim.x) { out[i] = a[i] * ra; out[dim + i] = b[i] * rb; }
-}
-
-// out = cur - tanh(f) * cur + tanh(g) * msg    (f, g: the forget and gain projections)
-extern "C" __global__ void astral_ink_control_combine(const float* __restrict__ cur, const float* __restrict__ msg,
-                                                      const float* __restrict__ gain, const float* __restrict__ forget,
-                                                      float* __restrict__ out, unsigned dim) { PDL_WAIT();
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += gridDim.x * blockDim.x) {
-        const float c = cur[i];
-        out[i] = (c - tanhf(forget[i]) * c) + tanhf(gain[i]) * msg[i];
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// convolve(): causal 4-tap depthwise conv with residual, one token. `state` holds the previous
-// n_conv - 1 = 3 inputs per channel (state[c*3 + 0] oldest). weight[c*4 + j], j = 0 oldest .. 3
-// current. Optional dynamic taps dyn[h*4 + lag] for head h = c / (channels / heads); lag 0 =
-// current input. out = (x + conv + taps) / sqrt((dyn ? 2 : 1) * 4 + 1). The state is advanced.
-extern "C" __global__ void astral_ink_conv_step(float* __restrict__ x, float* __restrict__ state,
-                                                const float* __restrict__ weight, const float* __restrict__ dyn,
-                                                unsigned channels, unsigned heads) { PDL_WAIT();
-    const float norm = rsqrtf(dyn ? 9.0f : 5.0f);
-    const unsigned per_head = heads ? channels / heads : 1u;
-    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels; c += gridDim.x * blockDim.x) {
-        const float in0 = state[c * 3 + 0], in1 = state[c * 3 + 1], in2 = state[c * 3 + 2], cur = x[c];
-        const float* w = weight + (u64)c * 4;
-        float out = in0 * w[0];
-        out += in1 * w[1];
-        out += in2 * w[2];
-        out += cur * w[3];
-        if (dyn) {
-            const float* t = dyn + (u64)(c / per_head) * 4;
-            out += cur * t[0];
-            out += in2 * t[1];
-            out += in1 * t[2];
-            out += in0 * t[3];
-        }
-        state[c * 3 + 0] = in1;
-        state[c * 3 + 1] = in2;
-        state[c * 3 + 2] = cur;
-        x[c] = (cur + out) * norm;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Physical KV-cache row of position j. Sliding-window layers keep a ring of `rows` positions
 // (rows >= window + the longest pass, so a pass never overwrites a row one of its own queries
 // still reads); full-attention layers have rows = capacity, where this is the identity.
@@ -368,18 +285,6 @@ __device__ float block_max(float v) {
     }
     __syncthreads();
     return btotal;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Append this token's K and V (f32, [kv_heads * hd]) to an f16 cache at position `pos`.
-extern "C" __global__ void astral_ink_kv_append(const float* __restrict__ k, const float* __restrict__ v,
-                                                __half* __restrict__ kc, __half* __restrict__ vc,
-                                                const int* __restrict__ pos, unsigned width, unsigned capacity, unsigned rows) { PDL_WAIT();
-    const u64 base = kv_row(min((unsigned)pos[0], capacity - 1u), rows) * width;   // clamped to the cache
-    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-        kc[base + i] = __float2half_rn(k[i]);
-        vc[base + i] = __float2half_rn(v[i]);
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -540,39 +445,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_ink_router_fused(const 
     if (t == 0) counter[tok] = 0u;
 }
 
-// SITU on the fused gate_up output (rows of 2*n_ff: gate first, up second):
-//   act = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb)
-extern "C" __global__ void astral_ink_situ(const float* __restrict__ gu, float* __restrict__ act, unsigned n_ff,
-                                           unsigned slots, float beta, float lb) { PDL_WAIT();
-    const unsigned total = n_ff * slots;
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
-        const unsigned s = i / n_ff, c = i - s * n_ff;
-        const float g = gu[(u64)s * 2 * n_ff + c];
-        const float u = gu[(u64)s * 2 * n_ff + n_ff + c];
-        const float a = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
-        act[i] = a * (lb > 0.0f ? lb * tanhf(u / lb) : u);
-    }
-}
-
-// out[c] = sum_s w[s] * y[s, c]
-extern "C" __global__ void astral_ink_moe_combine(const float* __restrict__ y, const float* __restrict__ w,
-                                                  float* __restrict__ out, unsigned dim, unsigned slots) { PDL_WAIT();
-    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < dim; c += gridDim.x * blockDim.x) {
-        float acc = 0.0f;
-        for (unsigned s = 0; s < slots; ++s) acc += w[s] * y[(u64)s * dim + c];
-        out[c] = acc;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Elementwise helpers.
-extern "C" __global__ void astral_ink_add(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, unsigned n) { PDL_WAIT();
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = a[i] + b[i];
-}
-// x *= sigmoid(g)
-extern "C" __global__ void astral_ink_mul_sigmoid(float* __restrict__ x, const float* __restrict__ g, unsigned n) { PDL_WAIT();
-    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] *= 1.0f / (1.0f + expf(-g[i]));
-}
 // Philox4x32-10: first output word of counter (c0, c1, 0, 0) under key (k0, k1).
 __device__ __forceinline__ unsigned philox(unsigned c0, unsigned c1, unsigned k0, unsigned k1) {
     unsigned c2 = 0, c3 = 0;
@@ -754,7 +626,7 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
     unsigned heads, unsigned kv_heads, unsigned hd, unsigned n_rel, float thr_qk, float thr_rel, float eps,
     unsigned global, float floor_len, float alpha, unsigned capacity, unsigned do_conv, unsigned rows, unsigned kv8) { PDL_WAIT();
     // blockIdx.y = token t at position pos_p[0] + t; buffers are token-major. With do_conv = 0
-    // the K/V convs were already applied (astral_ink_conv_seq, prefill) and are skipped.
+    // the K/V convs were already applied (astral_ink_conv_par, prefill) and are skipped.
     const unsigned job = blockIdx.x, t = threadIdx.x, tok = blockIdx.y;
     const unsigned width = kv_heads * hd;
     q += (u64)tok * heads * hd;
@@ -839,42 +711,6 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_prep(
         // and output projection buffers, which overwrite it before anything reads it.
         if (do_conv) x[c] = o;
         cache[base + c] = __float2half_rn(o);
-    }
-}
-
-// Short conv over `ntok` consecutive tokens (prefill), one thread per channel, in place:
-// x[t * x_stride + c]. Optional per-token dynamic taps dyn[t * dyn_stride + head * 4 + lag].
-// Same arithmetic per token as astral_ink_conv_step; the state ends at the last token.
-extern "C" __global__ void astral_ink_conv_seq(float* __restrict__ x, unsigned x_stride, unsigned ntok, float* __restrict__ state,
-                                               const float* __restrict__ weight, const float* __restrict__ dyn, unsigned dyn_stride,
-                                               unsigned dyn_heads, unsigned channels) { PDL_WAIT();
-    const float norm = rsqrtf(dyn ? 9.0f : 5.0f);
-    const unsigned per_head = dyn_heads ? channels / dyn_heads : 1u;
-    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels; c += gridDim.x * blockDim.x) {
-        float in0 = state[c * 3 + 0], in1 = state[c * 3 + 1], in2 = state[c * 3 + 2];
-        const float w0 = weight[c * 4 + 0], w1 = weight[c * 4 + 1], w2 = weight[c * 4 + 2], w3 = weight[c * 4 + 3];
-        for (unsigned t = 0; t < ntok; ++t) {
-            float* xp = x + (u64)t * x_stride + c;
-            const float cur = *xp;
-            float out = in0 * w0;
-            out += in1 * w1;
-            out += in2 * w2;
-            out += cur * w3;
-            if (dyn) {
-                const float* tp = dyn + (u64)t * dyn_stride + (u64)(c / per_head) * 4;
-                out += cur * tp[0];
-                out += in2 * tp[1];
-                out += in1 * tp[2];
-                out += in0 * tp[3];
-            }
-            in0 = in1;
-            in1 = in2;
-            in2 = cur;
-            *xp = (cur + out) * norm;
-        }
-        state[c * 3 + 0] = in0;
-        state[c * 3 + 1] = in1;
-        state[c * 3 + 2] = in2;
     }
 }
 
@@ -1632,39 +1468,6 @@ extern "C" __global__ void astral_ink_moe_combine_t(const float* __restrict__ y,
     out[(u64)t * dim + c] = acc;
 }
 
-// Loop controller part 1, 8 tokens per block: cd[t][r] = rx_t * (Wx[r] . x_t) + rm_t * (Wm[r] . msg_t),
-// one warp per rank row r (W row read once per 8 tokens); the RMS scales come from `rms`
-// ([t][2]: x, msg), computed once per token by astral_ink_rms2.
-extern "C" __global__ void __launch_bounds__(256) astral_ink_ctrl_down_t(const float* __restrict__ wd, const float* __restrict__ x,
-                                                                         unsigned x_stride, const float* __restrict__ msg,
-                                                                         unsigned msg_stride, const float* __restrict__ rms,
-                                                                         float* __restrict__ cd, unsigned dim, unsigned rank,
-                                                                         unsigned ntok) { PDL_WAIT();
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
-    const unsigned t0 = blockIdx.y * 8u;
-    for (unsigned r = blockIdx.x * nw + warp; r < rank; r += gridDim.x * nw) {
-        const float* w = wd + (u64)r * 2u * dim;
-        float dx[8], dm[8];
-#pragma unroll
-        for (unsigned b = 0; b < 8; ++b) { dx[b] = 0.0f; dm[b] = 0.0f; }
-        for (unsigned i = lane; i < dim; i += 32u) {
-            const float wx = w[i], wm = w[dim + i];
-#pragma unroll
-            for (unsigned b = 0; b < 8; ++b) {
-                const unsigned t = min(t0 + b, ntok - 1u);
-                dx[b] = fmaf(wx, x[(u64)t * x_stride + i], dx[b]);
-                dm[b] = fmaf(wm, msg[(u64)t * msg_stride + i], dm[b]);
-            }
-        }
-#pragma unroll
-        for (unsigned b = 0; b < 8; ++b) {
-            const float a = warp_sum(dx[b]), m = warp_sum(dm[b]);
-            const unsigned t = t0 + b;
-            if (lane == 0 && t < ntok) cd[(u64)t * rank + r] = a * rms[2 * t] + m * rms[2 * t + 1];
-        }
-    }
-}
-
 // rms[t] = {1/rms(x_t), 1/rms(msg_t)} (eps 1e-6). One block per token.
 extern "C" __global__ void __launch_bounds__(256) astral_ink_rms2(const float* __restrict__ x, unsigned x_stride, const float* __restrict__ msg,
                                                                   unsigned msg_stride, float* __restrict__ rms, unsigned dim) { PDL_WAIT();
@@ -1676,41 +1479,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_ink_rms2(const float* _
     sa = block_sum(sa);
     sb = block_sum(sb);
     if (threadIdx.x == 0) { rms[2 * t] = rsqrtf(sa / (float)dim + 1e-6f); rms[2 * t + 1] = rsqrtf(sb / (float)dim + 1e-6f); }
-}
-
-// Loop controller part 2, 8 tokens per block: one warp per output element n, its gain and
-// forget rows read once for the block's 8 tokens.
-extern "C" __global__ void __launch_bounds__(256) astral_ink_ctrl_combine_t(const float* __restrict__ wgf, const float* __restrict__ cd,
-                                                                            const float* __restrict__ x, unsigned x_stride,
-                                                                            const float* __restrict__ msg, unsigned msg_stride,
-                                                                            float* __restrict__ out, unsigned dim, unsigned rank,
-                                                                            unsigned ntok) { PDL_WAIT();
-    const unsigned n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
-    if (n >= dim) return;
-    const unsigned t0 = blockIdx.y * 8u;
-    const float* wg = wgf + (u64)n * rank;
-    const float* wf = wgf + (u64)(dim + n) * rank;
-    float g[8], f[8];
-#pragma unroll
-    for (unsigned b = 0; b < 8; ++b) { g[b] = 0.0f; f[b] = 0.0f; }
-    for (unsigned i = lane; i < rank; i += 32u) {
-        const float a = wg[i], bb = wf[i];
-#pragma unroll
-        for (unsigned b = 0; b < 8; ++b) {
-            const float c = cd[(u64)min(t0 + b, ntok - 1u) * rank + i];
-            g[b] = fmaf(a, c, g[b]);
-            f[b] = fmaf(bb, c, f[b]);
-        }
-    }
-#pragma unroll
-    for (unsigned b = 0; b < 8; ++b) {
-        const float gs = warp_sum(g[b]), fs = warp_sum(f[b]);
-        const unsigned t = t0 + b;
-        if (lane == 0 && t < ntok) {
-            const float c = x[(u64)t * x_stride + n];
-            out[(u64)t * dim + n] = (c - tanhf(fs) * c) + tanhf(gs) * msg[(u64)t * msg_stride + n];
-        }
-    }
 }
 
 // =============================================================================================

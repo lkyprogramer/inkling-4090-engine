@@ -59,19 +59,9 @@ const ATTN_A3_SMEM: u32 = 2 * 64 * 144 + 2 * 64 * 136 * 2 + 2 * 64 * 4;
 
 pub struct InklingOps {
     embed: Function,
-    clip: Function,
-    tau: Function,
     mix: Function,
-    concat_rms2: Function,
-    control: Function,
-    conv: Function,
-    kv_append: Function,
     attn: Function,
     router: Function,
-    situ: Function,
-    combine: Function,
-    add: Function,
-    mul_sigmoid: Function,
     softcap: Function,
     sample: Function,
     argmax: Function,
@@ -82,7 +72,6 @@ pub struct InklingOps {
     gate_q8: Function,
     situ_q8: Function,
     conv_residual: Function,
-    conv_seq: Function,
     conv_par: Function,
     conv_res_par: Function,
     conv_state: Function,
@@ -143,7 +132,7 @@ pub struct AttnPrep<'a> {
     pub kdyn: Option<&'a dyn Dev<f32>>,
     pub vdyn: Option<&'a dyn Dev<f32>>,
     pub dyn_heads: u32,
-    /// Tokens (prefill) and whether the K/V convs run here (decode) or ran in `conv_seq`.
+    /// Tokens (prefill) and whether the K/V convs run here (decode) or ran in `conv_par`.
     pub ntok: u32,
     pub conv: bool,
     pub kc: &'a mut dyn DevMut<u16>,
@@ -230,19 +219,9 @@ impl InklingOps {
         let f = |n: &str| reg.function("inkling", n);
         Ok(Self {
             embed: f("astral_ink_embed_q8_0")?,
-            clip: f("astral_ink_clip_heads")?,
-            tau: f("astral_ink_scale_tau")?,
             mix: f("astral_ink_mix")?,
-            concat_rms2: f("astral_ink_concat_rms2")?,
-            control: f("astral_ink_control_combine")?,
-            conv: f("astral_ink_conv_step")?,
-            kv_append: f("astral_ink_kv_append")?,
             attn: f("astral_ink_attn_decode")?,
             router: f("astral_ink_router_topk")?,
-            situ: f("astral_ink_situ")?,
-            combine: f("astral_ink_moe_combine")?,
-            add: f("astral_ink_add")?,
-            mul_sigmoid: f("astral_ink_mul_sigmoid")?,
             softcap: f("astral_ink_softcap")?,
             sample: f("astral_ink_sample")?,
             argmax: f("astral_ink_argmax")?,
@@ -253,7 +232,6 @@ impl InklingOps {
             gate_q8: f("astral_ink_gate_q8")?,
             situ_q8: f("astral_ink_situ_q8")?,
             conv_residual: f("astral_ink_conv_residual")?,
-            conv_seq: f("astral_ink_conv_seq")?,
             conv_par: f("astral_ink_conv_par")?,
             conv_res_par: f("astral_ink_conv_res_par")?,
             conv_state: f("astral_ink_conv_state")?,
@@ -323,26 +301,6 @@ impl InklingOps {
         Self::go(&self.embed, s, LaunchConfig { grid: (ntok, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
-    /// Per-head L2 clip with optional per-channel scale (`[heads * hd]`).
-    pub fn clip_heads(&self, s: &Stream, x: &mut impl DevMut<f32>, scale: Option<&impl Dev<f32>>, heads: u32, hd: u32, thr: f32) -> Result<()> {
-        let n = (heads * hd) as usize;
-        need("clip x", x.dlen(), n)?;
-        if let Some(sc) = scale {
-            need("clip scale", sc.dlen(), n)?;
-        }
-        let (mut px, mut ps, mut h, mut d, mut t) = (x.dptr(), scale.map_or(0, |b| b.dptr()), heads, hd, thr);
-        let mut p = [param(&mut px), param(&mut ps), param(&mut h), param(&mut d), param(&mut t)];
-        Self::go(&self.clip, s, LaunchConfig { grid: (heads.div_ceil(8), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-
-    /// `x *= 1 + alpha * log(max(1, (pos + 1) / floor))`.
-    pub fn scale_tau(&self, s: &Stream, x: &mut impl DevMut<f32>, n: u32, pos: &impl Dev<i32>, floor: f32, alpha: f32) -> Result<()> {
-        need("tau x", x.dlen(), n as usize)?;
-        need("tau pos", pos.dlen(), 1)?;
-        let (mut px, mut nn, mut pp, mut fl, mut al) = (x.dptr(), n, pos.dptr(), floor, alpha);
-        let mut p = [param(&mut px), param(&mut nn), param(&mut pp), param(&mut fl), param(&mut al)];
-        Self::go(&self.tau, s, elementwise(n), &mut p)
-    }
     /// Depth mix for `ntok` tokens: states = bank rows `idx` (row r of token t at
     /// `r * row_stride + t * dim`) plus `cur[t]`, `nq` queries (rows of `query`); out `[t][nq][dim]`.
     #[allow(clippy::too_many_arguments)]
@@ -445,60 +403,6 @@ impl InklingOps {
         let (mut pb, mut depth, mut rs, mut pc, mut pq, mut po, mut dm, mut e) = (bank.dptr(), idx.len() as u32, row_stride as u32, cur.dptr(), query.dptr(), po, dim, eps);
         let mut p = [param(&mut pb), param(&mut di), param(&mut depth), param(&mut rs), param(&mut pc), param(&mut pq), param(&mut po), param(&mut dm), param(&mut mo), param(&mut e)];
         Self::go(&self.mix_rms_q8, s, LaunchConfig { grid: (nq as u32, ntok, 1), block: (dim / 4, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-
-    /// `out[..2*dim] = concat(rms(a), rms(b))`.
-    pub fn concat_rms2(&self, s: &Stream, a: &impl Dev<f32>, b: &impl Dev<f32>, out: &mut impl DevMut<f32>, dim: u32) -> Result<()> {
-        need("concat a", a.dlen(), dim as usize)?;
-        need("concat b", b.dlen(), dim as usize)?;
-        need("concat out", out.dlen(), 2 * dim as usize)?;
-        let (mut pa, mut pb, mut po, mut d) = (a.dptr(), b.dptr(), out.dptr(), dim);
-        let mut p = [param(&mut pa), param(&mut pb), param(&mut po), param(&mut d)];
-        Self::go(&self.concat_rms2, s, LaunchConfig { grid: (1, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-
-    /// `out = cur - tanh(forget) * cur + tanh(gain) * msg`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn control_combine(&self, s: &Stream, cur: &impl Dev<f32>, msg: &impl Dev<f32>, gain: &impl Dev<f32>, forget: &impl Dev<f32>, out: &mut impl DevMut<f32>, dim: u32) -> Result<()> {
-        for (w, b) in [("cur", cur.dlen()), ("msg", msg.dlen()), ("gain", gain.dlen()), ("forget", forget.dlen()), ("out", out.dlen())] {
-            need(w, b, dim as usize)?;
-        }
-        let (mut a, mut b, mut c, mut d, mut o, mut n) = (cur.dptr(), msg.dptr(), gain.dptr(), forget.dptr(), out.dptr(), dim);
-        let mut p = [param(&mut a), param(&mut b), param(&mut c), param(&mut d), param(&mut o), param(&mut n)];
-        Self::go(&self.control, s, elementwise(dim), &mut p)
-    }
-
-    /// In-place 4-tap causal conv with residual over `channels`; advances `state` (`3 * channels`).
-    /// `dyn_taps`: optional `[heads * 4]` input-dependent taps.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv_step(&self, s: &Stream, x: &mut impl DevMut<f32>, state: &mut impl DevMut<f32>, weight: &impl Dev<f32>, dyn_taps: Option<&impl Dev<f32>>, channels: u32, heads: u32) -> Result<()> {
-        let c = channels as usize;
-        need("conv x", x.dlen(), c)?;
-        need("conv state", state.dlen(), 3 * c)?;
-        need("conv weight", weight.dlen(), 4 * c)?;
-        if let Some(t) = dyn_taps {
-            if heads == 0 || !channels.is_multiple_of(heads) {
-                return Err(invalid(format!("conv: {channels} channels not divisible by {heads} heads")));
-            }
-            need("conv taps", t.dlen(), 4 * heads as usize)?;
-        }
-        let (mut px, mut ps, mut pw, mut pd, mut ch, mut hh) = (x.dptr(), state.dptr(), weight.dptr(), dyn_taps.map_or(0, |b| b.dptr()), channels, heads);
-        let mut p = [param(&mut px), param(&mut ps), param(&mut pw), param(&mut pd), param(&mut ch), param(&mut hh)];
-        Self::go(&self.conv, s, elementwise(channels), &mut p)
-    }
-
-    /// Store this token's K and V (`[width]` f32) as f16 at cache position `pos`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn kv_append(&self, s: &Stream, k: &impl Dev<f32>, v: &impl Dev<f32>, kc: &mut impl DevMut<u16>, vc: &mut impl DevMut<u16>, pos: &impl Dev<i32>, width: u32, capacity: u32) -> Result<()> {
-        need("kv k", k.dlen(), width as usize)?;
-        need("kv v", v.dlen(), width as usize)?;
-        need("kv k cache", kc.dlen(), (width * capacity) as usize)?;
-        need("kv v cache", vc.dlen(), (width * capacity) as usize)?;
-        need("kv pos", pos.dlen(), 1)?;
-        let (mut a, mut b, mut c, mut d, mut e, mut w, mut cap) = (k.dptr(), v.dptr(), kc.dptr(), vc.dptr(), pos.dptr(), width, capacity.max(1));
-        let mut rows = cap;
-        let mut p = [param(&mut a), param(&mut b), param(&mut c), param(&mut d), param(&mut e), param(&mut w), param(&mut cap), param(&mut rows)];
-        Self::go(&self.kv_append, s, LaunchConfig { grid: (1, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     /// One-token attention with relative-position bias and sinks (see inkling.cu).
@@ -623,43 +527,6 @@ impl InklingOps {
         Self::go(&self.router_fused, s, LaunchConfig { grid: (ne, ntok, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
-    /// SITU over `slots` fused gate_up rows (`2 * n_ff` each) into `act` (`n_ff` each).
-    pub fn situ(&self, s: &Stream, gu: &impl Dev<f32>, act: &mut impl DevMut<f32>, n_ff: u32, slots: u32, beta: f32, lb: f32) -> Result<()> {
-        need("situ gate_up", gu.dlen(), (2 * n_ff * slots) as usize)?;
-        need("situ act", act.dlen(), (n_ff * slots) as usize)?;
-        let (mut g, mut a, mut n, mut sl, mut b, mut l) = (gu.dptr(), act.dptr(), n_ff, slots, beta, lb);
-        let mut p = [param(&mut g), param(&mut a), param(&mut n), param(&mut sl), param(&mut b), param(&mut l)];
-        Self::go(&self.situ, s, elementwise(n_ff * slots), &mut p)
-    }
-
-    /// `out[c] = sum_s w[s] * y[s, c]`.
-    pub fn moe_combine(&self, s: &Stream, y: &impl Dev<f32>, w: &impl Dev<f32>, out: &mut impl DevMut<f32>, dim: u32, slots: u32) -> Result<()> {
-        need("combine y", y.dlen(), (dim * slots) as usize)?;
-        need("combine w", w.dlen(), slots as usize)?;
-        need("combine out", out.dlen(), dim as usize)?;
-        let (mut py, mut pw, mut po, mut d, mut sl) = (y.dptr(), w.dptr(), out.dptr(), dim, slots);
-        let mut p = [param(&mut py), param(&mut pw), param(&mut po), param(&mut d), param(&mut sl)];
-        Self::go(&self.combine, s, elementwise(dim), &mut p)
-    }
-
-    pub fn add(&self, s: &Stream, a: &impl Dev<f32>, b: &impl Dev<f32>, out: &mut impl DevMut<f32>, n: u32) -> Result<()> {
-        need("add a", a.dlen(), n as usize)?;
-        need("add b", b.dlen(), n as usize)?;
-        need("add out", out.dlen(), n as usize)?;
-        let (mut pa, mut pb, mut po, mut nn) = (a.dptr(), b.dptr(), out.dptr(), n);
-        let mut p = [param(&mut pa), param(&mut pb), param(&mut po), param(&mut nn)];
-        Self::go(&self.add, s, elementwise(n), &mut p)
-    }
-
-    /// `x *= sigmoid(g)`.
-    pub fn mul_sigmoid(&self, s: &Stream, x: &mut impl DevMut<f32>, g: &impl Dev<f32>, n: u32) -> Result<()> {
-        need("mul_sigmoid x", x.dlen(), n as usize)?;
-        need("mul_sigmoid g", g.dlen(), n as usize)?;
-        let (mut px, mut pg, mut nn) = (x.dptr(), g.dptr(), n);
-        let mut p = [param(&mut px), param(&mut pg), param(&mut nn)];
-        Self::go(&self.mul_sigmoid, s, elementwise(n), &mut p)
-    }
-
     pub fn softcap(&self, s: &Stream, x: &mut impl DevMut<f32>, n: u32, cap: f32) -> Result<()> {
         need("softcap", x.dlen(), n as usize)?;
         let (mut px, mut nn, mut c) = (x.dptr(), n, cap);
@@ -782,40 +649,6 @@ impl InklingOps {
         ];
         let jobs = 2 * (a.heads + a.kv_heads);
         Self::go(&self.attn_prep, s, LaunchConfig { grid: (jobs, a.ntok, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-
-    /// In-place short conv over `ntok` consecutive tokens (row t at `x[t * x_stride]`), with
-    /// optional per-token dynamic taps `(taps, row stride, tap heads)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv_seq(
-        &self,
-        s: &Stream,
-        x: &mut dyn DevMut<f32>,
-        x_stride: usize,
-        ntok: u32,
-        state: &mut dyn DevMut<f32>,
-        weight: &dyn Dev<f32>,
-        taps: Option<(&dyn Dev<f32>, usize, u32)>,
-        channels: u32,
-    ) -> Result<()> {
-        let c = channels as usize;
-        if ntok == 0 || x_stride < c {
-            return Err(invalid("conv_seq: need tokens > 0 and x_stride >= channels".into()));
-        }
-        need("conv_seq x", x.dlen(), (ntok as usize - 1) * x_stride + c)?;
-        need("conv_seq state", state.dlen(), 3 * c)?;
-        need("conv_seq weight", weight.dlen(), 4 * c)?;
-        let (mut pd, mut ds, mut dh) = (0, 0u32, 0u32);
-        if let Some((t, stride, heads)) = taps {
-            if heads == 0 || !channels.is_multiple_of(heads) || stride < 4 * heads as usize {
-                return Err(invalid(format!("conv_seq: {channels} channels / {heads} tap heads / stride {stride}")));
-            }
-            need("conv_seq taps", t.dlen(), (ntok as usize - 1) * stride + 4 * heads as usize)?;
-            (pd, ds, dh) = (t.dptr(), stride as u32, heads);
-        }
-        let (mut px, mut xs, mut nt, mut ps, mut pw, mut ch) = (x.dptr(), x_stride as u32, ntok, state.dptr(), weight.dptr(), channels);
-        let mut p = [param(&mut px), param(&mut xs), param(&mut nt), param(&mut ps), param(&mut pw), param(&mut pd), param(&mut ds), param(&mut dh), param(&mut ch)];
-        Self::go(&self.conv_seq, s, LaunchConfig { grid: (channels.div_ceil(128), 1, 1), block: (128, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     fn f32_mat(m: &GemvMatrix, n: u32, k: u32, what: &str) -> Result<()> {
