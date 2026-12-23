@@ -35,25 +35,63 @@ astral serve <model> [options]
 
 | Parameter | Endpoints | Notes |
 |---|---|---|
+| `model` | both | Required; must match the served model id (`--name`), otherwise returns `404` with `model_not_found` |
 | `messages` | chat | System, user, assistant and tool messages; text content parts |
 | `prompt` | completions | A string, a list of token ids, or a one-element list of either |
-| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16 |
-| `stream` | both | Server-Sent Events, as the OpenAI API |
-| `stream_options.include_usage` | both | A final chunk with token usage |
+| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Exceeding remaining context returns `400` with `context_length_exceeded` unless `ASTRAL_CLAMP_MAX_TOKENS=1` |
+| `stream` | both | Boolean (`true`/`false`); Server-Sent Events, as the OpenAI API |
+| `stream_options.include_usage` | both | Boolean; emits a final chunk with token usage |
 | `stop` | both | String or list of strings; the text stops before the first match |
-| `ignore_eos` | both | Keep generating past the end-of-answer token |
+| `ignore_eos` | both | Boolean; keep generating past the end-of-answer token |
 | `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
-| `enable_thinking` | chat | boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
+| `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
 | `tools` | chat | Function tools; calls come back in `tool_calls` |
-| `speculative` | both | `false` turns speculative decoding off for this request |
+| `tool_choice` | chat | Absent, `null`, or `"auto"` only (enforced on both Inkling and Qwen4); other values return `400` with `unsupported_value` |
+| `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
+
+Boolean flags (`stream`, `ignore_eos`, `speculative`, `stream_options.include_usage`, `parallel_tool_calls`) are strictly validated and reject non-boolean values with `400` (`invalid_value`) and the exact `param` path.
+
+Unsupported OpenAI parameters return `400` (`unsupported_value`) with `param` naming the field when set to non-default values: `response_format` (anything other than `{"type": "text"}`), `n` (anything other than `1`), non-zero `frequency_penalty` or `presence_penalty`, non-empty `logit_bias`, `logprobs` (other than `false`, or `0` on `/v1/completions`), non-zero `top_logprobs`, and `parallel_tool_calls: false`. Explicit no-op defaults (`n: 1`, `frequency_penalty: 0`, `presence_penalty: 0`, `logprobs: false`, `response_format: {"type": "text"}`) and benign hint fields (`user`, `metadata`, etc.) are accepted.
 
 ## Responses
 
 Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Every response carries `usage`.
 
+### SSE keepalives
+
+While a streaming request waits for its first token or next token (for example during long prefills or queued waits), the server emits a keepalive every 15 seconds:
+
+- `/v1/completions`: SSE comment frames (`: keepalive\n\n`)
+- `/v1/chat/completions`: empty-delta `chat.completion.chunk` events (`choices[0].delta = {}`, `finish_reason = null`)
+- `/v1/responses`: `response.in_progress` events
+
+### Errors
+
+All endpoints (`/v1/chat/completions`, `/v1/completions`, and `/v1/responses`) return OpenAI-style JSON error bodies:
+
+```json
+{
+  "error": {
+    "message": "...",
+    "type": "invalid_request_error",
+    "param": "messages",
+    "code": "context_length_exceeded"
+  }
+}
+```
+
+Common HTTP statuses and string `error.code` values:
+
+- `400` `context_length_exceeded` (`param`: `messages`, `prompt`, `input`, `max_tokens`, `max_completion_tokens`, or `max_output_tokens`) — prompt or output budget exceeds the context window
+- `400` `invalid_value` (`param`: offending field path) — invalid parameter type or range (for example non-boolean `stream` or `stream_options.include_usage`)
+- `400` `unsupported_value` (`param`: offending field name) — unsupported non-default OpenAI parameter (for example `response_format`, `n`, `logprobs`, `tool_choice`)
+- `404` `model_not_found` (`param`: `model`) — requested model does not match the served model id
+- `503` `server_is_overloaded` (`param`: `null`) — request queue or connection limit is full
+- `500` `invalid_tool_call` / `server_error` — runtime generation or tool-call parsing failure
+
 ## Current limitations
 
-- Decoding is greedy. `temperature`, `top_p` and `seed` are accepted and ignored.
+- Decoding is greedy unless `temperature > 0` (then `top_p`, `seed`, and on Qwen4 `top_k` apply).
 - Text input only; image parts are rejected.
 - Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
 
