@@ -498,7 +498,7 @@ mod tests {
 
         // Healthy quiet client: 20 probes must return false without blocking on a read timeout.
         let (mut client, mut server) = pair();
-        let mut pending = PendingResponse::new(true);
+        let mut pending = PendingResponse::new(true, None);
         let start = Instant::now();
         for _ in 0..20 {
             assert!(!pending.client_disconnected(&mut server));
@@ -526,7 +526,7 @@ mod tests {
 
         // Half-close (non-streaming): probe writes `HTTP/1.1 ` and returns false.
         let (mut client, mut server) = pair();
-        let mut pending = PendingResponse::new(false);
+        let mut pending = PendingResponse::new(false, None);
         client.shutdown(Shutdown::Write).unwrap();
         assert!(!pending.client_disconnected(&mut server));
         let mut prefix = [0u8; STATUS_PREFIX.len()];
@@ -537,7 +537,7 @@ mod tests {
 
         // Client drop: disconnect is detected and returns true.
         let (client, mut server) = pair();
-        let mut pending = PendingResponse::new(true);
+        let mut pending = PendingResponse::new(true, None);
         server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         assert_eq!(client.peek(&mut [0; 1]).unwrap(), 1);
         drop(client);

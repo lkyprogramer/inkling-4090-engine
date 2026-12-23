@@ -3675,7 +3675,8 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
+        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState,
+        Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
     };
     use crate::engine::{self, Event, Job};
     use std::cell::Cell;

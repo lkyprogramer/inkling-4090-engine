@@ -6441,9 +6441,9 @@ impl Session {
     }
 
     /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): [`Session::prefill_until_marked`] leaving the logits on the device ([`Session::cand_rows`] or
-    /// [`Session::logits_row`] read them). Returns false when `stop` halted the prefill.
-    pub fn prefill_launch_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<bool> {
-        self.prefill_chunks(tokens, &[], |_| stop(), |_, _| Ok(()))
+    /// [`Session::logits_row`] read them). False when `stop(done)` halted the prefill.
+    pub fn prefill_launch_until(&mut self, tokens: &[u32], stop: impl Fn(usize) -> bool) -> Result<bool> {
+        self.prefill_chunks(tokens, &[], stop, |_, _| Ok(()))
     }
 
     /// The prompt in launches of `tmax`; false when `stop(done)` said so before one (with `done` tokens already prefilled).

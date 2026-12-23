@@ -911,7 +911,20 @@ mod tests {
         let q = toy();
         let (engine, jobs) = Engine::test_engine();
         let responses = Some(Responses { max_output: 256, catalog: catalog.map(|c| c.as_bytes().to_vec()) });
-        (App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: "qwen4".into(), next_id: AtomicU64::new(1), boot: 0xab, responses, cors_allowed_origins: Vec::new(), keepalive: http::SSE_KEEPALIVE }, jobs)
+        (
+            App {
+                engine,
+                tok: q.tok.clone(),
+                proto: Proto::Qwen4(Box::new(q)),
+                model: "qwen4".into(),
+                next_id: AtomicU64::new(1),
+                boot: 0xab,
+                responses,
+                cors_allowed_origins: Vec::new(),
+                keepalive: http::SSE_KEEPALIVE,
+            },
+            jobs,
+        )
     }
 
     /// One HTTP exchange with `handle`: a worker answers the queued job (if any) with `tokens`, then `finish` (`length` once

@@ -175,7 +175,17 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let engine = Engine::start(cfg.engine.clone())?;
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
-    let app = App { engine, tok: ic.tok.clone(), proto: Proto::Inkling(Box::new(ic)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None, cors_allowed_origins, keepalive: http::SSE_KEEPALIVE };
+    let app = App {
+        engine,
+        tok: ic.tok.clone(),
+        proto: Proto::Inkling(Box::new(ic)),
+        model: cfg.model_name.clone(),
+        next_id: AtomicU64::new(1),
+        boot: boot_id(),
+        responses: None,
+        cors_allowed_origins,
+        keepalive: http::SSE_KEEPALIVE,
+    };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -210,7 +220,17 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         }
     }
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
-    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses, cors_allowed_origins, keepalive: http::SSE_KEEPALIVE };
+    let app = App {
+        engine,
+        tok: q.tok.clone(),
+        proto: Proto::Qwen4(Box::new(q)),
+        model: cfg.model_name.clone(),
+        next_id: AtomicU64::new(1),
+        boot: boot_id(),
+        responses,
+        cors_allowed_origins,
+        keepalive: http::SSE_KEEPALIVE,
+    };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -984,7 +1004,17 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok: ic.tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: AtomicU64::new(1),
+            boot: 0xab,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -1256,7 +1286,17 @@ mod tests {
         let (engine, jobs) = super::Engine::test_engine();
         let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok,
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
@@ -1278,7 +1318,8 @@ mod tests {
         for streaming in [false, true] {
             let vocab = [("[UNK]".to_string(), 0u32), ("a".to_string(), 7), ("END".to_string(), 8)].into_iter().collect();
             let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
-            let (mut client, job, exit) = stalled(tok, json!({"model": "fixture", "prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
+            let (mut client, job, exit) =
+                stalled(tok, json!({"model": "fixture", "prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
             for t in [7, 8] {
                 job.tx.send(super::Event::Token(t)).unwrap();
             }
@@ -1478,7 +1519,17 @@ mod tests {
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
         let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
-        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE });
+        let app = super::Arc::new(super::App {
+            engine,
+            tok,
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        });
         (app, jobs)
     }
 
@@ -1628,12 +1679,22 @@ mod tests {
 
         // 2. POST /tokenize with messages also routes through InklingChat's stripped tokenizer.
         let (engine, _jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok: ic.tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
         let post_tokenize = |body: Value| -> Vec<u32> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let req = body.to_string();
-            write!(client, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{req}", req.len()).unwrap();
+            write!(client, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req}", req.len()).unwrap();
             let (server, _) = listener.accept().unwrap();
             super::handle(&app, server).unwrap();
             let mut wire = String::new();
@@ -1673,7 +1734,17 @@ mod tests {
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins, keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok,
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: AtomicU64::new(1),
+            boot: 0xab,
+            responses: None,
+            cors_allowed_origins,
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -1819,7 +1890,17 @@ mod tests {
         let tok = fixture_tokenizer();
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let (engine, _jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None,, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
 
         for path in ["/v1/chat/completions", "/v1/completions"] {
             let base = if path == "/v1/chat/completions" { json!({ "messages": [{ "role": "user", "content": "hello" }] }) } else { json!({ "prompt": [1] }) };
@@ -1849,7 +1930,17 @@ mod tests {
         let tok = fixture_tokenizer();
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let (engine, _jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None,, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
 
         // Prompt overflow on /v1/completions -> 400 context_length_exceeded, param "prompt"
         let (status, resp) = http_post(&app, "/v1/completions", &json!({ "model": "fixture", "prompt": vec![1u32; 8192] }));

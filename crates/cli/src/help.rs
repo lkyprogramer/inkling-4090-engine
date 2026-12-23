@@ -809,14 +809,32 @@ mod tests {
     #[test]
     fn serve_and_serve_qwen4_help_document_all_flags_and_defaults() {
         let serve = render_command_help(find_command("serve").unwrap());
-        for expected in
-            ["--checkpoint", "--draft", "--draft-alt", "--alt-from", "--no-draft", "--k", "--host", "--port", "--ctx", "--name", "--queue", "--cors-allow-origin", "0.0.0.0", "8000", "8192", "inkling-2-mini", "64"]
-        {
+        for expected in [
+            "--checkpoint",
+            "--draft",
+            "--draft-alt",
+            "--alt-from",
+            "--no-draft",
+            "--k",
+            "--host",
+            "--port",
+            "--ctx",
+            "--name",
+            "--queue",
+            "--cors-allow-origin",
+            "0.0.0.0",
+            "8000",
+            "8192",
+            "inkling-2-mini",
+            "64",
+        ] {
             assert!(serve.contains(expected), "serve help missing {expected}:\n{serve}");
         }
 
         let qwen4 = render_command_help(find_command("serve-qwen4").unwrap());
-        for expected in ["--draft", "--no-draft", "--ctx", "--tmax", "--host", "--port", "--name", "--queue", "--cors-allow-origin", "--loop", "--passes", "0.0.0.0", "8000", "8192", "128", "qwen4-35b-a3b", "64"] {
+        for expected in
+            ["--draft", "--no-draft", "--ctx", "--tmax", "--host", "--port", "--name", "--queue", "--cors-allow-origin", "--loop", "--passes", "0.0.0.0", "8000", "8192", "128", "qwen4-35b-a3b", "64"]
+        {
             assert!(qwen4.contains(expected), "serve-qwen4 help missing {expected}:\n{qwen4}");
         }
     }
