@@ -2331,6 +2331,21 @@ fn same_shape(h: &HostCk, ck: &Checkpoint) -> bool {
     h.parts.len() == ck.parts().count() && h.parts.iter().zip(ck.parts()).all(|(p, b)| p.elems == b.len())
 }
 
+/// Q4-24: whether `h` has parts matching `lens` (count and element lengths), without allocating GPU buffers.
+fn same_shape_lens(h: &HostCk, lens: &[usize]) -> bool {
+    h.parts.len() == lens.len() && h.parts.iter().zip(lens).all(|(p, &n)| p.elems == n)
+}
+
+/// Q4-24: `(dst_elem_off, src_byte_off, elems)` for each active raw tail row of a QSA layer at `pos`.
+fn raw_tail_scatter_ops(pos: u32, compress: usize, index_head_dim: usize, ring_rows: usize, part_off: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let n = pos as usize;
+    let open = n % compress;
+    (0..open).map(move |j| {
+        let p = n - open + j;
+        ((p % ring_rows) * index_head_dim, part_off + j * index_head_dim * size_of::<f32>(), index_head_dim)
+    })
+}
+
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most candidates [`Session::cand_rows`] returns for one row.
 pub const SAMPLE_CAP: usize = 4096;
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most `astral_q4_sample_cand` launches [`Session::cand_rows`] makes.
@@ -3985,14 +4000,64 @@ impl Session {
         }
     }
 
-    /// Q4-24: back to a host-parked state, as [`Session::unpark`]: the K / V rows and block keys go straight into the session's
-    /// buffers, the rest through a device checkpoint, which then holds the conversation's prompt-end checkpoint (in `chain`; None
-    /// when `h` has none). Returns once done (also after a failure); `h` can be released then.
+    /// Q4-24: back to a host-parked state, as [`Session::unpark`]: the K / V rows, block keys, GDN states, QSA raw tails, PLE
+    /// conv buffers and draft context ring go straight from host memory into the session's live buffers, and `h`'s prompt-end
+    /// checkpoint (when present) into a new device checkpoint in `chain` (None when `h` has none). Returns once done (also after
+    /// a failure); `h` can be released then.
     pub fn unpark_host(&mut self, h: &HostParked, hs: &HostStore, chain: &mut Option<Checkpoint>) -> Result<()> {
         let r = self.unpark_host_copies(h, hs, chain);
         // The copies read `h`'s host memory: they end before the caller can give it back.
         let w = self.stream.synchronize();
         r.and(w)
+    }
+
+    /// Lengths of [`Checkpoint::parts`] for this session's live state, without allocating GPU buffers.
+    fn live_checkpoint_lens(&self) -> Result<Vec<usize>> {
+        let q = &self.w.spec.qsa;
+        let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
+        let mut lens = Vec::with_capacity(2 * self.gdn.len() + self.qsa.len() + self.ple_conv.len() + self.draft.as_ref().map_or(0, |d| d.ring_shape().0));
+        for m in &self.gdn {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            lens.push(conv.len());
+            lens.push(ssm.len());
+        }
+        for m in &self.qsa {
+            if !matches!(m, MixState::Qsa { .. }) {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            }
+            lens.push(tail);
+        }
+        lens.extend(self.ple_conv.iter().map(DeviceBuffer::len));
+        if let Some(d) = &self.draft {
+            lens.extend(d.ring_lens());
+        }
+        Ok(lens)
+    }
+
+    /// Allocates an empty, shape-matched [`Checkpoint`] from the block pool when available, else standalone device buffers.
+    fn alloc_empty_checkpoint(&self) -> Result<Checkpoint> {
+        if let Some(c) = self.pooled_checkpoint()? {
+            return Ok(c);
+        }
+        let z = |b: &DeviceBuffer<f32>| DeviceBuffer::<f32>::zeroed(&self.ctx, b.len());
+        let mut gdn = Vec::with_capacity(self.gdn.len());
+        for m in &self.gdn {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            gdn.push((z(conv)?, z(ssm)?));
+        }
+        let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
+        let q = &self.w.spec.qsa;
+        let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
+        let raw_tail = self.qsa.iter().map(|_| DeviceBuffer::<f32>::zeroed(&self.ctx, tail)).collect::<Result<Vec<_>>>()?;
+        let draft = match &self.draft {
+            Some(d) => d.ring_lens().map(|len| DeviceBuffer::<f32>::zeroed(&self.ctx, len)).collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        Ok(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft })
     }
 
     fn unpark_host_copies(&mut self, h: &HostParked, hs: &HostStore, chain: &mut Option<Checkpoint>) -> Result<()> {
@@ -4001,23 +4066,41 @@ impl Session {
         }
         let n = h.ck.pos as usize;
         let q = &self.w.spec.qsa;
-        let (kvh, hd) = (q.kv_heads as usize, q.head_dim as usize);
+        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
         if n > self.capacity as usize || h.kv.len() != self.qsa.len() || h.bkeys.len() != self.qsa.len() {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
-        // A device checkpoint of this session's shapes (holding its current state, overwritten below).
-        let mut tmp = None;
-        self.checkpoint(&mut tmp)?;
-        let mut tmp = tmp.ok_or_else(|| bad("unpark: no checkpoint".into()))?;
-        if !same_shape(&h.ck, &tmp) || h.chain.as_ref().is_some_and(|c| !same_shape(c, &tmp) || c.pos > h.ck.pos) {
+        let lens = self.live_checkpoint_lens()?;
+        if !same_shape_lens(&h.ck, &lens) || h.chain.as_ref().is_some_and(|c| !same_shape_lens(c, &lens) || c.pos > h.ck.pos) {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
         let (e, s) = (n * kvh * hd, n * kvh);
+        for (m, (parts, b)) in self.qsa.iter().zip(h.kv.iter().zip(&h.bkeys)) {
+            let MixState::Qsa { kv, bkeys, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            match (kv, parts.as_slice()) {
+                (QsaKv::F16 { .. }, [a, b2]) if a.elems == e && b2.elems == e => {}
+                (QsaKv::Fp8 { .. }, [a, b2, c, d]) if a.elems == e && b2.elems == e && c.elems == s && d.elems == s => {}
+                (QsaKv::F16 { .. }, [_, _]) | (QsaKv::Fp8 { .. }, [_, _, _, _]) => {
+                    return Err(bad(format!("unpark at {n}: not this session's state")));
+                }
+                _ => return Err(bad("host K / V parts of another kind".into())),
+            }
+            if b.elems > bkeys.len() {
+                return Err(bad(format!("host part of {} elements for {}", b.elems, bkeys.len())));
+            }
+        }
         if !self.reserve_rows(n)? {
             return Err(bad(format!("unpark at {n}: the block pool has no room")));
         }
+        let chain_ck = if h.chain.is_some() { Some(self.alloc_empty_checkpoint()?) } else { None };
         // A failure part-way leaves the session poisoned (reset() clears it).
         self.poisoned = true;
+        self.forget_kept();
+        if let Some(d) = self.draft.as_mut() {
+            d.drop_bank();
+        }
         for (m, (parts, b)) in self.qsa.iter_mut().zip(h.kv.iter().zip(&h.bkeys)) {
             let MixState::Qsa { kv, bkeys, .. } = m else {
                 return Err(bad("a GDN state among the QSA slots".into()));
@@ -4038,17 +4121,48 @@ impl Session {
             let nb = b.elems.min(bkeys.len());
             from_host(bkeys, b, nb, hs, &self.stream)?;
         }
-        ck_from_host(&mut tmp, &h.ck, hs, &self.stream)?;
-        self.poisoned = false;
-        self.load_checkpoint(&tmp)?;
-        self.new_run();
-        *chain = match &h.chain {
-            Some(c) => {
-                ck_from_host(&mut tmp, c, hs, &self.stream)?;
-                tmp.resets = self.resets;
-                Some(tmp)
+        let mut parts = h.ck.parts.iter();
+        let other = || bad(format!("unpark at {n}: not this session's state"));
+        for m in &mut self.gdn {
+            let MixState::Gdn { conv, ssm } = m else {
+                return Err(bad("a QSA state among the GDN slots".into()));
+            };
+            let (cn, sn) = (conv.len(), ssm.len());
+            from_host(conv, parts.next().ok_or_else(other)?, cn, hs, &self.stream)?;
+            from_host(ssm, parts.next().ok_or_else(other)?, sn, hs, &self.stream)?;
+        }
+        for m in &mut self.qsa {
+            let MixState::Qsa { raw, .. } = m else {
+                return Err(bad("a GDN state among the QSA slots".into()));
+            };
+            let p = parts.next().ok_or_else(other)?;
+            let ring = raw.len() / idim;
+            for (dst_off, src_off, elems) in raw_tail_scatter_ops(h.ck.pos, cmp, idim, ring, p.e.off) {
+                raw.copy_range_from_host_async(dst_off, hs.mem(p.e.chunk)?, src_off, elems, &self.stream)?;
             }
-            None => None,
+        }
+        for b in &mut self.ple_conv {
+            let bn = b.len();
+            from_host(b, parts.next().ok_or_else(other)?, bn, hs, &self.stream)?;
+        }
+        if let Some(d) = self.draft.as_mut() {
+            let draft_parts: Vec<(Extent, usize)> = parts.by_ref().map(|p| (p.e, p.elems)).collect();
+            d.load_ring_from_host(&self.stream, hs, &draft_parts)?;
+        }
+        self.ple_history.clone_from(&h.ck.ple_history);
+        self.pos = h.ck.pos;
+        self.txn.reset();
+        self.txn.advance(u64::from(h.ck.pos)).map_err(txn_err)?;
+        self.pending.clear();
+        self.poisoned = false;
+        self.new_run();
+        *chain = match (chain_ck, &h.chain) {
+            (Some(mut ck), Some(c)) => {
+                ck_from_host(&mut ck, c, hs, &self.stream)?;
+                ck.resets = self.resets;
+                Some(ck)
+            }
+            _ => None,
         };
         Ok(())
     }
@@ -7555,5 +7669,106 @@ mod tests {
         assert_eq!(seen_done, vec![0, 4_096, 8_192, 10_544]);
         assert_eq!(run.done(), 10_800);
         assert_eq!(seen_marks, vec![8_192, 10_544]);
+    }
+
+    #[test]
+    fn same_shape_lens_validates_counts_and_lengths() {
+        use super::{same_shape_lens, Extent, HostCk, HostPart};
+
+        let make_ck = |lens: &[usize]| HostCk {
+            pos: 11,
+            resets: 1,
+            ple_history: vec![1, 2],
+            parts: lens.iter().enumerate().map(|(i, &elems)| HostPart { e: Extent { chunk: 0, off: i * 4096, len: (elems * 4).max(4096) }, elems }).collect(),
+        };
+
+        // GDN (conv, ssm) + QSA raw_tail + PLE conv, without draft
+        let no_draft = vec![24576, 524288, 384, 73728];
+        let ck = make_ck(&no_draft);
+        assert!(same_shape_lens(&ck, &no_draft));
+        assert!(!same_shape_lens(&ck, &[24576, 524288, 384])); // missing part
+        assert!(!same_shape_lens(&ck, &[24576, 524288, 384, 73728, 526336])); // extra part
+        assert!(!same_shape_lens(&ck, &[24576, 524288, 256, 73728])); // mismatched QSA raw_tail len
+
+        // With DFlash2 draft ring (kc + vc buffers)
+        let with_draft = vec![24576, 524288, 384, 73728, 526336, 526336];
+        let ck_draft = make_ck(&with_draft);
+        assert!(same_shape_lens(&ck_draft, &with_draft));
+        assert!(!same_shape_lens(&ck_draft, &no_draft));
+        assert!(!same_shape_lens(&ck_draft, &[24576, 524288, 384, 73728, 526336, 526335]));
+    }
+
+    #[test]
+    fn raw_tail_scatter_ops_round_trips_with_wrap_and_open_zero() {
+        use super::raw_tail_scatter_ops;
+
+        let compress = 4usize;
+        let idim = 8usize;
+        let ring = 6usize;
+        let part_off = 4096usize;
+
+        // pos % compress == 0 -> no active tail rows
+        assert!(raw_tail_scatter_ops(12, compress, idim, ring, part_off).next().is_none());
+
+        // pos = 11 -> open = 3 rows at positions 8, 9, 10 -> ring slots 2, 3, 4
+        let ops: Vec<_> = raw_tail_scatter_ops(11, compress, idim, ring, part_off).collect();
+        assert_eq!(ops, vec![(2 * idim, part_off, idim), (3 * idim, part_off + idim * size_of::<f32>(), idim), (4 * idim, part_off + 2 * idim * size_of::<f32>(), idim),]);
+
+        // Simulate park gather -> direct host scatter round-trip with ring wrap-around (pos = 14 -> positions 12, 13 -> ring slots 0, 1)
+        let pos = 14u32;
+        let open = pos as usize % compress;
+        let mut src_ring = vec![0f32; ring * idim];
+        for r in 0..ring {
+            for c in 0..idim {
+                src_ring[r * idim + c] = (r * 100 + c + 1) as f32;
+            }
+        }
+        let mut host_mem = vec![0u8; part_off + (compress - 1) * idim * size_of::<f32>()];
+        for j in 0..open {
+            let p = pos as usize - open + j;
+            let src_slice = &src_ring[(p % ring) * idim..(p % ring) * idim + idim];
+            let dst_off = part_off + j * idim * size_of::<f32>();
+            for (k, &v) in src_slice.iter().enumerate() {
+                host_mem[dst_off + k * 4..dst_off + (k + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut dst_ring = vec![-1f32; ring * idim];
+        for (dst_off, src_off, elems) in raw_tail_scatter_ops(pos, compress, idim, ring, part_off) {
+            for k in 0..elems {
+                let bytes: [u8; 4] = host_mem[src_off + k * 4..src_off + (k + 1) * 4].try_into().unwrap();
+                dst_ring[dst_off + k] = f32::from_le_bytes(bytes);
+            }
+        }
+        for j in 0..open {
+            let slot = (pos as usize - open + j) % ring;
+            assert_eq!(&dst_ring[slot * idim..(slot + 1) * idim], &src_ring[slot * idim..(slot + 1) * idim]);
+        }
+    }
+
+    #[test]
+    fn unpark_host_copies_does_not_call_checkpoint_or_load_checkpoint() {
+        let src = include_str!("session.rs");
+        let start = src.find("fn unpark_host_copies(").expect("unpark_host_copies missing");
+        let rest = &src[start..];
+        let body_start = rest.find('{').expect("unpark_host_copies body start missing");
+        let mut depth = 0usize;
+        let mut body_end = None;
+        for (idx, ch) in rest[body_start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(body_start + idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &rest[body_start..body_end.expect("unpark_host_copies body end missing")];
+        assert!(!body.contains(".checkpoint("), "unpark_host_copies must not call Session::checkpoint");
+        assert!(!body.contains(".load_checkpoint("), "unpark_host_copies must not call Session::load_checkpoint");
+        assert!(!body.contains(".synchronize("), "unpark_host_copies must not run extra stream synchronizations");
     }
 }
