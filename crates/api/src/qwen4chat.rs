@@ -13,7 +13,13 @@
 
 use crate::chat::{Part, TokenDecoder};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
 /// Control-token ids of the protocol.
@@ -105,34 +111,559 @@ impl Options {
     }
 }
 
+/// Precomputed token IDs for fixed scaffolding, effort lines, and static tool-wrapper text.
+struct StaticIds {
+    im_start_system: Vec<u32>,
+    im_start_user: Vec<u32>,
+    im_start_tool: Vec<u32>,
+    im_start_assistant: Vec<u32>,
+    im_end: Vec<u32>,
+    im_end_nl: Vec<u32>,
+    nl_im_end_nl: Vec<u32>,
+    nl: Vec<u32>,
+    nl2: Vec<u32>,
+    think_open: Vec<u32>,
+    think_close: Vec<u32>,
+    tool_open: Vec<u32>,
+    tool_open_nl: Vec<u32>,
+    tool_close: Vec<u32>,
+    effort_xhigh: Vec<u32>,
+    effort_high: Vec<u32>,
+    effort_low: Vec<u32>,
+    effort_off: Vec<u32>,
+    tools_header: Vec<u32>,
+    tools_footer: Vec<u32>,
+}
+
+impl StaticIds {
+    fn new(tok: &Tokenizer, data: &Tokenizer) -> Result<Self, String> {
+        let sp = |s: &str| -> Result<Vec<u32>, String> {
+            let mut v = Vec::new();
+            Qwen4Chat::enc(tok, &mut v, s)?;
+            Ok(v)
+        };
+        let dt = |s: &str| -> Result<Vec<u32>, String> {
+            let mut v = Vec::new();
+            Qwen4Chat::enc(data, &mut v, s)?;
+            Ok(v)
+        };
+        let mut tools_footer = Vec::new();
+        Qwen4Chat::enc(tok, &mut tools_footer, "</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
+        Qwen4Chat::enc(tok, &mut tools_footer, &format!("{TOOL_O}\n"))?;
+        Qwen4Chat::enc(data, &mut tools_footer, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")?;
+        Qwen4Chat::enc(tok, &mut tools_footer, TOOL_C)?;
+        Ok(Self {
+            im_start_system: sp(&format!("{IM_START}system\n"))?,
+            im_start_user: sp(&format!("{IM_START}user\n"))?,
+            im_start_tool: sp(&format!("{IM_START}tool\n"))?,
+            im_start_assistant: sp(&format!("{IM_START}assistant\n"))?,
+            im_end: sp(IM_END)?,
+            im_end_nl: sp(&format!("{IM_END}\n"))?,
+            nl_im_end_nl: sp(&format!("\n{IM_END}\n"))?,
+            nl: sp("\n")?,
+            nl2: sp("\n\n")?,
+            think_open: sp(THINK_O)?,
+            think_close: sp(THINK_C)?,
+            tool_open: sp(TOOL_O)?,
+            tool_open_nl: sp(&format!("{TOOL_O}\n"))?,
+            tool_close: sp(TOOL_C)?,
+            effort_xhigh: dt("Reasoning effort is set to xhigh.")?,
+            effort_high: dt("Reasoning effort is set to high.")?,
+            effort_low: dt("Reasoning effort is set to low.")?,
+            effort_off: dt("Reasoning effort is set to off.")?,
+            tools_header: sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?,
+            tools_footer,
+        })
+    }
+
+    fn effort(&self, effort: Effort) -> &[u32] {
+        match effort {
+            Effort::XHigh => &self.effort_xhigh,
+            Effort::High => &self.effort_high,
+            Effort::Low => &self.effort_low,
+            Effort::Off => &self.effort_off,
+        }
+    }
+}
+
+type SegKey = (u64, usize);
+
+enum Bucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Bucket {
+    fn push(&mut self, slot: usize) {
+        match self {
+            Bucket::One(first) => {
+                let first = *first;
+                *self = Bucket::Many(vec![first, slot]);
+            }
+            Bucket::Many(v) => v.push(slot),
+        }
+    }
+
+    /// Removes `slot`; returns `true` if the bucket is now empty.
+    fn remove(&mut self, slot: usize) -> bool {
+        match self {
+            Bucket::One(x) => *x == slot,
+            Bucket::Many(v) => {
+                if let Some(pos) = v.iter().position(|&x| x == slot) {
+                    v.swap_remove(pos);
+                }
+                if v.len() == 1 {
+                    *self = Bucket::One(v[0]);
+                    false
+                } else {
+                    v.is_empty()
+                }
+            }
+        }
+    }
+}
+
+struct LruNode {
+    key: SegKey,
+    text: String,
+    ids: Vec<u32>,
+    cuts: Vec<(usize, usize)>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct LruShard {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    index: HashMap<SegKey, Bucket>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+    budget: usize,
+    len: usize,
+}
+
+impl LruShard {
+    fn new(budget: usize) -> Self {
+        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
+    }
+
+    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)]) -> usize {
+        text.len() + ids.len() * std::mem::size_of::<u32>() + cuts.len() * std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<LruNode>()
+    }
+
+    fn find_slot(&self, key: SegKey, text: &str) -> Option<usize> {
+        match self.index.get(&key)? {
+            Bucket::One(slot) => self.nodes[*slot].as_ref().is_some_and(|n| n.text == text).then_some(*slot),
+            Bucket::Many(slots) => slots.iter().copied().find(|&slot| self.nodes[slot].as_ref().is_some_and(|n| n.text == text)),
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            (n.prev.take(), n.next.take())
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev live").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx].as_mut().expect("next live").prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            n.prev = None;
+            n.next = old_head;
+        }
+        match old_head {
+            Some(h) => self.nodes[h].as_mut().expect("head live").prev = Some(slot),
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn move_to_front(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(slot) = self.tail else { return false };
+        self.unlink(slot);
+        let node = self.nodes[slot].take().expect("tail live");
+        self.bytes = self.bytes.saturating_sub(node.bytes);
+        self.len -= 1;
+        if let Some(bucket) = self.index.get_mut(&node.key)
+            && bucket.remove(slot)
+        {
+            self.index.remove(&node.key);
+        }
+        self.free.push(slot);
+        true
+    }
+
+    fn get(&mut self, key: SegKey, text: &str, out: &mut Vec<u32>, promote: bool) -> bool {
+        let Some(slot) = self.find_slot(key, text) else {
+            return false;
+        };
+        out.extend_from_slice(&self.nodes[slot].as_ref().expect("live slot").ids);
+        if promote {
+            self.move_to_front(slot);
+        }
+        true
+    }
+
+    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
+        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts);
+        if self.budget == 0 || entry_bytes > self.budget {
+            return;
+        }
+        if let Some(slot) = self.find_slot(key, &text) {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            if n.cuts.is_empty() && !cuts.is_empty() {
+                let extra = cuts.len() * std::mem::size_of::<(usize, usize)>();
+                n.cuts = cuts;
+                n.bytes += extra;
+                self.bytes += extra;
+            }
+            self.move_to_front(slot);
+            while self.bytes > self.budget && self.len > 1 {
+                self.evict_lru();
+            }
+            return;
+        }
+        while self.bytes + entry_bytes > self.budget {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        let node = LruNode { key, text, ids, cuts, bytes: entry_bytes, prev: None, next: None };
+        let slot = if let Some(s) = self.free.pop() {
+            self.nodes[s] = Some(node);
+            s
+        } else {
+            let s = self.nodes.len();
+            self.nodes.push(Some(node));
+            s
+        };
+        match self.index.get_mut(&key) {
+            Some(b) => b.push(slot),
+            None => {
+                self.index.insert(key, Bucket::One(slot));
+            }
+        }
+        self.push_front(slot);
+        self.bytes += entry_bytes;
+        self.len += 1;
+    }
+
+    fn find_prefix(&self, text: &str, best: &mut Option<(usize, Vec<u32>, Vec<(usize, usize)>)>) {
+        let mut cur = self.head;
+        while let Some(slot) = cur {
+            let node = self.nodes[slot].as_ref().expect("live slot");
+            if !node.cuts.is_empty() {
+                let lcp = node.text.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(node.text.len().min(text.len()));
+                if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
+                    && best.as_ref().is_none_or(|x| b > x.0)
+                {
+                    *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
+                }
+            }
+            cur = node.next;
+        }
+    }
+}
+
+struct SegCache {
+    hasher: RandomState,
+    shards: Vec<Mutex<LruShard>>,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl SegCache {
+    fn new(total_budget: usize) -> Self {
+        let num_shards = if total_budget < SEG_CACHE_SHARDS * 64 * 1024 { 1 } else { SEG_CACHE_SHARDS };
+        let shard_budget = total_budget / num_shards;
+        let shards = (0..num_shards).map(|_| Mutex::new(LruShard::new(shard_budget))).collect();
+        Self {
+            hasher: RandomState::new(),
+            shards,
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn key(&self, text: &str) -> (usize, SegKey) {
+        let hash = self.hasher.hash_one(text);
+        let shard = (hash as usize) & (self.shards.len() - 1);
+        (shard, (hash, text.len()))
+    }
+
+    fn get(&self, text: &str, out: &mut Vec<u32>, promote: bool) -> (usize, SegKey, bool) {
+        let (shard_idx, key) = self.key(text);
+        let hit = self.shards[shard_idx].lock().is_ok_and(|mut s| s.get(key, text, out, promote));
+        #[cfg(test)]
+        if hit {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (shard_idx, key, hit)
+    }
+
+    fn insert(&self, shard_idx: usize, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
+        if let Ok(mut s) = self.shards[shard_idx].lock() {
+            s.insert(key, text, ids, cuts);
+        }
+    }
+
+    fn find_prefix(&self, text: &str) -> Option<(usize, Vec<u32>, Vec<(usize, usize)>)> {
+        let mut best = None;
+        for shard in &self.shards {
+            if let Ok(s) = shard.lock() {
+                s.find_prefix(text, &mut best);
+            }
+        }
+        best
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap().len).sum()
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct ToolsCacheEntry {
+    hash: u64,
+    tools: Vec<Value>,
+    ids: Vec<u32>,
+    bytes: usize,
+}
+
+struct ToolsCache {
+    hasher: RandomState,
+    entries: std::collections::VecDeque<ToolsCacheEntry>,
+    bytes: usize,
+    budget: usize,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl ToolsCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            entries: std::collections::VecDeque::new(),
+            bytes: 0,
+            budget,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    fn hash_tools(&self, tools: &[ToolView<'_>]) -> u64 {
+        let mut h = self.hasher.build_hasher();
+        tools.len().hash(&mut h);
+        for t in tools {
+            hash_tool_view(t, &mut h);
+        }
+        h.finish()
+    }
+
+    fn get(&mut self, hash: u64, tools: &[ToolView<'_>], out: &mut Vec<u32>, promote: bool) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.hash == hash && tool_views_eq_ordered(tools, &e.tools)) else {
+            return false;
+        };
+        out.extend_from_slice(&self.entries[pos].ids);
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        if promote
+            && pos > 0
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_front(entry);
+        }
+        true
+    }
+
+    fn insert(&mut self, hash: u64, tools: &[ToolView<'_>], ids: Vec<u32>) {
+        if self.budget == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.hash == hash && tool_views_eq_ordered(tools, &e.tools)) {
+            if pos > 0
+                && let Some(entry) = self.entries.remove(pos)
+            {
+                self.entries.push_front(entry);
+            }
+            return;
+        }
+        let owned_tools: Vec<Value> = tools.iter().map(ToolView::to_owned_value).collect();
+        let bytes = owned_tools.iter().map(estimate_value_bytes).sum::<usize>() + ids.len() * std::mem::size_of::<u32>() + std::mem::size_of::<ToolsCacheEntry>();
+        if bytes > self.budget {
+            return;
+        }
+        while self.bytes + bytes > self.budget || self.entries.len() >= TOOLS_CACHE_MAX {
+            let Some(old) = self.entries.pop_back() else { break };
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes += bytes;
+        self.entries.push_front(ToolsCacheEntry { hash, tools: owned_tools, ids, bytes });
+    }
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => std::mem::size_of::<Value>(),
+        Value::String(s) => std::mem::size_of::<Value>() + s.len(),
+        Value::Array(a) => std::mem::size_of::<Value>() + a.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(o) => std::mem::size_of::<Value>() + o.iter().map(|(k, x)| k.len() + estimate_value_bytes(x)).sum::<usize>(),
+    }
+}
+
+fn hash_value<H: Hasher>(v: &Value, h: &mut H) {
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(a) => {
+            4u8.hash(h);
+            a.len().hash(h);
+            for x in a {
+                hash_value(x, h);
+            }
+        }
+        Value::Object(o) => {
+            5u8.hash(h);
+            o.len().hash(h);
+            for (k, x) in o {
+                k.hash(h);
+                hash_value(x, h);
+            }
+        }
+    }
+}
+
+fn hash_tool_view<H: Hasher>(t: &ToolView<'_>, h: &mut H) {
+    match t {
+        ToolView::AsIs(v) => hash_value(v, h),
+        ToolView::Wrapped(inner) => {
+            5u8.hash(h);
+            2usize.hash(h);
+            "type".hash(h);
+            3u8.hash(h);
+            "function".hash(h);
+            "function".hash(h);
+            hash_value(inner, h);
+        }
+    }
+}
+
+fn value_eq_ordered(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => match (x.as_u64(), y.as_u64()) {
+            (Some(u1), Some(u2)) => u1 == u2,
+            (None, None) => match (x.as_i64(), y.as_i64()) {
+                (Some(i1), Some(i2)) => i1 == i2,
+                (None, None) => x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits),
+                _ => false,
+            },
+            _ => false,
+        },
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(va, vb)| value_eq_ordered(va, vb)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && value_eq_ordered(va, vb)),
+        _ => false,
+    }
+}
+
+fn tool_view_eq_ordered(view: &ToolView<'_>, cached: &Value) -> bool {
+    match view {
+        ToolView::AsIs(v) => value_eq_ordered(v, cached),
+        ToolView::Wrapped(inner) => {
+            let Some(o) = cached.as_object() else { return false };
+            if o.len() != 2 {
+                return false;
+            }
+            let mut it = o.iter();
+            let Some((k0, v0)) = it.next() else { return false };
+            let Some((k1, v1)) = it.next() else { return false };
+            k0 == "type" && v0.as_str() == Some("function") && k1 == "function" && value_eq_ordered(inner, v1)
+        }
+    }
+}
+
+fn tool_views_eq_ordered(views: &[ToolView<'_>], cached: &[Value]) -> bool {
+    views.len() == cached.len() && views.iter().zip(cached.iter()).all(|(v, c)| tool_view_eq_ordered(v, c))
+}
+
 /// The tokenizer twice (scaffolding with the control tokens, data without) and the control ids.
 pub struct Qwen4Chat {
     pub tok: Tokenizer,
     data: Tokenizer,
+    static_ids: StaticIds,
     /// Q4-21 (`ASTRAL_Q4_TOK_PAR=1`, default off): a data segment of `par_min` bytes or more is tokenised in pieces on up
     /// to TOK_PAR threads ([`par_pieces`], [`par_count`]).
     par: bool,
     /// Q4-21: `ASTRAL_Q4_TOK_PAR_MIN` (bytes, at least 4,096), TOK_PAR_MIN without it.
     par_min: usize,
     pub c: Controls,
-    /// Q4-21 (`ASTRAL_Q4_TOK_CACHE=1`, default off): the token ids of the last SEG_CACHE data segments of at least
-    /// SEG_CACHE_MIN bytes, so that a conversation sent again (a tool loop, a follow-up) does not tokenise its long turns again.
-    /// A segment is tokenised on its own, so the ids are those encode gives.
-    seg_cache: Option<std::sync::Mutex<std::collections::VecDeque<SegEntry>>>,
+    /// Sharded, byte-budgeted LRU cache of tokenized data segments >= SEG_CACHE_MIN bytes (default on;
+    /// disable with `ASTRAL_Q4_TOK_CACHE=0`, budget via `ASTRAL_Q4_TOK_CACHE_BYTES`).
+    seg_cache: Option<SegCache>,
+    /// Bounded LRU cache of tokenized `tools_block` outputs keyed by ordered tool schema content.
+    tools_cache: Option<Mutex<ToolsCache>>,
     /// Q4-21 (`ASTRAL_Q4_TOK_PREFIX=1`, default off, with TOK_CACHE): a segment that the cache does not hold but that shares a
     /// long start with one it holds keeps that segment's ids up to the last recorded cut inside the shared start and tokenises
     /// only the rest ([`Qwen4Chat::enc_cuts`]): a long first turn whose ask is reworded is not tokenised again.
     prefix: bool,
 }
 
-/// Q4-21: a cached data segment: its text, its ids, and (byte offset, id count) at each cut between its pieces.
-type SegEntry = (String, Vec<u32>, Vec<(usize, usize)>);
-
 #[cfg(test)]
 static PREFIX_REUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-const SEG_CACHE: usize = 8;
-const SEG_CACHE_MIN: usize = 8192;
+const SEG_CACHE_MIN: usize = 64;
+const SEG_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+const SEG_CACHE_SHARDS: usize = 16;
+const TOOLS_CACHE_BUDGET: usize = 4 * 1024 * 1024;
+const TOOLS_CACHE_MAX: usize = 64;
 const TOK_PAR: usize = 16;
 const TOK_PAR_MIN: usize = 65536;
 
@@ -200,11 +731,54 @@ const TOOL_C: &str = "</tool_call>";
 
 /// Python `json.dumps(v, ensure_ascii=False)`: ", " and ": " separators, keys in order.
 pub fn py_json(v: &Value) -> String {
+    let mut out = String::new();
+    write_py_json(v, &mut out);
+    out
+}
+
+fn write_py_json(v: &Value, out: &mut String) {
     match v {
-        Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => format!("{{{}}}", o.iter().map(|(k, x)| format!("{}: {}", Value::String(k.clone()), py_json(x))).collect::<Vec<_>>().join(", ")),
-        _ => v.to_string(),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(escaped) = serde_json::to_string(k) {
+                    out.push_str(&escaped);
+                }
+                out.push_str(": ");
+                write_py_json(x, out);
+            }
+            out.push('}');
+        }
+        _ => {
+            let _ = write!(out, "{v}");
+        }
     }
+}
+
+fn py_json_tool(t: &ToolView<'_>) -> String {
+    let mut out = String::new();
+    match t {
+        ToolView::AsIs(v) => write_py_json(v, &mut out),
+        ToolView::Wrapped(inner) => {
+            out.push_str("{\"type\": \"function\", \"function\": ");
+            write_py_json(inner, &mut out);
+            out.push('}');
+        }
+    }
+    out
 }
 
 /// Python's `str.isspace`: Unicode whitespace and the separators U+001C..U+001F.
@@ -217,9 +791,23 @@ fn id_text(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 
+fn id_text_cow(v: &Value) -> Cow<'_, str> {
+    match v.as_str() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(v.to_string()),
+    }
+}
+
 /// Python `_as_text`: strings as they are, anything else as JSON.
 fn as_text(v: &Value) -> String {
     v.as_str().map_or_else(|| py_json(v), str::to_string)
+}
+
+fn write_as_text(v: &Value, out: &mut String) {
+    match v.as_str() {
+        Some(s) => out.push_str(s),
+        None => write_py_json(v, out),
+    }
 }
 
 impl Qwen4Chat {
@@ -252,16 +840,29 @@ impl Qwen4Chat {
         if (1..all.len()).any(|i| all[..i].contains(&all[i])) {
             return Err("protocol control token ids must be distinct".into());
         }
-        let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_some_and(|v| v == "1");
+        let static_ids = StaticIds::new(&tok, &data)?;
+        let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_none_or(|v| v != "0");
+        let cache_budget = std::env::var("ASTRAL_Q4_TOK_CACHE_BYTES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SEG_CACHE_BUDGET);
         let par = std::env::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
         let par_min = std::env::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
         let prefix = std::env::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
-        Ok(Self { tok, data, c, seg_cache: None, par, par_min, prefix }.with_seg_cache(cache))
+        let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix };
+        Ok(if cache { q.with_seg_cache_budget(cache_budget) } else { q })
     }
 
-    /// Q4-21: with `on`, data segments of at least SEG_CACHE_MIN bytes are tokenised once ([`Qwen4Chat::seg_cache`]).
-    pub fn with_seg_cache(mut self, on: bool) -> Self {
-        self.seg_cache = on.then(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    /// With `on`, data segments of at least SEG_CACHE_MIN bytes and tool blocks are cached in a bounded LRU cache.
+    pub fn with_seg_cache(self, on: bool) -> Self {
+        if on {
+            self.with_seg_cache_budget(SEG_CACHE_BUDGET)
+        } else {
+            Self { seg_cache: None, tools_cache: None, ..self }
+        }
+    }
+
+    /// Enables the segment and tools caches with an explicit byte budget.
+    pub fn with_seg_cache_budget(mut self, bytes: usize) -> Self {
+        self.seg_cache = Some(SegCache::new(bytes));
+        self.tools_cache = Some(Mutex::new(ToolsCache::new(bytes.min(TOOLS_CACHE_BUDGET))));
         self
     }
 
@@ -358,26 +959,15 @@ impl Qwen4Chat {
         let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN) else {
             return self.enc_data(out, text);
         };
+        let no_insert = NO_INSERT.get();
+        let (shard_idx, key, hit) = cache.get(text, out, !no_insert);
+        if hit {
+            return Ok(());
+        }
         // TOK_PREFIX: the longest start of a cached segment that ends at one of its cuts at least 4 bytes inside the common
         // start, so that the character after the cut (a letter or digit after a '\n') is the same in both texts and the cut is
         // one in `text` too: its ids are encode's ids of that start.
-        let mut base: Option<(usize, Vec<u32>, Vec<(usize, usize)>)> = None;
-        if let Ok(c) = cache.lock() {
-            if let Some((_, ids, _)) = c.iter().find(|(s, _, _)| s == text) {
-                out.extend_from_slice(ids);
-                return Ok(());
-            }
-            if self.prefix {
-                for (s, ids, cuts) in c.iter() {
-                    let lcp = s.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(s.len().min(text.len()));
-                    if let Some(&(b, k)) = cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
-                        && base.as_ref().is_none_or(|x| b > x.0)
-                    {
-                        base = Some((b, ids[..k].to_vec(), cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
-                    }
-                }
-            }
-        }
+        let base = if self.prefix { cache.find_prefix(text) } else { None };
         let (ids, cuts) = match base {
             Some((b, mut ids, mut cuts)) => {
                 #[cfg(test)]
@@ -396,14 +986,8 @@ impl Qwen4Chat {
             }
         };
         out.extend_from_slice(&ids);
-        if NO_INSERT.get() {
-            return Ok(());
-        }
-        if let Ok(mut c) = cache.lock() {
-            if c.len() >= SEG_CACHE {
-                c.pop_front();
-            }
-            c.push_back((text.to_string(), ids, cuts));
+        if !no_insert {
+            cache.insert(shard_idx, key, text.to_string(), ids, cuts);
         }
         Ok(())
     }
@@ -418,92 +1002,95 @@ impl Qwen4Chat {
     /// are any) the system and developer messages before the first other one. A client sends the first alike in every
     /// conversation, the second in every conversation of one setting (a working directory may be in it).
     pub fn render_anchored(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<(Vec<u32>, Vec<usize>), String> {
-        let msgs = normalize_messages(messages, opt.preserve_thinking)?;
-        let tools = normalize_tools(tools)?;
+        let msgs = normalize_messages_view(messages, opt.preserve_thinking)?;
+        let tools = normalize_tools_view(tools)?;
         let mut out = Vec::new();
         // The effort line is a system turn of its own, first; the tools go into it.
-        self.sp(&mut out, &format!("{IM_START}system\n"))?;
-        let effort = format!("Reasoning effort is set to {}.", opt.effort.name());
-        self.dt(&mut out, &effort)?;
+        out.extend_from_slice(&self.static_ids.im_start_system);
+        out.extend_from_slice(self.static_ids.effort(opt.effort));
         if !tools.is_empty() {
-            self.sp(&mut out, "\n\n")?;
+            out.extend_from_slice(&self.static_ids.nl2);
             self.tools_block(&mut out, &tools)?;
         }
-        self.sp(&mut out, &format!("{IM_END}\n"))?;
+        out.extend_from_slice(&self.static_ids.im_end_nl);
         let first = out.len();
         let (mut anchor, mut lead) = (first, true);
         for m in &msgs {
-            let role = m.get("role").and_then(Value::as_str);
-            lead &= role == Some("system");
-            match role {
-                Some("system") => {
-                    self.sp(&mut out, &format!("{IM_START}system\n"))?;
-                    self.content(&mut out, m.get("content"))?;
-                    self.sp(&mut out, &format!("{IM_END}\n"))?;
+            lead &= m.role == Role::System;
+            match m.role {
+                Role::System => {
+                    out.extend_from_slice(&self.static_ids.im_start_system);
+                    self.content(&mut out, m.obj.get("content"))?;
+                    out.extend_from_slice(&self.static_ids.im_end_nl);
                 }
-                Some("user") => {
-                    self.sp(&mut out, &format!("{IM_START}user\n"))?;
-                    self.content(&mut out, m.get("content"))?;
-                    self.sp(&mut out, &format!("{IM_END}\n"))?;
+                Role::User => {
+                    out.extend_from_slice(&self.static_ids.im_start_user);
+                    self.content(&mut out, m.obj.get("content"))?;
+                    out.extend_from_slice(&self.static_ids.im_end_nl);
                 }
-                Some("tool") => {
-                    self.sp(&mut out, &format!("{IM_START}tool\n"))?;
-                    self.content(&mut out, m.get("content"))?;
-                    self.sp(&mut out, &format!("\n{IM_END}\n"))?;
+                Role::Tool => {
+                    out.extend_from_slice(&self.static_ids.im_start_tool);
+                    self.content(&mut out, m.obj.get("content"))?;
+                    out.extend_from_slice(&self.static_ids.nl_im_end_nl);
                 }
-                Some("assistant") => self.assistant(&mut out, m)?,
-                r => return Err(format!("unsupported message role {r:?}")),
+                Role::Assistant => self.assistant(&mut out, m)?,
             }
             if lead {
                 anchor = out.len();
             }
         }
-        self.sp(&mut out, &format!("{IM_START}assistant\n"))?;
-        self.sp(&mut out, THINK_O)?;
+        out.extend_from_slice(&self.static_ids.im_start_assistant);
+        out.extend_from_slice(&self.static_ids.think_open);
         if opt.effort == Effort::Off {
-            self.sp(&mut out, THINK_C)?;
+            out.extend_from_slice(&self.static_ids.think_close);
         }
         Ok((out, if anchor > first { vec![first, anchor] } else { vec![first] }))
     }
 
     /// The data segments of a content field (each part its own segment).
-    fn content_parts(content: Option<&Value>) -> Result<Vec<String>, String> {
+    fn content_parts(content: Option<&Value>) -> Result<Vec<Cow<'_, str>>, String> {
         match content {
             None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::String(s)) => Ok(vec![s.clone()]),
+            Some(Value::String(s)) => Ok(vec![Cow::Borrowed(s.as_str())]),
             Some(Value::Array(parts)) => parts
                 .iter()
                 .map(|p| match p {
-                    Value::String(s) => Ok(s.clone()),
+                    Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
                     Value::Object(o) => match o.get("type").and_then(Value::as_str) {
-                        Some("text") => Ok(o.get("text").and_then(Value::as_str).unwrap_or("").to_string()),
+                        Some("text") => Ok(Cow::Borrowed(o.get("text").and_then(Value::as_str).unwrap_or(""))),
                         Some(t @ ("image" | "image_url" | "video" | "video_url" | "audio" | "audio_url")) => Err(format!("content part {t}: this server takes text only")),
                         t => Err(format!("unsupported content part type {t:?}")),
                     },
                     v => Err(format!("unsupported content part {v}")),
                 })
                 .collect(),
-            Some(v) => Ok(vec![py_json(v)]),
+            Some(v) => Ok(vec![Cow::Owned(py_json(v))]),
         }
     }
 
     fn content(&self, out: &mut Vec<u32>, content: Option<&Value>) -> Result<(), String> {
-        for p in Self::content_parts(content)? {
-            self.dt(out, &p)?;
+        match content {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::String(s)) => self.dt(out, s),
+            other => {
+                for p in Self::content_parts(other)? {
+                    self.dt(out, &p)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    fn assistant(&self, out: &mut Vec<u32>, m: &Value) -> Result<(), String> {
-        self.sp(out, &format!("{IM_START}assistant\n"))?;
-        let mut parts = Self::content_parts(m.get("content"))?;
+    fn assistant(&self, out: &mut Vec<u32>, m: &MsgView<'_>) -> Result<(), String> {
+        out.extend_from_slice(&self.static_ids.im_start_assistant);
+        let mut parts = Self::content_parts(m.obj.get("content"))?;
         // Only the outer whitespace of the content is canonicalised: from the first non-empty part on (a part
         // that empties passes the trim to the next), and likewise back from the last.
         for p in parts.iter_mut() {
             if p.is_empty() {
                 continue;
             }
-            *p = p.trim_start_matches(py_space).to_string();
+            trim_start_cow(p);
             if !p.is_empty() {
                 break;
             }
@@ -512,25 +1099,27 @@ impl Qwen4Chat {
             if p.is_empty() {
                 continue;
             }
-            *p = p.trim_end_matches(py_space).to_string();
+            trim_end_cow(p);
             if !p.is_empty() {
                 break;
             }
         }
-        self.sp(out, THINK_O)?;
-        self.dt(out, reasoning_text(m.get("reasoning_content")).trim_matches(py_space))?;
-        self.sp(out, THINK_C)?;
+        out.extend_from_slice(&self.static_ids.think_open);
+        let reasoning = reasoning_text(m.reasoning);
+        self.dt(out, reasoning.trim_matches(py_space))?;
+        out.extend_from_slice(&self.static_ids.think_close);
         for p in &parts {
             self.dt(out, p)?;
         }
-        if let Some(calls) = m.get("tool_calls").filter(|v| !v.is_null()) {
+        if let Some(calls) = m.obj.get("tool_calls").filter(|v| !v.is_null()) {
             let calls = calls.as_array().ok_or("tool_calls must be a list")?;
             for tc in calls {
                 self.tool_call(out, tc)?;
             }
         }
-        self.sp(out, IM_END)?;
-        self.sp(out, "\n")
+        out.extend_from_slice(&self.static_ids.im_end);
+        out.extend_from_slice(&self.static_ids.nl);
+        Ok(())
     }
 
     fn tool_call(&self, out: &mut Vec<u32>, tc: &Value) -> Result<(), String> {
@@ -542,37 +1131,57 @@ impl Qwen4Chat {
             // A call that did not parse, sent back as it was generated: the same text between the control tokens.
             match raw.strip_prefix('\n') {
                 Some(rest) => {
-                    self.sp(out, &format!("{TOOL_O}\n"))?;
+                    out.extend_from_slice(&self.static_ids.tool_open_nl);
                     self.dt(out, rest)?;
                 }
                 None => {
-                    self.sp(out, TOOL_O)?;
+                    out.extend_from_slice(&self.static_ids.tool_open);
                     self.dt(out, raw)?;
                 }
             }
-            return self.sp(out, TOOL_C);
+            out.extend_from_slice(&self.static_ids.tool_close);
+            return Ok(());
         }
         let name = name.and_then(Value::as_str).unwrap_or("");
         let mut body = format!("<function={name}>\n");
-        for (k, v) in arguments(args)? {
-            body.push_str(&format!("<parameter={k}>\n{}\n</parameter>\n", as_text(&v)));
-        }
+        write_arguments(args, &mut body)?;
         body.push_str("</function>\n");
-        self.sp(out, &format!("{TOOL_O}\n"))?;
+        out.extend_from_slice(&self.static_ids.tool_open_nl);
         self.dt(out, &body)?;
-        self.sp(out, TOOL_C)
+        out.extend_from_slice(&self.static_ids.tool_close);
+        Ok(())
     }
 
-    fn tools_block(&self, out: &mut Vec<u32>, tools: &[Value]) -> Result<(), String> {
-        self.sp(out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?;
+    fn tools_block(&self, out: &mut Vec<u32>, tools: &[ToolView<'_>]) -> Result<(), String> {
+        let no_insert = NO_INSERT.get();
+        let hash = if let Some(cache) = self.tools_cache.as_ref() {
+            if let Ok(mut c) = cache.lock() {
+                let h = c.hash_tools(tools);
+                if c.get(h, tools, out, !no_insert) {
+                    return Ok(());
+                }
+                Some(h)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut block = Vec::with_capacity(self.static_ids.tools_header.len() + self.static_ids.tools_footer.len() + tools.len() * 64);
+        block.extend_from_slice(&self.static_ids.tools_header);
         for t in tools {
-            self.dt(out, &py_json(t))?;
-            self.sp(out, "\n")?;
+            self.dt(&mut block, &py_json_tool(t))?;
+            block.extend_from_slice(&self.static_ids.nl);
         }
-        self.sp(out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
-        self.sp(out, &format!("{TOOL_O}\n"))?;
-        self.dt(out, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")?;
-        self.sp(out, TOOL_C)
+        block.extend_from_slice(&self.static_ids.tools_footer);
+        out.extend_from_slice(&block);
+        if !no_insert
+            && let (Some(cache), Some(h)) = (self.tools_cache.as_ref(), hash)
+            && let Ok(mut c) = cache.lock()
+        {
+            c.insert(h, tools, block);
+        }
+        Ok(())
     }
 
     /// The parser of an answer to a prompt rendered with `opt`.
@@ -590,137 +1199,201 @@ impl Qwen4Chat {
     }
 }
 
-/// Python `_reasoning_to_text`.
-fn reasoning_text(r: Option<&Value>) -> String {
-    match r {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .map(|p| match p {
-                Value::String(s) => s.clone(),
-                Value::Object(o) if matches!(o.get("type"), None | Some(Value::Null)) || o.get("type").and_then(Value::as_str) == Some("text") => {
-                    o.get("text").and_then(Value::as_str).unwrap_or("").to_string()
-                }
-                v => as_text(v),
-            })
-            .collect(),
-        Some(v) => as_text(v),
+fn trim_start_cow(p: &mut Cow<'_, str>) {
+    match p {
+        Cow::Borrowed(s) => *s = s.trim_start_matches(py_space),
+        Cow::Owned(s) => {
+            let trimmed = s.trim_start_matches(py_space);
+            if trimmed.len() != s.len() {
+                *s = trimmed.to_string();
+            }
+        }
     }
 }
 
-/// Python `_normalize_arguments` (strict): ordered `(key, value)` pairs.
-fn arguments(a: Option<&Value>) -> Result<Vec<(String, Value)>, String> {
+fn trim_end_cow(p: &mut Cow<'_, str>) {
+    match p {
+        Cow::Borrowed(s) => *s = s.trim_end_matches(py_space),
+        Cow::Owned(s) => {
+            let trimmed_len = s.trim_end_matches(py_space).len();
+            s.truncate(trimmed_len);
+        }
+    }
+}
+
+/// Python `_reasoning_to_text`.
+fn reasoning_text(r: Option<&Value>) -> Cow<'_, str> {
+    match r {
+        None | Some(Value::Null) => Cow::Borrowed(""),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                match p {
+                    Value::String(s) => out.push_str(s),
+                    Value::Object(o) if matches!(o.get("type"), None | Some(Value::Null)) || o.get("type").and_then(Value::as_str) == Some("text") => {
+                        out.push_str(o.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                    v => write_as_text(v, &mut out),
+                }
+            }
+            Cow::Owned(out)
+        }
+        Some(v) => Cow::Owned(as_text(v)),
+    }
+}
+
+/// Python `_normalize_arguments` (strict): writes ordered `<parameter=k>\nv\n</parameter>\n` blocks.
+fn write_arguments(a: Option<&Value>, body: &mut String) -> Result<(), String> {
     let parsed;
     let a = match a {
-        None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::String(s)) if s.trim().is_empty() => return Ok(Vec::new()),
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(()),
         Some(Value::String(s)) => {
             parsed = serde_json::from_str::<Value>(s.trim()).map_err(|_| format!("tool arguments are not valid JSON: {s:?}"))?;
             &parsed
         }
         Some(v) => v,
     };
+    let write_obj = |o: &Map<String, Value>, body: &mut String| {
+        for (k, v) in o {
+            body.push_str("<parameter=");
+            body.push_str(k);
+            body.push_str(">\n");
+            write_as_text(v, body);
+            body.push_str("\n</parameter>\n");
+        }
+    };
     match a {
-        Value::Object(o) => Ok(o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Value::Object(o) => {
+            write_obj(o, body);
+            Ok(())
+        }
         Value::Array(items) => {
-            let mut v = Vec::new();
             for it in items {
                 let o = it.as_object().ok_or_else(|| format!("list argument element must be an object, got {it}"))?;
-                v.extend(o.iter().map(|(k, x)| (k.clone(), x.clone())));
+                write_obj(o, body);
             }
-            Ok(v)
+            Ok(())
         }
         v => Err(format!("unsupported tool arguments {v}")),
     }
 }
 
-/// Python `_normalize_tools`.
-fn normalize_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
+enum ToolView<'a> {
+    AsIs(&'a Value),
+    Wrapped(&'a Value),
+}
+
+impl ToolView<'_> {
+    fn to_owned_value(&self) -> Value {
+        match self {
+            ToolView::AsIs(v) => (*v).clone(),
+            ToolView::Wrapped(inner) => json!({ "type": "function", "function": inner }),
+        }
+    }
+}
+
+/// Zero-clone view of Python `_normalize_tools`.
+fn normalize_tools_view(tools: Option<&Value>) -> Result<Vec<ToolView<'_>>, String> {
     let Some(list) = tools.filter(|t| !t.is_null()) else { return Ok(Vec::new()) };
     let list = list.as_array().ok_or("tools must be a list")?;
     list.iter()
         .map(|t| {
             let o = t.as_object().ok_or_else(|| format!("unsupported tool spec {t}"))?;
             Ok(if o.get("type").and_then(Value::as_str) == Some("function") && o.contains_key("function") {
-                t.clone()
+                ToolView::AsIs(t)
             } else if let Some(f) = o.get("function") {
-                json!({ "type": "function", "function": f })
+                ToolView::Wrapped(f)
             } else {
-                json!({ "type": "function", "function": t })
+                ToolView::Wrapped(t)
             })
         })
         .collect()
 }
 
-/// Python `normalize_messages`: developer as system, `reasoning` as `reasoning_content`, reasoning before
-/// the last user turn dropped unless `preserve`, and each run of tool results put in the order of the calls
-/// they answer when every result names a call of the preceding assistant turn.
-fn normalize_messages(messages: &Value, preserve: bool) -> Result<Vec<Value>, String> {
+/// Python `_normalize_tools` (owned, used by [`Qwen4Chat::parser`]).
+fn normalize_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
+    Ok(normalize_tools_view(tools)?.iter().map(ToolView::to_owned_value).collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+struct MsgView<'a> {
+    role: Role,
+    obj: &'a Map<String, Value>,
+    reasoning: Option<&'a Value>,
+}
+
+/// Zero-clone view of Python `normalize_messages`: developer as system, `reasoning` as `reasoning_content`,
+/// reasoning before the last user turn dropped unless `preserve`, and each run of tool results put in the
+/// order of the calls they answer when every result names a call of the preceding assistant turn.
+fn normalize_messages_view(messages: &Value, preserve: bool) -> Result<Vec<MsgView<'_>>, String> {
     let list = messages.as_array().ok_or("messages must be a list")?;
-    let mut msgs: Vec<Value> = Vec::with_capacity(list.len());
+    let mut msgs: Vec<MsgView<'_>> = Vec::with_capacity(list.len());
     for m in list {
-        let mut m = m.as_object().ok_or_else(|| format!("message must be an object, got {m}"))?.clone();
-        match m.get("role").and_then(Value::as_str) {
-            Some("developer") => {
-                m.insert("role".into(), json!("system"));
-            }
-            Some("system" | "user" | "assistant" | "tool") => {}
+        let obj = m.as_object().ok_or_else(|| format!("message must be an object, got {m}"))?;
+        let role = match obj.get("role").and_then(Value::as_str) {
+            Some("developer" | "system") => Role::System,
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
             r => return Err(format!("unsupported message role {r:?}: Qwen4 takes system, developer, user, assistant and tool")),
-        }
-        if !m.contains_key("reasoning_content")
-            && let Some(r) = m.remove("reasoning")
-        {
-            m.insert("reasoning_content".into(), r);
-        }
-        msgs.push(Value::Object(m));
+        };
+        let reasoning = if obj.contains_key("reasoning_content") { obj.get("reasoning_content") } else { obj.get("reasoning") };
+        msgs.push(MsgView { role, obj, reasoning });
     }
-    if !preserve && let Some(last) = msgs.iter().rposition(|m| m["role"] == "user") {
-        for m in msgs[..last].iter_mut().filter(|m| m["role"] == "assistant") {
-            m["reasoning_content"] = json!([]);
+    if !preserve && let Some(last) = msgs.iter().rposition(|m| m.role == Role::User) {
+        for m in msgs[..last].iter_mut().filter(|m| m.role == Role::Assistant) {
+            m.reasoning = None;
         }
     }
     Ok(reorder_tool_results(msgs))
 }
 
-fn call_index(calls: Option<&Value>) -> Vec<(String, usize)> {
-    let mut index: Vec<(String, usize)> = Vec::new();
+fn call_index<'a>(calls: Option<&'a Value>) -> HashMap<Cow<'a, str>, usize> {
+    let mut index = HashMap::new();
     for (pos, tc) in calls.and_then(Value::as_array).into_iter().flatten().enumerate() {
         let Some(id) = tc.as_object().and_then(|o| o.get("id")).filter(|v| !v.is_null()) else { continue };
-        let key = id_text(id);
-        if !index.iter().any(|(k, _)| *k == key) {
-            index.push((key, pos + 1));
-        }
+        index.entry(id_text_cow(id)).or_insert(pos + 1);
     }
     index
 }
 
-fn reorder_tool_results(msgs: Vec<Value>) -> Vec<Value> {
+fn reorder_tool_results<'a>(msgs: Vec<MsgView<'a>>) -> Vec<MsgView<'a>> {
     let mut out = Vec::with_capacity(msgs.len());
-    let mut index = Vec::new();
+    let mut index: HashMap<Cow<'a, str>, usize> = HashMap::new();
     let mut it = msgs.into_iter().peekable();
     while let Some(m) = it.next() {
-        if m["role"] != "tool" {
-            if m["role"] == "assistant" {
-                index = call_index(m.get("tool_calls"));
+        if m.role != Role::Tool {
+            if m.role == Role::Assistant {
+                index = call_index(m.obj.get("tool_calls"));
             }
             out.push(m);
             continue;
         }
         let mut run = vec![m];
-        while it.peek().is_some_and(|n| n["role"] == "tool") {
+        while it.peek().is_some_and(|n| n.role == Role::Tool) {
             run.push(it.next().expect("peeked"));
         }
         let pos: Vec<Option<usize>> = run
             .iter()
             .map(|tm| {
-                let o = tm.as_object().expect("messages are objects");
-                let cid = if o.contains_key("tool_call_id") { o.get("tool_call_id") } else { o.get("id") };
-                cid.filter(|v| !v.is_null()).and_then(|c| index.iter().find(|(k, _)| *k == id_text(c)).map(|&(_, p)| p))
+                let cid = if tm.obj.contains_key("tool_call_id") { tm.obj.get("tool_call_id") } else { tm.obj.get("id") };
+                cid.filter(|v| !v.is_null()).and_then(|c| match c.as_str() {
+                    Some(s) => index.get(s).copied(),
+                    None => index.get(c.to_string().as_str()).copied(),
+                })
             })
             .collect();
         if pos.iter().all(Option::is_some) {
-            let mut keyed: Vec<(usize, usize, Value)> = run.into_iter().enumerate().map(|(off, tm)| (pos[off].expect("all resolved"), off, tm)).collect();
+            let mut keyed: Vec<(usize, usize, MsgView<'a>)> = run.into_iter().enumerate().map(|(off, tm)| (pos[off].expect("all resolved"), off, tm)).collect();
             keyed.sort_by_key(|&(p, off, _)| (p, off));
             out.extend(keyed.into_iter().map(|(_, _, tm)| tm));
         } else {
@@ -1171,16 +1844,17 @@ mod tests {
         // Q4-21: a long segment rendered through the cache, first and again, gives encode's ids; so does a short one.
         let long: String = (0..2000).map(|i| format!("word{} ", i % 37)).collect();
         let msgs = serde_json::json!([{ "role": "user", "content": long }, { "role": "user", "content": "short" }]);
-        let plain = toy().render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap();
-        let cached = toy().with_seg_cache(true);
+        let plain = toy().with_seg_cache(false).render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap();
+        let cached = toy();
+        assert!(cached.seg_cache.is_some(), "segment cache should be enabled by default");
         assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
         assert_eq!(cached.render(&msgs, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap(), plain);
-        assert_eq!(cached.seg_cache.as_ref().unwrap().lock().unwrap().len(), 1);
+        assert_eq!(cached.seg_cache.as_ref().unwrap().len(), 1);
         // A count-only render reads the cache but does not fill it.
         let other = serde_json::json!([{ "role": "user", "content": format!("{long}x") }]);
         let ids = without_cache_insert(|| cached.render(&other, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap());
-        assert_eq!(ids, toy().render(&other, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap());
-        assert_eq!(cached.seg_cache.as_ref().unwrap().lock().unwrap().len(), 1);
+        assert_eq!(ids, toy().with_seg_cache(false).render(&other, None, Options::from_body(&serde_json::json!({})).unwrap()).unwrap());
+        assert_eq!(cached.seg_cache.as_ref().unwrap().len(), 1);
     }
 
     fn text(q: &Qwen4Chat, ids: &[u32]) -> String {
@@ -1369,5 +2043,200 @@ mod tests {
             p.push(q.c.tool_close, &q.tok);
             assert!(p.tool_calls("x").is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cached_and_uncached_render_anchored_are_identical() {
+        let cached = toy();
+        let uncached = toy().with_seg_cache(false);
+        let tools_wrapped = json!([
+            {"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}, "limit": {"type": "integer"}}}}},
+            {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+        ]);
+        let long_user = format!("Please inspect this file:\n{}", "let x = 42;\n".repeat(160));
+        let long_tool = format!("result:\n{}", "matched line 12345\n".repeat(120));
+        let msgs = json!([
+            {"role": "developer", "content": "Follow all workspace rules carefully and keep answers concise."},
+            {"role": "system", "content": "Workspace root is /app/project."},
+            {"role": "user", "content": long_user},
+            {
+                "role": "assistant",
+                "reasoning": "  first reasoning step that is long enough to enter the segment cache cleanly  ",
+                "content": ["  ", "  Looking into it.  ", {"type": "text", "text": "\x1c"}],
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{\"q\": \"foo\", \"limit\": 5}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": {"path": "src/lib.rs"}}},
+                    {"id": 99, "type": "function", "function": {"name": "search", "arguments": "\n<function=search>\n<parameter=q>\nraw"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": 99, "content": "raw result"},
+            {"role": "tool", "tool_call_id": "c2", "content": long_tool},
+            {"role": "tool", "tool_call_id": "c1", "content": "first call result"},
+            {"role": "user", "content": "Now summarize what you found in detail across all files."},
+            {
+                "role": "assistant",
+                "reasoning_content": "second reasoning step that stays when preserve_thinking is false",
+                "content": "  Final summary answer with enough text to be cached as a segment too.  "
+            }
+        ]);
+
+        for effort in [Effort::XHigh, Effort::High, Effort::Low, Effort::Off] {
+            for preserve_thinking in [true, false] {
+                let opt = Options { effort, preserve_thinking };
+                let want = uncached.render_anchored(&msgs, Some(&tools_wrapped), opt).unwrap();
+                // First render (cold) and second render (warm) must match uncached exactly.
+                let got1 = cached.render_anchored(&msgs, Some(&tools_wrapped), opt).unwrap();
+                let got2 = cached.render_anchored(&msgs, Some(&tools_wrapped), opt).unwrap();
+                assert_eq!(got1, want, "cold mismatch for {opt:?}");
+                assert_eq!(got2, want, "warm mismatch for {opt:?}");
+                // without_cache_insert must also match exactly.
+                let got3 = without_cache_insert(|| cached.render_anchored(&msgs, Some(&tools_wrapped), opt).unwrap());
+                assert_eq!(got3, want, "no_insert mismatch for {opt:?}");
+            }
+        }
+        assert!(cached.tools_cache.as_ref().unwrap().lock().unwrap().hits > 0);
+    }
+
+    #[test]
+    fn default_cache_hits_past_8_large_turns_and_on_medium_turns() {
+        let chat = toy();
+        assert!(chat.seg_cache.is_some(), "segment cache must be enabled by default");
+        let cache = chat.seg_cache.as_ref().unwrap();
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+
+        // 16 large turns (>= 8192 bytes each): must not thrash past 8 entries.
+        let large_msgs: Vec<Value> = (0..16)
+            .map(|i| {
+                let text = format!("large-turn-{i:02}: {}", "abcdefghij0123456789\n".repeat(450));
+                assert!(text.len() >= 8192);
+                json!({"role": "user", "content": text})
+            })
+            .collect();
+        let large_val = Value::Array(large_msgs);
+        let (first_ids, _) = chat.render_anchored(&large_val, None, opt).unwrap();
+        assert_eq!(cache.len(), 16, "all 16 large turns must stay cached without 8-entry FIFO eviction");
+        let hits_before = cache.hits();
+        let (second_ids, _) = chat.render_anchored(&large_val, None, opt).unwrap();
+        assert_eq!(second_ids, first_ids);
+        assert_eq!(cache.hits() - hits_before, 16, "all 16 large turns must hit the cache on replay");
+
+        // 20 typical 1.5 KiB turns: must hit the default cache (SEG_CACHE_MIN <= 64).
+        let medium_msgs: Vec<Value> = (0..20)
+            .map(|i| {
+                let text = format!("medium-turn-{i:02}: {}", "The quick brown fox jumps.\n".repeat(60));
+                assert!((1024..2048).contains(&text.len()));
+                json!({"role": "user", "content": text})
+            })
+            .collect();
+        let medium_val = Value::Array(medium_msgs);
+        let (m1, _) = chat.render_anchored(&medium_val, None, opt).unwrap();
+        assert_eq!(cache.len(), 36, "all 16 large + 20 medium turns must remain cached");
+        let hits_before = cache.hits();
+        let (m2, _) = chat.render_anchored(&medium_val, None, opt).unwrap();
+        assert_eq!(m2, m1);
+        assert_eq!(cache.hits() - hits_before, 20, "all 20 medium turns must hit the cache on replay");
+    }
+
+    #[test]
+    fn seg_cache_lru_evicts_least_recently_used_under_budget() {
+        // Each 200-byte ASCII segment in toy() has ~200 bytes text + 800 bytes ids + node overhead (~1100 bytes).
+        let chat = toy().with_seg_cache_budget(2600);
+        let cache = chat.seg_cache.as_ref().unwrap();
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let seg = |tag: &str| format!("{tag}-{}", "x".repeat(200));
+        let (a, b, c) = (seg("A"), seg("B"), seg("C"));
+
+        chat.render(&json!([{"role": "user", "content": a}]), None, opt).unwrap();
+        chat.render(&json!([{"role": "user", "content": b}]), None, opt).unwrap();
+        assert_eq!(cache.len(), 2);
+
+        // Touch A so B becomes least-recently-used.
+        let hits_before = cache.hits();
+        chat.render(&json!([{"role": "user", "content": a}]), None, opt).unwrap();
+        assert_eq!(cache.hits(), hits_before + 1);
+
+        // Insert C: should evict B, keeping A and C.
+        chat.render(&json!([{"role": "user", "content": c}]), None, opt).unwrap();
+        assert_eq!(cache.len(), 2);
+
+        let hits_before = cache.hits();
+        chat.render(&json!([{"role": "user", "content": a}]), None, opt).unwrap();
+        assert_eq!(cache.hits(), hits_before + 1, "MRU entry A should still be cached");
+        chat.render(&json!([{"role": "user", "content": b}]), None, opt).unwrap();
+        assert_eq!(cache.hits(), hits_before + 1, "LRU entry B should have been evicted");
+    }
+
+    #[test]
+    fn tools_cache_respects_key_order_and_without_cache_insert() {
+        let chat = toy();
+        let uncached = toy().with_seg_cache(false);
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+        let t1: Value = serde_json::from_str(r#"[{"type":"function","function":{"name":"f","parameters":{"a":1,"b":2}}}]"#).unwrap();
+        let t2: Value = serde_json::from_str(r#"[{"type":"function","function":{"name":"f","parameters":{"b":2,"a":1}}}]"#).unwrap();
+        let t1_bare: Value = serde_json::from_str(r#"[{"name":"f","parameters":{"a":1,"b":2}}]"#).unwrap();
+
+        let ids1 = chat.render(&msgs, Some(&t1), opt).unwrap();
+        assert_eq!(ids1, uncached.render(&msgs, Some(&t1), opt).unwrap());
+        assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().entries.len(), 1);
+
+        // Bare form of t1 normalizes to the same wrapped JSON and hits the tools cache.
+        let ids1_bare = chat.render(&msgs, Some(&t1_bare), opt).unwrap();
+        assert_eq!(ids1_bare, ids1);
+        assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().hits, 1);
+
+        // Different key order must NOT collide with t1 and must match uncached output.
+        let ids2 = without_cache_insert(|| chat.render(&msgs, Some(&t2), opt).unwrap());
+        assert_eq!(ids2, uncached.render(&msgs, Some(&t2), opt).unwrap());
+        assert_ne!(ids1, ids2);
+        // without_cache_insert must not insert t2 into tools_cache.
+        assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn prefix_reuse_works_with_sharded_cache_and_concurrent_threads() {
+        let mut q = toy();
+        (q.par, q.prefix, q.par_min) = (true, true, 4096);
+        let base: String = (0..400).map(|i| format!("line {i} content with words.\n")).collect();
+        let extended = format!("{base}extra trailing ask for this turn.\n");
+        let before = PREFIX_REUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut got1 = Vec::new();
+        q.dt(&mut got1, &base).unwrap();
+        let mut got2 = Vec::new();
+        q.dt(&mut got2, &extended).unwrap();
+        let mut want2 = Vec::new();
+        Qwen4Chat::enc(&q.data, &mut want2, &extended).unwrap();
+        assert_eq!(got2, want2);
+        assert!(PREFIX_REUSED.load(std::sync::atomic::Ordering::Relaxed) > before, "expected prefix reuse across shards");
+
+        // Concurrent rendering on shared Qwen4Chat matches uncached output.
+        let shared = std::sync::Arc::new(toy());
+        let uncached = toy().with_seg_cache(false);
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let tools = json!([{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]);
+        let msgs = json!([
+            {"role": "user", "content": "shared-turn-payload ".repeat(80)},
+            {"role": "assistant", "reasoning_content": "plan ".repeat(30), "content": "answer ".repeat(80)},
+            {"role": "user", "content": "follow-up ".repeat(80)}
+        ]);
+        let expected = uncached.render_anchored(&msgs, Some(&tools), opt).unwrap();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let shared = std::sync::Arc::clone(&shared);
+                    let msgs = &msgs;
+                    let tools = &tools;
+                    let expected = &expected;
+                    s.spawn(move || {
+                        for _ in 0..10 {
+                            assert_eq!(shared.render_anchored(msgs, Some(tools), opt).unwrap(), *expected);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
