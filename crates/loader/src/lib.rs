@@ -299,9 +299,16 @@ impl Gguf {
             tensors.push(TensorInfo { name, dims, ty, offset, n_elements, n_bytes });
         }
 
-        let data_offset = r.pos.div_ceil(alignment) * alignment;
+        let data_offset = r.pos.checked_next_multiple_of(alignment).ok_or_else(|| bad("data offset overflows"))?;
         // Every tensor inside the file, none overlapping.
-        let mut spans: Vec<(u64, u64, usize)> = tensors.iter().enumerate().map(|(i, t)| (t.offset, t.offset + t.n_bytes, i)).collect();
+        let mut spans: Vec<(u64, u64, usize)> = tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let end = t.offset.checked_add(t.n_bytes).ok_or_else(|| bad(format!("tensor {}: offset + size overflows", t.name)))?;
+                Ok((t.offset, end, i))
+            })
+            .collect::<Result<Vec<_>>>()?;
         spans.sort_unstable();
         for w in spans.windows(2) {
             if w[0].1 > w[1].0 {
@@ -329,16 +336,18 @@ impl Gguf {
         let (mut infos, mut tensor_index, mut offset) = (Vec::with_capacity(tensors.len()), HashMap::new(), 0u64);
         for (name, dims, ty) in tensors {
             let (blk, sz) = ty.layout().ok_or_else(|| bad(format!("tensor {name}: unsupported type {}", ty.name())))?;
-            let n_elements: u64 = dims.iter().product();
+            let n_elements = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).ok_or_else(|| bad(format!("tensor {name}: element count overflows")))?;
             if dims.is_empty() || dims[0] % blk as u64 != 0 {
                 return Err(bad(format!("tensor {name}: dims {dims:?} do not fit {}", ty.name())));
             }
-            let n_bytes = n_elements / blk as u64 * sz as u64;
+            let n_bytes = (n_elements / blk as u64).checked_mul(sz as u64).ok_or_else(|| bad(format!("tensor {name}: byte size overflows")))?;
             if tensor_index.insert(name.clone(), infos.len()).is_some() {
                 return Err(bad(format!("duplicate tensor {name}")));
             }
+            let aligned = n_bytes.checked_next_multiple_of(DEFAULT_ALIGNMENT).ok_or_else(|| bad(format!("tensor {name}: aligned size overflows")))?;
+            let next_offset = offset.checked_add(aligned).ok_or_else(|| bad(format!("tensor {name}: offset overflows")))?;
             infos.push(TensorInfo { name, dims, ty, offset, n_elements, n_bytes });
-            offset += n_bytes.div_ceil(DEFAULT_ALIGNMENT) * DEFAULT_ALIGNMENT;
+            offset = next_offset;
         }
         Ok(Self { path, version: 3, metadata, tensors: infos, alignment: DEFAULT_ALIGNMENT, data_offset: 0, file_len: offset, meta_index, tensor_index, source: Source::Converted(read) })
     }
@@ -373,8 +382,9 @@ impl Gguf {
         }
         match &self.source {
             Source::File(f) => {
+                let file_offset = self.data_offset.checked_add(t.offset).and_then(|o| o.checked_add(start)).ok_or_else(|| bad(format!("read offset overflows for tensor {}", t.name)))?;
                 let mut buf = vec![0u8; len as usize];
-                f.read_exact_at(&mut buf, self.data_offset + t.offset + start)?;
+                f.read_exact_at(&mut buf, file_offset)?;
                 Ok(buf)
             }
             Source::Converted(read) => {
@@ -398,7 +408,9 @@ impl Gguf {
     /// Reads rows `[row, row + n)` (rows are `dims[0]` elements).
     pub fn read_rows(&self, t: &TensorInfo, row: u64, n: u64) -> Result<Vec<u8>> {
         let rb = t.row_bytes();
-        self.read_tensor_range(t, row * rb, n * rb)
+        let start = row.checked_mul(rb).ok_or_else(|| bad(format!("read row offset overflows for tensor {}", t.name)))?;
+        let len = n.checked_mul(rb).ok_or_else(|| bad(format!("read row length overflows for tensor {}", t.name)))?;
+        self.read_tensor_range(t, start, len)
     }
 
     /// (tensor count, total bytes) per type name.
@@ -419,7 +431,7 @@ impl Gguf {
             let used: u64 = self.tensors.iter().map(|t| t.n_bytes).sum();
             return (0, used);
         }
-        let data_len = self.file_len - self.data_offset;
+        let data_len = self.file_len.saturating_sub(self.data_offset);
         let used: u64 = self.tensors.iter().map(|t| t.n_bytes).sum();
         (data_len.saturating_sub(used), data_len)
     }
@@ -523,6 +535,9 @@ mod tests {
             ("unknown type", build(&[], &[("w", &[64], 77, 0)], &[0u8; 100])),
             ("partial block", build(&[], &[("w", &[48], 8, 0)], &[0u8; 100])),
             ("dims overflow", build(&[], &[("w", &[1 << 40, 1 << 40], 0, 0)], &[0u8; 100])),
+            ("offset overflow", build(&[], &[("w", &[8], 0, u64::MAX - 31)], &[0u8; 32])),
+            ("wrapped span overlap", build(&[], &[("a", &[8], 0, 0), ("b", &[8], 0, u64::MAX - 31)], &[0u8; 64])),
+            ("zero-len past eof", build(&[], &[("w", &[0], 0, u64::MAX - 31)], &[0u8; 32])),
             ("huge string", {
                 let mut f = build(&[], &[], &[]);
                 f.truncate(24);
@@ -536,5 +551,37 @@ mod tests {
             assert!(Gguf::open(&p).is_err(), "{what} must be rejected");
             std::fs::remove_file(p).ok();
         }
+    }
+
+    #[test]
+    fn coverage_and_checked_helpers_handle_edge_cases() {
+        // Zero-tensor unpadded file: 24-byte header has data_offset = 32 > file_len = 24.
+        let mut unpadded = Vec::new();
+        unpadded.extend_from_slice(MAGIC);
+        unpadded.extend_from_slice(&3u32.to_le_bytes());
+        unpadded.extend_from_slice(&0u64.to_le_bytes());
+        unpadded.extend_from_slice(&0u64.to_le_bytes());
+        let p = write_tmp(&unpadded, "unpadded_empty");
+        let g = Gguf::open(&p).unwrap();
+        assert_eq!(g.coverage(), (0, 0));
+        std::fs::remove_file(p).ok();
+
+        // Gguf::converted rejects overflowing dims and byte sizes.
+        let dummy_read: TensorFn = Box::new(|_| Ok(Vec::new()));
+        assert!(Gguf::converted(PathBuf::from("m"), vec![], vec![("w".into(), vec![1 << 40, 1 << 40], GgmlType::F32)], dummy_read).is_err());
+        let dummy_read: TensorFn = Box::new(|_| Ok(Vec::new()));
+        assert!(Gguf::converted(PathBuf::from("m"), vec![], vec![("w".into(), vec![u64::MAX / 2], GgmlType::F32)], dummy_read).is_err());
+
+        // Gguf::read_rows and Gguf::read_tensor_range reject overflowing offsets/lengths.
+        let file = build(&[], &[("w", &[8], 0, 0)], &[0u8; 32]);
+        let p = write_tmp(&file, "read_overflow");
+        let g = Gguf::open(&p).unwrap();
+        let w = g.tensor("w").unwrap();
+        assert!(g.read_rows(w, u64::MAX, 1).is_err());
+        assert!(g.read_rows(w, 0, u64::MAX).is_err());
+        let mut bad_t = w.clone();
+        bad_t.offset = u64::MAX;
+        assert!(g.read_tensor_range(&bad_t, 0, 4).is_err());
+        std::fs::remove_file(p).ok();
     }
 }
