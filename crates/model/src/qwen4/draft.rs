@@ -19,6 +19,7 @@
 //! never race a kernel.
 
 use super::draft_ref::DraftSpec;
+use super::hostpark::{Extent, HostStore};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
@@ -912,6 +913,11 @@ impl GpuDraft {
         (2 * self.spec.layers, self.ring as usize * self.spec.kv_heads * self.spec.head_dim)
     }
 
+    /// Lengths of the live context ring buffers (each layer's K, then each layer's V).
+    pub fn ring_lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.kc.iter().chain(&self.vc).map(DeviceBuffer::len)
+    }
+
     /// KV-1: puts another conversation's context ring (K and V per layer) and the proposal graph captured on it in place of the
     /// current ones, which `ring` and `graph` then hold.
     pub fn exchange(&mut self, ring: &mut (Vec<DeviceBuffer<f32>>, Vec<DeviceBuffer<f32>>), graph: &mut Option<astral_gpu::GraphExec>) {
@@ -933,6 +939,21 @@ impl GpuDraft {
         }
         for (d, s) in self.kc.iter_mut().chain(self.vc.iter_mut()).zip(src) {
             d.copy_from_device_async(s, st)?;
+        }
+        Ok(())
+    }
+
+    /// Q4-24: the context ring back directly from host extents in `hs` (each layer's K, then each layer's V), on `st`.
+    pub fn load_ring_from_host(&mut self, st: &Stream, hs: &HostStore, parts: &[(Extent, usize)]) -> Result<()> {
+        self.drop_bank();
+        if parts.len() != self.kc.len() + self.vc.len() {
+            return Err(bad(format!("host ring copy of {} buffers for {} layers", parts.len(), self.kc.len())));
+        }
+        for (d, &(e, elems)) in self.kc.iter_mut().chain(self.vc.iter_mut()).zip(parts) {
+            if elems != d.len() {
+                return Err(bad(format!("host ring part of {elems} elements for {}", d.len())));
+            }
+            d.copy_range_from_host_async(0, hs.mem(e.chunk)?, e.off, elems, st)?;
         }
         Ok(())
     }
