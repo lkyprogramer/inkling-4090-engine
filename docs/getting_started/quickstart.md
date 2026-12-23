@@ -1,14 +1,57 @@
 # Quickstart
 
-This guide serves Inkling 2 Mini with its DSpark draft and sends requests to it.
+This guide covers building for an RTX 4090 (`sm_89`) and serving both **Qwen4-35B-A3B** (`astral serve-qwen4` and `examples/qwen4_rtx4090_serve.sh`) and **Inkling 2 Mini** (`astral serve`).
 
-## 1. Get the model files
+## Qwen4-35B-A3B on RTX 4090
+
+### 1. Build for RTX 4090 (`sm_89`)
+
+Compile `astral` targeting Ada Lovelace (`sm_89`) and verify the CUDA kernels on your GPU:
+
+```bash
+ASTRAL_CUDA_ARCHS=89 cargo build --release
+./target/release/astral selftest
+```
+
+### 2. Start the server
+
+For the measured production RTX 4090 configuration (dense Q8_0 / 6-bit, IQ3_S routed experts, FP8 K/V, DFlash2 draft, 206,848-token context, session caching, and `ASTRAL_CLAMP_MAX_TOKENS=1`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
+
+```bash
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+The script expects `$MODELS` to contain `qwen4-nvfp4/`, `qwen4-dflash2/`, `qwen4-gsq-rco/`, and `swift-attn/` (see the header comments in [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh) and the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md)). Any trailing flags (such as `--host`, `--port`, or `--name`) are forwarded to `astral serve-qwen4`.
+
+To launch `astral serve-qwen4` directly with custom options:
+
+```bash
+./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 --draft /path/to/qwen4-dflash2 --ctx 8192 --tmax 128
+```
+
+Pass `--no-draft` instead of `--draft <dir>` to serve without speculative decoding. Defaults are `--ctx 8192`, `--tmax 128`, `--host 0.0.0.0`, `--port 8000`, `--name qwen4-35b-a3b`, and `--queue 64`. See the [Qwen4-35B-A3B server reference](../serving/openai_compatible_server.md#qwen4-35b-a3b) for all options and environment variables.
+
+### 3. Send a request
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "What is 17 * 23?"}], "max_tokens": 400}'
+```
+
+Check readiness with `GET /ready` (`200 ready` when the server can accept work, `503` when the queue is full).
+
+---
+
+## Inkling 2 Mini
+
+### 1. Get the model files
 
 Astral runs Inkling 2 Mini from its native checkpoint directory: the safetensors weights, the tokenizer (`tokenizer.json`), the configuration (`config.json`, with `mtp_config`) and the DSpark draft (`mtp.safetensors`).
 
 A GGUF file of the model works too: pass it as the model and the checkpoint directory with `--checkpoint`, for the tokenizer and the draft.
 
-## 2. Start the server
+### 2. Start the server
 
 ```bash
 ./target/release/astral serve Inkling-2-Mini/
@@ -22,7 +65,7 @@ astral: serving inkling-2-mini on http://0.0.0.0:8000 (context 8192, DSpark draf
 
 Add `--no-draft` to serve without speculative decoding. See the [server reference](../serving/openai_compatible_server.md) for every option.
 
-## 3. Send a request
+### 3. Send a request
 
 With `curl`:
 

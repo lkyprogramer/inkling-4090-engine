@@ -25,7 +25,8 @@ astral serve <model> [options]
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check |
+| `GET` | `/health` | Liveness check (`200` `ok`) |
+| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the request queue is full |
 | `GET` | `/v1/models` | The served model and its context length |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
@@ -38,7 +39,11 @@ astral serve <model> [options]
 | `model` | both | Required; must match the served model id (`--name`), otherwise returns `404` with `model_not_found` |
 | `messages` | chat | System, user, assistant and tool messages; text content parts |
 | `prompt` | completions | A string, a list of token ids, or a one-element list of either |
-| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Exceeding remaining context returns `400` with `context_length_exceeded` unless `ASTRAL_CLAMP_MAX_TOKENS=1` |
+| `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Exceeding the remaining context returns `400` with `context_length_exceeded` unless `ASTRAL_CLAMP_MAX_TOKENS=1` is set, which clamps the value to the remaining room (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
+| `temperature` | both | Number in `[0, 2]` (default `0`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-3` fall back to greedy decoding |
+| `top_p` | both | Number in `[0, 1]` (default `1`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-6` fall back to greedy decoding |
+| `top_k` | both | Positive integer applied before `top_p` when sampling (`0`, `-1`, or absent/null disables it); invalid values return HTTP `400` |
+| `seed` | both | Integer seed for reproducible sampling; non-integers return HTTP `400` |
 | `stream` | both | Boolean (`true`/`false`); Server-Sent Events, as the OpenAI API |
 | `stream_options.include_usage` | both | Boolean; emits a final chunk with token usage |
 | `stop` | both | String or list of strings; the text stops before the first match |
@@ -53,9 +58,11 @@ Boolean flags (`stream`, `ignore_eos`, `speculative`, `stream_options.include_us
 
 Unsupported OpenAI parameters return `400` (`unsupported_value`) with `param` naming the field when set to non-default values: `response_format` (anything other than `{"type": "text"}`), `n` (anything other than `1`), non-zero `frequency_penalty` or `presence_penalty`, non-empty `logit_bias`, `logprobs` (other than `false`, or `0` on `/v1/completions`), non-zero `top_logprobs`, and `parallel_tool_calls: false`. Explicit no-op defaults (`n: 1`, `frequency_penalty: 0`, `presence_penalty: 0`, `logprobs: false`, `response_format: {"type": "text"}`) and benign hint fields (`user`, `metadata`, etc.) are accepted.
 
+Sampling is active for both Inkling 2 Mini (`astral serve`) and Qwen4-35B-A3B (`astral serve-qwen4`). Requests default to greedy decoding unless sampling is enabled (`temperature >= 1e-3` and `top_p >= 1e-6`; for Qwen4 chat, `ASTRAL_Q4_DEFAULT_SAMPLING=1` supplies the release defaults when sampling parameters are omitted).
+
 ## Responses
 
-Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Every response carries `usage`.
+Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Non-streaming responses always include `usage`; streaming responses emit a final `usage` chunk only when `stream_options.include_usage` is `true`.
 
 ### SSE keepalives
 
@@ -91,7 +98,6 @@ Common HTTP statuses and string `error.code` values:
 
 ## Current limitations
 
-- Decoding is greedy unless `temperature > 0` (then `top_p`, `seed`, and on Qwen4 `top_k` apply).
 - Text input only; image parts are rejected.
 - Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
 
