@@ -169,13 +169,88 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
 
 /// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
 const SPARE_CONNECTIONS: usize = 32;
+/// Slots reserved from `SPARE_CONNECTIONS` for fast `/health` and `/ready` probes when normal pre-request readers are saturated.
+const FAST_PROBE_CONNECTIONS: usize = 8;
+/// Maximum concurrent connections in the normal pre-request reading phase (strictly below the global connection limit).
+const MAX_HEAD_READERS: usize = SPARE_CONNECTIONS - FAST_PROBE_CONNECTIONS;
+/// Short head/body timeout applied on the reserved fast-probe lane so idle sockets cannot hold reserved slots.
+const FAST_HEAD_READ_TIME: Duration = Duration::from_millis(250);
 
-/// A connection slot, given back when its thread ends (or is never started).
+/// A counted slot, given back when its holder ends (or its thread is never started).
 struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        if counter.fetch_add(1, Ordering::Relaxed) >= limit {
+            counter.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self(counter.clone()))
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ListenLimits {
+    open: usize,
+    reading: usize,
+    fast_reading: usize,
+    head_time: Duration,
+    body_time: Duration,
+    fast_head_time: Duration,
+}
+
+impl ListenLimits {
+    fn for_queue(queue: usize) -> Self {
+        let open = queue.saturating_add(SPARE_CONNECTIONS);
+        let reading = MAX_HEAD_READERS.min(open.saturating_sub(1));
+        let fast_reading = FAST_PROBE_CONNECTIONS.min(open.saturating_sub(reading));
+        Self { open, reading, fast_reading, head_time: http::HEAD_READ_TIME, body_time: http::READ_TIME, fast_head_time: FAST_HEAD_READ_TIME }
+    }
+}
+
+#[derive(Default)]
+struct ListenCounters {
+    open: Arc<AtomicUsize>,
+    reading: Arc<AtomicUsize>,
+    fast_reading: Arc<AtomicUsize>,
+}
+
+fn reject_busy(stream: &mut TcpStream) {
+    // Answered on the accepting thread: a client that does not read must not hold it up.
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let _ = http::respond_error(stream, 503, "server busy: too many connections");
+}
+
+fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, counters: &ListenCounters, stop: Option<Arc<AtomicBool>>) {
+    for conn in listener.incoming() {
+        if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let Ok(mut stream) = conn else { continue };
+        let Some(open_slot) = Slot::try_acquire(&counters.open, limits.open) else {
+            reject_busy(&mut stream);
+            continue;
+        };
+        let (read_slot, head_time, body_time, fast_only) = if let Some(slot) = Slot::try_acquire(&counters.reading, limits.reading) {
+            (slot, limits.head_time, limits.body_time, false)
+        } else if let Some(slot) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
+            (slot, limits.fast_head_time, limits.fast_head_time, true)
+        } else {
+            drop(open_slot);
+            reject_busy(&mut stream);
+            continue;
+        };
+        let app = app.clone();
+        let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
+            let _open_slot = open_slot;
+            let _ = handle_connection(&app, stream, Some(read_slot), head_time, body_time, fast_only);
+        });
     }
 }
 
@@ -184,24 +259,8 @@ fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<(
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
-    let limit = queue.saturating_add(SPARE_CONNECTIONS);
-    let open = Arc::new(AtomicUsize::new(0));
-    for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        if open.fetch_add(1, Ordering::Relaxed) >= limit {
-            open.fetch_sub(1, Ordering::Relaxed);
-            // Answered on the accepting thread: a client that does not read must not hold it up.
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = http::respond_error(&mut stream, 503, "server busy: too many connections");
-            continue;
-        }
-        let slot = Slot(open.clone());
-        let app = app.clone();
-        let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
-            let _slot = slot;
-            let _ = handle(&app, stream);
-        });
-    }
+    let counters = ListenCounters::default();
+    serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
     Ok(())
 }
 
@@ -212,15 +271,32 @@ fn now() -> u64 {
 /// How long a write may wait for a client that does not read before the client counts as gone.
 const WRITE_TIME: Duration = Duration::from_secs(120);
 
-fn handle(app: &App, mut stream: TcpStream) -> std::io::Result<()> {
+#[cfg(test)]
+fn handle(app: &App, stream: TcpStream) -> std::io::Result<()> {
+    handle_connection(app, stream, None, http::HEAD_READ_TIME, http::READ_TIME, false)
+}
+
+fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, head_time: Duration, body_time: Duration, fast_only: bool) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(WRITE_TIME));
-    let req = match http::read_request(&stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
-        Err(http::ReadError::Io(e)) => return Err(e),
+    let req = {
+        // Drop the pre-request reading guard as soon as read_request finishes (success, EOF, refused, or I/O error).
+        let _read_slot = read_slot;
+        match http::read_request_with_timeouts(&stream, head_time, body_time) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
+            Err(http::ReadError::Io(e)) => return Err(e),
+        }
     };
+    if fast_only {
+        return match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => http::respond(&mut stream, 200, "text/plain", b"ok"),
+            ("GET", "/ready") if app.engine.ready() => http::respond(&mut stream, 200, "text/plain", b"ready"),
+            ("GET", "/ready") => http::respond_error(&mut stream, 503, "server busy: request queue is full"),
+            _ => http::respond_error(&mut stream, 503, "server busy: too many connections"),
+        };
+    }
     if req.method == "OPTIONS" {
         return http::respond(&mut stream, 200, "text/plain", b"");
     }
@@ -1264,5 +1340,127 @@ mod tests {
         let bad = json!({"temperature": 3});
         let (f, _) = crate::responses::release_sampling(|k| bad.get(k));
         assert!(sampling(&f, || 7).is_err());
+    }
+
+    fn test_app() -> (super::Arc<super::App>, super::engine::JobReceiver) {
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
+        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None });
+        (app, jobs)
+    }
+
+    fn wait_for(timeout: super::Duration, cond: impl Fn() -> bool) {
+        let deadline = super::Instant::now() + timeout;
+        while !cond() {
+            assert!(super::Instant::now() < deadline, "condition not met within {timeout:?}");
+            std::thread::sleep(super::Duration::from_millis(5));
+        }
+    }
+
+    fn send_raw(addr: std::net::SocketAddr, req: &[u8]) -> String {
+        use std::io::{Read, Write};
+        let mut s = super::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        s.write_all(req).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn idle_sockets_cannot_starve_health_probes() {
+        use std::sync::atomic::Ordering;
+
+        let (app, _jobs) = test_app();
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 8,
+            reading: 3,
+            fast_reading: 2,
+            head_time: super::Duration::from_millis(250),
+            body_time: super::Duration::from_secs(5),
+            fast_head_time: super::Duration::from_millis(120),
+        };
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let counters = counters.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        // Saturate the normal pre-request reading pool with idle sockets.
+        let idle: Vec<_> = (0..limits.reading).map(|_| super::TcpStream::connect(addr).unwrap()).collect();
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == limits.reading);
+        assert_eq!(counters.open.load(Ordering::Relaxed), limits.reading);
+
+        // Health and readiness probes still succeed immediately via the reserved fast-probe lane.
+        let health = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n") && health.ends_with("\r\n\r\nok"), "{health}");
+        let ready = send_raw(addr, b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ready.starts_with("HTTP/1.1 200 OK\r\n") && ready.ends_with("\r\n\r\nready"), "{ready}");
+
+        // Non-probe routes on the reserved fast-probe lane are rejected with 503 while normal readers are saturated.
+        let models = send_raw(addr, b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(models.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{models}");
+
+        // Idle sockets time out at head_time and release both reading and open slots.
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0);
+        drop(idle);
+
+        // Normal routes work again once the idle sockets have timed out.
+        let models = send_raw(addr, b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(models.starts_with("HTTP/1.1 200 OK\r\n"), "{models}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pre_request_guard_releases_on_all_read_outcomes() {
+        use std::sync::atomic::Ordering;
+
+        let (app, _jobs) = test_app();
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 8,
+            reading: 4,
+            fast_reading: 2,
+            head_time: super::Duration::from_millis(80),
+            body_time: super::Duration::from_secs(5),
+            fast_head_time: super::Duration::from_millis(80),
+        };
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let counters = counters.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        // 1. Ok(Some): normal request.
+        let ok = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+
+        // 2. Ok(None): client connects and closes immediately.
+        drop(super::TcpStream::connect(addr).unwrap());
+
+        // 3. Err(ReadError::Refused): malformed request returns 400.
+        let bad = send_raw(addr, b"BADREQUEST\r\n\r\n");
+        assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}");
+
+        // 4. Err(ReadError::Io): idle socket times out at head_time.
+        let idle = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0);
+        drop(idle);
+        assert_eq!(counters.fast_reading.load(Ordering::Relaxed), 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
     }
 }
