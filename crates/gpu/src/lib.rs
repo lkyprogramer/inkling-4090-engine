@@ -196,7 +196,8 @@ pub struct Context {
     /// is fixed; `pdl` can be switched off per phase (e.g. prefill).
     pdl_supported: bool,
     pdl: std::sync::atomic::AtomicBool,
-    /// Q4-17e: the open [`BumpScope`]'s range, if any; [`DeviceBuffer::zeroed`] carves from it.
+    /// Q4-17e: the open [`BumpScope`]'s range, if any; allocating [`DeviceBuffer`] constructors
+    /// (`zeroed`, `from_slice`, `from_slice_zero_padded`) carve from it.
     bump: std::sync::Mutex<Option<Arc<Bump>>>,
 }
 
@@ -229,8 +230,9 @@ impl Bump {
     }
 }
 
-/// Q4-17e: while it lives, every [`DeviceBuffer::zeroed`] in its context (so every upload) comes from one
-/// [`Bump`] range; dropping it (or [`BumpScope::finish`]) ends the scope. The buffers keep the range alive.
+/// Q4-17e: while it lives, every allocating [`DeviceBuffer`] constructor (`zeroed`, `from_slice`,
+/// `from_slice_zero_padded`) in its context comes from one [`Bump`] range; dropping it (or
+/// [`BumpScope::finish`]) ends the scope. The buffers keep the range alive.
 pub struct BumpScope {
     ctx: Arc<Context>,
     bump: Arc<Bump>,
@@ -390,10 +392,18 @@ pub struct DeviceBuffer<T: DeviceCopy> {
     _t: PhantomData<T>,
 }
 
+fn checked_alloc_bytes<T>(len: usize) -> Result<usize> {
+    len.checked_mul(size_of::<T>()).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))
+}
+
+fn checked_padded_len(data_len: usize, pad_len: usize) -> Result<usize> {
+    data_len.checked_add(pad_len).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))
+}
+
 impl<T: DeviceCopy> DeviceBuffer<T> {
-    /// Allocates `len` elements and zero-fills them.
-    pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self> {
-        let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| AstralError::Invalid("allocation size overflows usize".into()))?;
+    /// Allocates `len` uninitialized elements from the active [`BumpScope`] or `cuMemAlloc_v2`.
+    fn alloc_uninit(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        let bytes = checked_alloc_bytes::<T>(len)?;
         ctx.bind()?;
         let d = drv()?;
         let mut ptr = 0;
@@ -405,9 +415,16 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             check("cuMemAlloc_v2", unsafe { (d.fns.cuMemAlloc_v2)(&mut ptr, bytes) })?;
         }
         let backing = bump.map(|b| b as Arc<dyn std::any::Any + Send + Sync>);
-        let buf = Self { ptr, len, ctx: ctx.clone(), backing, _t: PhantomData };
+        Ok(Self { ptr, len, ctx: ctx.clone(), backing, _t: PhantomData })
+    }
+
+    /// Allocates `len` elements and zero-fills them.
+    pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self> {
+        let buf = Self::alloc_uninit(ctx, len)?;
+        let bytes = buf.bytes();
         if bytes > 0 {
-            // SAFETY: `ptr` is a live allocation of `bytes` bytes.
+            let d = drv()?;
+            // SAFETY: `buf.ptr` is a live allocation of `bytes` bytes.
             check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(buf.ptr, 0, bytes) })?;
             // cuMemsetD8 on device memory is asynchronous on the legacy stream, which does not
             // order with Astral's CU_STREAM_NON_BLOCKING streams: wait so a later kernel cannot
@@ -435,9 +452,36 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     }
 
     pub fn from_slice(ctx: &Arc<Context>, data: &[T]) -> Result<Self> {
-        let mut b = Self::zeroed(ctx, data.len())?;
+        let mut b = Self::alloc_uninit(ctx, data.len())?;
         b.copy_from_slice(data)?;
         Ok(b)
+    }
+
+    /// Allocates `data.len() + pad_len` elements, copies `data` into the prefix, and zero-fills
+    /// only the `pad_len` trailing elements.
+    pub fn from_slice_zero_padded(ctx: &Arc<Context>, data: &[T], pad_len: usize) -> Result<Self> {
+        let total = checked_padded_len(data.len(), pad_len)?;
+        let buf = Self::alloc_uninit(ctx, total)?;
+        let data_bytes = std::mem::size_of_val(data);
+        let pad_bytes = pad_len * size_of::<T>();
+        if data_bytes == 0 && pad_bytes == 0 {
+            return Ok(buf);
+        }
+        let d = drv()?;
+        if data_bytes > 0 {
+            // SAFETY: `buf` holds `data_bytes + pad_bytes` live bytes; `data` is valid for `data_bytes` reads.
+            check("cuMemcpyHtoD_v2", unsafe { (d.fns.cuMemcpyHtoD_v2)(buf.ptr, data.as_ptr() as *const c_void, data_bytes) })?;
+        }
+        if pad_bytes > 0 {
+            let tail = buf.ptr + data_bytes as u64;
+            // SAFETY: `tail` points to the trailing `pad_bytes` bytes of the live allocation `buf`.
+            check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(tail, 0, pad_bytes) })?;
+        }
+        // Both cuMemcpyHtoD_v2 (from pageable memory) and cuMemsetD8_v2 run on the legacy stream,
+        // which does not order with Astral's CU_STREAM_NON_BLOCKING streams: wait once so all
+        // uploaded and zero-padded bytes are visible before any non-blocking stream reads `buf`.
+        sync_legacy_stream(d)?;
+        Ok(buf)
     }
 
     /// Synchronous host-to-device copy. `data.len()` must equal `self.len()`.
@@ -1200,4 +1244,20 @@ impl Function {
 /// Converts a reference to a kernel-parameter pointer for [`Function::launch`].
 pub fn param<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_alloc_bytes, checked_padded_len};
+    use astral_core::AstralError;
+
+    #[test]
+    fn checked_size_helpers_reject_overflow() {
+        assert_eq!(checked_alloc_bytes::<u8>(0).unwrap(), 0);
+        assert_eq!(checked_alloc_bytes::<u32>(16).unwrap(), 64);
+        assert!(matches!(checked_alloc_bytes::<u32>(usize::MAX / 2), Err(AstralError::Invalid(_))));
+        assert_eq!(checked_padded_len(0, 0).unwrap(), 0);
+        assert_eq!(checked_padded_len(128, 16).unwrap(), 144);
+        assert!(matches!(checked_padded_len(1, usize::MAX), Err(AstralError::Invalid(_))));
+    }
 }
