@@ -1354,7 +1354,7 @@ struct Scratch {
     choice_part: DeviceBuffer<u32>,
     /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]) and their per-row
     /// spans, allocated at first use.
-    cand: Option<(DeviceBuffer<u32>, DeviceBuffer<f32>)>,
+    cand: Option<Cand>,
     /// S4-a (`ASTRAL_Q4_SAMPLE_SEL=1`, default off): [`Session::cand_rows`] through `Qwen4Ops::sample_sel` (one host round
     /// trip), and its scratch, output and row count, allocated at first use.
     sample_sel: bool,
@@ -1709,6 +1709,7 @@ struct Record {
 struct Lazy {
     rows: Qwen4Rows,
     tab: DeviceBuffer<u64>,
+    tab_pin: PinnedBuffer<u64>,
     /// The rows of the last verify, and those of the next.
     rec: [LazyRec; 2],
     last: usize,
@@ -1790,6 +1791,7 @@ impl Lazy {
         Ok(Some(Self {
             rows: Qwen4Rows::new(reg)?,
             tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
+            tab_pin: PinnedBuffer::zeroed(ctx, TABLE_WORDS)?,
             rec: [rec()?, rec()?],
             last: 0,
             nth: 0,
@@ -2350,12 +2352,22 @@ fn raw_tail_scatter_ops(pos: u32, compress: usize, index_head_dim: usize, ring_r
 pub const SAMPLE_CAP: usize = 4096;
 /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the most `astral_q4_sample_cand` launches [`Session::cand_rows`] makes.
 pub const SAMPLE_TRIES: usize = 10;
+/// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): candidate buffer, per-row spans, and reusable pinned staging buffers for [`Session::cand_rows`].
+struct Cand {
+    buf: DeviceBuffer<u32>,
+    spans: DeviceBuffer<f32>,
+    spans_pin: PinnedBuffer<f32>,
+    head_pin: PinnedBuffer<u32>,
+    body_pin: PinnedBuffer<u32>,
+}
+
 /// S4-a: the selection's scratch and output for up to `rows` rows, the head of the output on the host (its first `3 rows` words and
 /// [`CAND_PAIRS`] pairs, copied behind the kernels), and what the last selection launched ahead was for (rows, span bits, top_k).
 struct CandSel {
     sel: DeviceBuffer<u32>,
     out: DeviceBuffer<u32>,
     host: PinnedBuffer<u8>,
+    body_pin: Option<PinnedBuffer<u32>>,
     rows: usize,
     ahead: Option<(usize, u32, usize)>,
 }
@@ -3204,6 +3216,14 @@ impl PrefillRun {
     }
 }
 
+/// Reusable page-locked host staging buffers for stream-ordered async transfers on `Session::stream`.
+struct SessionPin {
+    emb: PinnedBuffer<u16>,
+    ple: PinnedBuffer<u8>,
+    pos: PinnedBuffer<i32>,
+    choice: PinnedBuffer<i32>,
+}
+
 pub struct Session {
     pub w: Weights,
     stream: Stream,
@@ -3230,6 +3250,8 @@ pub struct Session {
     dfeed_first: usize,
     /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`, with PF_OVERLAP): page-locked copies of the staged embedding and PLE rows (`tmax` rows each).
     pf_pin: Option<(PinnedBuffer<u16>, PinnedBuffer<u8>)>,
+    /// Reusable page-locked host staging buffers for stream-ordered async uploads and greedy readback.
+    pin: SessionPin,
     s: Scratch,
     pub capacity: u32,
     pub pos: u32,
@@ -3577,6 +3599,12 @@ impl Session {
             true => Some((PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?, PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?)),
             false => None,
         };
+        let pin = SessionPin {
+            emb: PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?,
+            ple: PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?,
+            pos: PinnedBuffer::zeroed(ctx, sc.tmax.div_ceil(SPARSE_ROWS))?,
+            choice: PinnedBuffer::zeroed(ctx, lmax)?,
+        };
         // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
         let commit_mode = match std::env::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
             None | Some("1") => CommitMode::StateOnly,
@@ -3611,6 +3639,7 @@ impl Session {
             dfeed_skip: false,
             dfeed_first: 0,
             pf_pin,
+            pin,
             s: sc,
             capacity,
             pos: 0,
@@ -4860,18 +4889,26 @@ impl Session {
 
     /// Q4-14: [`Session::verify`] returning only each row's greedy choice (see [`Session::gpu_greedy`]).
     pub fn verify_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
-        let t = self.verify_launch(tokens)?;
-        self.greedy_rows(t)
+        if !self.gpu_greedy {
+            let t = self.verify_launch(tokens)?;
+            return self.greedy_rows(t);
+        }
+        let t = self.verify_launch_with(tokens, true)?;
+        Ok(self.pin.choice.as_slice()[..t].iter().map(|&c| c as u32).collect())
     }
 
     fn verify_launch(&mut self, tokens: &[u32]) -> Result<usize> {
+        self.verify_launch_with(tokens, false)
+    }
+
+    fn verify_launch_with(&mut self, tokens: &[u32], greedy: bool) -> Result<usize> {
         self.usable()?;
         let t = tokens.len();
         if t == 0 || t > self.s.lmax {
             return Err(bad(format!("verify of {t} tokens: 1..={} (lmax)", self.s.lmax)));
         }
         if self.lazy_on() {
-            return self.verify_lazy(tokens);
+            return self.verify_lazy_with(tokens, greedy);
         }
         self.settle()?;
         let step = self.txn.begin(t as u64 - 1).map_err(txn_err)?;
@@ -4891,9 +4928,13 @@ impl Session {
             r.rows = 0;
         }
         self.recording = state_only;
-        let run = self.launch(tokens, t, None, None, None);
+        let run = self.launch_queued(tokens, t, None, None, None);
         self.recording = false;
         run?;
+        if greedy && self.gpu_greedy {
+            self.enqueue_greedy_rows(t)?;
+        }
+        self.finish_launch(t)?;
         if let (true, Some(r)) = (state_only, self.rec.as_mut()) {
             r.rows = t;
         }
@@ -5362,7 +5403,7 @@ impl Session {
     }
 
     /// KV-3: [`Session::verify_launch`] without a snapshot: the kept rows of the step before update the state first, the step's own do not.
-    fn verify_lazy(&mut self, tokens: &[u32]) -> Result<usize> {
+    fn verify_lazy_with(&mut self, tokens: &[u32], greedy: bool) -> Result<usize> {
         let t = tokens.len();
         if self.pos as usize + t > self.capacity as usize {
             return Err(bad(format!("verify of {t} tokens at {} (capacity {})", self.pos, self.capacity)));
@@ -5383,11 +5424,16 @@ impl Session {
         self.taps_nth += 1;
         self.upload(tokens)?;
         let seg = self.seg(None, t as u32)?;
+        let tab = rows_table(&[seg])?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab.copy_prefix_from_slice(&rows_table(&[seg])?)?;
+        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
         let write = 1 - z.last;
         self.run_lazy((t, write, 1))?;
         self.cands_ahead(t)?;
+        if greedy && self.gpu_greedy {
+            self.enqueue_greedy_rows(t)?;
+        }
         self.stream.synchronize()?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         (z.last, z.nth, z.open, z.history) = (write, z.nth + 1, true, history);
@@ -5453,8 +5499,10 @@ impl Session {
     }
 
     fn settle_segs(&mut self, segs: &[Seg], n: u32) -> Result<()> {
+        let tab = rows_table(segs)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab.copy_prefix_from_slice(&rows_table(segs)?)?;
+        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
         let last = z.last;
         self.run_lazy((0, last, n))?;
         self.stream.synchronize()
@@ -5638,12 +5686,16 @@ impl Session {
         }
         // Rows a prefill copied ahead are overwritten here.
         self.staged = self.staged.take().filter(|s| !s.preloaded);
-        self.s.emb.copy_prefix_from_slice(&emb)?;
+        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
         if !ple.is_empty() {
-            self.s.ple_rows.copy_prefix_from_slice(&ple)?;
+            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(&ple);
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
         }
+        let tab = rows_table(&segs)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab.copy_prefix_from_slice(&rows_table(&segs)?)?;
+        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
         let write = 1 - z.last;
         self.run_lazy((rows, write, SEGS_MAX as u32))?;
         self.cands_ahead(rows)?;
@@ -5871,13 +5923,20 @@ impl Session {
         // Q4-21 (ASTRAL_Q4_PF_PIN=1): rows staged for these tokens were copied after the previous launch, on its stream (nothing
         // writes emb or ple_rows but this function and that copy, and a launch that took the staged rows for other tokens drops them).
         if !st.preloaded {
-            self.s.emb.copy_prefix_from_slice(&st.emb)?;
+            let el = st.emb.len();
+            self.pin.emb.as_mut_slice()[..el].copy_from_slice(&st.emb);
+            self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, el, &self.stream)?;
             if let Some(b) = &st.ple {
-                self.s.ple_rows.copy_prefix_from_slice(b)?;
+                let pl = b.len();
+                self.pin.ple.as_mut_slice()[..pl].copy_from_slice(b);
+                self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, pl, &self.stream)?;
             }
         }
         self.ple_history = st.hist_out;
-        self.s.pos.copy_prefix_from_slice(&row_positions(self.pos, tokens.len()))
+        let rp = row_positions(self.pos, tokens.len());
+        let rl = rp.len();
+        self.pin.pos.as_mut_slice()[..rl].copy_from_slice(&rp);
+        self.s.pos.copy_prefix_from_pinned_async(&self.pin.pos, rl, &self.stream)
     }
 
     /// `ASTRAL_Q4_ROW_MAP=1`: maps the embedding table's and the PLE table's files, so that a decode round's rows are copied from the page
@@ -6007,6 +6066,13 @@ impl Session {
     /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`); with
     /// `dump`, the listed layers' inputs, outputs and kept blocks appended.
     fn launch(&mut self, tokens: &[u32], nl: usize, trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, dump: Option<&mut [LayerDump]>) -> Result<()> {
+        self.launch_queued(tokens, nl, trace, teacher, dump)?;
+        self.finish_launch(tokens.len())
+    }
+
+    /// Enqueues a launch's uploads, kernels, and optional overlapped prefill preload on `self.stream` without synchronizing.
+    /// Leaves `self.poisoned = true` until [`Self::finish_launch`] succeeds.
+    fn launch_queued(&mut self, tokens: &[u32], nl: usize, trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, dump: Option<&mut [LayerDump]>) -> Result<()> {
         let t = tokens.len();
         if t == 0 || t > self.s.tmax || nl > t || nl > self.s.lmax || self.pos as usize + t > self.capacity as usize {
             return Err(bad(format!("launch of {t} tokens at {} (tmax {}, lmax {}, capacity {})", self.pos, self.s.tmax, self.s.lmax, self.capacity)));
@@ -6062,6 +6128,12 @@ impl Session {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Synchronizes `self.stream` after [`Self::launch_queued`] (and any trailing stream-ordered readbacks), advances `self.pos`,
+    /// and clears `self.poisoned`.
+    fn finish_launch(&mut self, t: usize) -> Result<()> {
         self.stream.synchronize()?;
         self.pos += t as u32;
         self.poisoned = false;
@@ -6475,29 +6547,45 @@ impl Session {
         }
         let v = self.w.spec.vocab as usize;
         let lmax = self.s.lmax.max(rows);
-        if self.s.cand.as_ref().is_none_or(|b| b.1.len() < rows) {
-            self.s.cand = Some((DeviceBuffer::zeroed(&self.ctx, 2 * lmax * (1 + SAMPLE_CAP))?, DeviceBuffer::zeroed(&self.ctx, lmax)?));
+        if self.s.cand.as_ref().is_none_or(|b| b.spans.len() < rows) {
+            self.s.cand = Some(Cand {
+                buf: DeviceBuffer::zeroed(&self.ctx, 2 * lmax * (1 + SAMPLE_CAP))?,
+                spans: DeviceBuffer::zeroed(&self.ctx, lmax)?,
+                spans_pin: PinnedBuffer::zeroed(&self.ctx, lmax)?,
+                head_pin: PinnedBuffer::zeroed(&self.ctx, 2 * lmax)?,
+                body_pin: PinnedBuffer::zeroed(&self.ctx, 2 * lmax * SAMPLE_CAP)?,
+            });
         }
-        let (buf, spans) = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
+        let c = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
         let mut out: Vec<Option<(f32, Option<Vec<(u32, f32)>>)>> = vec![None; rows];
         let (mut lo, mut hi, mut cur) = (vec![0.0f32; rows], vec![span; rows], vec![span; rows]);
+        let mut ready = Vec::with_capacity(rows);
         for t in 0..SAMPLE_TRIES {
-            let mut sp = vec![-1.0f32; spans.len()];
+            let sp = c.spans_pin.as_mut_slice();
+            sp[..rows].fill(-1.0f32);
             for r in (0..rows).filter(|&r| out[r].is_none()) {
                 sp[r] = cur[r];
             }
-            spans.copy_from_slice(&sp)?;
-            self.ops.q4.sample_cand(&self.stream, &self.s.logits, v as u32, v, &*spans, SAMPLE_CAP as u32, &mut *buf, rows as u32)?;
+            c.spans.copy_prefix_from_pinned_async(&c.spans_pin, rows, &self.stream)?;
+            self.ops.q4.sample_cand(&self.stream, &self.s.logits, v as u32, v, &c.spans, SAMPLE_CAP as u32, &mut c.buf, rows as u32)?;
+            c.buf.copy_range_to_pinned_async(0, 2 * rows, &mut c.head_pin, 0, &self.stream)?;
             self.stream.synchronize()?;
-            let head = buf.to_vec_range(0, 2 * rows)?;
+            let head = c.head_pin.as_slice();
+            ready.clear();
+            let mut need_body = false;
             for r in 0..rows {
                 if out[r].is_some() {
                     continue;
                 }
                 let (max, n) = (f32::from_bits(head[2 * r]), head[2 * r + 1] as usize);
                 if n <= SAMPLE_CAP && (t == 0 || n >= top_k) {
-                    let body = if n == 0 { Vec::new() } else { buf.to_vec_range(2 * rows + 2 * SAMPLE_CAP * r, 2 * n)? };
-                    out[r] = Some((max, Some(body.as_chunks::<2>().0.iter().map(|p| (p[0], f32::from_bits(p[1]))).collect())));
+                    if n == 0 {
+                        out[r] = Some((max, Some(Vec::new())));
+                    } else {
+                        c.buf.copy_range_to_pinned_async(2 * rows + 2 * SAMPLE_CAP * r, 2 * n, &mut c.body_pin, 2 * SAMPLE_CAP * r, &self.stream)?;
+                        ready.push((r, max, n));
+                        need_body = true;
+                    }
                 } else if top_k == 0 || t + 1 == SAMPLE_TRIES {
                     out[r] = Some((max, None));
                 } else {
@@ -6507,6 +6595,14 @@ impl Session {
                         lo[r] = cur[r];
                     }
                     cur[r] = if lo[r] == 0.0 { hi[r] / 4.0 } else { 0.5 * (lo[r] + hi[r]) };
+                }
+            }
+            if need_body {
+                self.stream.synchronize()?;
+                let body = c.body_pin.as_slice();
+                for &(r, max, n) in &ready {
+                    let off = 2 * SAMPLE_CAP * r;
+                    out[r] = Some((max, Some(body[off..off + 2 * n].as_chunks::<2>().0.iter().map(|p| (p[0], f32::from_bits(p[1]))).collect())));
                 }
             }
             if out.iter().all(Option::is_some) {
@@ -6525,12 +6621,23 @@ impl Session {
             self.cand_launch(rows, span, top_k)?;
             self.stream.synchronize()?;
         }
-        let b = self.s.cand_sel.as_ref().ok_or_else(|| bad("cand_rows_sel: no buffer".into()))?;
-        let words = |from: usize, n: usize| b.host.as_slice()[4 * from..4 * (from + n)].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
-        let head = words(0, 3 * rows);
+        let b = self.s.cand_sel.as_mut().ok_or_else(|| bad("cand_rows_sel: no buffer".into()))?;
+        let words = |host: &[u8], from: usize, n: usize| host[4 * from..4 * (from + n)].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
+        let head = words(b.host.as_slice(), 0, 3 * rows);
         let heads = head.as_chunks::<3>().0;
         let total: usize = heads.iter().filter(|h| h[1] != u32::MAX).map(|h| h[1] as usize).sum();
-        let body = if total <= CAND_PAIRS { words(3 * rows, 2 * total) } else { b.out.to_vec_range(3 * rows, 2 * total)? };
+        let body = if total <= CAND_PAIRS {
+            words(b.host.as_slice(), 3 * rows, 2 * total)
+        } else {
+            let need = 2 * total;
+            if b.body_pin.as_ref().is_none_or(|p| p.len() < need) {
+                b.body_pin = Some(PinnedBuffer::zeroed(&self.ctx, (2 * b.rows * SAMPLE_CAP).max(need))?);
+            }
+            let bp = b.body_pin.as_mut().ok_or_else(|| bad("cand_rows_sel: no body_pin".into()))?;
+            b.out.copy_range_to_pinned_async(3 * rows, need, bp, 0, &self.stream)?;
+            self.stream.synchronize()?;
+            bp.as_slice()[..need].to_vec()
+        };
         heads
             .iter()
             .map(|h| {
@@ -6554,6 +6661,7 @@ impl Session {
                 sel: DeviceBuffer::zeroed(&self.ctx, astral_kernels::qwen4::sample_sel_scratch(n))?,
                 out: DeviceBuffer::zeroed(&self.ctx, n * (3 + 2 * SAMPLE_CAP))?,
                 host: PinnedBuffer::zeroed(&self.ctx, 4 * (3 * n + 2 * CAND_PAIRS))?,
+                body_pin: None,
                 rows: n,
                 ahead: None,
             });
@@ -6590,8 +6698,35 @@ impl Session {
 
     /// Q4-14: [`Session::step`] returning the greedy choice after the token.
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        self.plain(&[token], 1, None, None, None)?;
-        Ok(self.greedy_rows(1)?[0])
+        if !self.gpu_greedy {
+            self.plain(&[token], 1, None, None, None)?;
+            return Ok(self.greedy_rows(1)?[0]);
+        }
+        self.usable()?;
+        if self.txn.open_step().is_some() {
+            return Err(bad("a speculative step is open: commit or roll it back first".into()));
+        }
+        self.launch_queued(&[token], 1, None, None, None)?;
+        self.enqueue_greedy_rows(1)?;
+        self.finish_launch(1)?;
+        let choice = self.pin.choice.as_slice()[0] as u32;
+        if let Err(e) = self.txn.advance(1) {
+            self.poisoned = true;
+            return Err(txn_err(e));
+        }
+        // The token is consumed: a draft that missed it would propose from a wrong context.
+        self.poisoned = true;
+        self.feed_draft(self.pos - 1, 1)?;
+        self.feed_mtp(self.pos - 1, &[token])?;
+        self.poisoned = false;
+        Ok(choice)
+    }
+
+    /// Enqueues GPU argmax and async pinned readback of the first `rows` choices on `self.stream`.
+    fn enqueue_greedy_rows(&mut self, rows: usize) -> Result<()> {
+        let v = self.w.spec.vocab as usize;
+        self.ops.q4.argmax_rows_mb(&self.stream, &self.s.logits, v as u32, v, &mut self.s.choice_part, &mut self.s.choice, rows as u32)?;
+        self.s.choice.copy_range_to_pinned_async(0, rows, &mut self.pin.choice, 0, &self.stream)
     }
 
     /// The greedy choices of the last launch's first `rows` logits rows: on the GPU, only the choices copied
@@ -6602,9 +6737,9 @@ impl Session {
             let l = self.s.logits.to_vec_range(0, rows * v)?;
             return Ok(l.chunks(v).map(first_max).collect());
         }
-        self.ops.q4.argmax_rows_mb(&self.stream, &self.s.logits, v as u32, v, &mut self.s.choice_part, &mut self.s.choice, rows as u32)?;
+        self.enqueue_greedy_rows(rows)?;
         self.stream.synchronize()?;
-        Ok(self.s.choice.to_vec_range(0, rows)?.into_iter().map(|c| c as u32).collect())
+        Ok(self.pin.choice.as_slice()[..rows].iter().map(|&c| c as u32).collect())
     }
 
     /// The prompt in launches of `tmax` from the current position, capturing the listed layers (no logits).

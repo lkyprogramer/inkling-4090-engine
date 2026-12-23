@@ -786,6 +786,21 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
 }
 
 impl<T: DeviceCopy> DeviceBuffer<T> {
+    /// Asynchronous device-to-host copy of elements `[offset, offset + len)` into `dst[dst_offset..dst_offset + len]`, ordered on
+    /// `stream`. The caller reads `dst` (and keeps both alive) only after the stream has passed the copy.
+    pub fn copy_range_to_pinned_async(&self, offset: usize, len: usize, dst: &mut PinnedBuffer<T>, dst_offset: usize, stream: &Stream) -> Result<()> {
+        let src = self.range(offset, len)?;
+        check_pinned_range(dst_offset, len, dst.len)?;
+        let bytes = len * size_of::<T>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        // SAFETY: the device range and the pinned host range were bounds-checked; ordering is on `stream`.
+        check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(dst_offset) as *mut c_void, src, bytes, stream.raw) })
+    }
+
     /// Q4-21: asynchronous device-to-host copy of this whole buffer into `dst[offset..offset + len()]`, ordered on `stream`. The
     /// caller reads `dst` only after the stream has passed the copy.
     pub fn copy_to_pinned_async(&self, dst: &mut PinnedBuffer<T>, offset: usize, stream: &Stream) -> Result<()> {
@@ -1246,10 +1261,16 @@ pub fn param<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
 }
 
+fn check_pinned_range(offset: usize, len: usize, capacity: usize) -> Result<()> {
+    if offset.checked_add(len).is_none_or(|e| e > capacity) {
+        return Err(AstralError::Invalid(format!("pinned copy of {len} at {offset} into {capacity}")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{checked_alloc_bytes, checked_padded_len};
-    use astral_core::AstralError;
+    use super::*;
 
     #[test]
     fn checked_size_helpers_reject_overflow() {
@@ -1259,5 +1280,51 @@ mod tests {
         assert_eq!(checked_padded_len(0, 0).unwrap(), 0);
         assert_eq!(checked_padded_len(128, 16).unwrap(), 144);
         assert!(matches!(checked_padded_len(1, usize::MAX), Err(AstralError::Invalid(_))));
+    }
+
+    #[test]
+    fn check_pinned_range_validates_bounds_and_overflow() {
+        assert!(check_pinned_range(0, 0, 0).is_ok());
+        assert!(check_pinned_range(4, 0, 4).is_ok());
+        assert!(check_pinned_range(2, 3, 5).is_ok());
+        assert!(check_pinned_range(3, 3, 5).is_err());
+        assert!(check_pinned_range(6, 0, 5).is_err());
+        assert!(check_pinned_range(usize::MAX, 1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn copy_range_to_pinned_async_bounds_noop_and_round_trip() {
+        let Ok(ctx) = Device::get(0).and_then(Context::new) else {
+            return;
+        };
+        let stream = Stream::new(&ctx).unwrap();
+        let data: Vec<i32> = (0..16).map(|i| i * 17 - 5).collect();
+        let mut dev = DeviceBuffer::<i32>::zeroed(&ctx, data.len()).unwrap();
+        let mut src_pin = PinnedBuffer::<i32>::zeroed(&ctx, data.len()).unwrap();
+        src_pin.as_mut_slice().copy_from_slice(&data);
+        dev.copy_prefix_from_pinned_async(&src_pin, data.len(), &stream).unwrap();
+
+        let mut dst_pin = PinnedBuffer::<i32>::zeroed(&ctx, 10).unwrap();
+        dst_pin.as_mut_slice().fill(-999);
+
+        // Bounds checks on device and host slices (including overflow).
+        assert!(dev.copy_range_to_pinned_async(17, 0, &mut dst_pin, 0, &stream).is_err());
+        assert!(dev.copy_range_to_pinned_async(12, 5, &mut dst_pin, 0, &stream).is_err());
+        assert!(dev.copy_range_to_pinned_async(0, 4, &mut dst_pin, 7, &stream).is_err());
+        assert!(dev.copy_range_to_pinned_async(0, 0, &mut dst_pin, 11, &stream).is_err());
+        assert!(dev.copy_range_to_pinned_async(usize::MAX, 1, &mut dst_pin, 0, &stream).is_err());
+        assert!(dev.copy_range_to_pinned_async(0, 1, &mut dst_pin, usize::MAX, &stream).is_err());
+
+        // Zero-length no-op leaves destination untouched.
+        dev.copy_range_to_pinned_async(4, 0, &mut dst_pin, 3, &stream).unwrap();
+        dev.copy_range_to_pinned_async(16, 0, &mut dst_pin, 10, &stream).unwrap();
+
+        // Exact sub-range round-trip into a non-zero host offset on the non-blocking stream.
+        dev.copy_range_to_pinned_async(5, 6, &mut dst_pin, 2, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        assert_eq!(&dst_pin.as_slice()[0..2], &[-999, -999]);
+        assert_eq!(&dst_pin.as_slice()[2..8], &data[5..11]);
+        assert_eq!(&dst_pin.as_slice()[8..10], &[-999, -999]);
     }
 }
