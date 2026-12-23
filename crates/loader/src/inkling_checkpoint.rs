@@ -17,6 +17,7 @@
 //! Each tensor is converted when it is read; nothing is written to disk.
 
 use crate::safetensors::{Safetensors, StTensor};
+use crate::safetensors_set::validate_shard_filename;
 use crate::{Gguf, TensorInfo, Value};
 use astral_core::{AstralError, Result};
 use astral_quant::GgmlType;
@@ -66,7 +67,9 @@ impl Source {
         if idx.exists() {
             let j: Json = serde_json::from_slice(&std::fs::read(&idx)?).map_err(|e| bad(format!("{}: {e}", idx.display())))?;
             let map = j["weight_map"].as_object().ok_or_else(|| bad("index has no weight_map".into()))?;
-            for f in map.values().filter_map(|v| v.as_str()) {
+            for (name, value) in map {
+                let f = value.as_str().ok_or_else(|| bad(format!("{name}: shard is not a string")))?;
+                validate_shard_filename(name, f)?;
                 let p = dir.join(f);
                 if !files.contains(&p) {
                     files.push(p);
@@ -579,6 +582,56 @@ mod tests {
         }
         let src = Source::open(&dir.0).unwrap();
         (dir, src)
+    }
+
+    #[test]
+    fn source_open_validates_weight_map_shard_filenames() {
+        use std::io::Write;
+
+        let write_shard = |path: &Path| {
+            let mut header = serde_json::Map::new();
+            header.insert("w".into(), serde_json::json!({"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}));
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&header).unwrap();
+            file.write_all(&1.0f32.to_le_bytes()).unwrap();
+        };
+
+        let root = std::env::temp_dir().join(format!("astral-native-shard-validation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let _guard = Fixture(root.clone());
+
+        write_shard(&root.join("outside.safetensors"));
+
+        // Valid local shard filename succeeds.
+        let valid_dir = root.join("valid");
+        std::fs::create_dir(&valid_dir).unwrap();
+        write_shard(&valid_dir.join("model-00001-of-00001.safetensors"));
+        std::fs::write(valid_dir.join("model.safetensors.index.json"), serde_json::to_vec(&serde_json::json!({"weight_map": {"w": "model-00001-of-00001.safetensors"}})).unwrap()).unwrap();
+        let src = Source::open(&valid_dir).unwrap();
+        assert!(src.has("w"));
+
+        // Invalid shard filenames are rejected.
+        let invalid_cases = ["../outside.safetensors", "/tmp/outside.safetensors", "sub/shard.safetensors", ".hidden.safetensors", r"..\outside.safetensors", ""];
+        for (i, shard_name) in invalid_cases.iter().enumerate() {
+            let case_dir = root.join(format!("invalid-{i}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            std::fs::write(case_dir.join("model.safetensors.index.json"), serde_json::to_vec(&serde_json::json!({"weight_map": {"w": shard_name}})).unwrap()).unwrap();
+            let err = Source::open(&case_dir).err().expect("invalid shard filename must fail").to_string();
+            assert!(err.contains("not a plain file name"), "case {shard_name:?}: {err}");
+        }
+
+        // Non-string weight_map values are rejected.
+        let non_string_cases = [serde_json::json!(123), serde_json::json!(null), serde_json::json!(["model.safetensors"]), serde_json::json!({"file": "model.safetensors"})];
+        for (i, bad_value) in non_string_cases.iter().enumerate() {
+            let case_dir = root.join(format!("non-string-{i}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            std::fs::write(case_dir.join("model.safetensors.index.json"), serde_json::to_vec(&serde_json::json!({"weight_map": {"w": bad_value}})).unwrap()).unwrap();
+            let err = Source::open(&case_dir).err().expect("non-string weight_map value must fail").to_string();
+            assert!(err.contains("shard is not a string"), "case {bad_value}: {err}");
+        }
     }
 
     #[test]

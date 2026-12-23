@@ -10,10 +10,20 @@
 use crate::safetensors::{Safetensors, StTensor};
 use astral_core::{AstralError, Result};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("safetensors set: {m}"))
+}
+
+/// Validates that a `weight_map` shard entry is a plain filename within the checkpoint directory.
+pub(crate) fn validate_shard_filename(tensor: &str, shard: &str) -> Result<()> {
+    let mut components = Path::new(shard).components();
+    let single_normal = matches!((components.next(), components.next()), (Some(Component::Normal(_)), None));
+    if shard.is_empty() || shard.contains('/') || shard.contains('\\') || shard.starts_with('.') || !single_normal {
+        return Err(AstralError::Invalid(format!("{tensor}: shard {shard:?} is not a plain file name")));
+    }
+    Ok(())
 }
 
 /// A tensor found once by name ([`SafetensorsSet::locate`]), for repeated reads without the name lookups
@@ -48,9 +58,7 @@ impl SafetensorsSet {
             let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (name, f) in map {
                 let f = f.as_str().ok_or_else(|| bad(format!("{name}: shard is not a string")))?;
-                if f.is_empty() || f.contains('/') || f.contains('\\') || f.starts_with('.') {
-                    return Err(bad(format!("{name}: shard {f:?} is not a plain file name")));
-                }
+                validate_shard_filename(name, f)?;
                 by_file.entry(f.to_string()).or_default().push(name.clone());
             }
             for (f, names) in by_file {
