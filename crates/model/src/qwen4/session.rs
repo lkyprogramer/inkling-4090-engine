@@ -3004,8 +3004,48 @@ pub struct PrefillRun {
 }
 
 impl PrefillRun {
+    /// Plans a prefill of `tokens` with `marks` in launches of `tmax` starting at position `start`.
+    pub fn plan(tokens: &[u32], marks: &[usize], tmax: usize, start: usize) -> Result<Self> {
+        if tokens.is_empty() {
+            return Err(bad("empty prompt".into()));
+        }
+        if tmax == 0 {
+            return Err(bad("zero tmax".into()));
+        }
+        let n = marks.len();
+        if marks.windows(2).any(|w| w[0] >= w[1]) || marks.iter().enumerate().any(|(i, &m)| m == 0 || m >= tokens.len() || (m % tmax != 0 && i + 1 < n)) {
+            return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
+        }
+        let split = marks.last().copied().filter(|m| m % tmax != 0).unwrap_or(tokens.len());
+        let ends = tokens[..split].chunks(tmax).chain(tokens[split..].chunks(tmax)).scan(0, |at, c| {
+            *at += c.len();
+            Some(*at)
+        });
+        Ok(PrefillRun { ends: ends.collect(), tokens: tokens.to_vec(), marks: marks.to_vec(), at: 0, next: 0, start, need: None, last: false, nl0: false })
+    }
+
     pub fn is_done(&self) -> bool {
         self.at == self.ends.len()
+    }
+
+    /// Tokens of this run already prefilled.
+    pub fn done(&self) -> usize {
+        if self.at == 0 {
+            0
+        } else {
+            self.ends[self.at - 1]
+        }
+    }
+
+    /// Advances the run cursor by one launch and returns `Some(o)` when it ended at mark `o`.
+    pub fn advance(&mut self) -> Result<Option<usize>> {
+        let Some(&to) = self.ends.get(self.at) else { return Err(bad("a launch past the prefill's end".into())) };
+        self.at += 1;
+        if self.marks.get(self.next) == Some(&to) {
+            self.next += 1;
+            return Ok(Some(to));
+        }
+        Ok(None)
     }
 }
 
@@ -6033,25 +6073,26 @@ impl Session {
 
     /// The prompt in launches of `tmax`; returns the logits after its last token.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill_chunks(tokens, &[], || false, |_, _| Ok(()))?;
+        self.prefill_chunks(tokens, &[], |_| false, |_, _| Ok(()))?;
         self.s.logits.to_vec_range(0, self.w.spec.vocab as usize)
     }
 
     /// Q4-15: [`Session::prefill`] asking `stop` before each launch; None when it stopped part-way (the
     /// session then holds part of the prompt: reset() it).
     pub fn prefill_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
-        self.prefill_until_marked(tokens, &[], stop, |_, _| Ok(()))
+        self.prefill_until_marked(tokens, &[], |_| stop(), |_, _| Ok(()))
     }
 
     /// Q4-15: [`Session::prefill_greedy`] asking `stop` before each launch, as [`Session::prefill_until`].
     pub fn prefill_greedy_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<Option<u32>> {
-        self.prefill_greedy_until_marked(tokens, &[], stop, |_, _| Ok(()))
+        self.prefill_greedy_until_marked(tokens, &[], |_| stop(), |_, _| Ok(()))
     }
 
     /// Q4-21: [`Session::prefill_until`] calling `on_mark(self, o)` once the first `o` tokens are in, for each `o` of
     /// `marks` (ascending, inside the prompt, multiples of tmax), between launches: one pass, so the next launch's rows are
-    /// still built ahead (PF_OVERLAP) and nothing waits for the logits of a mark.
-    pub fn prefill_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<Vec<f32>>> {
+    /// still built ahead (PF_OVERLAP) and nothing waits for the logits of a mark. `stop(done)` receives the exact number of
+    /// tokens already prefilled before each launch.
+    pub fn prefill_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn(usize) -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<Vec<f32>>> {
         if !self.prefill_chunks(tokens, marks, stop, on_mark)? {
             return Ok(None);
         }
@@ -6059,20 +6100,20 @@ impl Session {
     }
 
     /// Q4-21: [`Session::prefill_greedy_until`] with marks, as [`Session::prefill_until_marked`].
-    pub fn prefill_greedy_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<u32>> {
+    pub fn prefill_greedy_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn(usize) -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<u32>> {
         if !self.prefill_chunks(tokens, marks, stop, on_mark)? {
             return Ok(None);
         }
         Ok(Some(self.greedy_rows(1)?[0]))
     }
 
-    /// The prompt in launches of `tmax`; false when `stop` said so before one. `on_mark` runs after the launch that ends at
-    /// each offset of `marks`. Marks are multiples of `tmax` except perhaps the last (Q4-21 ASTRAL_Q4_REUSE_END_IN): the
-    /// launches then restart there, the tokens after it in launches of `tmax` of their own.
-    fn prefill_chunks(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn() -> bool, mut on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<bool> {
+    /// The prompt in launches of `tmax`; false when `stop(done)` said so before one (with `done` tokens already prefilled).
+    /// `on_mark` runs after the launch that ends at each offset of `marks`. Marks are multiples of `tmax` except perhaps the last
+    /// (Q4-21 ASTRAL_Q4_REUSE_END_IN): the launches then restart there, the tokens after it in launches of `tmax` of their own.
+    fn prefill_chunks(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn(usize) -> bool, mut on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<bool> {
         let mut run = self.prefill_start(tokens, marks)?;
         while !run.is_done() {
-            if stop() {
+            if stop(run.done()) {
                 self.staged = None;
                 return Ok(false);
             }
@@ -6090,44 +6131,25 @@ impl Session {
     /// KV-2: the launches of [`Session::prefill_until_marked`] for `tokens` and `marks`, to be made one at a time
     /// ([`Session::prefill_next`]).
     pub fn prefill_start(&self, tokens: &[u32], marks: &[usize]) -> Result<PrefillRun> {
-        if tokens.is_empty() {
-            return Err(bad("empty prompt".into()));
-        }
-        let tmax = self.s.tmax;
-        let n = marks.len();
-        if marks.windows(2).any(|w| w[0] >= w[1]) || marks.iter().enumerate().any(|(i, &m)| m == 0 || m >= tokens.len() || (m % tmax != 0 && i + 1 < n)) {
-            return Err(bad(format!("marks {marks:?} for a prefill of {} tokens in launches of {tmax}", tokens.len())));
-        }
-        let split = marks.last().copied().filter(|m| m % tmax != 0).unwrap_or(tokens.len());
-        let ends = tokens[..split].chunks(tmax).chain(tokens[split..].chunks(tmax)).scan(0, |at, c| {
-            *at += c.len();
-            Some(*at)
-        });
-        Ok(PrefillRun {
-            ends: ends.collect(),
-            tokens: tokens.to_vec(),
-            marks: marks.to_vec(),
-            at: 0,
-            next: 0,
-            start: self.pos as usize,
-            // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
-            // window + block before it: a launch before them is not fed, the launch holding their start from there on.
-            need: self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows()),
-            // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
-            // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
-            // output) until its own prefill refills it.
-            last: std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1"),
-            // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
-            // an earlier launch's logits).
-            nl0: std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1"),
-        })
+        let mut run = PrefillRun::plan(tokens, marks, self.s.tmax, self.pos as usize)?;
+        // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
+        // window + block before it: a launch before them is not fed, the launch holding their start from there on.
+        run.need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
+        // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
+        // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
+        // output) until its own prefill refills it.
+        run.last = std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
+        // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
+        // an earlier launch's logits).
+        run.nl0 = std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
+        Ok(run)
     }
 
     /// KV-2: the next launch of `run` on the state it was started on; Some(o) when it ended at the mark `o`. After the last one the
     /// logits of the prompt's last token are there ([`Session::greedy_last`], [`Session::logits_row`]).
     pub fn prefill_next(&mut self, run: &mut PrefillRun) -> Result<Option<usize>> {
         let Some(&to) = run.ends.get(run.at) else { return Err(bad("a launch past the prefill's end".into())) };
-        let from = if run.at == 0 { 0 } else { run.ends[run.at - 1] };
+        let from = run.done();
         if self.pos as usize != run.start + from {
             return Err(bad(format!("prefill launch at {} on a state at {}", run.start + from, self.pos)));
         }
@@ -6146,12 +6168,7 @@ impl Session {
             self.staged = None;
         }
         r?;
-        run.at += 1;
-        if run.marks.get(run.next) == Some(&to) {
-            run.next += 1;
-            return Ok(Some(to));
-        }
-        Ok(None)
+        run.advance()
     }
 
     /// KV-2: rows built ahead for a prefill launch that will not come.
@@ -6172,7 +6189,7 @@ impl Session {
 
     /// Q4-14: [`Session::prefill`] returning the greedy choice after the prompt.
     pub fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.prefill_chunks(tokens, &[], || false, |_, _| Ok(()))?;
+        self.prefill_chunks(tokens, &[], |_| false, |_, _| Ok(()))?;
         Ok(self.greedy_rows(1)?[0])
     }
 
@@ -7056,5 +7073,23 @@ mod tests {
         assert!(bf16_rows_q8_0(&[0u8; 130], 64, &mut out).is_err());
         assert!(bf16_rows_q8_0(&[], 0, &mut out).is_err());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn prefill_run_done_tracks_exact_tokens_across_unaligned_marks() {
+        // An unaligned trailing mark splits launches at that mark; done() before each launch must reflect exact completed tokens.
+        let tokens = vec![1u32; 10_800];
+        let mut run = super::PrefillRun::plan(&tokens, &[8_192, 10_544], 4_096, 3_200).unwrap();
+        let mut seen_done = Vec::new();
+        let mut seen_marks = Vec::new();
+        while !run.is_done() {
+            seen_done.push(run.done());
+            if let Some(m) = run.advance().unwrap() {
+                seen_marks.push(m);
+            }
+        }
+        assert_eq!(seen_done, vec![0, 4_096, 8_192, 10_544]);
+        assert_eq!(run.done(), 10_800);
+        assert_eq!(seen_marks, vec![8_192, 10_544]);
     }
 }
