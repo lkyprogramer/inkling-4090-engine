@@ -110,7 +110,7 @@ KVX-00 对 56 次真实请求逐字节重放 `/tokenize`，每臂有 20 对同�
 | Prefill 图复用 | 目标图按块捕获，有草稿还会建立 ingest 图。32K 的整进程 trace 有 18 次 instantiate，合计 87 ms，其中也含请求外工作。 | 先离线做 T53 ⑦ 的按请求/块归因，区分满块、尾块、草稿与真正 plain。可移除的关键路径超过重复测量波动时，只缓存已证明形状、地址和状态稳定的一类图，再比较无 profiler 的整次 prefill。[目标图与草稿图][prefill] |
 | DFlash2 scratch、native 冷启动 | A1 默认形状下，DFlash2 分配约 39.43 MiB 仅 DSpark 使用的 scratch。Native embedding 的 BF16 与整张 F32 展开缓冲同时存活，按尺寸约 2.59 GiB 主机内存。两者都是静态计算。 | 按草稿类型分配后，上卡核对驻留/峰值、proposal、接受数与输出。Native 转码先在有真实资产的 CPU 主机分块读取、复用缓冲，逐块比对量化字节并量 RSS。只在声明加载到可服务时间或推理等价时做 29 验证。[草稿分配][scratch] · [native 转码][conversion] |
 
-**底座先接生产路径的两个实际消费者。** 目前 `Session` 直接分配各 visit 的 KV，`astral-kvcache`、`astral-obs`、`astral-sched` 仍是占位。第一步在 API→Session 入口传递请求实际选中的 plain/spec 与 KV 配置。在真实 prefill、verify、commit 边界记录 request ID、块长、visit、已消费/已提交位置、耗时及取消结果。HTTP 取消测试与 T53 归因可复用这些事件，T63 用普通文件保存回执。T62 对开启 DFlash2 时跳过旧块 ingest 有独立的读窗和首轮 proposal/score 验收，与关闭投机请求的修复分别归因。[Session 分配][session] · [KV crate](../../crates/kvcache/src/lib.rs) · [观测 crate](../../crates/obs/src/lib.rs) · [调度 crate](../../crates/sched/src/lib.rs) · [T63 底座][t63]
+**底座先接生产路径的两个实际消费者。** 目前 `Session` 直接分配各 visit 的 KV，`astral-kvcache`、`astral-obs`、`astral-sched` 仍是占位。第一步在 API→Session 入口传递请求实际选中的 plain/spec 与 KV 配置。在真实 prefill、verify、commit 边界记录 request ID、块长、visit、已消费/已提交位置、耗时及取消结果。HTTP 取消测试与 T53 归因可复用这些事件，T63 用普通文件保存回执。T62 对开启 DFlash2 时跳过旧块 ingest 有独立的读窗和首轮 proposal/score 验收，与关闭投机请求的修复分别归因。[Session 分配][session] · [KV crate](../../crates/kvcache/src/lib.rs) · [观测 crate](../../crates/obs/src/lib.rs) · 调度 crate · [T63 底座][t63]
 
 ## 3. 改造后在哪里验证
 
