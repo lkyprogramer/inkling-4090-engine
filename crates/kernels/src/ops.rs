@@ -428,13 +428,7 @@ impl GemvMatrix {
         }
         // Q4-21: IQ planes carry 16 zero bytes past the last block: astral_gemm_*_s8_t128r copies whole 4-byte words from the
         // one holding a block's first byte, so the last row's copy runs up to 6 bytes past it.
-        let qs = if ty.iq_block_bytes().is_some() {
-            let mut b = DeviceBuffer::zeroed(ctx, qs.len() + 16)?;
-            b.copy_prefix_from_slice(qs)?;
-            b
-        } else {
-            DeviceBuffer::from_slice(ctx, qs)?
-        };
+        let qs = if ty.iq_block_bytes().is_some() { DeviceBuffer::from_slice_zero_padded(ctx, qs, 16)? } else { DeviceBuffer::from_slice(ctx, qs)? };
         Ok(Self {
             ty,
             n,

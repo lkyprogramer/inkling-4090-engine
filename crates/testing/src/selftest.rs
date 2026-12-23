@@ -3547,6 +3547,54 @@ fn prefix_copy_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     ok &= b.copy_prefix_from_slice(&vec![7u32; base.len() + 1]).is_err();
     ok &= b.to_vec()? == want;
     out.push(exact("gpu: host-to-device prefix copy (M4-A1)", "prefix/rest/empty/oversize".into(), ok, None));
+
+    // Verify uninitialized uploads (`from_slice` and `from_slice_zero_padded`) overwrite reused
+    // non-zero BumpScope memory and zero-pad only the trailing elements.
+    let scope = ctx.bump_scope(1 << 20)?;
+    let start = scope.carved()?;
+    let dirty = DeviceBuffer::from_slice(ctx, &vec![0xA5u8; 8192])?;
+    let dirty_ptr = dirty.device_ptr();
+    drop(dirty);
+    scope.set_carved(start)?;
+
+    let payload: Vec<u8> = (0..4099).map(|i| ((i * 37 + 13) % 251 + 1) as u8).collect();
+    let padded = DeviceBuffer::from_slice_zero_padded(ctx, &payload, 16)?;
+    let mut want_padded = payload.clone();
+    want_padded.resize(payload.len() + 16, 0);
+    let mut upload_ok = padded.device_ptr() == dirty_ptr && padded.len() == payload.len() + 16 && padded.to_vec()? == want_padded;
+    drop(padded);
+
+    scope.set_carved(start)?;
+    let dirty2 = DeviceBuffer::from_slice(ctx, &vec![0x5Au8; 8192])?;
+    drop(dirty2);
+    scope.set_carved(start)?;
+    let exact_buf = DeviceBuffer::from_slice(ctx, &payload)?;
+    upload_ok &= exact_buf.device_ptr() == dirty_ptr && exact_buf.to_vec()? == payload;
+    drop(exact_buf);
+
+    scope.set_carved(start)?;
+    let pad_only = DeviceBuffer::<u8>::from_slice_zero_padded(ctx, &[], 16)?;
+    upload_ok &= pad_only.device_ptr() == dirty_ptr && pad_only.to_vec()? == vec![0u8; 16];
+    drop(pad_only);
+
+    let no_pad = DeviceBuffer::from_slice_zero_padded(ctx, &payload, 0)?;
+    upload_ok &= no_pad.to_vec()? == payload;
+    let empty_slice = DeviceBuffer::<u8>::from_slice(ctx, &[])?;
+    let empty_padded = DeviceBuffer::<u8>::from_slice_zero_padded(ctx, &[], 0)?;
+    upload_ok &= empty_slice.is_empty() && empty_slice.device_ptr() == 0 && empty_slice.to_vec()?.is_empty();
+    upload_ok &= empty_padded.is_empty() && empty_padded.device_ptr() == 0 && empty_padded.to_vec()?.is_empty();
+
+    let u32_payload: Vec<u32> = (0..127).map(|i| 0xDEAD_0000 + i).collect();
+    let u32_padded = DeviceBuffer::from_slice_zero_padded(ctx, &u32_payload, 4)?;
+    let mut want_u32 = u32_payload.clone();
+    want_u32.resize(u32_payload.len() + 4, 0);
+    upload_ok &= u32_padded.to_vec()? == want_u32;
+
+    upload_ok &= DeviceBuffer::<u8>::from_slice_zero_padded(ctx, &[1u8], usize::MAX).is_err();
+    upload_ok &= DeviceBuffer::<u32>::from_slice_zero_padded(ctx, &[], usize::MAX / 2).is_err();
+    scope.finish()?;
+
+    out.push(exact("gpu: uninit host-to-device uploads", "from_slice/zero_padded/bump_reuse/edges".into(), upload_ok, None));
     Ok(())
 }
 
