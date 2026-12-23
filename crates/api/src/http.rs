@@ -486,6 +486,7 @@ mod tests {
         assert!(elapsed < Duration::from_secs(2), "timed out too late: {elapsed:?}");
     }
 
+    #[test]
     fn client_disconnected_uses_nonblocking_peek() {
         use std::net::Shutdown;
 

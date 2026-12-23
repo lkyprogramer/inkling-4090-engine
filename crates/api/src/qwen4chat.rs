@@ -250,7 +250,7 @@ impl LruShard {
     }
 
     fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)]) -> usize {
-        text.len() + ids.len() * std::mem::size_of::<u32>() + cuts.len() * std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<LruNode>()
+        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of::<LruNode>()
     }
 
     fn find_slot(&self, key: SegKey, text: &str) -> Option<usize> {

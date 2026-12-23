@@ -1299,6 +1299,7 @@ mod tests {
         assert!(wire.contains("\r\nVary: Origin\r\n"), "{wire}");
     }
 
+    #[test]
     fn stalled_responses_stream_emits_in_progress_keepalive() {
         let c = toy().c;
         let (mut a, jobs) = app(None);
