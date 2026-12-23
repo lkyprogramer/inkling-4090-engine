@@ -121,8 +121,8 @@ impl ApiErr {
         Self::new(400, "unsupported_value", Some(param), message)
     }
 
-    fn respond(&self, stream: &mut TcpStream) -> io::Result<()> {
-        http::respond_json(stream, self.status, &self.body())
+    fn respond(&self, stream: &mut TcpStream, cors: Option<&str>) -> io::Result<()> {
+        http::respond_json_with_cors(stream, self.status, &self.body(), cors)
     }
 
     fn body(&self) -> Value {
@@ -739,24 +739,24 @@ impl Output<'_> {
 }
 
 /// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (crate::engine::Class, Option<String>)) -> io::Result<()> {
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (crate::engine::Class, Option<String>), cors: Option<&str>) -> io::Result<()> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
-        return http::respond_error(stream, 404, "not found");
+        return http::respond_error_with_cors(stream, 404, "not found", cors);
     };
     let req = match Request::parse(body, &app.model, || crate::now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(r) => r,
-        Err(e) => return e.respond(stream),
+        Err(e) => return e.respond(stream, cors),
     };
     let (prompt, anchors) = match q.render_anchored(&req.messages, Some(&req.tools), req.opt) {
         Ok(p) => p,
-        Err(e) => return ApiErr::bad("input", e).respond(stream),
+        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
     };
     let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
     let (use_draft, room) = app.engine.request_room(prompt.len(), req.sampling.is_none() || spec_sampled);
     let cap = app.engine.capacity;
     if room == 0 {
-        return ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream);
+        return ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
     }
     let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match req.max_output {
@@ -768,7 +768,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
                 Some("max_output_tokens"),
                 format!("max_output_tokens {m} exceeds the context window: {room} tokens left after the {}-token input", prompt.len()),
             )
-            .respond(stream);
+            .respond(stream, cors);
         }
         Some(m) => m.min(room),
     };
@@ -787,7 +787,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
     // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
     let think = match crate::think_budget(q, &Value::Null, &prompt) {
         Ok(t) => t,
-        Err(e) => return ApiErr::bad("input", e).respond(stream),
+        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
     };
     let job = Job {
         prompt: prompt.clone(),
@@ -808,7 +808,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         think,
     };
     if let Err(e) = app.engine.submit(job) {
-        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream);
+        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
     }
     let created = crate::now();
     let (t, p) = req.sampling.map_or((0.0, 1.0), |(t, p, _)| (f64::from(t), f64::from(p)));
@@ -822,13 +822,13 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
     });
     let streaming = req.stream;
     if streaming {
-        http::sse_start(stream)?;
+        http::sse_start_with_cors(stream, cors)?;
     }
     let mut out = Output { n: tag.clone(), streaming, seq: 0, last: Instant::now(), gone: false, base, items: Vec::new(), reasoning: TextItem::default(), message: TextItem::default(), stream };
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    run(app, &mut out, &req, rx, parser, prompt.len(), &tag)
+    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors)
 }
 
 /// The usage object.
@@ -840,12 +840,12 @@ fn usage(prompt: usize, cached: usize, output: usize, reasoning: usize) -> Value
     })
 }
 
-fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str) -> io::Result<()> {
+fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
     let think_close = match &app.proto {
         Proto::Qwen4(q) => q.c.think_close,
         Proto::Inkling(_) => unreachable!("Responses serves Qwen4 only"),
     };
-    let mut pending = http::PendingResponse::new(out.streaming);
+    let mut pending = http::PendingResponse::new(out.streaming, cors);
     let (mut generated, mut reasoning_tokens, mut cached) = (0usize, 0usize, 0usize);
     let mut finish = "length";
     let mut error: Option<String> = None;
@@ -974,7 +974,7 @@ mod tests {
         let q = toy();
         let (engine, jobs) = Engine::test_engine();
         let responses = Some(Responses { max_output: 256, catalog: catalog.map(|c| c.as_bytes().to_vec()) });
-        (App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: "qwen4".into(), next_id: AtomicU64::new(1), boot: 0xab, responses }, jobs)
+        (App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: "qwen4".into(), next_id: AtomicU64::new(1), boot: 0xab, responses, cors_allowed_origins: Vec::new() }, jobs)
     }
 
     /// One HTTP exchange with `handle`: a worker answers the queued job (if any) with `tokens`, then `finish` (`length` once
@@ -1007,7 +1007,7 @@ mod tests {
 
     fn post(body: &Value) -> String {
         let b = body.to_string();
-        format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+        format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
     }
 
     /// The events of a stream, each checked: its `event:` name is its type, sequence numbers count from 0.
@@ -1314,5 +1314,38 @@ mod tests {
         std::fs::write(&path, r#"{"models": []}"#).unwrap();
         assert!(load_catalog(&path, "qwen4").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn responses_enforces_json_content_type_and_cors_allowlist() {
+        let payload = json!({"model": "qwen4", "input": "hi", "stream": true}).to_string();
+        let bad_req = format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nOrigin: https://example.invalid\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+        let (a, jobs) = app(None);
+        let (status, _, job) = exchange(a, jobs, &bad_req, vec![], "stop");
+        assert!(status.starts_with("HTTP/1.1 415 Unsupported Media Type"), "{status}");
+        assert!(job.is_none());
+
+        let (mut a, jobs) = app(None);
+        a.cors_allowed_origins = vec!["https://codex.example".to_string()];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let ok_req =
+            format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nOrigin: https://codex.example\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+        client.write_all(ok_req.as_bytes()).unwrap();
+        let worker = std::thread::spawn(move || {
+            if let Ok(job) = jobs.recv() {
+                let _ = job.tx.send(Event::Done { finish: "stop", cached: 0 });
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        crate::handle(&a, server).unwrap();
+        drop(a);
+        worker.join().unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+        assert!(wire.contains("\r\nAccess-Control-Allow-Origin: https://codex.example\r\n"), "{wire}");
+        assert!(wire.contains("\r\nVary: Origin\r\n"), "{wire}");
     }
 }
