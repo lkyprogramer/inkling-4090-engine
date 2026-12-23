@@ -1649,7 +1649,6 @@ struct Kept {
 #[derive(Clone, Copy)]
 struct Knobs {
     block: u64,
-    gpu_sample: bool,
     spec_sample: bool,
     spec_lead: usize,
     draft_temp: Option<f32>,
@@ -1758,21 +1757,23 @@ fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
 /// One launch of `a`'s prefill or one round of its decode, on the session's state (its own); Some(finish) when it is over. Before a
 /// prefill launch `gate` is asked with the prompt tokens left: true ends the request there ("cancelled").
 fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
-    let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, draft_temp: b.draft_temp, lookup: b.lookup };
+    let k = Knobs { block: b.block as u64, spec_sample: b.spec_sample, spec_lead: b.spec_lead, draft_temp: b.draft_temp, lookup: b.lookup };
     let (job, st) = (&a.job, &mut a.st);
     let fin = match &mut a.ph {
         Phase::Prefill(p) => match p.launch(&mut b.s, &mut b.pc, &mut b.park, job, st, gate)? {
             Launched::More => return Ok(None),
             Launched::Stopped => return Ok(Some("cancelled")),
             Launched::Done => {
-                let d = Decode::start(&mut b.s, &mut b.pc, job, st, k, p.t0)?;
+                let mut db = SessionDecode { s: &mut b.s, pc: &mut b.pc, park: &mut b.park, gpu_sample: b.gpu_sample };
+                let d = Decode::start(&mut db, job, st, k, p.t0)?;
                 let r = (d.fin, d.td);
                 a.ph = Phase::Decode(d);
                 r
             }
         },
         Phase::Decode(d) => {
-            d.round(&mut b.s, &mut b.park, job, st, k)?;
+            let mut db = SessionDecode { s: &mut b.s, pc: &mut b.pc, park: &mut b.park, gpu_sample: b.gpu_sample };
+            d.round(&mut db, job, st, k)?;
             (d.fin, d.td)
         }
     };
@@ -3257,6 +3258,88 @@ impl Prefill {
     }
 }
 
+/// Module-private backend for [`Decode`], allowing static dispatch over [`SessionDecode`] in production and a mock in unit tests.
+trait DecodeBackend {
+    fn has_draft(&self) -> bool;
+    fn committed(&self) -> u64;
+    fn capacity(&self) -> u32;
+    fn round_room(&mut self) -> Result<()>;
+    fn after_prefill(&mut self, prompt: &[u32], sampled: bool) -> Result<(u32, Vec<f32>)>;
+    fn propose(&mut self, anchor: u32, draw: Option<Draw>) -> Result<Guess>;
+    fn verify_greedy(&mut self, step: &[u32]) -> Result<Vec<u32>>;
+    fn verify_sampled(&mut self, st: &mut Stats, sp: &Sampling, r: &Round<'_>) -> Result<(usize, u32)>;
+    fn step_greedy(&mut self, t: u32) -> Result<u32>;
+    fn step_sampled(&mut self, st: &mut Stats, sp: &Sampling, t: u32) -> Result<u32>;
+    fn commit(&mut self, kept: usize) -> Result<()>;
+    fn force_close(&mut self, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>) -> Result<(u32, Option<&'static str>)>;
+}
+
+/// Thin zero-allocation [`DecodeBackend`] adapter over a live [`Session`], [`PrefixCache`], [`Park`], and `gpu_sample`.
+struct SessionDecode<'a> {
+    s: &'a mut Session,
+    pc: &'a mut Option<PrefixCache>,
+    park: &'a mut Option<Park>,
+    gpu_sample: bool,
+}
+
+impl DecodeBackend for SessionDecode<'_> {
+    fn has_draft(&self) -> bool {
+        self.s.draft().is_some()
+    }
+
+    fn committed(&self) -> u64 {
+        self.s.committed()
+    }
+
+    fn capacity(&self) -> u32 {
+        self.s.capacity
+    }
+
+    fn round_room(&mut self) -> Result<()> {
+        round_room(self.park, self.s)
+    }
+
+    fn after_prefill(&mut self, prompt: &[u32], sampled: bool) -> Result<(u32, Vec<f32>)> {
+        let res = if sampled { (0, self.s.logits_row(0)?) } else { (self.s.greedy_last()?, Vec::new()) };
+        if let Some(pc) = self.pc.as_mut() {
+            pc.prefilled(self.s, prompt)?;
+        }
+        Ok(res)
+    }
+
+    fn propose(&mut self, anchor: u32, draw: Option<Draw>) -> Result<Guess> {
+        match draw {
+            Some(d) => self.s.propose_drawn(anchor, d),
+            None => Ok(Guess { ids: self.s.propose(anchor, None)?, ..Guess::default() }),
+        }
+    }
+
+    fn verify_greedy(&mut self, step: &[u32]) -> Result<Vec<u32>> {
+        self.s.verify_greedy(step)
+    }
+
+    fn verify_sampled(&mut self, st: &mut Stats, sp: &Sampling, r: &Round<'_>) -> Result<(usize, u32)> {
+        judge_rows(self.s, st, sp, self.gpu_sample, r)
+    }
+
+    fn step_greedy(&mut self, t: u32) -> Result<u32> {
+        self.s.step_greedy(t)
+    }
+
+    fn step_sampled(&mut self, st: &mut Stats, sp: &Sampling, t: u32) -> Result<u32> {
+        sampled_step(self.s, st, sp, self.gpu_sample, t)
+    }
+
+    fn commit(&mut self, kept: usize) -> Result<()> {
+        self.s.commit(kept)?;
+        Ok(())
+    }
+
+    fn force_close(&mut self, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>) -> Result<(u32, Option<&'static str>)> {
+        force_close(self.s, job, st, t, sp)
+    }
+}
+
 /// A request's decode, one round at a time: a plain step, or a speculative round (anchor and drafts verified in one launch).
 struct Decode {
     /// The last token sent, not in the state yet; the finish once the request is over.
@@ -3273,72 +3356,66 @@ struct Decode {
 
 impl Decode {
     /// After the prefill's last launch (begun at `t0`): the first token.
-    fn start(s: &mut Session, pc: &mut Option<PrefixCache>, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
+    fn start<B: DecodeBackend>(b: &mut B, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
         let sp = job.sampling.map(|(temp, top_p, seed)| Sampling { temp, top_p, top_k: job.top_k, seed });
-        let (greedy, row) = match &sp {
-            None => (s.greedy_last()?, Vec::new()),
-            Some(_) => (0, s.logits_row(0)?),
-        };
-        if let Some(pc) = pc.as_mut() {
-            pc.prefilled(s, &job.prompt)?;
-        }
+        let (greedy, row) = b.after_prefill(&job.prompt, sp.is_some())?;
         st.prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
         let td = Instant::now();
         let mut t = match &sp {
             None => greedy,
             Some(sp) => {
                 let (w, mass) = sp.dist(host_cands(&row, sp.span()));
-                pick(&w, unit(sp.seed, s.committed()) * mass)
+                pick(&w, unit(sp.seed, b.committed()) * mass)
             }
         };
         let mut fin = emit(job, st, t);
         if fin == Some("budget") {
-            (t, fin) = force_close(s, job, st, t, sp.as_ref())?;
+            (t, fin) = b.force_close(job, st, t, sp.as_ref())?;
         }
-        let spec = job.use_draft && s.draft().is_some() && (sp.is_none() || k.spec_sample);
+        let spec = job.use_draft && b.has_draft() && (sp.is_none() || k.spec_sample);
         st.mode = match (sp.is_some(), spec) {
             (true, true) => "spec-sampled",
             (true, false) => "plain-sampled",
             (false, true) => "spec",
             (false, false) => "plain",
         };
-        let limit = (job.prompt.len() + job.max_tokens).min(s.capacity as usize);
+        let limit = (job.prompt.len() + job.max_tokens).min(b.capacity() as usize);
         let lk = k.lookup.filter(|_| spec).map(|(n, min)| Lookup::new(n, min, (k.block - 1) as usize, &job.prompt, limit));
         let lead = if spec && sp.is_some() { k.spec_lead } else { 0 };
         Ok(Decode { t, fin, sp, spec, lead, lk, td })
     }
 
-    fn round(&mut self, s: &mut Session, park: &mut Option<Park>, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
-        round_room(park, s)?;
+    fn round<B: DecodeBackend>(&mut self, b: &mut B, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+        b.round_room()?;
         let spec = self.spec && self.lead == 0;
-        if s.committed() + if spec { k.block } else { 1 } > u64::from(s.capacity) {
+        if b.committed() + if spec { k.block } else { 1 } > u64::from(b.capacity()) {
             self.fin = Some("length");
             return Ok(());
         }
         if spec {
-            return self.spec_round(s, job, st, k);
+            return self.spec_round(b, job, st, k);
         }
         self.lead = self.lead.saturating_sub(1);
         self.t = match &self.sp {
-            Some(sp) => sampled_step(s, st, sp, k.gpu_sample, self.t)?,
-            None => s.step_greedy(self.t)?,
+            Some(sp) => b.step_sampled(st, sp, self.t)?,
+            None => b.step_greedy(self.t)?,
         };
         self.fin = emit(job, st, self.t);
         if self.fin == Some("budget") {
-            (self.t, self.fin) = force_close(s, job, st, self.t, self.sp.as_ref())?;
+            (self.t, self.fin) = b.force_close(job, st, self.t, self.sp.as_ref())?;
         }
         Ok(())
     }
 
-    fn spec_round(&mut self, s: &mut Session, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
-        let c0 = s.committed();
+    fn spec_round<B: DecodeBackend>(&mut self, b: &mut B, job: &Job, st: &mut Stats, k: Knobs) -> Result<()> {
+        let c0 = b.committed();
         let tp = st.round_log.is_some().then(Instant::now);
         let hit = self.lk.as_mut().and_then(|l| l.propose(&st.tokens));
         let looked = hit.is_some();
         let Guess { ids: drafts, dist, .. } = match (hit, k.draft_temp.zip(self.sp.as_ref())) {
             (Some(ids), _) => Guess { ids, ..Guess::default() },
-            (None, Some((r, sp))) => s.propose_drawn(self.t, sp.draw(r, c0))?,
-            (None, None) => Guess { ids: s.propose(self.t, None)?, ..Guess::default() },
+            (None, Some((r, sp))) => b.propose(self.t, Some(sp.draw(r, c0)))?,
+            (None, None) => b.propose(self.t, None)?,
         };
         let tv = tp.map(|_| Instant::now());
         let mut step = Vec::with_capacity(drafts.len() + 1);
@@ -3346,21 +3423,21 @@ impl Decode {
         step.extend_from_slice(&drafts);
         let (acc, next) = match &self.sp {
             None => {
-                let choice = s.verify_greedy(&step)?;
+                let choice = b.verify_greedy(&step)?;
                 let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
                 (acc, choice[acc])
             }
-            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0 })?,
+            Some(sp) => b.verify_sampled(st, sp, &Round { step: &step, dist: &dist, c0 })?,
         };
         self.t = next;
         let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);
-        s.commit(kept)?;
+        b.commit(kept)?;
         let spent = (self.fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { next });
         st.rounds += 1;
         st.accepted += acc;
         log_round(st, c0, drafts, acc, kept, looked, tp, tv);
         if let Some(last) = spent {
-            (self.t, self.fin) = force_close(s, job, st, last, self.sp.as_ref())?;
+            (self.t, self.fin) = b.force_close(job, st, last, self.sp.as_ref())?;
         }
         Ok(())
     }
@@ -4001,5 +4078,466 @@ mod tests {
         assert_eq!(share_rows(4, &[(true, &a[..]), (false, &b[..]), (false, &c[..])]), [1, 0, 0]);
         assert_eq!(share_rows(6, &[(false, &a[..]), (false, &b[..]), (false, &c[..])]), [2, 1, 0]);
         assert_eq!(share_rows(8, &[(false, &c[..]), (false, &[])]), [1, 0]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MockOp {
+        AfterPrefill { sampled: bool },
+        RoundRoom,
+        Committed(u64),
+        Propose { anchor: u32, drawn: bool },
+        VerifyGreedy(Vec<u32>),
+        VerifySampled { step: Vec<u32>, c0: u64, has_dist: bool },
+        StepGreedy(u32),
+        StepSampled(u32),
+        Commit(usize),
+        ForceClose { t: u32, sampled: bool },
+    }
+
+    struct MockDecodeBackend {
+        has_draft: bool,
+        committed: u64,
+        capacity: u32,
+        first_greedy: u32,
+        first_logits: Vec<f32>,
+        steps_greedy: std::collections::VecDeque<u32>,
+        steps_sampled: std::collections::VecDeque<u32>,
+        proposals: std::collections::VecDeque<super::Guess>,
+        verifies_greedy: std::collections::VecDeque<Vec<u32>>,
+        verifies_sampled: std::collections::VecDeque<(usize, u32)>,
+        force_close_next: std::collections::VecDeque<u32>,
+        ops: std::cell::RefCell<Vec<MockOp>>,
+    }
+
+    impl MockDecodeBackend {
+        fn new(committed: u64, capacity: u32) -> Self {
+            Self {
+                has_draft: false,
+                committed,
+                capacity,
+                first_greedy: 0,
+                first_logits: Vec::new(),
+                steps_greedy: Default::default(),
+                steps_sampled: Default::default(),
+                proposals: Default::default(),
+                verifies_greedy: Default::default(),
+                verifies_sampled: Default::default(),
+                force_close_next: Default::default(),
+                ops: Default::default(),
+            }
+        }
+    }
+
+    impl super::DecodeBackend for MockDecodeBackend {
+        fn has_draft(&self) -> bool {
+            self.has_draft
+        }
+
+        fn committed(&self) -> u64 {
+            self.ops.borrow_mut().push(MockOp::Committed(self.committed));
+            self.committed
+        }
+
+        fn capacity(&self) -> u32 {
+            self.capacity
+        }
+
+        fn round_room(&mut self) -> astral_core::Result<()> {
+            self.ops.borrow_mut().push(MockOp::RoundRoom);
+            Ok(())
+        }
+
+        fn after_prefill(&mut self, _prompt: &[u32], sampled: bool) -> astral_core::Result<(u32, Vec<f32>)> {
+            self.ops.borrow_mut().push(MockOp::AfterPrefill { sampled });
+            if sampled {
+                Ok((0, self.first_logits.clone()))
+            } else {
+                Ok((self.first_greedy, Vec::new()))
+            }
+        }
+
+        fn propose(&mut self, anchor: u32, draw: Option<super::Draw>) -> astral_core::Result<super::Guess> {
+            self.ops.borrow_mut().push(MockOp::Propose { anchor, drawn: draw.is_some() });
+            Ok(self.proposals.pop_front().expect("mock proposal"))
+        }
+
+        fn verify_greedy(&mut self, step: &[u32]) -> astral_core::Result<Vec<u32>> {
+            self.ops.borrow_mut().push(MockOp::VerifyGreedy(step.to_vec()));
+            Ok(self.verifies_greedy.pop_front().expect("mock verify_greedy"))
+        }
+
+        fn verify_sampled(&mut self, _st: &mut Stats, _sp: &Sampling, r: &super::Round<'_>) -> astral_core::Result<(usize, u32)> {
+            self.ops.borrow_mut().push(MockOp::VerifySampled { step: r.step.to_vec(), c0: r.c0, has_dist: !r.dist.is_empty() });
+            Ok(self.verifies_sampled.pop_front().expect("mock verify_sampled"))
+        }
+
+        fn step_greedy(&mut self, t: u32) -> astral_core::Result<u32> {
+            self.ops.borrow_mut().push(MockOp::StepGreedy(t));
+            self.committed += 1;
+            Ok(self.steps_greedy.pop_front().expect("mock step_greedy"))
+        }
+
+        fn step_sampled(&mut self, _st: &mut Stats, _sp: &Sampling, t: u32) -> astral_core::Result<u32> {
+            self.ops.borrow_mut().push(MockOp::StepSampled(t));
+            self.committed += 1;
+            Ok(self.steps_sampled.pop_front().expect("mock step_sampled"))
+        }
+
+        fn commit(&mut self, kept: usize) -> astral_core::Result<()> {
+            self.ops.borrow_mut().push(MockOp::Commit(kept));
+            self.committed += 1 + kept as u64;
+            Ok(())
+        }
+
+        fn force_close(&mut self, job: &Job, st: &mut Stats, t: u32, sp: Option<&Sampling>) -> astral_core::Result<(u32, Option<&'static str>)> {
+            self.ops.borrow_mut().push(MockOp::ForceClose { t, sampled: sp.is_some() });
+            let Some(b) = job.think.as_ref() else { return Ok((t, None)) };
+            st.think_left = None;
+            st.think_forced = true;
+            if self.committed + 1 + b.end.len() as u64 > u64::from(self.capacity) {
+                return Ok((t, Some("length")));
+            }
+            for &x in &b.end {
+                if let Some(f) = super::emit(job, st, x) {
+                    return Ok((x, Some(f)));
+                }
+            }
+            self.committed += 1 + b.end.len() as u64;
+            let next = self.force_close_next.pop_front().expect("mock force_close_next");
+            let fin = super::emit(job, st, next);
+            Ok((next, fin))
+        }
+    }
+
+    fn run_decode(b: &mut MockDecodeBackend, job: &Job, st: &mut Stats, k: super::Knobs) -> &'static str {
+        let mut d = super::Decode::start(b, job, st, k, std::time::Instant::now()).unwrap();
+        while d.fin.is_none() {
+            d.round(b, job, st, k).unwrap();
+        }
+        d.fin.unwrap()
+    }
+
+    fn make_job(
+        prompt: Vec<u32>,
+        max_tokens: usize,
+        stop_ids: Vec<u32>,
+        use_draft: bool,
+        sampling: Option<(f32, f32, u64)>,
+        think: Option<crate::engine::ThinkBudget>,
+    ) -> (Job, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let mut job = Job::new_for_test(prompt);
+        job.tx = tx;
+        job.max_tokens = max_tokens;
+        job.stop_ids = stop_ids;
+        job.use_draft = use_draft;
+        job.sampling = sampling;
+        job.think = think;
+        (job, rx)
+    }
+
+    fn sent_tokens(rx: mpsc::Receiver<Event>) -> Vec<u32> {
+        rx.iter().filter_map(|e| if let Event::Token(t) = e { Some(t) } else { None }).collect()
+    }
+
+    fn peaked_logits(vocab: usize, best: usize) -> Vec<f32> {
+        let mut l = vec![-100.0f32; vocab];
+        l[best] = 10.0;
+        l
+    }
+
+    #[test]
+    fn decode_plain_greedy_and_sampled_modes_and_spec_sample_guard() {
+        // Greedy without draft -> "plain", stops at stop_id 99.
+        let (job, rx) = make_job(vec![1, 2], 10, vec![99], true, None, None);
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.first_greedy = 10;
+        b.steps_greedy = [11, 99].into();
+        let mut st = Stats::default();
+        let k = super::Knobs { block: 4, spec_sample: true, spec_lead: 0, draft_temp: None, lookup: None };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert_eq!(st.mode, "plain");
+        assert_eq!(st.tokens, [10, 11]);
+        assert_eq!(sent_tokens(rx), [10, 11]);
+        assert_eq!(
+            *b.ops.borrow(),
+            [MockOp::AfterPrefill { sampled: false }, MockOp::RoundRoom, MockOp::Committed(2), MockOp::StepGreedy(10), MockOp::RoundRoom, MockOp::Committed(3), MockOp::StepGreedy(11),]
+        );
+
+        // Sampled with draft present but spec_sample = false -> "plain-sampled".
+        let (job, rx) = make_job(vec![1, 2], 3, vec![99], true, Some((1.0, 1.0, 42)), None);
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_logits = peaked_logits(32, 7);
+        b.steps_sampled = [8, 9].into();
+        let mut st = Stats::default();
+        let k = super::Knobs { block: 4, spec_sample: false, spec_lead: 2, draft_temp: None, lookup: None };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "length");
+        assert_eq!(st.mode, "plain-sampled");
+        assert_eq!(st.tokens, [7, 8, 9]);
+        assert_eq!(sent_tokens(rx), [7, 8, 9]);
+        assert!(!b.ops.borrow().iter().any(|op| matches!(op, MockOp::Propose { .. })));
+
+        // Greedy with draft present but use_draft = false -> "plain".
+        let (job, _rx) = make_job(vec![1, 2], 2, vec![99], false, None, None);
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_greedy = 5;
+        b.steps_greedy = [6].into();
+        let mut st = Stats::default();
+        assert_eq!(run_decode(&mut b, &job, &mut st, k), "length");
+        assert_eq!(st.mode, "plain");
+        assert_eq!(st.tokens, [5, 6]);
+    }
+
+    #[test]
+    fn decode_speculative_greedy_order_telemetry_and_stop() {
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], true, None, None);
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_greedy = 10;
+        b.proposals = [super::Guess { ids: vec![11, 12], ..Default::default() }, super::Guess { ids: vec![14, 99, 15], ..Default::default() }].into();
+        b.verifies_greedy = [vec![11, 12, 13], vec![14, 99, 15, 16]].into();
+        let mut st = Stats { round_log: Some(Vec::new()), ..Stats::default() };
+        let k = super::Knobs { block: 4, spec_sample: false, spec_lead: 3, draft_temp: None, lookup: None };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert_eq!(st.mode, "spec");
+        assert_eq!(st.rounds, 2);
+        assert_eq!(st.accepted, 5);
+        assert_eq!(st.tokens, [10, 11, 12, 13, 14]);
+        assert_eq!(sent_tokens(rx), [10, 11, 12, 13, 14]);
+        let log = st.round_log.as_deref().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].c0, log[0].acc, log[0].kept, log[0].lookup), (2, 2, 2, false));
+        assert_eq!((log[1].c0, log[1].acc, log[1].kept, log[1].lookup), (5, 3, 1, false));
+        // Exact side-effect order: greedy ignores spec_lead, reads committed before propose, and commits after verify.
+        assert_eq!(
+            *b.ops.borrow(),
+            [
+                MockOp::AfterPrefill { sampled: false },
+                MockOp::RoundRoom,
+                MockOp::Committed(2),
+                MockOp::Committed(2),
+                MockOp::Propose { anchor: 10, drawn: false },
+                MockOp::VerifyGreedy(vec![10, 11, 12]),
+                MockOp::Commit(2),
+                MockOp::RoundRoom,
+                MockOp::Committed(5),
+                MockOp::Committed(5),
+                MockOp::Propose { anchor: 13, drawn: false },
+                MockOp::VerifyGreedy(vec![13, 14, 99, 15]),
+                MockOp::Commit(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_speculative_sampled_spec_lead_warmup_and_draft_temp() {
+        let (job, rx) = make_job(vec![1, 2], 10, vec![99], true, Some((0.8, 0.95, 7)), None);
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_logits = peaked_logits(32, 10);
+        b.steps_sampled = [11, 12].into();
+        b.proposals = [super::Guess { ids: vec![13, 14], dist: vec![vec![(13, 0.9)], vec![(14, 0.8)]], ..Default::default() }].into();
+        b.verifies_sampled = [(1, 99)].into();
+        let mut st = Stats::default();
+        let k = super::Knobs { block: 4, spec_sample: true, spec_lead: 2, draft_temp: Some(0.5), lookup: None };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert_eq!(st.mode, "spec-sampled");
+        assert_eq!(st.rounds, 1);
+        assert_eq!(st.accepted, 1);
+        assert_eq!(st.tokens, [10, 11, 12, 13]);
+        assert_eq!(sent_tokens(rx), [10, 11, 12, 13]);
+        assert_eq!(
+            *b.ops.borrow(),
+            [
+                MockOp::AfterPrefill { sampled: true },
+                MockOp::Committed(2),
+                MockOp::RoundRoom,
+                MockOp::Committed(2),
+                MockOp::StepSampled(10),
+                MockOp::RoundRoom,
+                MockOp::Committed(3),
+                MockOp::StepSampled(11),
+                MockOp::RoundRoom,
+                MockOp::Committed(4),
+                MockOp::Committed(4),
+                MockOp::Propose { anchor: 12, drawn: true },
+                MockOp::VerifySampled { step: vec![12, 13, 14], c0: 4, has_dist: true },
+                MockOp::Commit(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_capacity_limits_plain_and_speculative() {
+        // Plain mode: committed 9, capacity 10 -> 1 step runs, next round hits committed + 1 > 10.
+        let (job, _rx) = make_job(vec![1; 9], 10, vec![99], false, None, None);
+        let mut b = MockDecodeBackend::new(9, 10);
+        b.first_greedy = 20;
+        b.steps_greedy = [21].into();
+        let mut st = Stats::default();
+        let k = super::Knobs { block: 4, spec_sample: false, spec_lead: 0, draft_temp: None, lookup: None };
+        assert_eq!(run_decode(&mut b, &job, &mut st, k), "length");
+        assert_eq!(st.tokens, [20, 21]);
+        assert_eq!(*b.ops.borrow(), [MockOp::AfterPrefill { sampled: false }, MockOp::RoundRoom, MockOp::Committed(9), MockOp::StepGreedy(20), MockOp::RoundRoom, MockOp::Committed(10),]);
+
+        // Speculative mode: committed 7, block 4, capacity 10 -> 7 + 4 > 10 ends before propose.
+        let (job, _rx) = make_job(vec![1; 7], 10, vec![99], true, None, None);
+        let mut b = MockDecodeBackend::new(7, 10);
+        b.has_draft = true;
+        b.first_greedy = 20;
+        let mut st = Stats::default();
+        assert_eq!(run_decode(&mut b, &job, &mut st, k), "length");
+        assert_eq!(st.tokens, [20]);
+        assert_eq!(st.rounds, 0);
+        assert_eq!(*b.ops.borrow(), [MockOp::AfterPrefill { sampled: false }, MockOp::RoundRoom, MockOp::Committed(7)]);
+    }
+
+    #[test]
+    fn decode_lookup_hit_bypasses_draft_propose_and_records_telemetry() {
+        // Prompt [1, 2, 3, 4, 1] + first token 2 -> tail [1, 2] matches at 0 and proposes [3, 4, 1].
+        let (job, rx) = make_job(vec![1, 2, 3, 4, 1], 10, vec![99], true, None, None);
+        let mut b = MockDecodeBackend::new(5, 64);
+        b.has_draft = true;
+        b.first_greedy = 2;
+        b.verifies_greedy = [vec![3, 4, 99, 5]].into();
+        let mut st = Stats { round_log: Some(Vec::new()), ..Stats::default() };
+        let k = super::Knobs { block: 4, spec_sample: false, spec_lead: 0, draft_temp: None, lookup: Some((2, 1)) };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert_eq!(st.tokens, [2, 3, 4]);
+        assert_eq!(sent_tokens(rx), [2, 3, 4]);
+        assert_eq!((st.lookups, st.lookup_accepted), (1, 2));
+        assert!(st.round_log.as_deref().unwrap()[0].lookup);
+        assert!(!b.ops.borrow().iter().any(|op| matches!(op, MockOp::Propose { .. })));
+        assert_eq!(
+            *b.ops.borrow(),
+            [MockOp::AfterPrefill { sampled: false }, MockOp::RoundRoom, MockOp::Committed(5), MockOp::Committed(5), MockOp::VerifyGreedy(vec![2, 3, 4, 1]), MockOp::Commit(2)]
+        );
+    }
+
+    #[test]
+    fn decode_force_close_transitions_in_start_plain_and_spec_rounds() {
+        let think = |budget: usize| Some(crate::engine::ThinkBudget { budget, close: 77, end: vec![76, 77] });
+        let k = super::Knobs { block: 4, spec_sample: true, spec_lead: 0, draft_temp: None, lookup: None };
+
+        // 1. Triggered on first token in Decode::start (greedy), then continues plain decode to stop.
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], false, None, think(1));
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.first_greedy = 10;
+        b.force_close_next = [50].into();
+        b.steps_greedy = [99].into();
+        let mut st = Stats { think_left: Some(1), ..Stats::default() };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert!(st.think_forced && st.think_left.is_none());
+        assert_eq!(sent_tokens(rx), [10, 76, 77, 50]);
+        assert_eq!(*b.ops.borrow(), [MockOp::AfterPrefill { sampled: false }, MockOp::ForceClose { t: 10, sampled: false }, MockOp::RoundRoom, MockOp::Committed(5), MockOp::StepGreedy(50)]);
+
+        // 2. Triggered on first token in Decode::start (sampled).
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], false, Some((1.0, 1.0, 5)), think(1));
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.first_logits = peaked_logits(32, 10);
+        b.force_close_next = [99].into();
+        let mut st = Stats { think_left: Some(1), ..Stats::default() };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert!(st.think_forced);
+        assert_eq!(sent_tokens(rx), [10, 76, 77]);
+        assert_eq!(*b.ops.borrow(), [MockOp::AfterPrefill { sampled: true }, MockOp::Committed(2), MockOp::ForceClose { t: 10, sampled: true }]);
+
+        // 3. Triggered during a plain warmup step in Decode::round (sampled).
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], true, Some((1.0, 1.0, 5)), think(2));
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_logits = peaked_logits(32, 10);
+        b.steps_sampled = [11].into();
+        b.force_close_next = [99].into();
+        let mut st = Stats { think_left: Some(2), ..Stats::default() };
+        let kw = super::Knobs { spec_lead: 2, ..k };
+        let fin = run_decode(&mut b, &job, &mut st, kw);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert!(st.think_forced);
+        assert_eq!(sent_tokens(rx), [10, 11, 76, 77]);
+        assert_eq!(
+            *b.ops.borrow(),
+            [MockOp::AfterPrefill { sampled: true }, MockOp::Committed(2), MockOp::RoundRoom, MockOp::Committed(2), MockOp::StepSampled(10), MockOp::ForceClose { t: 11, sampled: true },]
+        );
+
+        // 4. Triggered mid-draft in Decode::spec_round (kept < acc): commit(1) runs before force_close(drafts[1] == 21).
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], true, None, think(3));
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_greedy = 10;
+        b.proposals = [super::Guess { ids: vec![20, 21, 22], ..Default::default() }, super::Guess { ids: vec![61], ..Default::default() }].into();
+        b.verifies_greedy = [vec![20, 21, 22, 23], vec![99, 62]].into();
+        b.force_close_next = [60].into();
+        let mut st = Stats { think_left: Some(3), ..Stats::default() };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert!(st.think_forced && st.think_left.is_none());
+        assert_eq!(sent_tokens(rx), [10, 20, 21, 76, 77, 60]);
+        assert_eq!(
+            *b.ops.borrow(),
+            [
+                MockOp::AfterPrefill { sampled: false },
+                MockOp::RoundRoom,
+                MockOp::Committed(2),
+                MockOp::Committed(2),
+                MockOp::Propose { anchor: 10, drawn: false },
+                MockOp::VerifyGreedy(vec![10, 20, 21, 22]),
+                MockOp::Commit(1),
+                MockOp::ForceClose { t: 21, sampled: false },
+                MockOp::RoundRoom,
+                MockOp::Committed(7),
+                MockOp::Committed(7),
+                MockOp::Propose { anchor: 60, drawn: false },
+                MockOp::VerifyGreedy(vec![60, 61]),
+                MockOp::Commit(0),
+            ]
+        );
+
+        // 5. Triggered on `next` in Decode::spec_round (kept == acc): commit(1) runs before force_close(next == 21).
+        let (job, rx) = make_job(vec![1, 2], 20, vec![99], true, Some((1.0, 1.0, 9)), think(3));
+        let mut b = MockDecodeBackend::new(2, 64);
+        b.has_draft = true;
+        b.first_logits = peaked_logits(32, 10);
+        b.proposals = [super::Guess { ids: vec![20, 22], ..Default::default() }].into();
+        b.verifies_sampled = [(1, 21)].into();
+        b.force_close_next = [99].into();
+        let mut st = Stats { think_left: Some(3), ..Stats::default() };
+        let fin = run_decode(&mut b, &job, &mut st, k);
+        drop(job);
+        assert_eq!(fin, "stop");
+        assert!(st.think_forced);
+        assert_eq!(sent_tokens(rx), [10, 20, 21, 76, 77]);
+        assert_eq!(
+            *b.ops.borrow(),
+            [
+                MockOp::AfterPrefill { sampled: true },
+                MockOp::Committed(2),
+                MockOp::RoundRoom,
+                MockOp::Committed(2),
+                MockOp::Committed(2),
+                MockOp::Propose { anchor: 10, drawn: false },
+                MockOp::VerifySampled { step: vec![10, 20, 22], c0: 2, has_dist: false },
+                MockOp::Commit(1),
+                MockOp::ForceClose { t: 21, sampled: true },
+            ]
+        );
     }
 }
