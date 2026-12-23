@@ -24,8 +24,10 @@ const MAX_LINE: usize = 16 << 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEAD: usize = 64 << 10;
 
-/// The longest a client may take to send its request.
-const READ_TIME: Duration = Duration::from_secs(120);
+/// The longest a client may take to send its request line and headers.
+pub(crate) const HEAD_READ_TIME: Duration = Duration::from_secs(5);
+/// The longest a client may take to send its request body once the headers are in.
+pub(crate) const READ_TIME: Duration = Duration::from_secs(120);
 
 /// Why no request was read.
 #[derive(Debug)]
@@ -82,8 +84,14 @@ fn head_line(r: &mut impl BufRead, room: &mut usize) -> Result<Option<String>, R
 
 /// Reads one request. `Ok(None)` when the client closed the connection before sending one.
 pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
+    read_request_with_timeouts(stream, HEAD_READ_TIME, READ_TIME)
+}
+
+/// Reads one request with separate deadlines for the request head (request line and headers)
+/// and for the body once valid headers finish.
+pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration, body_time: Duration) -> Result<Option<Request>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
-    let mut r = BufReader::new(Timed { stream, until: Instant::now() + READ_TIME });
+    let mut r = BufReader::new(Timed { stream, until: Instant::now() + head_time });
     let mut room = MAX_HEAD;
     let Some(line) = head_line(&mut r, &mut room)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
@@ -127,6 +135,8 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
     if len > MAX_BODY {
         return refused(413, "request body too large");
     }
+    // Valid headers finished: switch from the short head deadline to the body deadline.
+    r.get_mut().until = Instant::now() + body_time;
     // The buffer grows with what arrives, not with what the header claims.
     let mut body = Vec::with_capacity(len.min(1 << 20));
     if r.take(len as u64).read_to_end(&mut body)? < len {
@@ -310,5 +320,60 @@ mod tests {
         assert!(read(lines(MAX_HEADERS, 1).as_bytes()).unwrap().is_some());
         assert_eq!(status(lines(MAX_HEADERS + 1, 1).as_bytes()), Some(431));
         assert_eq!(status(lines(5, MAX_LINE - 100).as_bytes()), Some(431));
+    }
+
+    #[test]
+    fn idle_socket_times_out_at_head_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let err = read_request_with_timeouts(&server, Duration::from_millis(80), Duration::from_secs(5)).err().expect("idle socket must time out");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, ReadError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        assert!(elapsed < Duration::from_secs(2), "timed out too late: {elapsed:?}");
+    }
+
+    #[test]
+    fn partial_header_times_out_at_head_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        let started = Instant::now();
+        let err = read_request_with_timeouts(&server, Duration::from_millis(80), Duration::from_secs(5)).err().expect("stalled headers must time out");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, ReadError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        assert!(elapsed < Duration::from_secs(2), "timed out too late: {elapsed:?}");
+    }
+
+    #[test]
+    fn slow_body_succeeds_within_body_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            client.write_all(b"hello").unwrap();
+            client
+        });
+        let req = read_request_with_timeouts(&server, Duration::from_millis(60), Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!((req.method.as_str(), req.path.as_str(), req.body.as_slice()), ("POST", "/v1/completions", b"hello".as_slice()));
+        drop(server);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_body_times_out_at_body_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nabc").unwrap();
+        let started = Instant::now();
+        let err = read_request_with_timeouts(&server, Duration::from_millis(60), Duration::from_millis(120)).err().expect("stalled body must time out");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, ReadError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        assert!(elapsed < Duration::from_secs(2), "timed out too late: {elapsed:?}");
     }
 }
