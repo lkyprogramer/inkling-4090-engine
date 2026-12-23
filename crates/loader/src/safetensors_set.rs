@@ -7,7 +7,7 @@
 //! names must be plain file names. Reads are bounded byte ranges of one tensor (positioned reads,
 //! no mmap), so a caller can take one row of a large table without reading the rest.
 
-use crate::safetensors::{Safetensors, StTensor};
+use crate::safetensors::{validate_shard_filename, Safetensors, StTensor};
 use astral_core::{AstralError, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl SafetensorsSet {
             let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (name, f) in map {
                 let f = f.as_str().ok_or_else(|| bad(format!("{name}: shard is not a string")))?;
-                if f.is_empty() || f.contains('/') || f.contains('\\') || f.starts_with('.') {
+                if !validate_shard_filename(f) {
                     return Err(bad(format!("{name}: shard {f:?} is not a plain file name")));
                 }
                 by_file.entry(f.to_string()).or_default().push(name.clone());

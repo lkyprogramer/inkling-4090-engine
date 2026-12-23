@@ -16,7 +16,7 @@
 //!
 //! Each tensor is converted when it is read; nothing is written to disk.
 
-use crate::safetensors::{Safetensors, StTensor};
+use crate::safetensors::{validate_shard_filename, Safetensors, StTensor};
 use crate::{Gguf, TensorInfo, Value};
 use astral_core::{AstralError, Result};
 use astral_quant::GgmlType;
@@ -66,7 +66,11 @@ impl Source {
         if idx.exists() {
             let j: Json = serde_json::from_slice(&std::fs::read(&idx)?).map_err(|e| bad(format!("{}: {e}", idx.display())))?;
             let map = j["weight_map"].as_object().ok_or_else(|| bad("index has no weight_map".into()))?;
-            for f in map.values().filter_map(|v| v.as_str()) {
+            for (tensor_name, value) in map {
+                let f = value.as_str().ok_or_else(|| bad(format!("{tensor_name}: shard is not a string")))?;
+                if !validate_shard_filename(f) {
+                    return Err(bad(format!("{tensor_name}: shard {f:?} is not a plain file name")));
+                }
                 let p = dir.join(f);
                 if !files.contains(&p) {
                     files.push(p);
@@ -735,6 +739,116 @@ mod tests {
             assert!(err.contains("bias: non-finite compared element 0"), "{err}");
         }
         assert!(comparison_error(&t, &[], &[]).is_err());
+    }
+
+    fn write_safetensors(path: &Path, tensors: &[TensorFixture<'_>]) {
+        use std::io::Write;
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0;
+        for &(name, dtype, shape, bytes) in tensors {
+            header.insert(name.into(), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()]}));
+            offset += bytes.len();
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        for &(_, _, _, bytes) in tensors {
+            file.write_all(bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn indexed_source_accepts_plain_shard_filenames() {
+        let root = std::env::temp_dir().join(format!("astral-native-index-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let dir = Fixture(root);
+
+        write_safetensors(&dir.0.join("model-00001-of-00002.safetensors"), &[("a", "F32", &[1], &1.0f32.to_le_bytes())]);
+        write_safetensors(&dir.0.join("model-00002-of-00002.safetensors"), &[("b", "F32", &[1], &2.0f32.to_le_bytes())]);
+        std::fs::write(
+            dir.0.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weight_map": {
+                    "a": "model-00001-of-00002.safetensors",
+                    "b": "model-00002-of-00002.safetensors"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let src = Source::open(&dir.0).unwrap();
+        assert!(src.has("a"));
+        assert!(src.has("b"));
+    }
+
+    #[test]
+    fn indexed_source_rejects_invalid_shard_filenames_and_non_strings() {
+        let root = std::env::temp_dir().join(format!("astral-native-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let dir = Fixture(root);
+
+        let outside_st = dir.0.join("outside.safetensors");
+        write_safetensors(&outside_st, &[("model.llm.embed.weight", "BF16", &[1, 32], &[0u8; 64])]);
+        std::fs::write(dir.0.join("outside_canary.txt"), b"CANARY1234567890").unwrap();
+
+        let ckpt = dir.0.join("ckpt");
+        std::fs::create_dir(&ckpt).unwrap();
+        std::fs::create_dir(ckpt.join("sub")).unwrap();
+        write_safetensors(&ckpt.join("sub").join("shard.safetensors"), &[("model.llm.embed.weight", "BF16", &[1, 32], &[0u8; 64])]);
+        write_safetensors(&ckpt.join(".hidden.safetensors"), &[("model.llm.embed.weight", "BF16", &[1, 32], &[0u8; 64])]);
+        std::fs::write(ckpt.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
+
+        let abs_outside = outside_st.to_str().unwrap().to_string();
+        let invalid_paths = ["../outside.safetensors", "../outside_canary.txt", abs_outside.as_str(), "sub/shard.safetensors", "..\\outside.safetensors", ".hidden.safetensors", ""];
+        for shard in invalid_paths {
+            std::fs::write(
+                ckpt.join("model.safetensors.index.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "weight_map": {
+                        "model.llm.embed.weight": shard
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let src_err = Source::open(&ckpt).err().expect("Source::open must reject invalid shard path").to_string();
+            assert!(src_err.contains("not a plain file name"), "shard={shard:?} err={src_err}");
+            assert!(!src_err.contains("does not fit"), "shard={shard:?} err={src_err}");
+
+            let open_err = open(&ckpt).err().expect("open must reject invalid shard path").to_string();
+            assert!(open_err.contains("not a plain file name"), "shard={shard:?} err={open_err}");
+            assert!(!open_err.contains("missing tensor"), "shard={shard:?} err={open_err}");
+
+            let model_err = crate::open_model(&ckpt).err().expect("open_model must reject invalid shard path").to_string();
+            assert!(model_err.contains("not a plain file name"), "shard={shard:?} err={model_err}");
+            assert!(!model_err.contains("missing tensor") && !model_err.contains("does not fit"), "shard={shard:?} err={model_err}");
+        }
+
+        let non_strings = [serde_json::json!(123), serde_json::json!(null), serde_json::json!(["model.safetensors"]), serde_json::json!({"file": "model.safetensors"})];
+        for val in non_strings {
+            std::fs::write(
+                ckpt.join("model.safetensors.index.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "weight_map": {
+                        "model.llm.embed.weight": val
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let src_err = Source::open(&ckpt).err().expect("Source::open must reject non-string shard").to_string();
+            assert!(src_err.contains("shard is not a string"), "val={val} err={src_err}");
+
+            let open_err = open(&ckpt).err().expect("open must reject non-string shard").to_string();
+            assert!(open_err.contains("shard is not a string"), "val={val} err={open_err}");
+        }
     }
 
     /// Compares every tensor of a checkpoint with a GGUF conversion of it. Run with
