@@ -118,9 +118,9 @@ impl Safetensors {
     pub fn read_f32(&self, t: &StTensor) -> Result<Vec<f32>> {
         let b = self.read(t)?;
         Ok(match t.dtype.as_str() {
-            "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-            "BF16" => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
-            "F16" => b.chunks_exact(2).map(|c| astral_quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            "F32" => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+            "BF16" => b.as_chunks::<2>().0.iter().map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16)).collect(),
+            "F16" => b.as_chunks::<2>().0.iter().map(|c| astral_quant::f16_to_f32(u16::from_le_bytes(*c))).collect(),
             d => return Err(bad(format!("{}: dtype {d} is not a float type", t.name))),
         })
     }

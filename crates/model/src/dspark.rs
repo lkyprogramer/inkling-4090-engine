@@ -566,7 +566,7 @@ impl Policy {
                 } else if j + 1 < k {
                     let to = match self.shrink {
                         1 => j + 1,
-                        2 => (k + j + 1) / 2,
+                        2 => (k + j).div_ceil(2),
                         _ => k - 1,
                     };
                     to.clamp(self.kmin, self.kmax)

@@ -16,6 +16,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
         run: cargo fmt --all --check
+      - name: Clippy (scoped legacy-idiom gate)
+        run: cargo clippy --workspace --all-targets -- -D clippy::chunks_exact_to_as_chunks -D clippy::manual_is_multiple_of -D clippy::manual_div_ceil -D clippy::manual_slice_size_calculation -D clippy::manual_contains
       - name: Unit tests
         run: cargo test --workspace
       - name: Python scripts compile

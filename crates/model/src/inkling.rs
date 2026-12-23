@@ -2337,7 +2337,7 @@ fn layer(
         p.f(st, "attn.out", &s.attn, 0, cfg.heads * cfg.head_dim, Vec::new())?;
     }
     ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-    let starts_block = ip % cfg.attn_res_block == 0;
+    let starts_block = ip.is_multiple_of(cfg.attn_res_block);
     if starts_block && *next_row >= cfg.bank_rows() {
         return Err(bad("attention-residual bank full".into()));
     }

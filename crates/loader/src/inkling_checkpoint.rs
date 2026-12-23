@@ -668,7 +668,7 @@ mod tests {
         // Independently reproduce the old whole-tensor decode and GGML reference encoder.
         let f32 = st.read_f32(t).unwrap();
         let mut expected = Vec::new();
-        for block in f32.chunks_exact(32) {
+        for block in f32.as_chunks::<32>().0 {
             let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
             let d = max / 127.0;
             let inv = if d != 0.0 { 1.0 / d } else { 0.0 };

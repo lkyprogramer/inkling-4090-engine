@@ -701,7 +701,7 @@ impl GpuDraft {
             .iter()
             .map(|a| {
                 let (mut p, mut out) = (1f32, Guess::default());
-                for o in drawn.chunks_exact(DRAWN_WORDS).skip(at).take(a.n - 1) {
+                for o in drawn.as_chunks::<DRAWN_WORDS>().0.iter().skip(at).take(a.n - 1) {
                     p *= o[1];
                     if self.floor.is_some_and(|f| p < f) {
                         break;

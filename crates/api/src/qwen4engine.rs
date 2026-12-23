@@ -2756,7 +2756,7 @@ fn company(b: &Backend, run: &[Active], id: u64) -> Company {
         return Company::Alone;
     }
     // Rows are mapped in a round of its own ([`take_turn`]): at once when few are left, now and then while copies can still make room.
-    let short = |a: &&&Active| at(a).is_some_and(|(p, r)| r < (p + ROWS_ROUND).min(cap) || (r < (p + ROWS_AHEAD / 2).min(cap) && a.st.rounds % 64 == 0));
+    let short = |a: &&&Active| at(a).is_some_and(|(p, r)| r < (p + ROWS_ROUND).min(cap) || (r < (p + ROWS_AHEAD / 2).min(cap) && a.st.rounds.is_multiple_of(64)));
     if let Some(a) = with.iter().find(short) {
         return Company::First(a.id);
     }

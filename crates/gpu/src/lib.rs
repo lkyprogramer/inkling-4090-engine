@@ -461,7 +461,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// left as it is.
     pub fn copy_prefix_from_slice(&mut self, data: &[T]) -> Result<()> {
         let dst = self.range(0, data.len())?;
-        let bytes = data.len() * size_of::<T>();
+        let bytes = std::mem::size_of_val(data);
         if bytes == 0 {
             return Ok(());
         }

@@ -914,7 +914,7 @@ fn q4_p1_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     // (4096, 512, 256) takes the 64 x 64 entry and its 9-row launch the 32 x 32 one; the others take 32 x 32 throughout.
     for &(n, k, rows) in &[(1025usize, 2048usize, 130usize), (2048, 512, 9), (256, 2048, 64), (192, 4096, 70), (4096, 512, 256)] {
         let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
-        let w: Vec<f32> = raw.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect();
+        let w: Vec<f32> = raw.as_chunks::<2>().0.iter().map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)).collect();
         let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
         let x = rng.vec_f32(rows * k, 1.0);
         let dx = DeviceBuffer::from_slice(ctx, &x)?;
@@ -1301,7 +1301,7 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
             ok &= gm.to_bits() == m.to_bits() && cnt == want.len();
             if cnt <= cap {
                 let b = 2 * 4 + 2 * cap * r;
-                let mut got: Vec<(u32, u32)> = all[b..b + 2 * cnt].chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                let mut got: Vec<(u32, u32)> = all[b..b + 2 * cnt].as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
                 got.sort_unstable();
                 want.sort_unstable();
                 ok &= got == want;
@@ -2849,7 +2849,7 @@ fn q8_s8_b128_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()>
         let mut raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
         // one scale per 128 values: every block takes its group's first scale
         for row in raw.chunks_exact_mut(k / 32 * 34) {
-            for grp in row.chunks_exact_mut(4 * 34) {
+            for grp in row.as_chunks_mut::<{ 4 * 34 }>().0 {
                 let d = [grp[0], grp[1]];
                 for b in 1..4 {
                     grp[b * 34..b * 34 + 2].copy_from_slice(&d);

@@ -734,7 +734,7 @@ pub fn mxfp4_ct_to_nvfp4(packed: &[u8], scales: &[u8], n: usize, k: usize) -> Re
     if !k.is_multiple_of(64) || packed.len() != n * k / 2 || scales.len() != n * k / 32 {
         return Err(AstralError::Invalid(format!("mxfp4 ct: n {n} k {k}: {} packed / {} scale bytes", packed.len(), scales.len())));
     }
-    if scales.iter().any(|&e| e == 0xff) {
+    if scales.contains(&0xff) {
         return Err(AstralError::Invalid("mxfp4 ct: NaN (0xFF) block scale".into()));
     }
     let emax = *scales.iter().max().unwrap_or(&127) as i32;
@@ -805,7 +805,7 @@ mod mxfp4_ct_tests {
             blocks.extend_from_slice(&c.qs[r * 32..r * 32 + 32]);
         }
         let mut got = vec![0f32; n * k];
-        for (bi, blk) in blocks.chunks_exact(36).enumerate() {
+        for (bi, blk) in blocks.as_chunks::<36>().0.iter().enumerate() {
             dequant_nvfp4(blk, &mut got[bi * 64..bi * 64 + 64]);
         }
         for r in 0..n {
@@ -885,7 +885,7 @@ pub fn mxfp4_ct_reorder(packed: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
         return Err(AstralError::Invalid(format!("mxfp4 reorder: n {n} k {k}: {} bytes", packed.len())));
     }
     let mut qs = vec![0u8; n * k / 2];
-    for (blk, (src, dst)) in packed.chunks_exact(16).zip(qs.chunks_exact_mut(16)).enumerate() {
+    for (blk, (src, dst)) in packed.as_chunks::<16>().0.iter().zip(qs.as_chunks_mut::<16>().0).enumerate() {
         let _ = blk;
         let mut vals = [0u8; 32];
         for (i, &b) in src.iter().enumerate() {
@@ -994,7 +994,7 @@ pub fn quantize_modelopt_nvfp4(x: &[f32], n: usize, k: usize, s2: f32) -> Result
     let levels: Vec<f32> = (0u8..8).map(e2m1_value).collect();
     let mut w = vec![0u8; n * k / 2];
     let mut s = vec![0u8; n * k / 16];
-    for (b, blk) in x.chunks_exact(16).enumerate() {
+    for (b, blk) in x.as_chunks::<16>().0.iter().enumerate() {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let want = amax / 6.0 / s2;
         // Nearest E4M3 value (ties to the lower code; the positive codes are in value order); saturates at 448.
@@ -1337,7 +1337,7 @@ pub fn quantize_nvfp4(x: &[f32]) -> Result<Vec<u8>> {
     let mut codes: Vec<(f32, u8)> = (1u8..0x7f).map(|c| (ue4m3_scale_ggml(c), c)).filter(|(v, _)| *v > 0.0).collect();
     codes.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = Vec::with_capacity(x.len() / 64 * 36);
-    for blk in x.chunks_exact(64) {
+    for blk in x.as_chunks::<64>().0 {
         let mut scales = [0u8; 4];
         let mut qs = [0u8; 32];
         for sb in 0..4 {
@@ -1419,7 +1419,7 @@ pub fn pack_q6_rows(qs: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
     let mut out = vec![0u8; n * rb];
     for (r, (src, dst)) in qs.chunks_exact(k).zip(out.chunks_exact_mut(rb)).enumerate() {
         let (lo, hi) = dst.split_at_mut(k / 2);
-        for (i, g) in src.chunks_exact(8).enumerate() {
+        for (i, g) in src.as_chunks::<8>().0.iter().enumerate() {
             let mut h = 0u16;
             for (j, &b) in g.iter().enumerate() {
                 let v = b as i8;
@@ -1443,7 +1443,7 @@ pub fn quantize_q8_0_rows(x: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, Vec
         return Err(AstralError::Invalid(format!("q8_0 rows: n {n} k {k}: {} values", x.len())));
     }
     let (mut qs, mut ds) = (Vec::with_capacity(n * k), Vec::with_capacity(n * k / 16));
-    for blk in x.chunks_exact(32) {
+    for blk in x.as_chunks::<32>().0 {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = amax / 127.0;
         let dh = f32_to_f16(d);
@@ -1466,11 +1466,11 @@ mod nvfp4_encode_tests {
         let b = quantize_q8_0(&x).unwrap();
         assert_eq!(b.len(), 68);
         let mut y = vec![0f32; 64];
-        for (blk, out) in b.chunks_exact(34).zip(y.chunks_exact_mut(32)) {
+        for (blk, out) in b.as_chunks::<34>().0.iter().zip(y.as_chunks_mut::<32>().0) {
             dequant_q8_0(blk, out);
         }
         // Each value is within half a quantisation step (d / 2 = amax / 254) of the input.
-        for (xb, yb) in x.chunks_exact(32).zip(y.chunks_exact(32)) {
+        for (xb, yb) in x.as_chunks::<32>().0.iter().zip(y.as_chunks::<32>().0) {
             let half_step = xb.iter().fold(0f32, |m, v| m.max(v.abs())) / 254.0 * 1.001;
             for (a, c) in xb.iter().zip(yb) {
                 assert!((a - c).abs() <= half_step, "{a} vs {c}");
@@ -1527,7 +1527,7 @@ mod nvfp4_encode_tests {
         let blocks = quantize_nvfp4(&x).unwrap();
         assert_eq!(blocks.len(), x.len() / 64 * 36);
         let mut y = vec![0f32; x.len()];
-        for (b, out) in blocks.chunks_exact(36).zip(y.chunks_exact_mut(64)) {
+        for (b, out) in blocks.as_chunks::<36>().0.iter().zip(y.as_chunks_mut::<64>().0) {
             dequant_nvfp4(b, out);
         }
         for sb in 0..x.len() / 16 {
