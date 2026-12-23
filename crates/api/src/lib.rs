@@ -16,6 +16,7 @@
 
 pub mod chat;
 pub mod engine;
+mod error;
 pub mod http;
 pub mod qwen4chat;
 pub mod qwen4engine;
@@ -24,6 +25,7 @@ mod responses;
 use astral_core::{AstralError, Result};
 use chat::{InklingChat, OutputParser, Part};
 use engine::{Engine, EngineConfig, Event, Job};
+use error::ApiErr;
 use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
 use std::net::{TcpListener, TcpStream};
@@ -122,6 +124,8 @@ struct App {
     responses: Option<responses::Responses>,
     /// Exact origins allowed for CORS responses; empty means no CORS headers are emitted.
     cors_allowed_origins: Vec<String>,
+    /// SSE keepalive interval for streaming endpoints.
+    keepalive: Duration,
 }
 
 impl App {
@@ -171,7 +175,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let engine = Engine::start(cfg.engine.clone())?;
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
-    let app = App { engine, tok: ic.tok.clone(), proto: Proto::Inkling(Box::new(ic)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None, cors_allowed_origins };
+    let app = App { engine, tok: ic.tok.clone(), proto: Proto::Inkling(Box::new(ic)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None, cors_allowed_origins, keepalive: http::SSE_KEEPALIVE };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -206,7 +210,7 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         }
     }
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
-    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses, cors_allowed_origins };
+    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses, cors_allowed_origins, keepalive: http::SSE_KEEPALIVE };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -481,50 +485,48 @@ fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
 }
 
 /// The prompt token ids of a request.
-fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, String> {
+fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, ApiErr> {
     prompt_ids_anchored(app, body, chat_req).map(|(ids, _)| ids)
 }
 
 /// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored`];
 /// none otherwise).
-fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::Result<(Vec<u32>, Vec<usize>), String> {
-    if chat_req || body.get("messages").is_some() {
-        let msgs = body.get("messages").ok_or("missing messages")?;
+fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::Result<(Vec<u32>, Vec<usize>), ApiErr> {
+    let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
+    if chat_req || o.contains_key("messages") {
+        let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
+        error::validate_tool_choice(o)?;
         return match &app.proto {
             Proto::Qwen4(q) => {
-                match body.get("tool_choice") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(s)) if s == "auto" => {}
-                    Some(v) => return Err(format!("tool_choice {v} is not supported (auto only)")),
-                }
-                q.render_anchored(msgs, body.get("tools"), qwen4chat::Options::from_body(body)?)
+                let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
+                q.render_anchored(msgs, o.get("tools"), opt).map_err(|e| ApiErr::bad("messages", e))
             }
             Proto::Inkling(ic) => {
-                let effort = body.get("reasoning_effort").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
-                let effort = thinking_alias(body, effort)?;
-                ic.render(msgs, body.get("tools"), effort.as_ref()).map(|ids| (ids, Vec::new()))
+                let effort = o.get("reasoning_effort").or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
+                let effort = thinking_alias(body, effort).map_err(|e| ApiErr::bad("enable_thinking", e))?;
+                ic.render(msgs, o.get("tools"), effort.as_ref()).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("messages", e))
             }
         };
     }
-    let text = match body.get("prompt") {
+    let text = match o.get("prompt") {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())),
+        Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
         Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
             Value::String(s) => s.clone(),
-            Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())),
-            _ => return Err("prompt must be a string or a list of token ids".into()),
+            Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
+            _ => return Err(ApiErr::bad("prompt", "prompt must be a string or a list of token ids")),
         },
-        Some(Value::Array(_)) => return Err("batched prompts are not supported; send one prompt per request".into()),
-        _ => return Err("missing prompt".into()),
+        Some(Value::Array(_)) => return Err(ApiErr::unsupported("prompt", "batched prompts are not supported; send one prompt per request")),
+        _ => return Err(ApiErr::bad("prompt", "missing prompt")),
     };
-    let enc = app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?;
+    let enc = app.tok.encode(text.as_str(), false).map_err(|e| ApiErr::bad("prompt", format!("tokenize: {e}")))?;
     Ok((enc.get_ids().to_vec(), Vec::new()))
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: &Value, cors: Option<&str>) -> std::io::Result<()> {
     match qwen4chat::without_cache_insert(|| prompt_ids(app, body, body.get("messages").is_some())) {
         Ok(ids) => http::respond_json_with_cors(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity }), cors),
-        Err(e) => http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => e.respond(stream, cors),
     }
 }
 
@@ -562,15 +564,21 @@ fn fit_budget(asked: Option<usize>, room: usize, chat_req: bool, clamp: bool, pr
     }
 }
 
-/// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
-fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
+/// The output budget asked for along with its parameter name: `max_completion_tokens`, else `max_tokens`; null means absent.
+fn budget_param(body: &Value) -> std::result::Result<Option<(&'static str, usize)>, ApiErr> {
     for k in ["max_completion_tokens", "max_tokens"] {
         match body.get(k) {
             None | Some(Value::Null) => {}
-            Some(v) => return v.as_u64().filter(|&m| m >= 1).map(|m| Some(m as usize)).ok_or(format!("{k} must be a positive integer, got {v}")),
+            Some(v) => return v.as_u64().filter(|&m| m >= 1).map(|m| Some((k, m as usize))).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a positive integer, got {v}"))),
         }
     }
     Ok(None)
+}
+
+/// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
+#[cfg(test)]
+fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
+    budget_param(body).map(|o| o.map(|(_, m)| m)).map_err(|e| e.message)
 }
 
 /// How often a running request checks that its client is still connected.
@@ -607,9 +615,38 @@ fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
 fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>), cors: Option<&str>) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
+    let Some(o) = body.as_object() else {
+        return ApiErr::bad("body", "the request body must be a JSON object").respond(stream, cors);
+    };
+    if let Err(e) = error::validate_model(o, &app.model) {
+        return e.respond(stream, cors);
+    }
+    if let Err(e) = error::validate_openai_params(o, chat_req) {
+        return e.respond(stream, cors);
+    }
+    let speculative_flag = match error::opt_bool(o, "speculative", "speculative", true) {
+        Ok(b) => b,
+        Err(e) => return e.respond(stream, cors),
+    };
+    let ignore_eos = match error::opt_bool(o, "ignore_eos", "ignore_eos", false) {
+        Ok(b) => b,
+        Err(e) => return e.respond(stream, cors),
+    };
+    let streaming = match error::opt_bool(o, "stream", "stream", false) {
+        Ok(b) => b,
+        Err(e) => return e.respond(stream, cors),
+    };
+    let include_usage = match o.get("stream_options") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(so)) => match error::opt_bool(so, "include_usage", "stream_options.include_usage", false) {
+            Ok(b) => b,
+            Err(e) => return e.respond(stream, cors),
+        },
+        Some(v) => return ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")).respond(stream, cors),
+    };
     let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
         Ok(p) => p,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => return e.respond(stream, cors),
     };
     let cap = app.engine.capacity as usize;
     // v3.0.464 (ASTRAL_Q4_DEFAULT_SAMPLING=1): a Qwen4 chat request's absent sampling fields take the release's values, as in
@@ -623,42 +660,49 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let sbody = filled_body.as_ref().unwrap_or(body);
     let sampling = match sampling(sbody, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(s) => s,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => {
+            let param = if e.starts_with("top_p") {
+                "top_p"
+            } else if e.starts_with("seed") {
+                "seed"
+            } else {
+                "temperature"
+            };
+            return ApiErr::bad(param, e).respond(stream, cors);
+        }
     };
     let top_k = match top_k(sbody) {
         Ok(k) => k,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => return ApiErr::bad("top_k", e).respond(stream, cors),
     };
     // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
     // ASTRAL_Q4_SPEC_SAMPLE=1.
     let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
-    let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
+    let speculative = speculative_flag && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
-        return http::respond_error_with_cors(stream, 400, &format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len()), cors);
+        let param = if chat_req { "messages" } else { "prompt" };
+        return ApiErr::new(400, "context_length_exceeded", Some(param), format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
     }
-    let asked = match budget(body) {
+    let asked = match budget_param(body) {
         Ok(m) => m,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => return e.respond(stream, cors),
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
-    let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
+    let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
         Ok(m) => m,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => return ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e).respond(stream, cors),
     };
-    let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
-    let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
     let stops = match stop_strings(body) {
         Ok(s) => s,
-        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+        Err(e) => return ApiErr::bad("stop", e).respond(stream, cors),
     };
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
         Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
             Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools"))),
-            Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+            Err(e) => return ApiErr::bad("reasoning_effort", e).respond(stream, cors),
         },
     };
     let (tx, rx) = mpsc::channel();
@@ -676,7 +720,10 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let think = match &app.proto {
         Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
             Ok(t) => t,
-            Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
+            Err(e) => {
+                let param = if e.starts_with("thinking_token_budget") { "thinking_token_budget" } else { "thinking_budget" };
+                return ApiErr::bad(param, e).respond(stream, cors);
+            }
         },
         _ => None,
     };
@@ -700,7 +747,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         think,
     };
     if let Err(e) = app.engine.submit(job) {
-        return http::respond_error_with_cors(stream, 503, &e, cors);
+        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
     }
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
@@ -720,8 +767,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let mut cached = 0usize;
     let mut sent = 0usize;
     let mut checked = Instant::now();
+    let mut last_sent = Instant::now();
     let mut error: Option<String> = None;
-    let send_delta = |stream: &mut TcpStream, part: Part, text: &str| {
+    let send_delta = |stream: &mut TcpStream, last_sent: &mut Instant, part: Part, text: &str| {
         if !streaming || text.is_empty() {
             return Ok(());
         }
@@ -731,15 +779,31 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         } else {
             json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": Value::Null })
         };
-        http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string())
+        let res = http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string());
+        if res.is_ok() {
+            *last_sent = Instant::now();
+        }
+        res
     };
     loop {
-        let ev = rx.recv_timeout(CLIENT_CHECK);
+        let ev = rx.recv_timeout(CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if pending.client_disconnected(stream) {
                 return Ok(());
             }
             checked = Instant::now();
+        }
+        if streaming && last_sent.elapsed() >= app.keepalive {
+            let res = if chat_req {
+                let keepalive = json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }] });
+                http::sse_send(stream, &keepalive.to_string())
+            } else {
+                http::sse_comment(stream, "keepalive")
+            };
+            if res.is_err() {
+                return Ok(());
+            }
+            last_sent = Instant::now();
         }
         let token = match ev {
             Ok(Event::Token(t)) => {
@@ -786,7 +850,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
                 // pending suffix and this delta, and keep any new partial match for later.
                 let (size, stopped) = shown(&full[sent..], &stops);
                 let end = sent + size;
-                if send_delta(stream, part, &full[sent..end]).is_err() {
+                if send_delta(stream, &mut last_sent, part, &full[sent..end]).is_err() {
                     return Ok(()); // client gone: dropping rx cancels the request
                 }
                 sent = end;
@@ -798,7 +862,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
                     cached = c.min(prompt.len());
                     break;
                 }
-            } else if send_delta(stream, part, &delta).is_err() {
+            } else if send_delta(stream, &mut last_sent, part, &delta).is_err() {
                 return Ok(());
             }
         }
@@ -807,17 +871,18 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         }
     }
     if let Some(e) = error {
+        let err = ApiErr::new(500, "server_error", None, e);
         if streaming {
-            let _ = http::sse_send(stream, &json!({ "error": { "message": e, "type": "server_error" } }).to_string());
+            let _ = http::sse_send(stream, &err.body().to_string());
             return http::sse_send(stream, "[DONE]");
         }
-        return pending.respond_error(stream, 500, &e);
+        return err.respond_pending(&pending, stream);
     }
     let tool_calls = if chat_req && finish == "stop" {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
             Ok(calls) => calls,
             Err(message) => {
-                let error = json!({ "error": { "message": message, "type": "server_error", "code": "invalid_tool_call" } });
+                let error = ApiErr::new(500, "invalid_tool_call", None, message).body();
                 if streaming {
                     http::sse_send(stream, &error.to_string())?;
                     return http::sse_send(stream, "[DONE]");
@@ -840,7 +905,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
-        send_delta(stream, Part::Content, &full[sent..])?;
+        send_delta(stream, &mut last_sent, Part::Content, &full[sent..])?;
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
@@ -918,7 +983,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins: Vec::new() };
+        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -1004,7 +1069,7 @@ mod tests {
             ("budget exactly at closure", tool(VALID, true), "length", "length"),
         ] {
             for stream in [false, true] {
-                let body = json!({ "stream": stream, "messages": [{ "role": "user", "content": "hello" }] });
+                let body = json!({ "model": "fixture", "stream": stream, "messages": [{ "role": "user", "content": "hello" }] });
                 let (status, events, _) = generated_response(&tok, tokens.clone(), finish, true, body);
                 let last = events.last().unwrap();
                 let choice = &last["choices"][0];
@@ -1066,7 +1131,7 @@ mod tests {
         ] {
             for stream in [false, true] {
                 let body = json!({
-                    "stream": stream, "stream_options": { "include_usage": true }, "stop": stops,
+                    "model": "fixture", "stream": stream, "stream_options": { "include_usage": true }, "stop": stops,
                     "prompt": [1], "messages": chat.then(|| json!([{ "role": "user", "content": "hello" }]))
                 });
                 let mut body = body;
@@ -1116,6 +1181,7 @@ mod tests {
         ] {
             let expected_prompt = format!("<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|><|message_user|><|content_text|>Go<|end_message|>");
             let mut body = options;
+            body["model"] = json!("fixture");
             body["messages"] = json!([{ "role": "user", "content": "Go" }]);
             let (status, events, job) = generated_response(&tok, tokens.clone(), "stop", true, body);
             assert_eq!(status, "HTTP/1.1 200 OK");
@@ -1180,7 +1246,7 @@ mod tests {
 
     fn stalled_completion(streaming: bool) -> (super::TcpStream, super::Job, super::mpsc::Receiver<std::io::Result<()>>) {
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
-        stalled(tok, json!({"prompt": [1], "stream": streaming}))
+        stalled(tok, json!({"model": "fixture", "prompt": [1], "stream": streaming}))
     }
 
     /// A completion whose job the test answers.
@@ -1189,7 +1255,7 @@ mod tests {
         let (engine, jobs) = super::Engine::test_engine();
         let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() };
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
@@ -1211,7 +1277,7 @@ mod tests {
         for streaming in [false, true] {
             let vocab = [("[UNK]".to_string(), 0u32), ("a".to_string(), 7), ("END".to_string(), 8)].into_iter().collect();
             let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
-            let (mut client, job, exit) = stalled(tok, json!({"prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
+            let (mut client, job, exit) = stalled(tok, json!({"model": "fixture", "prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
             for t in [7, 8] {
                 job.tx.send(super::Event::Token(t)).unwrap();
             }
@@ -1411,7 +1477,7 @@ mod tests {
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
         let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
-        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() });
+        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE });
         (app, jobs)
     }
 
@@ -1561,7 +1627,7 @@ mod tests {
 
         // 2. POST /tokenize with messages also routes through InklingChat's stripped tokenizer.
         let (engine, _jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() };
+        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
         let post_tokenize = |body: Value| -> Vec<u32> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1606,7 +1672,7 @@ mod tests {
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins };
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins, keepalive: super::http::SSE_KEEPALIVE };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
@@ -1712,5 +1778,317 @@ mod tests {
             super::parse_cors_origins(&[" https://a.example , https://b.example ".into()], Some("https://b.example, https://c.example, bad\r\norigin")),
             vec!["https://a.example", "https://b.example", "https://c.example"]
         );
+    }
+
+    fn fixture_tokenizer() -> tokenizers::Tokenizer {
+        let vocab = ["[UNK]", "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>", "<|endoftext|>", "hello", "world"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| (text.to_string(), id as u32))
+            .collect();
+        let mut tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
+        tok.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::WhitespaceSplit));
+        tok
+    }
+
+    fn http_post(app: &super::App, path: &str, body: &Value) -> (u16, Value) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        let raw = body.to_string();
+        let req = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{raw}", raw.len());
+        let mut writer = client.try_clone().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = writer.write_all(req.as_bytes());
+        });
+        let (server, _) = listener.accept().unwrap();
+        super::handle(app, server).unwrap();
+        sender.join().unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(data).unwrap())
+    }
+
+    #[test]
+    fn model_validation_and_error_schema() {
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None,, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+
+        for path in ["/v1/chat/completions", "/v1/completions"] {
+            let base = if path == "/v1/chat/completions" { json!({ "messages": [{ "role": "user", "content": "hello" }] }) } else { json!({ "prompt": [1] }) };
+            // Unknown model -> 404 model_not_found
+            let mut wrong = base.clone();
+            wrong["model"] = json!("other-model");
+            let (status, resp) = http_post(&app, path, &wrong);
+            assert_eq!(status, 404, "{path}: {resp}");
+            assert_eq!(resp["error"]["code"], "model_not_found", "{path}: {resp}");
+            assert_eq!(resp["error"]["param"], "model", "{path}: {resp}");
+            assert_eq!(resp["error"]["type"], "invalid_request_error", "{path}: {resp}");
+
+            // Missing model -> 400 invalid_value
+            let (status, resp) = http_post(&app, path, &base);
+            assert_eq!(status, 400, "{path}: {resp}");
+            assert_eq!(resp["error"]["code"], "invalid_value", "{path}: {resp}");
+            assert_eq!(resp["error"]["param"], "model", "{path}: {resp}");
+
+            // Non-string model -> 400 invalid_value
+            let mut bad_type = base.clone();
+            bad_type["model"] = json!(123);
+            let (status, resp) = http_post(&app, path, &bad_type);
+            assert_eq!(status, 400, "{path}: {resp}");
+            assert_eq!(resp["error"]["code"], "invalid_value", "{path}: {resp}");
+            assert_eq!(resp["error"]["param"], "model", "{path}: {resp}");
+        }
+    }
+
+    #[test]
+    fn context_length_exceeded_and_queue_full_errors() {
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let app = super::App { engine, tok: tok.clone(), proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None,, cors_allowed_origins: Vec::new(), keepalive: super::http::SSE_KEEPALIVE };
+
+        // Prompt overflow on /v1/completions -> 400 context_length_exceeded, param "prompt"
+        let (status, resp) = http_post(&app, "/v1/completions", &json!({ "model": "fixture", "prompt": vec![1u32; 8192] }));
+        assert_eq!(status, 400, "{resp}");
+        assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
+        assert_eq!(resp["error"]["param"], "prompt", "{resp}");
+
+        // Prompt overflow on /v1/chat/completions -> 400 context_length_exceeded, param "messages"
+        let long_msg = "hello ".repeat(9000);
+        let (status, resp) = http_post(&app, "/v1/chat/completions", &json!({ "model": "fixture", "messages": [{ "role": "user", "content": long_msg }] }));
+        assert_eq!(status, 400, "{resp}");
+        assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
+        assert_eq!(resp["error"]["param"], "messages", "{resp}");
+
+        // Budget overflow with max_tokens and max_completion_tokens
+        let (status, resp) = http_post(&app, "/v1/completions", &json!({ "model": "fixture", "prompt": [1], "max_tokens": 9000 }));
+        assert_eq!(status, 400, "{resp}");
+        assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
+        assert_eq!(resp["error"]["param"], "max_tokens", "{resp}");
+
+        let (status, resp) = http_post(&app, "/v1/chat/completions", &json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }], "max_completion_tokens": 9000 }));
+        assert_eq!(status, 400, "{resp}");
+        assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
+        assert_eq!(resp["error"]["param"], "max_completion_tokens", "{resp}");
+
+        // Queue full -> 503 server_is_overloaded
+        let (tx, _rx) = super::mpsc::channel();
+        let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1]);
+        app.engine
+            .submit(super::Job {
+                prompt: vec![1],
+                max_tokens: 1,
+                stop_ids: vec![],
+                use_draft: false,
+                sampling: None,
+                top_k: 0,
+                cancel: Default::default(),
+                halt: Default::default(),
+                tx,
+                trace: None,
+                class,
+                marks,
+                queued,
+                yields,
+                anchors: vec![],
+                think: None,
+            })
+            .unwrap();
+        for (path, body) in
+            [("/v1/completions", json!({ "model": "fixture", "prompt": [1] })), ("/v1/chat/completions", json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] }))]
+        {
+            let (status, resp) = http_post(&app, path, &body);
+            assert_eq!(status, 503, "{path}: {resp}");
+            assert_eq!(resp["error"]["code"], "server_is_overloaded", "{path}: {resp}");
+            assert_eq!(resp["error"]["type"], "server_error", "{path}: {resp}");
+            assert!(resp["error"]["param"].is_null(), "{path}: {resp}");
+        }
+    }
+
+    #[test]
+    fn boolean_and_unsupported_parameter_validation() {
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            keepalive: super::http::SSE_KEEPALIVE,
+        };
+
+        let chat_base = json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] });
+        let cmpl_base = json!({ "model": "fixture", "prompt": [1] });
+
+        // Strict boolean rejection -> 400 invalid_value with exact param path
+        for (field, val, param) in [
+            ("stream", json!("true"), "stream"),
+            ("stream", json!(1), "stream"),
+            ("ignore_eos", json!("false"), "ignore_eos"),
+            ("speculative", json!("true"), "speculative"),
+            ("stream_options", json!(true), "stream_options"),
+            ("stream_options", json!({ "include_usage": "true" }), "stream_options.include_usage"),
+            ("parallel_tool_calls", json!("false"), "parallel_tool_calls"),
+        ] {
+            for (path, base) in [("/v1/chat/completions", &chat_base), ("/v1/completions", &cmpl_base)] {
+                let mut body = base.clone();
+                body[field] = val.clone();
+                let (status, resp) = http_post(&app, path, &body);
+                assert_eq!(status, 400, "{path} {field}={val}: {resp}");
+                assert_eq!(resp["error"]["code"], "invalid_value", "{path} {field}={val}: {resp}");
+                assert_eq!(resp["error"]["param"], param, "{path} {field}={val}: {resp}");
+            }
+        }
+
+        // Unsupported non-default OpenAI parameters -> 400 unsupported_value with field name in param
+        for (field, val) in [
+            ("response_format", json!({ "type": "json_object" })),
+            ("response_format", json!({ "type": "json_schema", "json_schema": {} })),
+            ("n", json!(2)),
+            ("frequency_penalty", json!(0.5)),
+            ("presence_penalty", json!(-0.25)),
+            ("logit_bias", json!({ "7": 1.0 })),
+            ("logprobs", json!(true)),
+            ("top_logprobs", json!(3)),
+            ("parallel_tool_calls", json!(false)),
+        ] {
+            for (path, base) in [("/v1/chat/completions", &chat_base), ("/v1/completions", &cmpl_base)] {
+                let mut body = base.clone();
+                body[field] = val.clone();
+                let (status, resp) = http_post(&app, path, &body);
+                assert_eq!(status, 400, "{path} {field}={val}: {resp}");
+                assert_eq!(resp["error"]["code"], "unsupported_value", "{path} {field}={val}: {resp}");
+                assert_eq!(resp["error"]["param"], field, "{path} {field}={val}: {resp}");
+            }
+        }
+
+        // tool_choice rejected on Inkling as well as Qwen4
+        for bad_tc in [json!("required"), json!("none"), json!({ "type": "function", "function": { "name": "f" } })] {
+            let mut body = chat_base.clone();
+            body["tool_choice"] = bad_tc.clone();
+            let (status, resp) = http_post(&app, "/v1/chat/completions", &body);
+            assert_eq!(status, 400, "tool_choice={bad_tc}: {resp}");
+            assert_eq!(resp["error"]["code"], "unsupported_value", "tool_choice={bad_tc}: {resp}");
+            assert_eq!(resp["error"]["param"], "tool_choice", "tool_choice={bad_tc}: {resp}");
+        }
+
+        // Explicit default no-op values and benign hints are accepted on both endpoints
+        let defaults_chat = json!({
+            "model": "fixture",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "response_format": { "type": "text" },
+            "n": 1,
+            "frequency_penalty": 0,
+            "presence_penalty": 0.0,
+            "logit_bias": {},
+            "logprobs": false,
+            "top_logprobs": 0,
+            "parallel_tool_calls": true,
+            "tool_choice": "auto",
+            "user": "user-123",
+            "metadata": { "session": "abc" },
+        });
+        let (status, events, _) = generated_response(&tok, vec![7], "stop", true, defaults_chat);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{events:?}");
+
+        let defaults_cmpl = json!({
+            "model": "fixture",
+            "prompt": [1],
+            "n": 1,
+            "frequency_penalty": 0,
+            "presence_penalty": 0,
+            "logprobs": 0,
+            "top_logprobs": 0,
+            "user": "user-123",
+            "metadata": { "session": "abc" },
+        });
+        let (status, events, _) = generated_response(&tok, vec![7], "stop", false, defaults_cmpl);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{events:?}");
+    }
+
+    #[test]
+    fn sse_keepalive_fires_during_stalled_streams_without_corrupting_output() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        assert_eq!(super::http::SSE_KEEPALIVE, super::Duration::from_secs(15));
+
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let hello_id = tok.token_to_id("hello").unwrap();
+
+        for (chat_req, path, body, tokens) in [
+            (false, "/v1/completions", json!({ "model": "fixture", "prompt": [1], "stream": true }), vec![hello_id]),
+            (
+                true,
+                "/v1/chat/completions",
+                json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }], "stream": true }),
+                vec![sp.message_model, sp.content_text, hello_id, sp.end_message],
+            ),
+        ] {
+            let (engine, jobs) = super::Engine::test_engine();
+            let app = super::App {
+                engine,
+                tok: tok.clone(),
+                proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp.clone()))),
+                model: "fixture".into(),
+                next_id: Default::default(),
+                boot: 0,
+                responses: None,
+                cors_allowed_origins: Vec::new(),
+                keepalive: super::Duration::from_millis(30),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+            let raw = body.to_string();
+            write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{raw}", raw.len()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let handler = std::thread::spawn(move || super::handle(&app, server));
+
+            let job = jobs.recv().unwrap();
+            // Stall longer than keepalive before emitting tokens.
+            std::thread::sleep(super::Duration::from_millis(90));
+            for t in tokens {
+                job.tx.send(super::Event::Token(t)).unwrap();
+            }
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            handler.join().unwrap().unwrap();
+
+            let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{path}: {head}");
+            let (events_part, done) = data.rsplit_once("data: ").unwrap();
+            assert_eq!(done, "[DONE]\n\n", "{path}: {data}");
+
+            if !chat_req {
+                assert!(events_part.contains(": keepalive\n\n"), "expected SSE comment keepalive: {data}");
+                let text: String = events_part
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .map(|j| serde_json::from_str::<Value>(j).unwrap())
+                    .filter_map(|v| v["choices"][0]["text"].as_str().map(str::to_string))
+                    .collect();
+                assert_eq!(text, "hello", "{data}");
+            } else {
+                let chunks: Vec<Value> = events_part.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str(j).unwrap()).collect();
+                assert!(chunks.iter().any(|c| c["choices"][0]["delta"] == json!({}) && c["choices"][0]["finish_reason"].is_null()), "expected empty-delta keepalive chunk: {chunks:?}");
+                let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+                assert_eq!(text, "hello", "{chunks:?}");
+            }
+        }
     }
 }

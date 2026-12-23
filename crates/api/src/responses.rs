@@ -23,6 +23,7 @@
 
 use crate::chat::Part;
 use crate::engine::{Event, Job};
+use crate::error::{opt_bool, validate_model, validate_tool_choice, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{App, CancelOnDrop, Proto, CLIENT_CHECK};
@@ -33,7 +34,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The output cap of a request without `max_output_tokens` (the one pi asks for).
 const DEFAULT_MAX_OUTPUT: usize = 32768;
@@ -58,9 +59,6 @@ pub(crate) fn release_sampling<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> (
     (Value::Object(s), filled)
 }
 
-/// A stream that sent nothing for this long (queued, or a long prefill) gets a `response.in_progress` event: clients time
-/// out a stream that sends no event (comments do not count).
-const KEEPALIVE: Duration = Duration::from_secs(15);
 /// The namespace whose members keep their bare names (Codex's default).
 const DEFAULT_NAMESPACE: &str = "functions";
 
@@ -95,40 +93,6 @@ fn load_catalog(path: &Path, model: &str) -> Result<Vec<u8>, String> {
         return Err(format!("ASTRAL_CODEX_CATALOG {}: no model has the slug {model:?} this server serves", path.display()));
     }
     serde_json::to_vec(&v).map_err(|e| e.to_string())
-}
-
-/// An error answered before the stream starts: the HTTP status and OpenAI's error object.
-#[derive(Debug)]
-struct ApiErr {
-    status: u16,
-    code: &'static str,
-    param: Option<String>,
-    message: String,
-}
-
-impl ApiErr {
-    fn new(status: u16, code: &'static str, param: Option<&str>, message: impl Into<String>) -> Self {
-        Self { status, code, param: param.map(str::to_string), message: message.into() }
-    }
-
-    /// A request this server does not take (400 `invalid_request_error`).
-    fn bad(param: &str, message: impl Into<String>) -> Self {
-        Self::new(400, "invalid_value", Some(param), message)
-    }
-
-    /// A field or value that the stateless subset does not implement.
-    fn unsupported(param: &str, message: impl Into<String>) -> Self {
-        Self::new(400, "unsupported_value", Some(param), message)
-    }
-
-    fn respond(&self, stream: &mut TcpStream, cors: Option<&str>) -> io::Result<()> {
-        http::respond_json_with_cors(stream, self.status, &self.body(), cors)
-    }
-
-    fn body(&self) -> Value {
-        let kind = if self.status >= 500 { "server_error" } else { "invalid_request_error" };
-        json!({ "error": { "message": self.message, "type": kind, "param": self.param, "code": self.code } })
-    }
 }
 
 /// The model-facing names of a request's tools: `(namespace, name)` of each.
@@ -186,21 +150,6 @@ struct Request {
     tools_given: Value,
 }
 
-/// Fields that only hint (caching, metadata, routing) and do not change the answer.
-const HINTS: &[&str] = &[
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "client_metadata",
-    "metadata",
-    "user",
-    "safety_identifier",
-    "service_tier",
-    "stream_options",
-    "access_programs",
-    "request_country",
-];
-
 /// Fields read below.
 const READ: &[&str] = &[
     "model",
@@ -234,11 +183,7 @@ fn absent(v: Option<&Value>) -> bool {
 impl Request {
     fn parse(body: &Value, model: &str, default_seed: impl Fn() -> u64) -> Result<Self, ApiErr> {
         let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
-        match o.get("model").and_then(Value::as_str) {
-            Some(m) if m == model => {}
-            Some(m) => return Err(ApiErr::new(404, "model_not_found", Some("model"), format!("model {m:?} is not served here (this server serves {model:?})"))),
-            None => return Err(ApiErr::bad("model", "missing model")),
-        }
+        validate_model(o, model)?;
         for (k, _) in o.iter().filter(|(k, _)| !READ.contains(&k.as_str()) && !HINTS.contains(&k.as_str())) {
             eprintln!("astral: /v1/responses ignores the unknown field {k:?}");
         }
@@ -276,11 +221,7 @@ impl Request {
                 return Err(ApiErr::unsupported("text.verbosity", "verbosity is not supported"));
             }
         }
-        match o.get("tool_choice") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(s)) if s == "auto" => {}
-            Some(v) => return Err(ApiErr::unsupported("tool_choice", format!("tool_choice {v} is not supported (auto only)"))),
-        }
+        validate_tool_choice(o)?;
         if let Some(inc) = o.get("include").filter(|v| !v.is_null()) {
             let inc = inc.as_array().ok_or_else(|| ApiErr::bad("include", "include must be a list"))?;
             // The reasoning comes back as text in every response, so a client asking for it in encrypted form gets it so.
@@ -288,13 +229,8 @@ impl Request {
                 return Err(ApiErr::unsupported("include", format!("include {x} is not supported")));
             }
         }
-        let flag = |k: &str, default: bool| match o.get(k) {
-            None | Some(Value::Null) => Ok(default),
-            Some(Value::Bool(b)) => Ok(*b),
-            Some(v) => Err(ApiErr::bad(k, format!("{k} must be a boolean, got {v}"))),
-        };
-        let stream = flag("stream", false)?;
-        let parallel = flag("parallel_tool_calls", true)?;
+        let stream = opt_bool(o, "stream", "stream", false)?;
+        let parallel = opt_bool(o, "parallel_tool_calls", "parallel_tool_calls", true)?;
         let effort = match o.get("reasoning").filter(|v| !v.is_null()) {
             None => None,
             Some(r) => match r.get("effort") {
@@ -851,14 +787,14 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
     let mut error: Option<String> = None;
     let mut checked = Instant::now();
     loop {
-        let ev = rx.recv_timeout(CLIENT_CHECK);
+        let ev = rx.recv_timeout(CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if out.gone || pending.client_disconnected(out.stream) {
                 return Ok(());
             }
             checked = Instant::now();
         }
-        if out.streaming && out.last.elapsed() >= KEEPALIVE {
+        if out.streaming && out.last.elapsed() >= app.keepalive {
             let o = out.object("in_progress");
             out.emit("response.in_progress", json!({ "response": o }));
         }
@@ -969,12 +905,13 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
 
     fn app(catalog: Option<&str>) -> (App, JobReceiver) {
         let q = toy();
         let (engine, jobs) = Engine::test_engine();
         let responses = Some(Responses { max_output: 256, catalog: catalog.map(|c| c.as_bytes().to_vec()) });
-        (App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: "qwen4".into(), next_id: AtomicU64::new(1), boot: 0xab, responses, cors_allowed_origins: Vec::new() }, jobs)
+        (App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: "qwen4".into(), next_id: AtomicU64::new(1), boot: 0xab, responses, cors_allowed_origins: Vec::new(), keepalive: http::SSE_KEEPALIVE }, jobs)
     }
 
     /// One HTTP exchange with `handle`: a worker answers the queued job (if any) with `tokens`, then `finish` (`length` once
@@ -1347,5 +1284,35 @@ mod tests {
         assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
         assert!(wire.contains("\r\nAccess-Control-Allow-Origin: https://codex.example\r\n"), "{wire}");
         assert!(wire.contains("\r\nVary: Origin\r\n"), "{wire}");
+    }
+
+    fn stalled_responses_stream_emits_in_progress_keepalive() {
+        let c = toy().c;
+        let (mut a, jobs) = app(None);
+        a.keepalive = Duration::from_millis(30);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = post(&json!({"model": "qwen4", "input": "hi", "stream": true}));
+        client.write_all(req.as_bytes()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let handler = std::thread::spawn(move || crate::handle(&a, server));
+
+        let job = jobs.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(90));
+        for t in [vec![c.think_close], text("ok")].concat() {
+            job.tx.send(Event::Token(t)).unwrap();
+        }
+        job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        handler.join().unwrap().unwrap();
+        let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+        let evs = events(body);
+        let in_progress = evs.iter().filter(|e| e["type"] == "response.in_progress").count();
+        assert!(in_progress >= 2, "expected initial + keepalive response.in_progress events: {evs:?}");
+        assert_eq!(deltas(&evs, "response.output_text.delta"), "ok");
+        assert_eq!(evs.last().unwrap()["type"], "response.completed");
     }
 }

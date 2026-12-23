@@ -198,10 +198,6 @@ impl PendingResponse {
         let extra = cors_headers(self.cors_origin.as_deref());
         write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming, &extra)
     }
-
-    pub(crate) fn respond_error(&self, stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
-        self.respond_json(stream, status, &error_body(status, msg))
-    }
 }
 
 fn reason(status: u16) -> &'static str {
@@ -260,10 +256,24 @@ pub(crate) fn respond_json_with_cors(stream: &mut TcpStream, status: u16, v: &se
     respond_with_cors(stream, status, "application/json", v.to_string().as_bytes(), cors_origin)
 }
 
+/// SSE keepalive interval for long prefills and queued waits.
+pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+
 /// OpenAI-style error body.
 fn error_body(status: u16, msg: &str) -> serde_json::Value {
     let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
-    serde_json::json!({ "error": { "message": msg, "type": kind, "code": status } })
+    let code = match status {
+        400 => "invalid_request",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        413 => "request_too_large",
+        431 => "request_header_fields_too_large",
+        501 => "not_implemented",
+        503 => "server_is_overloaded",
+        _ if status >= 500 => "server_error",
+        _ => "invalid_request",
+    };
+    serde_json::json!({ "error": { "message": msg, "type": kind, "param": serde_json::Value::Null, "code": code } })
 }
 
 pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
@@ -293,6 +303,12 @@ pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<
 
 pub fn sse_send(stream: &mut TcpStream, data: &str) -> io::Result<()> {
     stream.write_all(format!("data: {data}\n\n").as_bytes())?;
+    stream.flush()
+}
+
+/// An SSE comment frame (`: <comment>\n\n`), used as a keepalive on `/v1/completions`.
+pub fn sse_comment(stream: &mut TcpStream, comment: &str) -> io::Result<()> {
+    stream.write_all(format!(": {comment}\n\n").as_bytes())?;
     stream.flush()
 }
 
