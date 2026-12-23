@@ -20,7 +20,7 @@
 
 use super::draft_ref::DraftSpec;
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
+use astral_gpu::{Context, Dev, DeviceBuffer, PinnedBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MultiItem, QAct};
 use astral_kernels::qwen4::Qwen4Ops;
@@ -122,6 +122,18 @@ pub struct GpuDraft {
     token: DeviceBuffer<i32>,
     /// `[position]` of the rows a call writes (context or block).
     pos: DeviceBuffer<i32>,
+    /// Reusable pinned host staging buffers for stream-ordered H2D/D2H transfers.
+    xin_stage: PinnedBuffer<f32>,
+    pos_stage: PinnedBuffer<i32>,
+    ingest_pos_stage: PinnedBuffer<i32>,
+    token_in_stage: PinnedBuffer<i32>,
+    token_out_stage: PinnedBuffer<i32>,
+    chance_stage: PinnedBuffer<f32>,
+    drawn_stage: PinnedBuffer<f32>,
+    /// Whether rows `1..block` of `xin` currently hold `mask_row` on device.
+    mask_rows_ready: bool,
+    /// Whether an async `ingest_rows_async` H2D copy from `ingest_pos_stage` may still be in flight.
+    ingest_in_flight: bool,
     /// Q4-20: whether proposals replay a captured graph (`ASTRAL_Q4_GRAPH=2`), and the graph once captured.
     graph: (bool, Option<astral_gpu::GraphExec>),
     zero_ids: DeviceBuffer<i32>,
@@ -149,6 +161,7 @@ pub struct GpuDraft {
 struct RowsMode {
     ops: DraftRows,
     tab: DeviceBuffer<u64>,
+    tab_stage: PinnedBuffer<u64>,
     /// Each layer's K and V ring, as offsets in a state.
     kc: Vec<StateOff>,
     vc: Vec<StateOff>,
@@ -350,6 +363,15 @@ impl GpuDraft {
             graph: (std::env::var("ASTRAL_Q4_GRAPH").is_ok_and(|v| v == "2"), None),
             token: DeviceBuffer::zeroed(ctx, nb)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
+            xin_stage: PinnedBuffer::zeroed(ctx, nb * h)?,
+            pos_stage: PinnedBuffer::zeroed(ctx, 1)?,
+            ingest_pos_stage: PinnedBuffer::zeroed(ctx, 1)?,
+            token_in_stage: PinnedBuffer::zeroed(ctx, nb)?,
+            token_out_stage: PinnedBuffer::zeroed(ctx, nb)?,
+            chance_stage: PinnedBuffer::zeroed(ctx, nd)?,
+            drawn_stage: PinnedBuffer::zeroed(ctx, nd * DRAWN_WORDS)?,
+            mask_rows_ready: false,
+            ingest_in_flight: false,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
             ops: DsparkOps::new(reg)?,
             q4,
@@ -416,7 +438,26 @@ impl GpuDraft {
             .map(|b| f(b))
             .sum::<u64>()
             + (me.part_i.bytes() + me.cand_i.bytes() + me.token.bytes() + me.pos.bytes() + me.zero_ids.bytes()) as u64;
+        // Initialize rows 1..block of `xin` with `mask_row` once on device so `propose` uploads only row 0.
+        {
+            let dst = me.xin_stage.as_mut_slice();
+            for row in 1..nb {
+                dst[row * h..(row + 1) * h].copy_from_slice(&me.mask_row);
+            }
+        }
+        me.xin.copy_from_slice(me.xin_stage.as_slice())?;
+        me.mask_rows_ready = true;
         Ok(me)
+    }
+
+    /// Notes that the draft's stream has synchronized, so any prior async ingest staging copy has completed.
+    pub fn mark_synced(&mut self) {
+        self.ingest_in_flight = false;
+    }
+
+    /// Mutable slice of the pinned staging buffer for row 0 (anchor embedding) of `xin`.
+    pub fn anchor_stage_mut(&mut self) -> &mut [f32] {
+        &mut self.xin_stage.as_mut_slice()[..self.spec.hidden]
     }
 
     fn kv_ref(b: &DeviceBuffer<f32>, ring: u32, kvw: u32) -> KvRef {
@@ -436,6 +477,16 @@ impl GpuDraft {
 
     /// Q4-21: [`GpuDraft::ingest`] of rows `first .. first + rows` of `cat`, for tokens at positions `pos..`.
     pub fn ingest_rows(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, first: usize, rows: usize, pos: u32) -> Result<()> {
+        self.ingest_rows_async(gemv, st, cat, first, rows, pos)?;
+        st.synchronize()?;
+        self.ingest_in_flight = false;
+        Ok(())
+    }
+
+    /// Stream-ordered [`GpuDraft::ingest_rows`] without a trailing host synchronization.
+    /// Uses a dedicated pinned staging buffer for `pos` and synchronizes only if a previous
+    /// async ingest upload from that buffer has not yet been retired.
+    pub fn ingest_rows_async(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, first: usize, rows: usize, pos: u32) -> Result<()> {
         let s = &self.spec;
         let (h, kvh) = (s.hidden, s.kv_heads as u32);
         let kvw = kvh * HEAD_DIM;
@@ -444,7 +495,14 @@ impl GpuDraft {
             return Err(bad(format!("ingest of rows {first}..{} (tmax {}, {} tap values)", first + rows, self.tmax, cat.len())));
         }
         let (eps, theta, ru) = (s.eps as f32, s.rope_theta as f32, rows as u32);
-        self.pos.copy_from_slice(&[i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?])?;
+        let pos_i32 = i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?;
+        if self.ingest_in_flight {
+            st.synchronize()?;
+            self.ingest_in_flight = false;
+        }
+        self.ingest_pos_stage.as_mut_slice()[0] = pos_i32;
+        self.pos.copy_prefix_from_pinned_async(&self.ingest_pos_stage, 1, st)?;
+        self.ingest_in_flight = true;
         let ids = self.zero_ids.view(0, rows)?;
         gemv.launch_ids(st, &self.fc, &cat.view(first * fk, rows * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, rows * h)?, &ids)?;
         self.ops.add_rms_q8(st, self.ctx_raw.dptr(), rows * h, None, None, &self.hidden_norm, Some(&mut self.ctx_n), None, ru, h as u32, eps)?;
@@ -455,7 +513,7 @@ impl GpuDraft {
             self.ops.head_prep(st, kp, 2 * kvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, ru, kvh, theta, eps)?;
             self.ops.head_prep(st, kp + 4 * u64::from(kvw), 2 * kvw, HeadDst::Cache(Self::kv_ref(&self.vc[l], self.ring, kvw)), None, false, at, ru, kvh, theta, eps)?;
         }
-        st.synchronize()
+        Ok(())
     }
 
     /// Q4-20: captures the proposal's kernels (nothing runs) when graphs are on and none is held yet.
@@ -604,7 +662,7 @@ impl GpuDraft {
         }
         let off = |v: &[DeviceBuffer<f32>]| v.iter().map(|b| StateOff::of(b, base)).collect::<Result<Vec<_>>>();
         let (kc, vc) = (off(&self.kc)?, off(&self.vc)?);
-        self.rows = Some(RowsMode { ops: DraftRows::new(reg)?, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
+        self.rows = Some(RowsMode { ops: DraftRows::new(reg)?, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_stage: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
         Ok(true)
     }
 
@@ -649,13 +707,17 @@ impl GpuDraft {
 
     /// KV-3: only the context rows `feed` (row i of it: row i of `cat`).
     pub fn feed_rows(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, feed: &[DraftRow]) -> Result<()> {
+        let tab = draft_table(&[], feed, &[])?;
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
-        r.tab.copy_from_slice(&draft_table(&[], feed, &[])?)?;
+        r.tab_stage.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        r.tab.copy_prefix_from_pinned_async(&r.tab_stage, tab.len(), st)?;
         match &r.feed {
             Some(g) => g.launch(st)?,
             None => self.feed_kernels(gemv, st, cat)?,
         }
-        st.synchronize()
+        st.synchronize()?;
+        self.ingest_in_flight = false;
+        Ok(())
     }
 
     /// KV-3: [`GpuDraft::propose`] for several conversations in one block of rows (at most ROWS_MAX in all), after the context rows `feed`. For
@@ -668,25 +730,34 @@ impl GpuDraft {
             return Err(bad(format!("a proposal of {all} rows for {} conversations", asks.len())));
         }
         self.bank = None;
-        let (mut x, mut tok, mut block) = (Vec::with_capacity(ROWS_MAX * h), Vec::with_capacity(ROWS_MAX), Vec::with_capacity(ROWS_MAX));
-        let mut draws = Vec::with_capacity(ROWS_MAX);
-        for (i, a) in asks.iter().enumerate() {
-            let first = block.len() as u32;
-            // The last one's rows fill the block: every row needs a state.
-            let n = if i + 1 == asks.len() { ROWS_MAX - block.len() } else { a.n };
-            tok.push(i32::try_from(a.anchor).map_err(|_| bad(format!("anchor {}", a.anchor)))?);
-            x.extend_from_slice(&a.row);
-            for _ in 1..n {
-                x.extend_from_slice(&self.mask_row);
-                tok.push(0);
+        let (mut block, mut draws) = (Vec::with_capacity(ROWS_MAX), Vec::with_capacity(ROWS_MAX));
+        {
+            let x = self.xin_stage.as_mut_slice();
+            let tok = self.token_in_stage.as_mut_slice();
+            let mut row_i = 0usize;
+            for (i, a) in asks.iter().enumerate() {
+                let first = block.len() as u32;
+                // The last one's rows fill the block: every row needs a state.
+                let n = if i + 1 == asks.len() { ROWS_MAX - block.len() } else { a.n };
+                tok[row_i] = i32::try_from(a.anchor).map_err(|_| bad(format!("anchor {}", a.anchor)))?;
+                x[row_i * h..(row_i + 1) * h].copy_from_slice(&a.row);
+                row_i += 1;
+                for _ in 1..n {
+                    x[row_i * h..(row_i + 1) * h].copy_from_slice(&self.mask_row);
+                    tok[row_i] = 0;
+                    row_i += 1;
+                }
+                draws.extend((0..n).map(|r| (if r == 0 { 0.0 } else { a.draw.u[r - 1] }, a.draw.it)));
+                block.extend((0..n as u32).map(|r| DraftRow { base: a.base, pos: a.pos + r, first }));
             }
-            draws.extend((0..n).map(|r| (if r == 0 { 0.0 } else { a.draw.u[r - 1] }, a.draw.it)));
-            block.extend((0..n as u32).map(|r| DraftRow { base: a.base, pos: a.pos + r, first }));
         }
-        self.xin.copy_from_slice(&x)?;
-        self.token.copy_from_slice(&tok)?;
+        self.mask_rows_ready = false;
+        self.xin.copy_prefix_from_pinned_async(&self.xin_stage, ROWS_MAX * h, st)?;
+        self.token.copy_prefix_from_pinned_async(&self.token_in_stage, ROWS_MAX, st)?;
+        let tab = draft_table(&block, feed, &draws)?;
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
-        r.tab.copy_from_slice(&draft_table(&block, feed, &draws)?)?;
+        r.tab_stage.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        r.tab.copy_prefix_from_pinned_async(&r.tab_stage, tab.len(), st)?;
         match &r.propose {
             Some(g) => g.launch(st)?,
             None => {
@@ -694,8 +765,10 @@ impl GpuDraft {
                 self.propose_kernels(gemv, st, lm_head, true)?;
             }
         }
+        self.drawn.copy_to_pinned_async(&mut self.drawn_stage, 0, st)?;
         st.synchronize()?;
-        let drawn = self.drawn.to_vec()?;
+        self.ingest_in_flight = false;
+        let drawn = self.drawn_stage.as_slice();
         let mut at = 0;
         Ok(asks
             .iter()
@@ -792,23 +865,43 @@ impl GpuDraft {
     /// `detail`, also the candidates and the selector gate of every draft row.
     #[allow(clippy::too_many_arguments)]
     pub fn propose(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, anchor_row: &[f32], anchor: u32, pos: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
-        let s = &self.spec;
-        let (h, nb) = (s.hidden, self.nb);
+        let h = self.spec.hidden;
         if anchor_row.len() != h || lm_head.k as usize != h {
             return Err(bad(format!("anchor row of {} / LM head of width {} for hidden {h}", anchor_row.len(), lm_head.k)));
         }
-        self.bank = None;
-        // Host uploads: the stream is idle (every call ends synchronised).
-        let mut x = Vec::with_capacity(nb * h);
-        x.extend_from_slice(anchor_row);
-        for _ in 1..nb {
-            x.extend_from_slice(&self.mask_row);
+        self.xin_stage.as_mut_slice()[..h].copy_from_slice(anchor_row);
+        self.propose_staged(gemv, st, lm_head, anchor, pos, detail)
+    }
+
+    /// [`GpuDraft::propose`] using the anchor embedding already written into [`GpuDraft::anchor_stage_mut`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_staged(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, anchor: u32, pos: u32, detail: Option<&mut ProposalDetail>) -> Result<Vec<u32>> {
+        let (h, nb) = (self.spec.hidden, self.nb);
+        if lm_head.k as usize != h {
+            return Err(bad(format!("LM head of width {} for hidden {h}", lm_head.k)));
         }
-        self.xin.copy_prefix_from_slice(&x)?;
-        self.pos.copy_from_slice(&[i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?])?;
-        let mut tok = vec![0i32; nb];
-        tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
-        self.token.copy_prefix_from_slice(&tok)?;
+        let pos_i32 = i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?;
+        let anchor_i32 = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
+        self.bank = None;
+        // Stream-ordered pinned uploads: rows 1..block of `xin` hold `mask_row` from setup unless `propose_rows` overwrote them.
+        if !self.mask_rows_ready {
+            let dst = self.xin_stage.as_mut_slice();
+            for row in 1..nb {
+                dst[row * h..(row + 1) * h].copy_from_slice(&self.mask_row);
+            }
+            self.xin.copy_prefix_from_pinned_async(&self.xin_stage, nb * h, st)?;
+            self.mask_rows_ready = true;
+        } else {
+            self.xin.copy_prefix_from_pinned_async(&self.xin_stage, h, st)?;
+        }
+        self.pos_stage.as_mut_slice()[0] = pos_i32;
+        self.pos.copy_prefix_from_pinned_async(&self.pos_stage, 1, st)?;
+        {
+            let tok = self.token_in_stage.as_mut_slice();
+            tok[..nb].fill(0);
+            tok[0] = anchor_i32;
+        }
+        self.token.copy_prefix_from_pinned_async(&self.token_in_stage, nb, st)?;
         // Q4-20: with ASTRAL_Q4_GRAPH=2 the kernels below replay a graph captured once (the inputs above live in fixed
         // device buffers and every launch's shape is the block's).
         self.warm_graph(gemv, st, lm_head)?;
@@ -816,25 +909,27 @@ impl GpuDraft {
             Some(g) => g.launch(st)?,
             None => self.propose_kernels(gemv, st, lm_head, false)?,
         }
+        self.token.copy_range_to_pinned_async(1, nb - 1, &mut self.token_out_stage, 1, st)?;
+        self.chance.copy_range_to_pinned_async(0, nb - 1, &mut self.chance_stage, 0, st)?;
         st.synchronize()?;
+        self.ingest_in_flight = false;
         self.bank = Some(pos);
         if let Some(d) = detail {
             d.cand_ids = self.cand_i.to_vec()?;
             d.cand_logits = self.cand_v.to_vec()?;
             d.gate = self.gate.to_vec()?;
-            d.chance = self.chance.to_vec()?;
+            d.chance = self.chance_stage.as_slice().to_vec();
         }
-        let mut drafts: Vec<u32> = self.token.to_vec_range(1, nb - 1)?.iter().map(|&t| t as u32).collect();
-        self.cut_floor(&mut drafts)?;
+        let mut drafts: Vec<u32> = self.token_out_stage.as_slice()[1..nb].iter().map(|&t| t as u32).collect();
+        self.cut_floor(&mut drafts);
         Ok(drafts)
     }
 
     /// KV-3: the product of the selector's chances up to each of the last proposal's first `n` drafts.
     pub fn chances(&self, n: usize) -> Result<Vec<f32>> {
+        let slice = self.chance_stage.as_slice().get(..n).ok_or_else(|| bad(format!("chances: {n} exceeds {}", self.chance_stage.len())))?;
         let mut p = 1f32;
-        Ok(self
-            .chance
-            .to_vec_range(0, n)?
+        Ok(slice
             .iter()
             .map(|c| {
                 p *= c;
@@ -844,9 +939,9 @@ impl GpuDraft {
     }
 
     /// Q4-17T: drops the drafts after the product of the selector's chances falls below the floor (when one is set).
-    fn cut_floor(&self, drafts: &mut Vec<u32>) -> Result<()> {
+    fn cut_floor(&self, drafts: &mut Vec<u32>) {
         if let Some(f) = self.floor {
-            let chance = self.chance.to_vec_range(0, drafts.len())?;
+            let chance = self.chance_stage.as_slice();
             let (mut p, mut k) = (1f32, 0usize);
             while k < drafts.len().min(chance.len()) {
                 p *= chance[k];
@@ -857,7 +952,6 @@ impl GpuDraft {
             }
             drafts.truncate(k);
         }
-        Ok(())
     }
 
     /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`, experimental): after a commit moved the boundary to `pos` with the target's
@@ -874,14 +968,21 @@ impl GpuDraft {
             _ => return Ok(None),
         };
         let (n, k, rank) = (nd - off, DF2_TOPK as usize, self.spec.selector_rank);
-        let mut tok = vec![0i32; nd + 1];
-        tok[0] = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
-        self.token.copy_from_slice(&tok)?;
+        let anchor_i32 = i32::try_from(anchor).map_err(|_| bad(format!("anchor {anchor}")))?;
+        {
+            let tok = self.token_in_stage.as_mut_slice();
+            tok[..nd + 1].fill(0);
+            tok[0] = anchor_i32;
+        }
+        self.token.copy_prefix_from_pinned_async(&self.token_in_stage, nd + 1, st)?;
         let (ci, cv, gt) = (self.cand_i.view(off * k, n * k)?, self.cand_v.view(off * k, n * k)?, self.gate.view(off * rank, n * rank)?);
         self.ops.df2_select(st, &ci, &cv, &gt, &self.pred, &self.succ, rank as u32, self.spec.vocab as u32, &self.token, n as u32, 0.0, &mut self.chance, None)?;
+        self.token.copy_range_to_pinned_async(1, n, &mut self.token_out_stage, 1, st)?;
+        self.chance.copy_range_to_pinned_async(0, n, &mut self.chance_stage, 0, st)?;
         st.synchronize()?;
-        let mut drafts: Vec<u32> = self.token.to_vec_range(1, n)?.iter().map(|&t| t as u32).collect();
-        self.cut_floor(&mut drafts)?;
+        self.ingest_in_flight = false;
+        let mut drafts: Vec<u32> = self.token_out_stage.as_slice()[1..=n].iter().map(|&t| t as u32).collect();
+        self.cut_floor(&mut drafts);
         Ok(Some(drafts))
     }
 

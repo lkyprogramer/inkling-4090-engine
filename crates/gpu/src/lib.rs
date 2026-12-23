@@ -41,13 +41,53 @@ pub use vmm::{BlockPool, PagedRange, VirtualRange};
 use astral_core::{AstralError, Result};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A raw device address.
 pub type DevicePtr = sys::CUdeviceptr;
 
+/// Process-wide CUDA synchronization and transfer counters for regression tests and profiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncCounters {
+    pub stream_syncs: u64,
+    pub legacy_syncs: u64,
+    pub sync_d2h_copies: u64,
+    pub async_h2d_copies: u64,
+    pub async_d2h_copies: u64,
+}
+
+static STREAM_SYNCS: AtomicU64 = AtomicU64::new(0);
+static LEGACY_SYNCS: AtomicU64 = AtomicU64::new(0);
+static SYNC_D2H_COPIES: AtomicU64 = AtomicU64::new(0);
+static ASYNC_H2D_COPIES: AtomicU64 = AtomicU64::new(0);
+static ASYNC_D2H_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current process-wide CUDA synchronization and transfer counters.
+pub fn sync_counters() -> SyncCounters {
+    SyncCounters {
+        stream_syncs: STREAM_SYNCS.load(Ordering::Relaxed),
+        legacy_syncs: LEGACY_SYNCS.load(Ordering::Relaxed),
+        sync_d2h_copies: SYNC_D2H_COPIES.load(Ordering::Relaxed),
+        async_h2d_copies: ASYNC_H2D_COPIES.load(Ordering::Relaxed),
+        async_d2h_copies: ASYNC_D2H_COPIES.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns and resets the process-wide CUDA synchronization and transfer counters.
+pub fn take_sync_counters() -> SyncCounters {
+    SyncCounters {
+        stream_syncs: STREAM_SYNCS.swap(0, Ordering::Relaxed),
+        legacy_syncs: LEGACY_SYNCS.swap(0, Ordering::Relaxed),
+        sync_d2h_copies: SYNC_D2H_COPIES.swap(0, Ordering::Relaxed),
+        async_h2d_copies: ASYNC_H2D_COPIES.swap(0, Ordering::Relaxed),
+        async_d2h_copies: ASYNC_D2H_COPIES.swap(0, Ordering::Relaxed),
+    }
+}
+
 /// Waits for work queued on the legacy default stream (synchronous memset / memcpy calls).
 pub(crate) fn sync_legacy_stream(d: &sys::Driver) -> Result<()> {
+    LEGACY_SYNCS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: the null handle names the legacy default stream of the bound context.
     check("cuStreamSynchronize", unsafe { (d.fns.cuStreamSynchronize)(std::ptr::null_mut()) })
 }
@@ -479,6 +519,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         if self.bytes() > 0 {
             self.ctx.bind()?;
             let d = drv()?;
+            SYNC_D2H_COPIES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `v` has capacity for `len` elements; length is set only after success.
             unsafe {
                 check("cuMemcpyDtoH_v2", (d.fns.cuMemcpyDtoH_v2)(v.as_mut_ptr() as *mut c_void, self.ptr, self.bytes()))?;
@@ -496,6 +537,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         if bytes > 0 {
             self.ctx.bind()?;
             let d = drv()?;
+            SYNC_D2H_COPIES.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the range was bounds-checked; `v` has capacity for `len` elements and its
             // length is set only after the copy succeeded.
             unsafe {
@@ -736,6 +778,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
         self.ctx.bind()?;
         let d = drv()?;
+        ASYNC_H2D_COPIES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the device range was bounds-checked and the pinned source holds at least `len` elements; ordering is on `stream`.
         check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(dst, src.ptr as *const c_void, len * size_of::<T>(), stream.raw) })
     }
@@ -753,8 +796,26 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
         self.ctx.bind()?;
         let d = drv()?;
+        ASYNC_D2H_COPIES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the host range was bounds-checked against dst's allocation; the device buffer is live; ordering is on `stream`.
         check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(offset) as *mut c_void, self.ptr, self.bytes(), stream.raw) })
+    }
+
+    /// Asynchronous device-to-host copy of `len` elements starting at `src_off` into `dst[dst_off..dst_off + len]`, ordered on `stream`.
+    /// The caller reads `dst` only after the stream has passed the copy.
+    pub fn copy_range_to_pinned_async(&self, src_off: usize, len: usize, dst: &mut PinnedBuffer<T>, dst_off: usize, stream: &Stream) -> Result<()> {
+        let src = self.range(src_off, len)?;
+        if dst_off.checked_add(len).is_none_or(|e| e > dst.len) {
+            return Err(AstralError::Invalid(format!("pinned copy of {len} at {dst_off} into {}", dst.len)));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.ctx.bind()?;
+        let d = drv()?;
+        ASYNC_D2H_COPIES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: both device and host ranges were bounds-checked; ordering is on `stream`.
+        check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(dst_off) as *mut c_void, src, len * size_of::<T>(), stream.raw) })
     }
 
     /// Q4-21: asynchronous host-to-device copy of `src[offset..offset + len()]` into this whole buffer, ordered on `stream`.
@@ -767,6 +828,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
         self.ctx.bind()?;
         let d = drv()?;
+        ASYNC_H2D_COPIES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the host range was bounds-checked against src's allocation; the device buffer is live; ordering is on `stream`.
         check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(self.ptr, src.ptr.add(offset) as *const c_void, self.bytes(), stream.raw) })
     }
@@ -786,6 +848,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
         self.ctx.bind()?;
         let d = drv()?;
+        ASYNC_D2H_COPIES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the device range and the host range were bounds-checked; ordering is on `stream`.
         check("cuMemcpyDtoHAsync_v2", unsafe { (d.fns.cuMemcpyDtoHAsync_v2)(dst.ptr.add(at) as *mut c_void, src, bytes, stream.raw) })
     }
@@ -803,6 +866,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
         self.ctx.bind()?;
         let d = drv()?;
+        ASYNC_H2D_COPIES.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the device range and the host range were bounds-checked; ordering is on `stream`.
         check("cuMemcpyHtoDAsync_v2", unsafe { (d.fns.cuMemcpyHtoDAsync_v2)(dst, src.ptr.add(at) as *const c_void, bytes, stream.raw) })
     }
@@ -951,6 +1015,7 @@ impl Stream {
     pub fn synchronize(&self) -> Result<()> {
         self.ctx.bind()?;
         let d = drv()?;
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: live stream.
         check("cuStreamSynchronize", unsafe { (d.fns.cuStreamSynchronize)(self.raw) })
     }
@@ -1200,4 +1265,23 @@ impl Function {
 /// Converts a reference to a kernel-parameter pointer for [`Function::launch`].
 pub fn param<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_counters_round_trip() {
+        let _ = take_sync_counters();
+        STREAM_SYNCS.fetch_add(2, Ordering::Relaxed);
+        LEGACY_SYNCS.fetch_add(1, Ordering::Relaxed);
+        SYNC_D2H_COPIES.fetch_add(3, Ordering::Relaxed);
+        ASYNC_H2D_COPIES.fetch_add(4, Ordering::Relaxed);
+        ASYNC_D2H_COPIES.fetch_add(5, Ordering::Relaxed);
+        let c = sync_counters();
+        assert_eq!(c, SyncCounters { stream_syncs: 2, legacy_syncs: 1, sync_d2h_copies: 3, async_h2d_copies: 4, async_d2h_copies: 5 });
+        assert_eq!(take_sync_counters(), c);
+        assert_eq!(sync_counters(), SyncCounters::default());
+    }
 }

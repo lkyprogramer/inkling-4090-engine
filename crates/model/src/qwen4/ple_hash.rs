@@ -125,32 +125,40 @@ impl PleHash {
     /// Row ids for `tokens`, given the `ngram - 1` tokens before them (EOS-filled at a request
     /// start). Returns `heads()` ids per token, n-gram size 2 first. Updates `history` in place.
     pub fn ids(&self, history: &mut [i64], tokens: &[i64]) -> Vec<i64> {
+        let mut out = Vec::with_capacity(tokens.len() * self.heads());
+        self.ids_into(history, tokens, &mut out);
+        out
+    }
+
+    /// Zero-allocation version of [`Self::ids`] that writes into `out` (cleared first) and updates
+    /// `history` in place.
+    pub fn ids_into(&self, history: &mut [i64], tokens: &[i64], out: &mut Vec<i64>) {
         let ctx = self.ngram - 1;
         assert_eq!(history.len(), ctx, "history must hold ngram - 1 tokens");
-        let mut window: Vec<i64> = history.to_vec();
-        window.extend_from_slice(tokens);
-        let mut out = Vec::with_capacity(tokens.len() * self.heads());
-        for pos in ctx..window.len() {
+        out.clear();
+        let total = ctx + tokens.len();
+        let tok_at = |idx: usize| if idx < ctx { history[idx] } else { tokens[idx - ctx] };
+        for pos in ctx..total {
             // slot s: the token s places back, or EOS once an EOS lies strictly between it and pos.
-            let mut slot = vec![window[pos]; self.ngram];
+            let mut mixed = tok_at(pos).wrapping_mul(self.multipliers[0]);
             let mut cut = false;
-            for s in 1..self.ngram {
-                slot[s] = if cut { self.eos } else { window[pos - s] };
-                cut |= window[pos - s] == self.eos;
-            }
             for n in 2..=self.ngram {
-                let mut mixed = 0i64;
-                for (s, &t) in slot.iter().enumerate().take(n) {
-                    mixed ^= t.wrapping_mul(self.multipliers[s]);
-                }
+                let prev = tok_at(pos - (n - 1));
+                let s_val = if cut { self.eos } else { prev };
+                cut |= prev == self.eos;
+                mixed ^= s_val.wrapping_mul(self.multipliers[n - 1]);
                 let base = (n - 2) * self.heads_per_ngram;
                 for h in base..base + self.heads_per_ngram {
                     out.push(mixed.rem_euclid(self.head_sizes[h]) + self.head_offsets[h]);
                 }
             }
         }
-        history.copy_from_slice(&window[window.len() - ctx..]);
-        out
+        if tokens.len() >= ctx {
+            history.copy_from_slice(&tokens[tokens.len() - ctx..]);
+        } else if !tokens.is_empty() {
+            history.copy_within(tokens.len().., 0);
+            history[ctx - tokens.len()..].copy_from_slice(tokens);
+        }
     }
 }
 
@@ -253,5 +261,23 @@ mod tests {
         assert_eq!(x[..], y[3 * 16..]);
         assert!(want.iter().all(|&r| (0..h.rows()).contains(&r)));
         assert_eq!(shard_of(1_250_028 * 5 + 7, 1_250_028), (5, 7));
+    }
+
+    #[test]
+    fn ids_into_reuses_buffer_without_reallocation() {
+        let h = release();
+        let mut hist_a = vec![EOS; 2];
+        let mut hist_b = vec![EOS; 2];
+        let mut buf = Vec::with_capacity(16 * h.heads());
+        let cap0 = buf.capacity();
+        let ptr0 = buf.as_ptr();
+        for chunk in [&[11i64][..], &[220, 3][..], &[EOS, 5, 5, 248_319][..], &[EOS, 0, 7, 9][..]] {
+            let want = h.ids(&mut hist_a, chunk);
+            h.ids_into(&mut hist_b, chunk, &mut buf);
+            assert_eq!(buf, want);
+            assert_eq!(hist_b, hist_a);
+            assert_eq!(buf.capacity(), cap0);
+            assert_eq!(buf.as_ptr(), ptr0);
+        }
     }
 }
