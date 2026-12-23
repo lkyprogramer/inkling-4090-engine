@@ -8,7 +8,17 @@ use astral_core::{AstralError, Result};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Component, Path};
+
+/// Returns whether `name` is a plain filename within a checkpoint directory (no path separators,
+/// no leading dot, and a single normal path component).
+pub(crate) fn validate_shard_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!((components.next(), components.next()), (Some(Component::Normal(_)), None))
+}
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("safetensors: {m}"))
@@ -123,5 +133,25 @@ impl Safetensors {
             "F16" => b.chunks_exact(2).map(|c| astral_quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
             d => return Err(bad(format!("{}: dtype {d} is not a float type", t.name))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_shard_filename;
+
+    #[test]
+    fn validates_plain_shard_filenames() {
+        assert!(validate_shard_filename("model.safetensors"));
+        assert!(validate_shard_filename("model-00001-of-00004.safetensors"));
+        assert!(!validate_shard_filename(""));
+        assert!(!validate_shard_filename("."));
+        assert!(!validate_shard_filename(".."));
+        assert!(!validate_shard_filename(".hidden.safetensors"));
+        assert!(!validate_shard_filename("../outside.safetensors"));
+        assert!(!validate_shard_filename("..\\outside.safetensors"));
+        assert!(!validate_shard_filename("sub/shard.safetensors"));
+        assert!(!validate_shard_filename("sub\\shard.safetensors"));
+        assert!(!validate_shard_filename("/etc/passwd"));
     }
 }
