@@ -20,6 +20,7 @@ astral serve <model> [options]
 | `--ctx <n>` | `8192` | Context length in tokens (prompt + output); Inkling 2 Mini: up to 205,824, FP8 global K/V above 132,096 |
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
 | `--queue <n>` | `64` | Requests that may wait; more get `503` |
+| `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent |
 
 ## Endpoints
 
@@ -32,11 +33,13 @@ astral serve <model> [options]
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
 | `POST` | `/tokenize` | Token ids of a `prompt` or of chat `messages` |
 
+`POST` requests need `Content-Type: application/json`; anything else gets `415`.
+
 ## Request parameters
 
 | Parameter | Endpoints | Notes |
 |---|---|---|
-| `model` | both | Required; must match the served model id (`--name`), otherwise returns `404` with `model_not_found` |
+| `model` | both | A string, or absent. One model is served and answers whatever name is given; the answer carries the served id (`--name`). `/v1/responses` requires the served id |
 | `messages` | chat | System, user, assistant and tool messages; text content parts |
 | `prompt` | completions | A string, a list of token ids, or a one-element list of either |
 | `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Exceeding the remaining context returns `400` with `context_length_exceeded` unless `ASTRAL_CLAMP_MAX_TOKENS=1` is set, which clamps the value to the remaining room (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
@@ -92,14 +95,14 @@ Common HTTP statuses and string `error.code` values:
 - `400` `context_length_exceeded` (`param`: `messages`, `prompt`, `input`, `max_tokens`, `max_completion_tokens`, or `max_output_tokens`) — prompt or output budget exceeds the context window
 - `400` `invalid_value` (`param`: offending field path) — invalid parameter type or range (for example non-boolean `stream` or `stream_options.include_usage`)
 - `400` `unsupported_value` (`param`: offending field name) — unsupported non-default OpenAI parameter (for example `response_format`, `n`, `logprobs`, `tool_choice`)
-- `404` `model_not_found` (`param`: `model`) — requested model does not match the served model id
+- `404` `model_not_found` (`param`: `model`) — `/v1/responses` only: the requested model does not match the served model id
 - `503` `server_is_overloaded` (`param`: `null`) — request queue or connection limit is full
 - `500` `invalid_tool_call` / `server_error` — runtime generation or tool-call parsing failure
 
 ## Current limitations
 
 - Text input only; image parts are rejected.
-- Requests run one at a time, in arrival order, from a bounded queue. A client that disconnects cancels its request.
+- Requests run one at a time, in arrival order, from a bounded queue; on Qwen4, `ASTRAL_Q4_SESSIONS` lets several take turns (below). A client that disconnects cancels its request.
 
 ## Qwen4-35B-A3B
 
@@ -118,7 +121,8 @@ What differs from the Inkling 2 Mini server:
 | Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
 | `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
 | `usage.prompt_tokens_details.cached_tokens` | The prompt prefix the engine reused instead of computing it |
-| Scheduling | With `ASTRAL_SCHED=1`, `x-astral-priority: interactive \| background`, or else Codex's `x-openai-subagent`, sets a request's class: interactive requests go first, a waiting background request is promoted after a while, and a background prefill gives way at a launch boundary. Requests still run one at a time |
+| Scheduling | With `ASTRAL_SCHED=1`, `x-astral-priority: interactive \| background`, or else Codex's `x-openai-subagent`, sets a request's class: interactive requests go first, a waiting background request is promoted after a while, and a background prefill gives way at a launch boundary |
+| Concurrent requests | With `ASTRAL_Q4_KVPOOL=<MiB>` and `ASTRAL_Q4_SESSIONS=<n>`, up to `n` requests decode in turns on one pool of K/V blocks; without them, requests run one at a time |
 
 ## Request diagnostics
 

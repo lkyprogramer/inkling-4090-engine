@@ -23,12 +23,12 @@ Fast, lean LLM inference and serving in Rust and CUDA
 
 Based on upstream `49a0a2b`, on one RTX 4090 (24 GiB, PCIe Gen3 x16):
 
-- **Qwen4-35B-A3B serving (current work).** `astral serve-qwen4` runs Qwen4-35B-A3B with the DFlash2 draft and a 206,848-token context for coding agents such as pi and Codex. It offers OpenAI-compatible Chat Completions and Responses, and keeps sessions between turns. Requests run one at a time; there is no batching across requests.
+- **Qwen4-35B-A3B serving (current work).** `astral serve-qwen4` runs Qwen4-35B-A3B with the DFlash2 draft and a 206,848-token context for coding agents such as pi and Codex. It offers OpenAI-compatible Chat Completions and Responses, and keeps sessions between turns. Up to `ASTRAL_Q4_SESSIONS` requests decode in turns on one pool of K/V blocks (`ASTRAL_Q4_KVPOOL`); without these variables requests run one at a time.
 - **Inkling 2 Mini port (earlier work).** The sm_89 port, a stream-ordering fix for all GPUs and llama.cpp comparison tools; see [below](#inkling-2-mini).
 
 ### Qwen4-35B-A3B
 
-Build with `ASTRAL_CUDA_ARCHS=89 cargo build --release` and start the production configuration with [examples/qwen4_rtx4090_serve.sh](examples/qwen4_rtx4090_serve.sh): dense layers in Q8_0 and six bits, routed experts in IQ3_S, FP8 K/V, DFlash2 draft. Single stream, measured 2026-12-13 to 12-17 ([method and sources](docs/benchmarks/qwen4_35b_a3b_rtx4090.md)):
+Build with `ASTRAL_CUDA_ARCHS=89 cargo build --release` and start the measured configuration with [examples/qwen4_rtx4090_serve.sh](examples/qwen4_rtx4090_serve.sh): dense layers in Q8_0 and six bits, routed experts in IQ3_S, FP8 K/V, DFlash2 draft. Single stream, measured 2026-12-13 to 12-17 ([method and sources](docs/benchmarks/qwen4_35b_a3b_rtx4090.md)):
 
 | Measurement | Result |
 |---|---|
@@ -84,7 +84,7 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 ./target/release/astral selftest      # kernel self-tests on your GPU
 ```
 
-Serve Qwen4-35B-A3B on RTX 4090 with the production configuration:
+Serve Qwen4-35B-A3B on RTX 4090 with the configuration measured above:
 
 ```bash
 MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh

@@ -618,8 +618,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let Some(o) = body.as_object() else {
         return ApiErr::bad("body", "the request body must be a JSON object").respond(stream, cors);
     };
-    if let Err(e) = error::validate_model(o, &app.model) {
-        return e.respond(stream, cors);
+    // One model is served: a request that names none, or another, is answered by it (the answer carries the served id).
+    if let Some(v) = o.get("model").filter(|v| !v.is_null() && !v.is_string()) {
+        return ApiErr::bad("model", format!("model must be a string, got {v}")).respond(stream, cors);
     }
     if let Err(e) = error::validate_openai_params(o, chat_req) {
         return e.respond(stream, cors);
@@ -1822,20 +1823,16 @@ mod tests {
 
         for path in ["/v1/chat/completions", "/v1/completions"] {
             let base = if path == "/v1/chat/completions" { json!({ "messages": [{ "role": "user", "content": "hello" }] }) } else { json!({ "prompt": [1] }) };
-            // Unknown model -> 404 model_not_found
-            let mut wrong = base.clone();
-            wrong["model"] = json!("other-model");
-            let (status, resp) = http_post(&app, path, &wrong);
-            assert_eq!(status, 404, "{path}: {resp}");
-            assert_eq!(resp["error"]["code"], "model_not_found", "{path}: {resp}");
-            assert_eq!(resp["error"]["param"], "model", "{path}: {resp}");
-            assert_eq!(resp["error"]["type"], "invalid_request_error", "{path}: {resp}");
-
-            // Missing model -> 400 invalid_value
-            let (status, resp) = http_post(&app, path, &base);
-            assert_eq!(status, 400, "{path}: {resp}");
-            assert_eq!(resp["error"]["code"], "invalid_value", "{path}: {resp}");
-            assert_eq!(resp["error"]["param"], "model", "{path}: {resp}");
+            // No model, or another name: answered by the served model, whose id the answer carries.
+            for name in [None, Some("other-model")] {
+                let mut body = base.clone();
+                if let Some(n) = name {
+                    body["model"] = json!(n);
+                }
+                let (status, events, _) = generated_response(&tok, vec![7], "stop", path == "/v1/chat/completions", body);
+                assert_eq!(status, "HTTP/1.1 200 OK", "{path} {name:?}: {events:?}");
+                assert_eq!(events.last().unwrap()["model"], "fixture", "{path} {name:?}: {events:?}");
+            }
 
             // Non-string model -> 400 invalid_value
             let mut bad_type = base.clone();
