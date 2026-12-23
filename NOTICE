@@ -20,7 +20,6 @@ Rust dependencies are fetched by Cargo and keep their own licences:
   libloading     ISC
   serde          MIT OR Apache-2.0
   serde_json     MIT OR Apache-2.0
-  core_affinity  MIT OR Apache-2.0
   tokenizers     Apache-2.0 (Hugging Face), with Oniguruma (BSD-2-Clause)
 
 The NVIDIA CUDA driver (libcuda) and NVML (libnvidia-ml) are loaded at runtime from
