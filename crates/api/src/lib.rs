@@ -41,6 +41,8 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub model_name: String,
+    /// Explicit origins allowed to read responses cross-origin (empty disables CORS).
+    pub cors_allowed_origins: Vec<String>,
 }
 
 /// Q4-15: a model's chat protocol.
@@ -118,6 +120,44 @@ struct App {
     boot: u64,
     /// `/v1/responses` (ASTRAL_RESPONSES=1, Qwen4).
     responses: Option<responses::Responses>,
+    /// Exact origins allowed for CORS responses; empty means no CORS headers are emitted.
+    cors_allowed_origins: Vec<String>,
+}
+
+impl App {
+    fn cors_origin<'a>(&self, req: &'a http::Request) -> Option<&'a str> {
+        let origin = req.origin.as_deref()?;
+        self.cors_allowed_origins.iter().any(|allowed| allowed == origin).then_some(origin)
+    }
+}
+
+/// Normalizes configured CORS origins and merges any comma-separated entries from `ASTRAL_CORS_ALLOWED_ORIGINS`.
+fn parse_cors_origins(configured: &[String], env_val: Option<&str>) -> Vec<String> {
+    let mut origins = Vec::new();
+    let mut push = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !trimmed.contains(['\r', '\n']) && !origins.iter().any(|o| o == trimmed) {
+                origins.push(trimmed.to_string());
+            }
+        }
+    };
+    for entry in configured {
+        push(entry);
+    }
+    if let Some(v) = env_val {
+        push(v);
+    }
+    origins
+}
+
+fn cors_allowed_origins_from_env(configured: &[String]) -> Vec<String> {
+    let env_val = std::env::var("ASTRAL_CORS_ALLOWED_ORIGINS").ok();
+    parse_cors_origins(configured, env_val.as_deref())
+}
+
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    content_type.and_then(|v| v.split(';').next()).is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
 }
 
 /// Wall-clock nanoseconds at start (truncated to 64 bits).
@@ -130,7 +170,8 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     let ic = InklingChat::from_file(&cfg.tokenizer_dir.join("tokenizer.json")).map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
-    let app = App { engine, tok: ic.tok.clone(), proto: Proto::Inkling(Box::new(ic)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None };
+    let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
+    let app = App { engine, tok: ic.tok.clone(), proto: Proto::Inkling(Box::new(ic)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses: None, cors_allowed_origins };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -142,6 +183,8 @@ pub struct Qwen4ServerConfig {
     pub host: String,
     pub port: u16,
     pub model_name: String,
+    /// Explicit origins allowed to read responses cross-origin (empty disables CORS).
+    pub cors_allowed_origins: Vec<String>,
 }
 
 /// Q4-15: loads Qwen4 and serves until the process is stopped.
@@ -162,7 +205,8 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
             None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
         }
     }
-    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses };
+    let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
+    let app = App { engine, tok: q.tok.clone(), proto: Proto::Qwen4(Box::new(q)), model: cfg.model_name.clone(), next_id: AtomicU64::new(1), boot: boot_id(), responses, cors_allowed_origins };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
@@ -288,46 +332,59 @@ fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, 
             Err(http::ReadError::Io(e)) => return Err(e),
         }
     };
+    let cors = app.cors_origin(&req);
     if fast_only {
         return match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => http::respond(&mut stream, 200, "text/plain", b"ok"),
-            ("GET", "/ready") if app.engine.ready() => http::respond(&mut stream, 200, "text/plain", b"ready"),
-            ("GET", "/ready") => http::respond_error(&mut stream, 503, "server busy: request queue is full"),
-            _ => http::respond_error(&mut stream, 503, "server busy: too many connections"),
+            ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
+            ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
+            ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
+            _ => http::respond_error_with_cors(&mut stream, 503, "server busy: too many connections", cors),
         };
     }
     if req.method == "OPTIONS" {
-        return http::respond(&mut stream, 200, "text/plain", b"");
+        return match cors {
+            Some(origin) => http::respond_preflight(&mut stream, origin),
+            None => http::respond_error(&mut stream, 403, "CORS origin not allowed"),
+        };
     }
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => http::respond(&mut stream, 200, "text/plain", b"ok"),
-        ("GET", "/ready") if app.engine.ready() => http::respond(&mut stream, 200, "text/plain", b"ready"),
-        ("GET", "/ready") => http::respond_error(&mut stream, 503, "server busy: request queue is full"),
-        ("GET", "/v1/models") => http::respond_json(
+        ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
+        ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
+        ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
+        ("GET", "/v1/models") => http::respond_json_with_cors(
             &mut stream,
             200,
             &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
+            cors,
         ),
         ("GET", "/v1/codex/models") if app.responses.as_ref().is_some_and(|r| r.catalog.is_some()) => {
-            http::respond(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default())
+            http::respond_with_cors(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)
         }
-        ("POST", "/v1/responses") if app.responses.is_some() => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(body) => responses::handle(app, &mut stream, &body, sched_of(&req)),
-            Err(e) => http::respond_error(&mut stream, 400, &format!("invalid JSON: {e}")),
-        },
-        ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return http::respond_error(&mut stream, 400, &format!("invalid JSON: {e}")),
-            };
-            match p {
-                "/tokenize" => tokenize(app, &mut stream, &body),
-                "/v1/completions" => generate(app, &mut stream, &body, false, sched_of(&req)),
-                _ => generate(app, &mut stream, &body, true, sched_of(&req)),
+        ("POST", "/v1/responses") if app.responses.is_some() => {
+            if !is_json_content_type(req.content_type.as_deref()) {
+                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
+            }
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(body) => responses::handle(app, &mut stream, &body, sched_of(&req), cors),
+                Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
             }
         }
-        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error(&mut stream, 405, "method not allowed"),
-        _ => http::respond_error(&mut stream, 404, "not found"),
+        ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
+            if !is_json_content_type(req.content_type.as_deref()) {
+                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
+            }
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
+            };
+            match p {
+                "/tokenize" => tokenize(app, &mut stream, &body, cors),
+                "/v1/completions" => generate(app, &mut stream, &body, false, sched_of(&req), cors),
+                _ => generate(app, &mut stream, &body, true, sched_of(&req), cors),
+            }
+        }
+        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error_with_cors(&mut stream, 405, "method not allowed", cors),
+        _ => http::respond_error_with_cors(&mut stream, 404, "not found", cors),
     }
 }
 
@@ -464,10 +521,10 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
     Ok((enc.get_ids().to_vec(), Vec::new()))
 }
 
-fn tokenize(app: &App, stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
+fn tokenize(app: &App, stream: &mut TcpStream, body: &Value, cors: Option<&str>) -> std::io::Result<()> {
     match qwen4chat::without_cache_insert(|| prompt_ids(app, body, body.get("messages").is_some())) {
-        Ok(ids) => http::respond_json(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity })),
-        Err(e) => http::respond_error(stream, 400, &e),
+        Ok(ids) => http::respond_json_with_cors(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity }), cors),
+        Err(e) => http::respond_error_with_cors(stream, 400, &e, cors),
     }
 }
 
@@ -548,11 +605,11 @@ fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>)) -> std::io::Result<()> {
+fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>), cors: Option<&str>) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
     let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
         Ok(p) => p,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     let cap = app.engine.capacity as usize;
     // v3.0.464 (ASTRAL_Q4_DEFAULT_SAMPLING=1): a Qwen4 chat request's absent sampling fields take the release's values, as in
@@ -566,11 +623,11 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let sbody = filled_body.as_ref().unwrap_or(body);
     let sampling = match sampling(sbody, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(s) => s,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     let top_k = match top_k(sbody) {
         Ok(k) => k,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
     // ASTRAL_Q4_SPEC_SAMPLE=1.
@@ -578,30 +635,30 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let speculative = body.get("speculative").and_then(|v| v.as_bool()).unwrap_or(true) && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
-        return http::respond_error(stream, 400, &format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len()));
+        return http::respond_error_with_cors(stream, 400, &format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len()), cors);
     }
     let asked = match budget(body) {
         Ok(m) => m,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
         Ok(m) => m,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     let ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
     let stops = match stop_strings(body) {
         Ok(s) => s,
-        Err(e) => return http::respond_error(stream, 400, &e),
+        Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
     };
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
         Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
             Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools"))),
-            Err(e) => return http::respond_error(stream, 400, &e),
+            Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
         },
     };
     let (tx, rx) = mpsc::channel();
@@ -619,7 +676,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let think = match &app.proto {
         Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
             Ok(t) => t,
-            Err(e) => return http::respond_error(stream, 400, &e),
+            Err(e) => return http::respond_error_with_cors(stream, 400, &e, cors),
         },
         _ => None,
     };
@@ -643,19 +700,19 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         think,
     };
     if let Err(e) = app.engine.submit(job) {
-        return http::respond_error(stream, 503, &e);
+        return http::respond_error_with_cors(stream, 503, &e, cors);
     }
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
     let chunk_object = if chat_req { "chat.completion.chunk" } else { "text_completion" };
     if streaming {
-        http::sse_start(stream)?;
+        http::sse_start_with_cors(stream, cors)?;
         if chat_req {
             let first = json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": Value::Null }] });
             http::sse_send(stream, &first.to_string())?;
         }
     }
-    let mut pending = http::PendingResponse::new(streaming);
+    let mut pending = http::PendingResponse::new(streaming, cors);
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
     let mut completion_tokens = 0;
@@ -861,13 +918,13 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let (engine, jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None };
+        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins: Vec::new() };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let path = if chat_req { "/v1/chat/completions" } else { "/v1/completions" };
         let request = body.to_string();
-        write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", request.len()).unwrap();
 
         let worker = std::thread::spawn(move || {
             let job = jobs.recv().ok()?;
@@ -1132,12 +1189,12 @@ mod tests {
         let (engine, jobs) = super::Engine::test_engine();
         let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
         let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
-        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None };
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
         let body = body.to_string();
-        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let (exit_tx, exit_rx) = super::mpsc::channel();
         std::thread::spawn(move || {
@@ -1352,8 +1409,9 @@ mod tests {
     fn test_app() -> (super::Arc<super::App>, super::engine::JobReceiver) {
         let (engine, jobs) = super::Engine::test_engine();
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
-        let sp = super::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
-        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(sp), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None });
+        let sp = crate::chat::Specials { message_model: 1, content_text: 2, content_thinking: 3, end_message: 4, end_sampling: 5, invoke_tool_json: None, content_extra: Vec::new(), endoftext: 6 };
+        let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
+        let app = super::Arc::new(super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() });
         (app, jobs)
     }
 
@@ -1503,7 +1561,7 @@ mod tests {
 
         // 2. POST /tokenize with messages also routes through InklingChat's stripped tokenizer.
         let (engine, _jobs) = super::Engine::test_engine();
-        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None };
+        let app = super::App { engine, tok: ic.tok.clone(), proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: Default::default(), boot: 0, responses: None, cors_allowed_origins: Vec::new() };
         let post_tokenize = |body: Value| -> Vec<u32> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1532,5 +1590,127 @@ mod tests {
         let raw = post_tokenize(json!({ "prompt": "<|message_system|>raw<|end_message|>" }));
         assert_eq!(count(&raw, crate::chat::MESSAGE_SYSTEM), 1);
         assert_eq!(count(&raw, "<|end_message|>"), 1);
+    }
+
+    fn raw_exchange(cors_allowed_origins: Vec<String>, request: &str, answer_job: bool) -> String {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicU64;
+
+        let vocab = ["[UNK]", "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>", "<|endoftext|>", "hello"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| (text.to_string(), id as u32))
+            .collect();
+        let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
+        let (engine, jobs) = super::Engine::test_engine();
+        let app = super::App { engine, tok, proto: super::Proto::Inkling(Box::new(ic)), model: "fixture".into(), next_id: AtomicU64::new(1), boot: 0xab, responses: None, cors_allowed_origins };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let worker = std::thread::spawn(move || {
+            if !answer_job {
+                return;
+            }
+            if let Ok(job) = jobs.recv() {
+                let _ = job.tx.send(super::Event::Done { finish: "stop", cached: 0 });
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        super::handle(&app, server).unwrap();
+        drop(app);
+        worker.join().unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        wire
+    }
+
+    #[test]
+    fn cors_is_omitted_by_default_and_non_json_post_returns_415() {
+        let health = raw_exchange(Vec::new(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.invalid\r\n\r\n", false);
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+        assert!(!health.contains("Access-Control-Allow-Origin"), "{health}");
+        assert!(!health.contains("Vary: Origin"), "{health}");
+
+        let options = raw_exchange(Vec::new(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.invalid\r\n\r\n", false);
+        assert!(options.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{options}");
+        assert!(!options.contains("Access-Control-Allow-"), "{options}");
+
+        for (path, payload) in [
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hello"}]}"#),
+            ("/v1/chat/completions", r#"{"stream":true,"messages":[{"role":"user","content":"hello"}]}"#),
+            ("/v1/completions", r#"{"prompt":"hello"}"#),
+            ("/tokenize", r#"{"prompt":"hello"}"#),
+        ] {
+            let text_plain = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.invalid\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+            let resp = raw_exchange(Vec::new(), &text_plain, false);
+            assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"), "{path}: {resp}");
+            assert!(!resp.contains("Access-Control-Allow-Origin"), "{path}: {resp}");
+
+            let missing_ct = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+            let resp = raw_exchange(Vec::new(), &missing_ct, false);
+            assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"), "{path} (missing): {resp}");
+            assert!(!resp.contains("Access-Control-Allow-Origin"), "{path} (missing): {resp}");
+        }
+    }
+
+    #[test]
+    fn json_content_type_with_charset_and_explicit_cors_allowlist() {
+        let payload = r#"{"prompt":"hello"}"#;
+        let tokenize_req = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+        let resp = raw_exchange(Vec::new(), &tokenize_req, false);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(!resp.contains("Access-Control-Allow-Origin"), "{resp}");
+
+        let allow = vec!["https://ui.example".to_string(), "http://localhost:3000".to_string()];
+
+        let preflight_ok = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\n\r\n", false);
+        assert!(preflight_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nVary: Origin\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"), "{preflight_ok}");
+
+        let preflight_denied = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n", false);
+        assert!(preflight_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{preflight_denied}");
+        assert!(!preflight_denied.contains("Access-Control-Allow-"), "{preflight_denied}");
+
+        let chat_payload = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+        let chat_ok = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{chat_payload}",
+            chat_payload.len()
+        );
+        let resp = raw_exchange(allow.clone(), &chat_ok, true);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n"), "{resp}");
+        assert!(resp.contains("\r\nVary: Origin\r\n"), "{resp}");
+
+        let sse_payload = r#"{"stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+        let sse_ok = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sse_payload}",
+            sse_payload.len()
+        );
+        let resp = raw_exchange(allow.clone(), &sse_ok, true);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\r\nContent-Type: text/event-stream\r\n"), "{resp}");
+        assert!(resp.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+        assert!(resp.contains("\r\nVary: Origin\r\n"), "{resp}");
+
+        let sse_disallowed = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sse_payload}",
+            sse_payload.len()
+        );
+        let resp = raw_exchange(allow, &sse_disallowed, true);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(!resp.contains("Access-Control-Allow-Origin"), "{resp}");
+        assert!(!resp.contains("Vary: Origin"), "{resp}");
+
+        assert_eq!(
+            super::parse_cors_origins(&[" https://a.example , https://b.example ".into()], Some("https://b.example, https://c.example, bad\r\norigin")),
+            vec!["https://a.example", "https://b.example", "https://c.example"]
+        );
     }
 }

@@ -14,6 +14,8 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub origin: Option<String>,
+    pub content_type: Option<String>,
     /// Q4-25: the scheduling headers kept (at most 64 characters each): `x-astral-priority` and Codex's `x-openai-subagent`.
     pub priority: Option<String>,
     pub subagent: Option<String>,
@@ -98,6 +100,7 @@ pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return refused(400, "bad request line") };
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len: Option<usize> = None;
+    let (mut origin, mut content_type) = (None, None);
     let (mut priority, mut subagent) = (None, None);
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
@@ -125,6 +128,10 @@ pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration
             len = Some(n);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             return refused(501, "transfer-encoding is not supported: send the body with a content-length");
+        } else if k.eq_ignore_ascii_case("origin") {
+            origin = Some(v.to_string());
+        } else if k.eq_ignore_ascii_case("content-type") {
+            content_type = Some(v.to_string());
         } else if k.eq_ignore_ascii_case("x-astral-priority") {
             priority = Some(keep(v));
         } else if k.eq_ignore_ascii_case("x-openai-subagent") {
@@ -143,7 +150,7 @@ pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration
         return refused(400, "the request body is cut off");
     }
     stream.set_read_timeout(None)?;
-    Ok(Some(Request { method: method.to_string(), path, body, priority, subagent }))
+    Ok(Some(Request { method: method.to_string(), path, body, origin, content_type, priority, subagent }))
 }
 
 const STATUS_PREFIX: &str = "HTTP/1.1 ";
@@ -152,11 +159,12 @@ const STATUS_PREFIX: &str = "HTTP/1.1 ";
 pub(crate) struct PendingResponse {
     streaming: bool,
     saw_eof: bool,
+    cors_origin: Option<String>,
 }
 
 impl PendingResponse {
-    pub(crate) fn new(streaming: bool) -> Self {
-        Self { streaming, saw_eof: false }
+    pub(crate) fn new(streaming: bool, cors_origin: Option<&str>) -> Self {
+        Self { streaming, saw_eof: false, cors_origin: cors_origin.map(str::to_string) }
     }
 
     pub(crate) fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
@@ -187,7 +195,8 @@ impl PendingResponse {
     }
 
     pub(crate) fn respond_json(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> io::Result<()> {
-        write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming)
+        let extra = cors_headers(self.cors_origin.as_deref());
+        write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming, &extra)
     }
 
     pub(crate) fn respond_error(&self, stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
@@ -199,9 +208,11 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Content Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -210,13 +221,32 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-    write_response(stream, status, content_type, body, false)
+fn cors_headers(cors_origin: Option<&str>) -> String {
+    match cors_origin {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    }
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool) -> io::Result<()> {
+pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
+    write_response(stream, status, content_type, body, false, "")
+}
+
+pub(crate) fn respond_with_cors(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], cors_origin: Option<&str>) -> io::Result<()> {
+    let extra = cors_headers(cors_origin);
+    write_response(stream, status, content_type, body, false, &extra)
+}
+
+pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io::Result<()> {
+    let extra = format!(
+        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
+    );
+    write_response(stream, 200, "text/plain", b"", false, &extra)
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
-    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", reason(status), body.len());
+    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n", reason(status), body.len());
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
@@ -224,6 +254,10 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
 
 pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) -> io::Result<()> {
     respond(stream, status, "application/json", v.to_string().as_bytes())
+}
+
+pub(crate) fn respond_json_with_cors(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>) -> io::Result<()> {
+    respond_with_cors(stream, status, "application/json", v.to_string().as_bytes(), cors_origin)
 }
 
 /// OpenAI-style error body.
@@ -236,8 +270,18 @@ pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Resu
     respond_json(stream, status, &error_body(status, msg))
 }
 
+pub(crate) fn respond_error_with_cors(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>) -> io::Result<()> {
+    respond_json_with_cors(stream, status, &error_body(status, msg), cors_origin)
+}
+
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
-    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
+    sse_start_with_cors(stream, None)
+}
+
+pub(crate) fn sse_start_with_cors(stream: &mut TcpStream, cors_origin: Option<&str>) -> io::Result<()> {
+    let extra = cors_headers(cors_origin);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{extra}\r\n");
+    stream.write_all(head.as_bytes())?;
     stream.flush()
 }
 
@@ -284,12 +328,59 @@ mod tests {
 
     #[test]
     fn a_request_is_read_whole() {
-        let r = read(b"POST /v1/x?y=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\ncontent-length: 5\r\nX-Astral-Priority:  background \r\nEmpty:\r\n\r\nhelloMORE").unwrap().unwrap();
-        assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice(), r.priority.as_deref()), ("POST", "/v1/x", b"hello".as_slice(), Some("background")));
+        let r = read(
+            b"POST /v1/x?y=1 HTTP/1.1\r\nHost: a\r\nOrigin: https://app.example\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 5\r\ncontent-length: 5\r\nX-Astral-Priority:  background \r\nEmpty:\r\n\r\nhelloMORE",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (r.method.as_str(), r.path.as_str(), r.body.as_slice(), r.origin.as_deref(), r.content_type.as_deref(), r.priority.as_deref()),
+            ("POST", "/v1/x", b"hello".as_slice(), Some("https://app.example"), Some("application/json; charset=utf-8"), Some("background"))
+        );
         // Bare line feeds, no body.
         let r = read(b"GET /health HTTP/1.1\nHost: a\n\n").unwrap().unwrap();
-        assert_eq!((r.method.as_str(), r.body.len()), ("GET", 0));
+        assert_eq!((r.method.as_str(), r.body.len(), r.origin.as_deref(), r.content_type.as_deref()), ("GET", 0, None, None));
         assert!(read(b"").unwrap().is_none());
+    }
+
+    fn capture_response(write: impl FnOnce(&mut TcpStream) -> io::Result<()>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        write(&mut server).unwrap();
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn responses_omit_wildcard_cors_and_emit_explicit_origin_when_provided() {
+        let plain = capture_response(|s| respond(s, 200, "text/plain", b"ok"));
+        assert!(plain.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!plain.contains("Access-Control-Allow-Origin"), "{plain}");
+        assert!(!plain.contains("Vary: Origin"), "{plain}");
+
+        let err_415 = capture_response(|s| respond_error(s, 415, "unsupported media type"));
+        assert!(err_415.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"), "{err_415}");
+        assert!(!err_415.contains("Access-Control-Allow-Origin"), "{err_415}");
+
+        let err_403 = capture_response(|s| respond_error(s, 403, "forbidden"));
+        assert!(err_403.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{err_403}");
+        assert!(!err_403.contains("Access-Control-Allow-Origin"), "{err_403}");
+
+        let sse_default = capture_response(sse_start);
+        assert!(sse_default.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!sse_default.contains("Access-Control-Allow-Origin"), "{sse_default}");
+        assert!(!sse_default.contains("Vary: Origin"), "{sse_default}");
+
+        let with_origin = capture_response(|s| respond_with_cors(s, 200, "text/plain", b"ok", Some("https://ui.example")));
+        assert!(with_origin.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{with_origin}");
+        assert!(with_origin.contains("\r\nVary: Origin\r\n"), "{with_origin}");
+
+        let sse_origin = capture_response(|s| sse_start_with_cors(s, Some("https://ui.example")));
+        assert!(sse_origin.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{sse_origin}");
+        assert!(sse_origin.contains("\r\nVary: Origin\r\n"), "{sse_origin}");
     }
 
     #[test]

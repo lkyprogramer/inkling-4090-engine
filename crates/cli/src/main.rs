@@ -34,7 +34,7 @@
 use astral_core::Result;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] [--loop <dir> [--passes T]] | version>";
+const USAGE: &str = "usage: astral <hw [--bench | --bench-fresh] | selftest | gguf-info <model> [--tensors] | qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] | qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file> | qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file> | qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file> | qwen4-loop-ref <dir> <loop dir> <out> [--passes T] [--anchor-only] [--s-hat m] [--router] <ids...|@file> | qwen4-txn <dir> <out> [--capacity n] [--kmax K] [--tail n] [--arms a,b] [--loop <dir> [--passes T]] [--state-commit] <ids...|@file> | qwen4-prof <dir> <out> [--capacity n] [--decode n] [--verify k,..] [--reps r] [--gap-ms g] [--loop <dir> [--passes T] | --draft <dir>] <ids...|@file> | qwen4-spec <dir> <draft dir | mtp | none> <out> [--capacity n] [--tmax n] [--n N] [--sweep first] [--depth a,b] [--hnorm global,stream] [--rotate r] [--fresh-check i,j] <ids...|@file> | qwen4-turns <dir> <draft dir | none> <out> --turns a,b,.. [--chain] [--score] [--capacity n] [--tmax n] [--n N] <ids...|@file> | qwen4-mtp <dir> <out> [--depth k] [--hnorm global|stream] <ids...|@file> | qwen4-mtp-ref <dir> <gpu out> [--experts nvfp4|bf16] | verify-embd <file> <log> | verify-model <file> <log> | generate <model> <n> <ids...|@file> | dump-logits <model> <llama kld base> <out> | xm-score <model> <jobs.jsonl> <out.jsonl> | dump-final-logits <model> <manifest> <out dir> | dump-verify-logits <model> <checkpoint dir> <k> <manifest> <out dir> | trace <model> <manifest> <out dir> | ls-diag <model> <first> <ids...|@file> | t45-diff <model> <p> <k> <ids...|@file> | spec-generate <model> <checkpoint dir> <k> <n> <ids...|@file> | serve <model> [--checkpoint <dir>] [--draft <dir>] [--draft-alt <dir> --alt-from 4096] [--no-draft] [--k 6] [--host 0.0.0.0] [--port 8000] [--ctx 8192] [--name inkling-2-mini] [--cors-allow-origin <origin>] | serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx 8192] [--tmax 128] [--host 0.0.0.0] [--port 8000] [--name qwen4-35b-a3b] [--queue 64] [--cors-allow-origin <origin>] [--loop <dir> [--passes T]] | version>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2818,7 +2818,7 @@ fn cmd_cmp_prefill(path: &str, ids: &[String]) -> Result<bool> {
 }
 
 /// `serve <model> [--checkpoint <dir>] [--no-draft] [--k N] [--host H] [--port P] [--ctx N]
-/// [--name S] [--queue N]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
+/// [--name S] [--queue N] [--cors-allow-origin O]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
 /// DSpark draft (used unless `--no-draft`); it defaults to `<model>` when that is a directory.
 fn cmd_serve(a: &[String]) -> Result<bool> {
@@ -2827,6 +2827,7 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
     let mut draft_dir = None::<String>;
     let (mut alt_dir, mut alt_from) = (None::<String>, 4096usize);
     let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) = (None::<String>, true, 6usize, "0.0.0.0".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
+    let mut cors_allowed_origins = Vec::new();
     let mut i = 1;
     while i < a.len() {
         let val = |i: usize| a.get(i + 1).cloned().ok_or_else(|| bad(format!("serve: {} needs a value", a[i])));
@@ -2872,6 +2873,10 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
                 queue = val(i)?.parse().map_err(|_| bad("serve: --queue must be a number".into()))?;
                 i += 1;
             }
+            "--cors-allow-origin" => {
+                cors_allowed_origins.push(val(i)?);
+                i += 1;
+            }
             o => return Err(bad(format!("serve: unknown option {o}"))),
         }
         i += 1;
@@ -2886,12 +2891,12 @@ fn cmd_serve(a: &[String]) -> Result<bool> {
         ctx,
         queue,
     };
-    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name })?;
+    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins })?;
     Ok(true)
 }
 
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
-/// [--queue N] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
+/// [--queue N] [--cors-allow-origin O] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
 fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
     let bad = |m: String| astral_core::AstralError::Invalid(format!("serve-qwen4: {m}"));
@@ -2899,6 +2904,7 @@ fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
     let (mut draft, mut no_draft, mut ctx, mut tmax) = (None::<String>, false, 8192u32, 128usize);
     let (mut host, mut port, mut name, mut queue) = ("0.0.0.0".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
+    let mut cors_allowed_origins = Vec::new();
     let mut i = 1;
     while i < a.len() {
         if a[i] == "--no-draft" {
@@ -2915,6 +2921,7 @@ fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
             "--port" => port = v.parse().map_err(|_| bad(format!("port {v}")))?,
             "--name" => name = v.clone(),
             "--queue" => queue = v.parse().map_err(|_| bad(format!("queue {v}")))?,
+            "--cors-allow-origin" => cors_allowed_origins.push(v.clone()),
             "--loop" => loop_dir = Some(v.clone()),
             "--passes" => passes = Some(v.parse().ok().filter(|&p: &u32| p > 0).ok_or_else(|| bad(format!("passes {v}")))?),
             o => return Err(bad(format!("unknown option {o}"))),
@@ -2934,7 +2941,7 @@ fn cmd_serve_qwen4(a: &[String]) -> Result<bool> {
     let looped = loop_dir.map(|d| (std::path::PathBuf::from(d), passes));
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name })?;
+    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins })?;
     Ok(true)
 }
 
