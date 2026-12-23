@@ -1215,7 +1215,7 @@ struct Scratch {
     /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]) and their per-row
     /// spans, allocated at first use.
     cand: Option<(DeviceBuffer<u32>, DeviceBuffer<f32>)>,
-    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL=1`, default off): [`Session::cand_rows`] through `Qwen4Ops::sample_sel` (one host round
+    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`, default on; `=0` disables): [`Session::cand_rows`] through `Qwen4Ops::sample_sel` (one host round
     /// trip), and its scratch, output and row count, allocated at first use.
     sample_sel: bool,
     cand_sel: Option<CandSel>,
@@ -3187,6 +3187,13 @@ impl Session {
                 Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
             }
         };
+        let flag_on = |name: &str| -> Result<bool> {
+            match std::env::var(name).as_deref() {
+                Err(_) | Ok("1") => Ok(true),
+                Ok("0") => Ok(false),
+                Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
+            }
+        };
         let hc_mma = flag("ASTRAL_Q4_HC_MMA")?;
         let hc_fuse = hc_mma && flag("ASTRAL_Q4_HC_FUSE")?;
         // Q4-21: under ASTRAL_Q4_MOE_NOREP=1 every launch of more than 8 tokens takes P1's MoE without rep_rows, so the
@@ -3362,7 +3369,7 @@ impl Session {
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
             choice_part: DeviceBuffer::zeroed(ctx, (lmax.min(astral_kernels::qwen4::ARGMAX_MB_ROWS as usize) * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2).max(1))?,
             cand: None,
-            sample_sel: flag("ASTRAL_Q4_SAMPLE_SEL")?,
+            sample_sel: flag_on("ASTRAL_Q4_SAMPLE_SEL")?,
             cand_sel: None,
             cand_ahead: flag("ASTRAL_Q4_CAND_AHEAD")?,
             cand_ask: None,
@@ -6066,6 +6073,12 @@ impl Session {
         Ok(Some(self.greedy_rows(1)?[0]))
     }
 
+    /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): [`Session::prefill_until_marked`] leaving the logits on the device ([`Session::cand_rows`] or
+    /// [`Session::logits_row`] read them). Returns false when `stop` halted the prefill.
+    pub fn prefill_launch_until(&mut self, tokens: &[u32], stop: impl Fn() -> bool) -> Result<bool> {
+        self.prefill_chunks(tokens, &[], stop, |_, _| Ok(()))
+    }
+
     /// The prompt in launches of `tmax`; false when `stop` said so before one. `on_mark` runs after the launch that ends at
     /// each offset of `marks`. Marks are multiples of `tmax` except perhaps the last (Q4-21 ASTRAL_Q4_REUSE_END_IN): the
     /// launches then restart there, the tokens after it in launches of `tmax` of their own.
@@ -6245,7 +6258,7 @@ impl Session {
         out.into_iter().map(|o| o.ok_or_else(|| bad("cand_rows: a row left open".into()))).collect()
     }
 
-    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL=1`): [`Session::cand_rows`] in one launch sequence, one synchronize and two copies. A row
+    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`, default on; `=0` disables): [`Session::cand_rows`] in one launch sequence, one synchronize and two copies. A row
     /// over SAMPLE_CAP keeps, with top_k > 0, every logit at or above its top_k-th largest (the bisection's sets hold them too,
     /// so the ordered top_k is the same); the rows that still do not fit come back None.
     fn cand_rows_sel(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<RowCands>> {
