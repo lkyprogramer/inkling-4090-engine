@@ -2625,13 +2625,12 @@ fn resume(b: &mut Backend, run: &mut [Active], id: u64) -> Result<()> {
 
 /// KV-2: one launch or one round of the request whose turn it is; its milliseconds.
 fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
-    let tmax = b.s.tmax();
     let (ids, t): (Vec<u64>, Vec<Turn>) = run
         .iter()
         .filter(|a| runs(a))
         .map(|a| {
             let prefill = match &a.ph {
-                Phase::Prefill(p) => Some((p.left(a.job.prompt.len(), tmax), a.job.queued.elapsed())),
+                Phase::Prefill(p) => Some((p.left(a.job.prompt.len()), a.job.queued.elapsed())),
                 Phase::Decode(_) => None,
             };
             (a.id, Turn { class: a.job.class, vt: a.vt, prefill })
@@ -3135,7 +3134,7 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
     let mut seq = Vec::with_capacity(b.end.len() + 1);
     seq.push(t);
     seq.extend_from_slice(&b.end);
-    let stop = || job.cancel.load(Ordering::Relaxed);
+    let stop = |_: usize| job.cancel.load(Ordering::Relaxed);
     let next = match sp {
         None => match s.prefill_greedy_until_marked(&seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
             Some(x) => x,
@@ -3163,9 +3162,6 @@ enum Launched {
 
 /// A request's prefill, one launch at a time.
 struct Prefill {
-    /// The prompt tokens the state held at the start, and the launches asked for since.
-    first: usize,
-    launches: usize,
     /// Q4-26 (`ASTRAL_Q4_PREFIX_POOL`): a prompt is prefilled to each end of its leading system turns that the state does not hold
     /// yet, one after another, and the state at each is stored as a shared prefix (when the pool has none of it), so that a new
     /// conversation of the same client starts from the longest it shares. A request that starts from the pool prefills the rest in
@@ -3187,20 +3183,20 @@ impl Prefill {
             Some(p) => job.anchors.iter().copied().filter(|&a| a >= p.pool_min && a < job.prompt.len()).collect(),
             None => Vec::new(),
         };
-        Prefill { first: start, launches: 0, anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() }
+        Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() }
     }
 
-    /// The prompt tokens left to prefill, as counted for the scheduler (launches of `tmax`).
-    fn left(&self, prompt: usize, tmax: usize) -> usize {
-        prompt.saturating_sub(self.first + self.launches * tmax)
+    /// The exact prompt tokens left to prefill.
+    fn left(&self, prompt: usize) -> usize {
+        prompt.saturating_sub(self.start + self.run.as_ref().map_or(0, PrefillRun::done))
     }
 
-    fn plan(&mut self, s: &Session, pc: &Option<PrefixCache>, job: &Job) -> Result<PrefillRun> {
+    fn next_segment(&mut self, pc: &Option<PrefixCache>, job: &Job) -> (std::ops::Range<usize>, Vec<usize>) {
         while self.anchors.get(self.next).is_some_and(|&a| a <= self.start) {
             self.next += 1;
         }
         if let Some(&a) = self.anchors.get(self.next) {
-            return s.prefill_start(&job.prompt[self.start..a], &[]);
+            return (self.start..a, Vec::new());
         }
         self.rest = true;
         // Q4-21 (ASTRAL_Q4_REUSE_CK): a host checkpoint at each mark point, taken between the prefill's launches.
@@ -3210,23 +3206,25 @@ impl Prefill {
         self.endp = pc.as_ref().and_then(|pc| pc.end_point(start, len)).filter(|p| !grid.contains(p));
         let mut marks: Vec<usize> = grid.iter().copied().chain(self.endp).map(|m| m - start).collect();
         marks.sort_unstable();
-        s.prefill_start(&job.prompt[start..], &marks)
+        (start..len, marks)
+    }
+
+    fn plan(&mut self, s: &Session, pc: &Option<PrefixCache>, job: &Job) -> Result<PrefillRun> {
+        let (range, marks) = self.next_segment(pc, job);
+        s.prefill_start(&job.prompt[range], &marks)
     }
 
     fn launch(&mut self, s: &mut Session, pc: &mut Option<PrefixCache>, park: &mut Option<Park>, job: &Job, st: &mut Stats, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Launched> {
+        // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the exact prompt tokens left.
+        let left = self.left(job.prompt.len());
+        if job.cancel.load(Ordering::Relaxed) || gate(job, left) {
+            s.drop_staged();
+            return Ok(Launched::Stopped);
+        }
         let mut run = match self.run.take() {
             Some(r) => r,
             None => self.plan(s, pc, job)?,
         };
-        // Before each prefill launch: a cancel, or (Q4-25) the job giving way, with the prompt tokens left.
-        let left = self.left(job.prompt.len(), s.tmax());
-        if job.cancel.load(Ordering::Relaxed) || {
-            self.launches += 1;
-            gate(job, left)
-        } {
-            s.drop_staged();
-            return Ok(Launched::Stopped);
-        }
         let mark = s.prefill_next(&mut run)?;
         if let (Some(o), Some(pc)) = (mark.filter(|_| self.rest), pc.as_mut()) {
             let at = self.start + o;
@@ -3559,14 +3557,14 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Sampling,
-        Stats, Turn, Turns, PARK_STALE,
+        block_rows, emit_round, first_out, first_to_go, host_cands, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState, Lookup, Prefill,
+        PrefillRun, PrefixCache, Sampling, Stats, Turn, Turns, PARK_STALE,
     };
-    use crate::engine::{Event, Job};
+    use crate::engine::{self, Event, Job};
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_prompt_starts_from_the_longest_shared_prefix_it_extends() {
@@ -4001,5 +3999,74 @@ mod tests {
         assert_eq!(share_rows(4, &[(true, &a[..]), (false, &b[..]), (false, &c[..])]), [1, 0, 0]);
         assert_eq!(share_rows(6, &[(false, &a[..]), (false, &b[..]), (false, &c[..])]), [2, 1, 0]);
         assert_eq!(share_rows(8, &[(false, &c[..]), (false, &[])]), [1, 0]);
+    }
+
+    /// Drives `Prefill` across every launch without a GPU session and returns the exact `left` reported before each launch.
+    fn trace_prefill_left(prompt_len: usize, start: usize, anchors: Vec<usize>, pc: Option<PrefixCache>, tmax: usize) -> Vec<usize> {
+        let mut job = Job::new_for_test(vec![1u32; prompt_len]);
+        job.anchors = anchors.clone();
+        let mut pf = Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() };
+        let mut seen = Vec::new();
+        loop {
+            seen.push(pf.left(job.prompt.len()));
+            let mut run = match pf.run.take() {
+                Some(r) => r,
+                None => {
+                    let (range, marks) = pf.next_segment(&pc, &job);
+                    PrefillRun::plan(&job.prompt[range], &marks, tmax, pf.start).unwrap()
+                }
+            };
+            run.advance().unwrap();
+            if !run.is_done() {
+                pf.run = Some(run);
+                continue;
+            }
+            if pf.rest {
+                break;
+            }
+            if let Some(&a) = pf.anchors.get(pf.next) {
+                pf.start = a;
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn prefill_left_is_exact_across_non_aligned_anchors_and_restores_preemption() {
+        // Production tmax = 4096 with two non-aligned system anchors on a 14000-token prompt.
+        let lefts = trace_prefill_left(14_000, 0, vec![1_500, 3_200], None, 4_096);
+        assert_eq!(lefts, vec![14_000, 12_500, 10_800, 6_704, 2_608]);
+
+        // Before launch 3 (rest starting at 3200), 10800 tokens remain (>= YIELD_MIN = 8192):
+        // a short interactive request (cost 500) must preempt it (500 * 4 < 10800).
+        // Under the old `first + launches * tmax` estimate, launch 3 saw `14000 - 2 * 4096 = 5808 < 8192` and refused to yield.
+        let cur = engine::Waiting { class: Class::Interactive, cost: 14_000, waited: Duration::ZERO };
+        let short = [engine::Waiting { class: Class::Interactive, cost: 500, waited: Duration::ZERO }];
+        assert!(engine::yields_to(&cur, lefts[2], 0, &short));
+        let old_estimate = 14_000usize.saturating_sub(2 * 4_096);
+        assert!(!engine::yields_to(&cur, old_estimate, 0, &short));
+    }
+
+    #[test]
+    fn prefill_left_is_exact_across_multi_chunk_anchors() {
+        // Anchor at 5000 splits into launches of 4096 and 904; subsequent rest starts at 5000.
+        let lefts = trace_prefill_left(18_000, 0, vec![5_000], None, 4_096);
+        assert_eq!(lefts, vec![18_000, 13_904, 13_000, 8_904, 4_808, 712]);
+    }
+
+    #[test]
+    fn prefill_left_is_exact_across_unaligned_endp_mark() {
+        // ASTRAL_Q4_REUSE_END_IN: endp at 14000 - 256 = 13744 splits rest (3200..14000) into
+        // chunks of 4096, 4096, 2352 (to endp), and 256 (tail after endp) with zero drift.
+        let pc = PrefixCache::with_marks(8_192, 4_096).with_end(256).with_end_inner(true);
+        let lefts = trace_prefill_left(14_000, 0, vec![1_500, 3_200], Some(pc), 4_096);
+        assert_eq!(lefts, vec![14_000, 12_500, 10_800, 6_704, 2_608, 256]);
+    }
+
+    #[test]
+    fn prefill_left_is_exact_with_prefix_reuse_and_skipped_anchors() {
+        // Prefix reuse starts at 2000; anchor 1500 <= 2000 is skipped, anchor 3500 is prefilled in one 1500-token launch.
+        let lefts = trace_prefill_left(16_000, 2_000, vec![1_500, 3_500], None, 4_096);
+        assert_eq!(lefts, vec![14_000, 12_500, 8_404, 4_308, 212]);
     }
 }
