@@ -25,8 +25,8 @@ pub struct StTensor {
 }
 
 impl StTensor {
-    pub fn n_elements(&self) -> u64 {
-        self.shape.iter().product()
+    pub fn n_elements(&self) -> Option<u64> {
+        self.shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))
     }
 }
 
@@ -67,21 +67,22 @@ impl Safetensors {
             let off = v["data_offsets"].as_array().ok_or_else(|| bad(format!("{name}: no data_offsets")))?;
             let (a, b) = (off.first().and_then(|x| x.as_u64()), off.get(1).and_then(|x| x.as_u64()));
             let (Some(a), Some(b)) = (a, b) else { return Err(bad(format!("{name}: bad data_offsets"))) };
-            if a > b || base + b > size || shape.contains(&u64::MAX) {
+            if a > b || base.checked_add(b).is_none_or(|end| end > size) || shape.contains(&u64::MAX) {
                 return Err(bad(format!("{name}: data [{a}, {b}) outside the file")));
             }
-            let esize = match dtype.as_str() {
+            let offset = base.checked_add(a).ok_or_else(|| bad(format!("{name}: data [{a}, {b}) outside the file")))?;
+            let esize: u64 = match dtype.as_str() {
                 "F32" | "I32" | "U32" => 4,
                 "F16" | "BF16" | "I16" | "U16" => 2,
                 "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "BOOL" => 1,
                 "F64" | "I64" | "U64" => 8,
-                _ => 0,
+                d => return Err(bad(format!("{name}: unsupported dtype {d}"))),
             };
-            let n: u64 = shape.iter().product();
-            if esize != 0 && n.checked_mul(esize) != Some(b - a) {
+            let n: u64 = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)).ok_or_else(|| bad(format!("{name}: shape {shape:?} overflows element count")))?;
+            if n.checked_mul(esize) != Some(b - a) {
                 return Err(bad(format!("{name}: {} bytes for {n} x {dtype}", b - a)));
             }
-            tensors.insert(name.clone(), StTensor { name: name.clone(), dtype, shape, offset: base + a, len: b - a });
+            tensors.insert(name.clone(), StTensor { name: name.clone(), dtype, shape, offset, len: b - a });
         }
         Ok(Self { file, tensors, metadata })
     }
@@ -110,7 +111,8 @@ impl Safetensors {
         if start.checked_add(out.len() as u64).is_none_or(|end| end > t.len) {
             return Err(bad(format!("{}: read [{start}, +{}) exceeds {} bytes", t.name, out.len(), t.len)));
         }
-        self.file.read_exact_at(out, t.offset + start)?;
+        let pos = t.offset.checked_add(start).ok_or_else(|| bad(format!("{}: read offset overflow ({} + {start})", t.name, t.offset)))?;
+        self.file.read_exact_at(out, pos)?;
         Ok(())
     }
 
@@ -123,5 +125,148 @@ impl Safetensors {
             "F16" => b.chunks_exact(2).map(|c| astral_quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
             d => return Err(bad(format!("{}: dtype {d} is not a float type", t.name))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_raw(name: &str, header: &[u8], body: &[u8]) -> TempFile {
+        let p = std::env::temp_dir().join(format!("astral-st-{name}-{}.safetensors", std::process::id()));
+        let mut f = File::create(&p).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header).unwrap();
+        f.write_all(body).unwrap();
+        TempFile(p)
+    }
+
+    fn assert_invalid(err: AstralError) {
+        assert!(matches!(err, AstralError::Invalid(_)), "expected AstralError::Invalid, got {err:?}");
+        assert!(err.to_string().contains("safetensors:"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn rejects_base_plus_end_wraparound() {
+        // Construct a header where base + b wraps u64 to 0: b = 2^64 - base.
+        // Compute exact header length by fixing the decimal width of b.
+        let probe = serde_json::json!({"t": {"dtype": "U8", "shape": [u64::MAX], "data_offsets": [0, u64::MAX]}}).to_string();
+        let base = 8u64 + probe.len() as u64;
+        let b = 0u64.wrapping_sub(base);
+        let hdr = serde_json::json!({"t": {"dtype": "U8", "shape": [b], "data_offsets": [0, b]}}).to_string();
+        assert_eq!(8u64 + hdr.len() as u64, base);
+        assert_eq!(base.wrapping_add(b), 0);
+
+        let f = write_raw("wrap-end", hdr.as_bytes(), &[]);
+        assert_invalid(Safetensors::open(&f.0).err().expect("open must fail"));
+    }
+
+    #[test]
+    fn rejects_base_plus_start_overflow() {
+        let hdr = serde_json::json!({"t": {"dtype": "U8", "shape": [0], "data_offsets": [u64::MAX, u64::MAX]}}).to_string();
+        let f = write_raw("wrap-start", hdr.as_bytes(), &[]);
+        assert_invalid(Safetensors::open(&f.0).err().expect("open must fail"));
+    }
+
+    #[test]
+    fn rejects_shape_product_overflow() {
+        let hdr = serde_json::json!({"t": {"dtype": "U8", "shape": [4_294_967_296u64, 4_294_967_296u64], "data_offsets": [0, 0]}}).to_string();
+        let f = write_raw("shape-overflow", hdr.as_bytes(), &[]);
+        assert_invalid(Safetensors::open(&f.0).err().expect("open must fail"));
+    }
+
+    #[test]
+    fn rejects_byte_size_overflow() {
+        // 2^62 elements of F32 (4 bytes each) overflows u64 byte length.
+        let hdr = serde_json::json!({"t": {"dtype": "F32", "shape": [1u64 << 62], "data_offsets": [0, 0]}}).to_string();
+        let f = write_raw("bytes-overflow", hdr.as_bytes(), &[]);
+        assert_invalid(Safetensors::open(&f.0).err().expect("open must fail"));
+    }
+
+    #[test]
+    fn rejects_unknown_dtype() {
+        let hdr = serde_json::json!({"t": {"dtype": "F128", "shape": [1], "data_offsets": [0, 0]}}).to_string();
+        let f = write_raw("unknown-dtype", hdr.as_bytes(), &[]);
+        let err = Safetensors::open(&f.0).err().expect("open must fail");
+        assert!(err.to_string().contains("unsupported dtype F128"), "unexpected error: {err}");
+        assert_invalid(err);
+    }
+
+    #[test]
+    fn st_tensor_n_elements_checked() {
+        let ok = StTensor { name: "ok".into(), dtype: "U8".into(), shape: vec![3, 4], offset: 0, len: 12 };
+        assert_eq!(ok.n_elements(), Some(12));
+
+        let scalar = StTensor { name: "s".into(), dtype: "F32".into(), shape: vec![], offset: 0, len: 4 };
+        assert_eq!(scalar.n_elements(), Some(1));
+
+        let empty = StTensor { name: "z".into(), dtype: "U8".into(), shape: vec![0, 4], offset: 0, len: 0 };
+        assert_eq!(empty.n_elements(), Some(0));
+
+        let overflow = StTensor { name: "ov".into(), dtype: "U8".into(), shape: vec![4_294_967_296, 4_294_967_296], offset: 0, len: 0 };
+        assert_eq!(overflow.n_elements(), None);
+    }
+
+    #[test]
+    fn read_range_into_rejects_offset_overflow() {
+        let hdr = serde_json::json!({"t": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}}).to_string();
+        let f = write_raw("read-offset-overflow", hdr.as_bytes(), &[1, 2, 3, 4]);
+        let st = Safetensors::open(&f.0).unwrap();
+        let crafted = StTensor { name: "crafted".into(), dtype: "U8".into(), shape: vec![4], offset: u64::MAX, len: 4 };
+        let mut out = [0u8; 1];
+        assert_invalid(st.read_range_into(&crafted, 1, &mut out).err().expect("read must fail"));
+    }
+
+    #[test]
+    fn accepts_zero_element_scalar_and_all_supported_dtypes() {
+        let cases: &[(&str, usize)] = &[
+            ("F32", 4),
+            ("I32", 4),
+            ("U32", 4),
+            ("F16", 2),
+            ("BF16", 2),
+            ("I16", 2),
+            ("U16", 2),
+            ("U8", 1),
+            ("I8", 1),
+            ("F8_E4M3", 1),
+            ("F8_E5M2", 1),
+            ("BOOL", 1),
+            ("F64", 8),
+            ("I64", 8),
+            ("U64", 8),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut body = Vec::new();
+        for &(dt, sz) in cases {
+            let start = body.len();
+            body.resize(start + sz, 0);
+            // Scalar tensor (shape: []) has n = 1 element.
+            header.insert(format!("scalar_{dt}"), serde_json::json!({"dtype": dt, "shape": [], "data_offsets": [start, start + sz]}));
+        }
+        // Zero-element tensors.
+        let end = body.len();
+        header.insert("empty_1d".into(), serde_json::json!({"dtype": "U8", "shape": [0], "data_offsets": [end, end]}));
+        header.insert("empty_2d".into(), serde_json::json!({"dtype": "F32", "shape": [0, 4], "data_offsets": [end, end]}));
+
+        let hdr = serde_json::to_vec(&header).unwrap();
+        let f = write_raw("valid-edge-cases", &hdr, &body);
+        let st = Safetensors::open(&f.0).unwrap();
+        for &(dt, sz) in cases {
+            let t = st.tensor(&format!("scalar_{dt}")).unwrap();
+            assert_eq!(t.n_elements(), Some(1));
+            assert_eq!(t.len, sz as u64);
+        }
+        assert_eq!(st.tensor("empty_1d").unwrap().n_elements(), Some(0));
+        assert_eq!(st.tensor("empty_2d").unwrap().n_elements(), Some(0));
     }
 }
