@@ -26,7 +26,7 @@ astral serve <model> [options]
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check (`200` `ok`) |
+| `GET` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
 | `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the request queue is full |
 | `GET` | `/v1/models` | The served model and its context length |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
@@ -53,7 +53,7 @@ astral serve <model> [options]
 | `ignore_eos` | both | Boolean; keep generating past the end-of-answer token |
 | `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
 | `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
-| `tools` | chat | Function tools; calls come back in `tool_calls` |
+| `tools` | chat | Function tools; calls come back in `tool_calls`. For Inkling a message's `name`, or the function name a tool result takes from its call, may have at most 256 bytes. On `/v1/responses` tool and namespace names may have at most 128 bytes, and all names and descriptions together 4 MiB, a namespace's description counted once more for each member |
 | `tool_choice` | chat | Absent, `null`, or `"auto"` only (enforced on both Inkling and Qwen4); other values return `400` with `unsupported_value` |
 | `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
 
