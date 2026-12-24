@@ -502,9 +502,60 @@ extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv_l(const float
     df2_conv_row(x, dyn, base, side, out, xq, xd, xh, dim, tab[blockIdx.x].b0);
 }
 
+// ASTRAL_Q4_DRAFT_FUSE=1: astral_df2_conv_l of side 1 and the astral_dsp_add_rms_q8 after it in one launch, bit for bit (the same threads sum
+// the same values): res += the convolution, y = rms_norm(res) * w. x, res and y must not alias. One block per row.
+extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv_rms_l(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
+                                                                         float* __restrict__ res, const float* __restrict__ w, float* __restrict__ y,
+                                                                         unsigned dim, const DrRow* __restrict__ tab, float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x, groups = dim >> 4, n = blockDim.x;
+    const bool first = t <= tab[t].b0;
+    const u64 o = (u64)t * dim;
+    const float* dy = dyn + (u64)t * 4 * groups + 2 * groups;
+    const float* b0 = base + (u64)2 * dim;
+    const float* b1 = b0 + dim;
+    float r[4], ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 4u; ++j) {
+        const unsigned c = threadIdx.x + j * n, g = c >> 4;
+        r[j] = 0.0f;
+        if (c < dim) {
+            float v = __fmul_rn(b0[c] + dy[g], x[o + c]);   // not contracted into the sum below
+            if (!first) v = fmaf(b1[c] + dy[groups + g], x[o - dim + c], v);
+            r[j] = res[o + c] + v;
+            res[o + c] = r[j];
+            ss = fmaf(r[j], r[j], ss);
+        }
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float)dim + eps);
+#pragma unroll
+    for (unsigned j = 0; j < 4u; ++j) {
+        const unsigned c = threadIdx.x + j * n;
+        if (c < dim) y[o + c] = r[j] * inv * w[c];
+    }
+}
+
+// ASTRAL_Q4_DRAFT_FUSE=1: the astral_dsp_head_prep_l launches of a layer in one: src rows of [heads queries][kv_heads keys][kv_heads values], the
+// queries normalised and turned in place (none with heads 0), the keys (normalised, turned) and the values to their rings, given by their offsets
+// in the row's conversation's state. Grid (rows, heads + 2 kv_heads), block 64.
+extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep3_l(float* src, unsigned src_stride, u64 kc, u64 vc, const float* __restrict__ qw,
+                                                                         const float* __restrict__ kw, const DrRow* __restrict__ tab, unsigned heads,
+                                                                         unsigned kv_heads, unsigned rows, float theta, float eps) { PDL_WAIT();
+    const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const DrRow r = tab[t];
+    if (r.base == 0) return;
+    float* s = src + (u64)t * src_stride + h * DSP_HD;
+    const bool q = h < heads, v = h >= heads + kv_heads;
+    float x1, x2;
+    head_prep_row(s, v ? nullptr : q ? qw : kw, !v, r.pos, theta, eps, &x1, &x2);
+    float* d = q ? s : reinterpret_cast<float*>(r.base + (v ? vc : kc)) + (u64)((unsigned)max(r.pos, 0) % rows) * (kv_heads * DSP_HD) + (h - heads - (v ? kv_heads : 0u)) * DSP_HD;
+    d[i] = x1;
+    d[i + 64] = x2;
+}
+
 #define DF2_TOPK 16
 #define DF2_PARTS 64
 #define DF2_CHUNK_MAX 4096
+#define DF2_CHUNK_S 1024
 
 // Block-wide argmax of (v, i) pairs (ties: lower index); returns the winner in every thread.
 __device__ void df2_block_best(float v, unsigned i, float* bv, unsigned* bi) {
@@ -594,6 +645,107 @@ extern "C" __global__ void __launch_bounds__(256) astral_df2_topk_fin(const floa
     }
 }
 
+// ASTRAL_Q4_DRAFT_FUSE=1: astral_df2_topk_part and _fin with the same results and no synchronisation per rank, for chunks of at most
+// DF2_CHUNK_S values (little shared memory: several blocks an SM). Part: every lane sorts its values
+// of the chunk; every warp takes its 16 best, one reduction each; a value's place among the block's is its place in its warp's list and the
+// number of better ones in the others. Fin: one warp merges the sorted lists, two a lane.
+__device__ __forceinline__ bool df2_before(float v, unsigned i, float w, unsigned j) { return v > w || (v == w && i < j); }
+__device__ __forceinline__ void df2_warp_best(float& v, unsigned& i) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const unsigned oi = __shfl_xor_sync(0xffffffffu, i, o);
+        if (df2_before(ov, oi, v, i)) { v = ov; i = oi; }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) astral_df2_topk_part_s(const float* __restrict__ x, unsigned x_stride, unsigned n,
+                                                                         float* __restrict__ pv, unsigned* __restrict__ pi) { PDL_WAIT();
+    __shared__ float sv[DF2_CHUNK_S], wv[8][DF2_TOPK], ov[DF2_TOPK];
+    __shared__ unsigned short si[DF2_CHUNK_S];
+    __shared__ unsigned wi[8][DF2_TOPK], oi[DF2_TOPK];
+    const unsigned part = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
+    const unsigned chunk = (n + DF2_PARTS - 1) / DF2_PARTS, beg = part * chunk, end = min(n, beg + chunk), len = end > beg ? end - beg : 0;
+    const float* xr = x + (u64)row * x_stride + beg;
+    // The lane's values, best first (sv, si at tid + 256 k).
+    unsigned m = 0;
+    for (unsigned j = tid; j < len; j += 256u) {
+        const float v = xr[j];
+        if (!(v > -INFINITY)) continue;
+        unsigned k = m++;
+        for (; k > 0 && v > sv[tid + 256u * (k - 1u)]; --k) {
+            sv[tid + 256u * k] = sv[tid + 256u * (k - 1u)];
+            si[tid + 256u * k] = si[tid + 256u * (k - 1u)];
+        }
+        sv[tid + 256u * k] = v;
+        si[tid + 256u * k] = (unsigned short)j;
+    }
+    unsigned at = 0;
+    float v = m ? sv[tid] : -INFINITY;
+    unsigned i = m ? si[tid] : 0xffffffffu;
+    for (unsigned k = 0; k < DF2_TOPK; ++k) {
+        float bv = v;
+        unsigned bi = i;
+        df2_warp_best(bv, bi);
+        if ((tid & 31u) == 0) { wv[warp][k] = bv; wi[warp][k] = bi; }
+        if (bi == i && at < m) {
+            ++at;
+            v = at < m ? sv[tid + 256u * at] : -INFINITY;
+            i = at < m ? si[tid + 256u * at] : 0xffffffffu;
+        }
+    }
+    if (tid < DF2_TOPK) { ov[tid] = -INFINITY; oi[tid] = 0xffffffffu; }
+    __syncthreads();
+    if (tid < 8u * DF2_TOPK) {
+        const unsigned a = tid / DF2_TOPK, k = tid % DF2_TOPK, id = wi[a][k];
+        const float val = wv[a][k];
+        unsigned place = k;
+        if (id != 0xffffffffu) {
+            for (unsigned b = 0; b < 8u && place < DF2_TOPK; ++b) {
+                if (b == a) continue;
+                for (unsigned e = 0; e < DF2_TOPK && df2_before(wv[b][e], wi[b][e], val, id); ++e) ++place;
+            }
+            if (place < DF2_TOPK) { ov[place] = val; oi[place] = beg + id; }
+        }
+    }
+    __syncthreads();
+    if (tid < DF2_TOPK) {
+        const u64 o = ((u64)row * DF2_PARTS + part) * DF2_TOPK + tid;
+        pv[o] = ov[tid];
+        pi[o] = oi[tid];
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) astral_df2_topk_fin_s(const float* __restrict__ pv, const unsigned* __restrict__ pi,
+                                                                        float* __restrict__ cand_v, int* __restrict__ cand_i) { PDL_WAIT();
+    __shared__ float sv[DF2_PARTS * DF2_TOPK];
+    __shared__ unsigned si[DF2_PARTS * DF2_TOPK];
+    const unsigned row = blockIdx.x, m = DF2_PARTS * DF2_TOPK, tid = threadIdx.x;
+    for (unsigned j = tid; j < m; j += blockDim.x) {
+        sv[j] = pv[(u64)row * m + j];
+        si[j] = pi[(u64)row * m + j];
+    }
+    __syncthreads();
+    if (tid >= 32u) return;
+    unsigned at[2] = {tid * DF2_TOPK, (tid + 32u) * DF2_TOPK};
+    const unsigned stop[2] = {at[0] + DF2_TOPK, at[1] + DF2_TOPK};
+    float v[2] = {sv[at[0]], sv[at[1]]};
+    unsigned id[2] = {si[at[0]], si[at[1]]};
+    for (unsigned k = 0; k < DF2_TOPK; ++k) {
+        const unsigned h = df2_before(v[1], id[1], v[0], id[0]) ? 1u : 0u;
+        float bv = v[h];
+        unsigned bi = id[h];
+        df2_warp_best(bv, bi);
+        if (bi == id[h] && bi != 0xffffffffu) {
+            const unsigned e = ++at[h];
+            v[h] = e < stop[h] ? sv[e] : -INFINITY;
+            id[h] = e < stop[h] ? si[e] : 0xffffffffu;
+        }
+        if (tid == 0) {
+            cand_v[row * DF2_TOPK + k] = bv;
+            cand_i[row * DF2_TOPK + k] = bi == 0xffffffffu ? 0 : (int)bi;
+        }
+    }
+}
+
 __device__ __forceinline__ float bf16f(unsigned short b) { return __uint_as_float((unsigned)b << 16); }
 
 // Philox4x32-10, first output word of counter (c0, c1, 0, 0) under key (k0, k1). The same
@@ -654,7 +806,12 @@ __device__ __forceinline__ void df2_select_walk(const int* __restrict__ cand_i, 
             const unsigned short* pp = pred + (u64)prev * rank;
             const float* gp = gate + (u64)(t - 1) * rank;
             float s = 0.0f;
-            for (unsigned r = lane; r < rank; r += 32) s = fmaf(bf16f(sp[r]) * bf16f(pp[r]), gp[r], s);
+            if (rank == 256u) {   // the loads all in flight
+#pragma unroll
+                for (unsigned r = 0; r < 256u; r += 32u) s = fmaf(bf16f(sp[r + lane]) * bf16f(pp[r + lane]), gp[r + lane], s);
+            } else {
+                for (unsigned r = lane; r < rank; r += 32) s = fmaf(bf16f(sp[r]) * bf16f(pp[r]), gp[r], s);
+            }
             s = warp_sum(s) + cand_v[(t - 1) * DF2_TOPK + w];
             if (cap > 0.0f) s = cap * tanhf(s / cap);
             if (lane == 0) {

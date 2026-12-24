@@ -72,7 +72,7 @@ use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, Paged
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
-use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
+use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnPrep, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
 use astral_loader::safetensors_set::{SafetensorsSet, TensorLoc};
@@ -1708,6 +1708,10 @@ struct Record {
 /// graphs fit every state of the block pool.
 struct Lazy {
     rows: Qwen4Rows,
+    /// `ASTRAL_Q4_GDN_FUSE=1`: a GDN visit's conv and prep in one launch, its conv state updated by the recurrence's (the same bits).
+    gdn_fuse: bool,
+    /// `ASTRAL_Q4_ATTN_FUSE=1`: the sparse attention, its merge and its gate in one launch (the same bits): its counters.
+    attn_fuse: Option<DeviceBuffer<u32>>,
     tab: DeviceBuffer<u64>,
     tab_pin: PinnedBuffer<u64>,
     /// The rows of the last verify, and those of the next.
@@ -1766,10 +1770,14 @@ impl LazyGdn {
 impl Lazy {
     /// None without `ASTRAL_Q4_LAZY=1`.
     fn from_env(ctx: &Arc<Context>, reg: &KernelRegistry, sp: &Qwen4Spec, plan: &ExecutionPlan, s: &Scratch, capacity: u32, kv8: bool, looped: bool) -> Result<Option<Self>> {
-        match std::env::var("ASTRAL_Q4_LAZY").as_deref() {
-            Err(_) | Ok("0") => return Ok(None),
-            Ok("1") => {}
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_LAZY={v} (0 or 1)"))),
+        let on = |k: &str| match std::env::var(k).as_deref() {
+            Err(_) | Ok("0") => Ok(false),
+            Ok("1") => Ok(true),
+            Ok(v) => Err(bad(format!("{k}={v} (0 or 1)"))),
+        };
+        let (gdn_fuse, idx_fuse, attn_fuse) = (on("ASTRAL_Q4_GDN_FUSE")?, on("ASTRAL_Q4_IDX_FUSE")?, on("ASTRAL_Q4_ATTN_FUSE")?);
+        if !on("ASTRAL_Q4_LAZY")? {
+            return if gdn_fuse || idx_fuse || attn_fuse { Err(bad("ASTRAL_Q4_GDN_FUSE, _IDX_FUSE and _ATTN_FUSE need ASTRAL_Q4_LAZY=1".into())) } else { Ok(None) };
         }
         let (x, kb) = (idx_shape(sp, capacity), sp.qsa.block_topk());
         let nb = (capacity / sp.qsa.compress) as usize;
@@ -1788,8 +1796,14 @@ impl Lazy {
                 ple: (0..n_ple).map(|_| z((sp.hidden * sp.hc.streams) as usize)).collect::<Result<_>>()?,
             })
         };
+        let mut rows = Qwen4Rows::new(reg)?;
+        if idx_fuse {
+            rows.set_idx_fuse(Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)))?;
+        }
         Ok(Some(Self {
-            rows: Qwen4Rows::new(reg)?,
+            rows,
+            gdn_fuse,
+            attn_fuse: if attn_fuse { Some(DeviceBuffer::zeroed(ctx, ROWS_MAX * sp.qsa.heads as usize)?) } else { None },
             tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
             tab_pin: PinnedBuffer::zeroed(ctx, TABLE_WORDS)?,
             rec: [rec()?, rec()?],
@@ -1817,6 +1831,8 @@ fn idx_shape(sp: &Qwen4Spec, capacity: u32) -> IdxShape {
 /// the visit's part of the record it writes and of the one before.
 struct LazyVisit<'a> {
     k: &'a Qwen4Rows,
+    gdn_fuse: bool,
+    attn_fuse: Option<&'a DeviceBuffer<u32>>,
     tab: &'a DeviceBuffer<u64>,
     base: u64,
     segs: u32,
@@ -5838,7 +5854,7 @@ impl Session {
                 let r = &rec.gdn[gi];
                 gi += 1;
                 z.rows.conv_state(stream, &r.qkvz, row, &z.tab, StateOff::of(conv, base)?, qkvw as u32, segs)?;
-                z.rows.gdn_recur(stream, &r.rows(), &r.rows(), qkvw, &z.tab, StateOff::of(ssm, base)?, &mut s.core, g.key_heads, g.value_heads, 0, segs)?;
+                z.rows.gdn_recur(stream, &r.rows(), &r.rows(), qkvw, &z.tab, StateOff::of(ssm, base)?, &mut s.core, g.key_heads, g.value_heads, 0, segs, None)?;
             }
         }
         Ok(())
@@ -6231,7 +6247,9 @@ impl Session {
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, lazy, .. } = self;
         // KV-3: a lazy verify's kernels, tables and records (the one it writes, the one before).
         let mut lz = match lazy.as_mut() {
-            Some(Lazy { rows, tab, rec: [a, b], last, run: Some(segs), .. }) => Some((&*rows, &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) })),
+            Some(Lazy { rows, gdn_fuse, attn_fuse, tab, rec: [a, b], last, run: Some(segs), .. }) => {
+                Some(((&*rows, *gdn_fuse, attn_fuse.as_ref()), &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) }))
+            }
             _ => None,
         };
         let sp = &w.spec;
@@ -6348,12 +6366,14 @@ impl Session {
                 }
                 _ => (None, None),
             };
-            let visit = lz.as_mut().map(|(k, tab, segs, (cur, prev))| {
+            let visit = lz.as_mut().map(|((k, gdn_fuse, attn_fuse), tab, segs, (cur, prev))| {
                 if v.kind == LayerKind::Gdn {
                     gdn_rec += 1;
                 }
                 LazyVisit {
                     k,
+                    gdn_fuse: *gdn_fuse,
+                    attn_fuse: *attn_fuse,
                     tab,
                     base,
                     segs: *segs,
@@ -7138,10 +7158,17 @@ fn layer_forward(
             match (lz.as_ref(), prepared) {
                 (Some(z), Some((qkv, beta, gg, prev))) => {
                     let tail = StateOff::of(cst, z.base)?;
-                    z.k.conv_silu(st, &*qkvz, &prev.qkvz, row, qkv, z.tab, tail, conv, qkvw as u32, nt)?;
-                    z.k.conv_state(st, &prev.qkvz, row, z.tab, tail, qkvw as u32, z.segs)?;
-                    ops.qw.gdn_prep(st, shape, qkv, &b, &a, 2 * vh, neg_a, dt_bias, beta, gg, nt)?;
-                    z.k.gdn_recur(st, &GdnRows { qkv: &*qkv, beta: &*beta, g: &*gg }, &prev.rows(), qkvw, z.tab, StateOff::of(ssm, z.base)?, &mut s.core, g.key_heads, g.value_heads, nt, z.segs)?;
+                    let kept = if z.gdn_fuse {
+                        z.k.gdn_conv_prep(st, shape, &*qkvz, &prev.qkvz, row, &GdnPrep { conv, ab: &*abuf, neg_a, dt_bias }, (&mut *qkv, &mut *beta, &mut *gg), z.tab, tail, nt)?;
+                        Some((&prev.qkvz, row, tail))
+                    } else {
+                        z.k.conv_silu(st, &*qkvz, &prev.qkvz, row, qkv, z.tab, tail, conv, qkvw as u32, nt)?;
+                        z.k.conv_state(st, &prev.qkvz, row, z.tab, tail, qkvw as u32, z.segs)?;
+                        ops.qw.gdn_prep(st, shape, qkv, &b, &a, 2 * vh, neg_a, dt_bias, beta, gg, nt)?;
+                        None
+                    };
+                    let new = GdnRows { qkv: &*qkv, beta: &*beta, g: &*gg };
+                    z.k.gdn_recur(st, &new, &prev.rows(), qkvw, z.tab, StateOff::of(ssm, z.base)?, &mut s.core, g.key_heads, g.value_heads, nt, z.segs, kept)?;
                 }
                 _ => {
                     ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
@@ -7190,8 +7217,10 @@ fn layer_forward(
                 if let Some(p) = par {
                     p.join(st)?;
                 }
-                z.k.attn_sparse8(st, &s.q, off, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, z.tab, a, q.compress, nt)?;
-                ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
+                z.k.attn_sparse8(st, &s.q, off, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, z.tab, a, q.compress, nt, z.attn_fuse.map(|c| (&s.gate, c)))?;
+                if z.attn_fuse.is_none() {
+                    ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
+                }
                 return mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids);
             }
             match kv {

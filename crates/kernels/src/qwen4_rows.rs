@@ -6,6 +6,7 @@
 //! conversation's state ([`StateOff`]), whose layout all conversations share.
 
 use crate::ops::QAct;
+use crate::qwen::{GdnShape, GDN_D};
 use crate::qwen4::{sparse_max_splits, sparse_workspace, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
 use crate::KernelRegistry;
 use astral_core::{AstralError, Result};
@@ -14,6 +15,10 @@ use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchC
 /// Rows of one table, and conversations (`KV3_ROWS`, the `SegT` entries after them).
 pub const ROWS_MAX: usize = 8;
 pub const SEGS_MAX: usize = 4;
+/// `ASTRAL_Q4_IDX_FUSE`: rows of up to so many blocks are selected as one segment, and the most shared memory a merge may take beside the
+/// segment pass's own.
+pub const IDX_SOLO: u32 = 2 * TOPK_SEG_S;
+const FUSE_SMEM: u32 = 56 << 10;
 /// u64 words of a table.
 pub const TABLE_WORDS: usize = 2 * ROWS_MAX + 4 * SEGS_MAX;
 
@@ -122,6 +127,15 @@ pub struct Kv8 {
     pub vs: StateOff,
 }
 
+/// What [`Qwen4Rows::gdn_conv_prep`] reads besides the projections: the conv's weights, the a / b projections (`[rows][a, b]`, vh each) and
+/// the constants of the decay.
+pub struct GdnPrep<'a, D: Dev<f32>> {
+    pub conv: &'a D,
+    pub ab: &'a D,
+    pub neg_a: &'a D,
+    pub dt_bias: &'a D,
+}
+
 /// Prepared rows of a GDN visit (`astral_qw_gdn_prep`): qkv, beta, g.
 pub struct GdnRows<'a, D: Dev<f32>> {
     pub qkv: &'a D,
@@ -143,6 +157,13 @@ pub struct Qwen4Rows {
     attn_prep8: Function,
     attn_sparse8: Function,
     attn_merge: Function,
+    gdn_conv_prep: Function,
+    gdn_recur_cs: Function,
+    idx_score_sp: Function,
+    topk_fused: Function,
+    attn_fused: Function,
+    /// `ASTRAL_Q4_IDX_FUSE`: a counter per row (0 between launches), and the blocks of a row selected as one segment.
+    idx_fuse: Option<(DeviceBuffer<u32>, u32)>,
 }
 
 impl Qwen4Rows {
@@ -150,6 +171,8 @@ impl Qwen4Rows {
         let f = |n: &str| reg.function("qwen4", n);
         let topk_merge = f("astral_q4_idx_topk_merge_l")?;
         topk_merge.set_max_dynamic_shared(TOPK_SEG_CAP * 8)?;
+        let topk_fused = f("astral_q4_idx_topk_fused_l")?;
+        topk_fused.set_max_dynamic_shared(FUSE_SMEM)?;
         Ok(Self {
             conv_silu: f("astral_q4_conv_silu_l")?,
             conv_state: f("astral_q4_conv_state_l")?,
@@ -164,7 +187,59 @@ impl Qwen4Rows {
             attn_prep8: f("astral_q4_attn_prep8_l")?,
             attn_sparse8: f("astral_q4_attn_sparse8_l")?,
             attn_merge: f("astral_q4_attn_sparse_merge_l")?,
+            gdn_conv_prep: f("astral_q4_gdn_conv_prep_l")?,
+            gdn_recur_cs: f("astral_q4_gdn_recur_cs_l")?,
+            idx_score_sp: f("astral_q4_idx_score_sp_l")?,
+            topk_fused,
+            attn_fused: f("astral_q4_attn_sparse8_fused_l")?,
+            idx_fuse: None,
         })
+    }
+
+    /// `ASTRAL_Q4_IDX_FUSE=1`: [`Qwen4Rows::idx_select`] scores with the whole grid and selects in one launch (the same output): a counter
+    /// per row (zeroed), and the blocks of a row to select as one segment ([`IDX_SOLO`]). None: the three launches.
+    pub fn set_idx_fuse(&mut self, f: Option<(DeviceBuffer<u32>, u32)>) -> Result<()> {
+        if let Some((c, solo)) = &f {
+            need("idx fuse counters", c.len(), ROWS_MAX)?;
+            need("idx fuse segment", *solo as usize, TOPK_SEG_S as usize)?;
+        }
+        self.idx_fuse = f;
+        Ok(())
+    }
+
+    /// `ASTRAL_Q4_GDN_FUSE=1`: [`Qwen4Rows::conv_silu`] and `astral_qw_gdn_prep` of its output in one launch, the same bits. The conv state
+    /// after the kept rows is left to [`Qwen4Rows::gdn_recur`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_conv_prep<D: Dev<f32>>(
+        &self,
+        s: &Stream,
+        sh: GdnShape,
+        src: &impl Dev<f32>,
+        prev: &impl Dev<f32>,
+        stride: usize,
+        x: &GdnPrep<'_, D>,
+        out: (&mut impl DevMut<f32>, &mut impl DevMut<f32>, &mut impl DevMut<f32>),
+        tab: &impl Dev<u64>,
+        state: StateOff,
+        rows: u32,
+    ) -> Result<()> {
+        let (kh, vh, n) = (sh.k_heads, sh.v_heads, rows as usize);
+        let (v, c) = (vh as usize, sh.qkv_width() as usize);
+        if n == 0 || n > ROWS_MAX || sh.head_dim != GDN_D || vh > GDN_D || stride < c {
+            return Err(invalid(format!("qwen4 rows gdn conv: {n} rows of {kh} / {vh} heads of {}, stride {stride}", sh.head_dim)));
+        }
+        need("gdn conv src", src.dlen(), (n - 1) * stride + c)?;
+        need("gdn conv kept rows", prev.dlen(), ROWS_MAX * stride)?;
+        need("gdn conv weight", x.conv.dlen(), 4 * c)?;
+        need("gdn conv state", state.len, 3 * c)?;
+        need("gdn ab", x.ab.dlen(), n * 2 * v)?;
+        need("gdn constants", x.neg_a.dlen().min(x.dt_bias.dlen()), v)?;
+        need("gdn qkv", out.0.dlen(), n * c)?;
+        need("gdn beta", out.1.dlen().min(out.2.dlen()), n * v)?;
+        need("table", tab.dlen(), TABLE_WORDS)?;
+        launch!(self.gdn_conv_prep, s, (2 * kh + vh, rows, 1), GDN_D, 0;
+            a = src.dptr(), p = prev.dptr(), st = stride as u32, q = out.0.dptr(), t = tab.dptr(), o = state.off, w = x.conv.dptr(), pb = x.ab.dptr() + u64::from(vh) * 4, pa = x.ab.dptr(),
+            abs = 2 * vh, na = x.neg_a.dptr(), dt = x.dt_bias.dptr(), be = out.1.dptr(), g = out.2.dptr(), k = kh, h = vh)
     }
 
     /// The causal 4-tap conv + SiLU of the new rows of `src` (after the kept rows of `prev`, after the state) into `dst`.
@@ -205,7 +280,8 @@ impl Qwen4Rows {
         launch!(self.conv_state, s, (channels.div_ceil(128), segs, 1), 128, 0; b = prev.dptr(), st = stride as u32, t = tab.dptr(), o = state.off, ch = channels)
     }
 
-    /// The delta rule over the kept rows of `prev` (the state is stored after them), then over the new rows of `cur` into `out`.
+    /// The delta rule over the kept rows of `prev` (the state is stored after them), then over the new rows of `cur` into `out`. With `conv`
+    /// (the kept rows' projections, their stride, the conv state) also what [`Qwen4Rows::conv_state`] does.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_recur<D: Dev<f32>>(
         &self,
@@ -220,6 +296,7 @@ impl Qwen4Rows {
         vh: u32,
         rows: u32,
         segs: u32,
+        conv: Option<(&DeviceBuffer<f32>, usize, StateOff)>,
     ) -> Result<()> {
         let (v, d) = (vh as usize, crate::qwen::GDN_D as usize);
         if kh == 0 || !vh.is_multiple_of(kh) || stride < (2 * kh + vh) as usize * d || rows as usize > ROWS_MAX {
@@ -233,6 +310,15 @@ impl Qwen4Rows {
         need("gdn state", state.len, v * d * d)?;
         need("gdn out", out.dlen(), rows as usize * v * d)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
+        if let Some((raw, raw_stride, tail)) = conv {
+            let c = (2 * kh + vh) as usize * d;
+            need("gdn conv row", raw_stride, c)?;
+            need("gdn conv kept rows", raw.len(), ROWS_MAX * raw_stride)?;
+            need("gdn conv state", tail.len, 3 * c)?;
+            return launch!(self.gdn_recur_cs, s, (vh, GDN_D / 32, segs), 128, 0;
+                q = cur.qkv.dptr(), b = cur.beta.dptr(), g = cur.g.dptr(), qp = prev.qkv.dptr(), bp = prev.beta.dptr(), gp = prev.g.dptr(),
+                st = stride as u32, t = tab.dptr(), o = state.off, po = out.dptr(), k = kh, h = vh, r = raw.dptr(), rs = raw_stride as u32, co = tail.off);
+        }
         launch!(self.gdn_recur, s, (vh, crate::qwen::GDN_D / 32, segs), 128, 0;
             q = cur.qkv.dptr(), b = cur.beta.dptr(), g = cur.g.dptr(), qp = prev.qkv.dptr(), bp = prev.beta.dptr(), gp = prev.g.dptr(),
             st = stride as u32, t = tab.dptr(), o = state.off, po = out.dptr(), k = kh, h = vh)
@@ -353,11 +439,19 @@ impl Qwen4Rows {
         need("idx kept", kept.dlen(), Self::kept_rows(x, k, rows) * k as usize)?;
         need("idx nkept", nkept.dlen(), n)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
-        launch!(self.idx_score, s, (nb.div_ceil(64), segs, 1), 256, ROWS_MAX as u32 * 4 * x.heads * x.dim;
+        let score = if self.idx_fuse.is_some() { &self.idx_score_sp } else { &self.idx_score };
+        launch!(score, s, (nb.div_ceil(64), segs, 1), 256, ROWS_MAX as u32 * 4 * x.heads * x.dim;
             q = qi.dptr(), b = bkeys.off, sc = scores.dptr(), t = tab.dptr(), h = x.heads, d = x.dim, c = x.compress, m = nb, t0 = 0u32, r = rows, rt = ROWS_MAX as u32)?;
         let parts = nb.div_ceil(TOPK_SEG_S);
         let wi = kept.dptr() + u64::from(rows * k) * 4;
         let wn = wi + u64::from(rows * parts * k) * 4;
+        if let Some((cnt, solo)) = &self.idx_fuse {
+            if parts * k * 8 > FUSE_SMEM || k > *solo {
+                return Err(invalid(format!("qwen4 rows idx_select in one launch: {parts} segments, k {k}")));
+            }
+            return launch!(self.topk_fused, s, (parts, rows, 1), 1024, parts * k * 8;
+                sc = scores.dptr(), m = nb, i = wi, c = wn, ke = kept.dptr(), nk = nkept.dptr(), ct = cnt.dptr(), t = tab.dptr(), cc = x.compress, kk = k, ss = TOPK_SEG_S, np = parts, so = *solo);
+        }
         launch!(self.topk_seg, s, (parts, rows, 1), 1024, 0;
             sc = scores.dptr(), m = nb, i = wi, c = wn, t = tab.dptr(), cc = x.compress, kk = k, t0 = 0u32, ss = TOPK_SEG_S, np = parts)?;
         launch!(self.topk_merge, s, (rows, 1, 1), 1024, parts * k * 8;
@@ -406,7 +500,8 @@ impl Qwen4Rows {
         need("v scales", kv.vs.len, rows)
     }
 
-    /// [`crate::qwen4::Qwen4Ops::attn_sparse8`] with a rows table.
+    /// [`crate::qwen4::Qwen4Ops::attn_sparse8`] with a rows table. `fuse` (`ASTRAL_Q4_ATTN_FUSE=1`: the rows' gates, a counter per head and row,
+    /// 0 between launches): the splits, their merge and `x *= sigmoid(gate)` in one launch, the same bits.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_sparse8(
         &self,
@@ -422,6 +517,7 @@ impl Qwen4Rows {
         a: AttnShape,
         compress: u32,
         rows: u32,
+        fuse: Option<(&DeviceBuffer<f32>, &DeviceBuffer<u32>)>,
     ) -> Result<()> {
         let n = rows as usize;
         if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) || compress == 0 || n == 0 || n > ROWS_MAX {
@@ -435,6 +531,16 @@ impl Qwen4Rows {
         need("sparse kept", kept.dlen(), n * k as usize)?;
         need("sparse nkept", nkept.dlen(), n)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
+        if let Some((gate, cnt)) = fuse {
+            need("sparse gates", gate.dlen(), n * (a.heads * Q4_HD) as usize)?;
+            need("sparse counters", cnt.len(), n * a.heads as usize)?;
+            if max_splits > 64 {
+                return Err(invalid(format!("qwen4 rows attention in one launch: {max_splits} splits")));
+            }
+            return launch!(self.attn_fused, s, (a.heads, max_splits, rows), 128, 0;
+                pq = q.dptr(), kc = kv.kc.off, vc = kv.vc.off, ks = kv.ks.off, vs = kv.vs.off, w = work.dptr(), ke = kept.dptr(), nk = nkept.dptr(), kk = k, t = tab.dptr(),
+                h = a.heads, kh = a.kv_heads, sc = 1.0f32 / (Q4_HD as f32).sqrt(), c = compress, cap = a.capacity, ms = max_splits, o = out.dptr(), g = gate.dptr(), ct = cnt.dptr());
+        }
         launch!(self.attn_sparse8, s, (a.heads, max_splits, rows), 128, 0;
             pq = q.dptr(), kc = kv.kc.off, vc = kv.vc.off, ks = kv.ks.off, vs = kv.vs.off, w = work.dptr(), ke = kept.dptr(), nk = nkept.dptr(), kk = k, t = tab.dptr(),
             h = a.heads, kh = a.kv_heads, sc = 1.0f32 / (Q4_HD as f32).sqrt(), c = compress, cap = a.capacity, ms = max_splits)?;
@@ -479,6 +585,14 @@ pub struct DraftRows {
     select: Function,
     attn_part: Function,
     attn_merge: Function,
+    /// `ASTRAL_Q4_DRAFT_ATTN_TC=1`: the keys once for all rows and heads, on tensor cores.
+    attn_tc: [Function; 2],
+    tc: bool,
+    /// `ASTRAL_Q4_DRAFT_FUSE=1`: a convolution with the residual and the norm after it, and a layer's head preparations, in one launch each.
+    conv_rms: Function,
+    head_prep3: Function,
+    topk: [Function; 2],
+    fused: bool,
 }
 
 /// Where [`DraftRows::head_prep`] writes: rows of a buffer, or the rows' positions in a ring of so many rows.
@@ -505,7 +619,41 @@ impl DraftRows {
             select: f("astral_df2_select_l")?,
             attn_part: reg.function("qwen4", "astral_q4d_attn_part_l")?,
             attn_merge: reg.function("qwen4", "astral_q4d_attn_merge")?,
+            attn_tc: [reg.function("qwen4", "astral_q4d_attn_tc_l")?, reg.function("qwen4", "astral_q4d_attn_tc_merge")?],
+            tc: false,
+            conv_rms: f("astral_df2_conv_rms_l")?,
+            head_prep3: f("astral_dsp_head_prep3_l")?,
+            topk: [f("astral_df2_topk_part_s")?, f("astral_df2_topk_fin_s")?],
+            fused: false,
         })
+    }
+
+    /// `ASTRAL_Q4_DRAFT_ATTN_TC=1`: [`DraftRows::attn`] of a whole block of rows on tensor cores (f16 queries, keys, values and weights; the
+    /// same values but for rounding). Its partials then take [`DraftRows::part_len`].
+    pub fn set_tc(&mut self, on: bool) {
+        self.tc = on;
+    }
+
+    /// `ASTRAL_Q4_DRAFT_FUSE=1`: proposals take [`DraftRows::conv_rms`], [`DraftRows::head_prep3`] and [`DraftRows::topk`] (bit for bit).
+    pub fn set_fuse(&mut self, on: bool) {
+        self.fused = on;
+    }
+
+    pub fn fuse(&self) -> bool {
+        self.fused
+    }
+
+    /// Blocks of 64 keys that cover the windows of ROWS_MAX rows in a row.
+    fn key_blocks(window: u32) -> u32 {
+        (window + ROWS_MAX as u32 - 1).div_ceil(64)
+    }
+
+    /// Floats of [`DraftRows::attn`]'s partials.
+    pub fn part_len(&self, rows: u32, a: DraftShape) -> usize {
+        match self.tc {
+            true => ROWS_MAX * (a.heads * Self::key_blocks(a.window)) as usize * (4 + 128),
+            false => crate::qwen4::Qwen4Ops::draft_attn_part_len(rows, a.heads),
+        }
     }
 
     fn part(tab: &impl Dev<u64>, feed: bool) -> Result<u64> {
@@ -578,6 +726,89 @@ impl DraftRows {
             px = x.dptr(), py = dynamic.dptr(), pb = base.dptr(), sd = side, po = out.map_or(0, |o| o.dptr()), a = pq, b = pd, c = ph, d = dim, t = Self::part(tab, false)?)
     }
 
+    /// [`DraftRows::conv`] of side 1 and the add_rms_q8 after it, bit for bit: `res` += the convolution of `x`, `y` = its norm times `w`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_rms(
+        &self,
+        s: &Stream,
+        x: &DeviceBuffer<f32>,
+        dynamic: &DeviceBuffer<f32>,
+        base: &DeviceBuffer<f32>,
+        res: &mut DeviceBuffer<f32>,
+        w: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+        rows: u32,
+        dim: u32,
+        tab: &impl Dev<u64>,
+        eps: f32,
+    ) -> Result<()> {
+        // Four values a thread, as many threads as the two launches have.
+        if rows == 0 || rows as usize > ROWS_MAX || !dim.is_multiple_of(128) || !(256..=4096).contains(&dim) {
+            return Err(invalid(format!("draft conv_rms: {rows} rows of {dim}")));
+        }
+        let n = (rows * dim) as usize;
+        need("draft conv_rms x", x.dlen().min(res.dlen()).min(y.dlen()), n)?;
+        need("draft conv_rms dyn", dynamic.dlen(), n / 4)?;
+        need("draft conv_rms base", base.dlen(), 4 * dim as usize)?;
+        need("draft conv_rms w", w.dlen(), dim as usize)?;
+        launch!(self.conv_rms, s, (rows, 1, 1), dim / 4, 0;
+            px = x.dptr(), py = dynamic.dptr(), pb = base.dptr(), pr = res.dptr(), pw = w.dptr(), po = y.dptr(), d = dim, t = Self::part(tab, false)?, e = eps)
+    }
+
+    /// The most values a row [`DraftRows::topk`] takes (chunks of `DF2_CHUNK_S`).
+    pub const TOPK_MAX: u32 = 1024 * crate::dspark::DF2_PARTS;
+
+    /// [`crate::dspark::DsparkOps::df2_topk`] without a synchronisation per rank, the same results.
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk(
+        &self,
+        s: &Stream,
+        x: &DeviceBuffer<f32>,
+        stride: u32,
+        n: u32,
+        rows: u32,
+        (pv, pi): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<u32>),
+        (cv, ci): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<i32>),
+    ) -> Result<()> {
+        use crate::dspark::{DF2_PARTS, DF2_TOPK};
+        if rows == 0 || !(DF2_TOPK..=Self::TOPK_MAX).contains(&n) {
+            return Err(invalid(format!("draft topk: {rows} rows of {n}")));
+        }
+        need("draft topk x", x.dlen(), (rows as usize - 1) * stride as usize + n as usize)?;
+        need("draft topk parts", pv.dlen().min(pi.dlen()), (rows * DF2_PARTS * DF2_TOPK) as usize)?;
+        need("draft topk cand", cv.dlen().min(ci.dlen()), (rows * DF2_TOPK) as usize)?;
+        launch!(self.topk[0], s, (DF2_PARTS, rows, 1), 256, 0; px = x.dptr(), xs = stride, nn = n, a = pv.dptr(), b = pi.dptr())?;
+        launch!(self.topk[1], s, (rows, 1, 1), 256, 0; a = pv.dptr(), b = pi.dptr(), c = cv.dptr(), d = ci.dptr())
+    }
+
+    /// A layer's [`DraftRows::head_prep`] launches in one, bit for bit: `src` holds rows of `heads` queries (`feed`: 0 of them), the keys and the
+    /// values of `stride` floats; the queries stay in place, the keys and values go to the rings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_prep3(
+        &self,
+        s: &Stream,
+        src: u64,
+        stride: u32,
+        (kc, vc): (StateOff, StateOff),
+        (qw, kw): (&DeviceBuffer<f32>, &DeviceBuffer<f32>),
+        tab: &impl Dev<u64>,
+        feed: bool,
+        rows: u32,
+        a: DraftShape,
+        theta: f32,
+        eps: f32,
+    ) -> Result<()> {
+        const HD: u32 = crate::dspark::HEAD_DIM;
+        let heads = if feed { 0 } else { a.heads };
+        if rows == 0 || rows as usize > ROWS_MAX || a.kv_heads == 0 || (heads + 2 * a.kv_heads) * HD > stride {
+            return Err(invalid(format!("draft head_prep3: {rows} rows, {a:?}, stride {stride}")));
+        }
+        need("draft head_prep3 w", qw.dlen().min(kw.dlen()), HD as usize)?;
+        need("draft ring", kc.len.min(vc.len), (a.ring * a.kv_heads * HD) as usize)?;
+        launch!(self.head_prep3, s, (rows, heads + 2 * a.kv_heads, 1), 64, 0;
+            p = src, st = stride, k = kc.off, v = vc.off, w0 = qw.dptr(), w1 = kw.dptr(), t = Self::part(tab, feed)?, h = heads, kh = a.kv_heads, n = a.ring, th = theta, e = eps)
+    }
+
     /// [`crate::qwen4::Qwen4Ops::draft_attn_split`] with every row's own position and ring.
     #[allow(clippy::too_many_arguments)]
     pub fn attn(
@@ -609,8 +840,17 @@ impl DraftRows {
         }
         need("draft attn q", q.dlen(), (rows * q_stride) as usize)?;
         need("draft attn ring", kc.len.min(vc.len), (ring * kv_heads * HD) as usize)?;
-        need("draft attn part", part.dlen(), crate::qwen4::Qwen4Ops::draft_attn_part_len(rows, heads))?;
+        need("draft attn part", part.dlen(), self.part_len(rows, a))?;
         need("draft attn out", out.dlen(), (rows * heads * HD) as usize)?;
+        if self.tc {
+            let nc = Self::key_blocks(window);
+            if rows as usize != ROWS_MAX || heads != 8 * kv_heads || nc > 64 {
+                return Err(invalid(format!("draft attn on tensor cores: {rows} rows, {a:?}")));
+            }
+            launch!(self.attn_tc[0], s, (nc, kv_heads, 1), 128, 0;
+                pq = q.dptr(), qs = q_stride, pk = kc.off, pv = vc.off, pw = part.dptr(), t = Self::part(tab, false)?, h = heads, kh = kv_heads, wi = window, r = ring, sc = 1.0f32 / (HD as f32).sqrt())?;
+            return launch!(self.attn_tc[1], s, (rows, heads, 1), HD, 0; pw = part.dptr(), po = out.dptr(), h = heads, n = nc);
+        }
         launch!(self.attn_part, s, (16, rows, kv_heads), 256, 0;
             pq = q.dptr(), qs = q_stride, pk = kc.off, pv = vc.off, pw = part.dptr(), t = Self::part(tab, false)?, h = heads, kh = kv_heads, wi = window, r = ring, sc = 1.0f32 / (HD as f32).sqrt())?;
         launch!(self.attn_merge, s, (rows, heads, 1), HD, 0; pw = part.dptr(), po = out.dptr(), h = heads)

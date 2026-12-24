@@ -21,7 +21,7 @@
 use super::draft_ref::DraftSpec;
 use super::hostpark::{Extent, HostStore};
 use astral_core::{AstralError, Result};
-use astral_gpu::{Context, Dev, DeviceBuffer, PinnedBuffer, Stream};
+use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, Event, PinnedBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MultiItem, QAct};
 use astral_kernels::qwen4::Qwen4Ops;
@@ -34,6 +34,26 @@ use std::sync::Arc;
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("qwen4 gpu draft: {m}"))
+}
+
+/// `y[t] = m x[t]` for the rows of `ids` (all 0): a six-bit matrix (`ASTRAL_Q4_DRAFT=q6`) of at most ROWS_MAX rows on the tensor cores.
+fn gv(gemv: &Gemv, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
+    if m.q6 && ids.dlen() <= ROWS_MAX {
+        return gemv.launch_q6_mma(st, m, x, x_stride, y, ids.dlen() as u32);
+    }
+    gemv.launch_ids(st, m, x, x_stride, y, ids)
+}
+
+/// Q8_0 rows (values, f16 scales of blocks of 32) with values of at most 31: `d = amax / 31` of each block, rounded to nearest.
+fn q8_rows_max31(qs: &[u8], sc: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut q, mut s) = (Vec::with_capacity(qs.len()), Vec::with_capacity(sc.len()));
+    for (b, d) in qs.as_chunks::<32>().0.iter().zip(sc.as_chunks::<2>().0) {
+        let amax = b.iter().map(|v| (*v as i8).unsigned_abs()).max().unwrap_or(0);
+        let x = 31.0 / f32::from(amax.max(1));
+        q.extend(b.iter().map(|v| (f32::from(*v as i8) * x).round() as i8 as u8));
+        s.extend_from_slice(&astral_quant::f32_to_f16(astral_quant::f16_to_f32(u16::from_le_bytes(*d)) / x).to_le_bytes());
+    }
+    (q, s)
 }
 
 struct Layer {
@@ -73,7 +93,7 @@ pub struct GpuDraft {
     pub target_hidden: usize,
     /// Device bytes of the weights.
     pub weight_bytes: u64,
-    /// Q4-17d: the matrices' format, "bf16" (as released) or "q8" (`ASTRAL_Q4_DRAFT=q8`).
+    /// Q4-17d: the matrices' format, "bf16" (as released), "q8" or "q6" (`ASTRAL_Q4_DRAFT=q8`, `q6`: also the LM head rows proposals score).
     pub dense: &'static str,
     /// Device bytes of the ring and the buffers.
     pub state_bytes: u64,
@@ -164,9 +184,25 @@ struct RowsMode {
     /// Each layer's K and V ring, as offsets in a state.
     kc: Vec<StateOff>,
     vc: Vec<StateOff>,
+    lane: Option<FeedLane>,
     /// The graphs of a proposal with its context rows, and of the context rows alone.
     propose: Option<astral_gpu::GraphExec>,
     feed: Option<astral_gpu::GraphExec>,
+}
+
+/// `ASTRAL_Q4_DRAFT_PAR=1`: the context rows of a proposal on a stream of their own (a branch of its graph) beside the block's first kernels;
+/// each layer's attention waits for that layer's rows. The same kernels into disjoint buffers: the same bits.
+struct FeedLane {
+    stream: Stream,
+    start: Event,
+    /// Each layer's rows are in the rings.
+    ready: Vec<Event>,
+}
+
+impl FeedLane {
+    fn new(ctx: &Arc<Context>, layers: usize) -> Result<Self> {
+        Ok(Self { stream: Stream::new(ctx)?, start: Event::new_untimed(ctx)?, ready: (0..layers).map(|_| Event::new_untimed(ctx)).collect::<Result<_>>()? })
+    }
 }
 
 /// KV-3: a conversation's part of a proposal: its state's address, boundary, anchor (and the anchor's embedding row), and rows (the anchor's
@@ -243,10 +279,12 @@ impl GpuDraft {
         // Q4-17d (default bf16): ASTRAL_Q4_DRAFT=q8 loads the draft's matrices in Q8_0, each row quantised from its
         // BF16 values as the trunk's dense Q8_0 (super::session::bf16_rows_q8_0). Norms, convolution bases and the
         // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
-        let q8 = match std::env::var("ASTRAL_Q4_DRAFT").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
-            Ok("q8") => true,
-            v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16 or q8"))),
+        // q6: values of at most 31 packed in six bits, on tensor cores in proposals.
+        let (q8, q6) = match std::env::var("ASTRAL_Q4_DRAFT").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
+            Ok("q8") => (true, false),
+            Ok("q6") => (false, true),
+            v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16, q8 or q6"))),
         };
         let floor = match std::env::var("ASTRAL_Q4_DRAFT_FLOOR").as_deref() {
             Err(_) => None,
@@ -278,6 +316,11 @@ impl GpuDraft {
                 super::session::bf16_rows_q8_0(&b, k, &mut blocks)?;
                 let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
                 GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
+            } else if q6 {
+                let mut blocks = Vec::new();
+                super::session::bf16_rows_q8_0_max(&b, k, 31, &mut blocks)?;
+                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+                GemvMatrix::upload_q6(ctx, n as u32, k as u32, &astral_quant::pack_q6_rows(&qs, n, k)?, &sc)?
             } else {
                 GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?
             };
@@ -393,7 +436,13 @@ impl GpuDraft {
             arena: None,
             target_hidden,
             weight_bytes,
-            dense: if q8 { "q8" } else { "bf16" },
+            dense: if q6 {
+                "q6"
+            } else if q8 {
+                "q8"
+            } else {
+                "bf16"
+            },
             layers,
             fc,
             hidden_norm,
@@ -466,11 +515,11 @@ impl GpuDraft {
         self.pin.pos.as_mut_slice()[0] = i32::try_from(pos).map_err(|_| bad(format!("position {pos}")))?;
         self.pos.copy_prefix_from_pinned_async(&self.pin.pos, 1, st)?;
         let ids = self.zero_ids.view(0, rows)?;
-        gemv.launch_ids(st, &self.fc, &cat.view(first * fk, rows * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, rows * h)?, &ids)?;
+        gv(gemv, st, &self.fc, &cat.view(first * fk, rows * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, rows * h)?, &ids)?;
         self.ops.add_rms_q8(st, self.ctx_raw.dptr(), rows * h, None, None, &self.hidden_norm, Some(&mut self.ctx_n), None, ru, h as u32, eps)?;
         let at = DevIndex::of(&self.pos, 0)?;
         for (l, lw) in self.layers.iter().enumerate() {
-            gemv.launch_ids(st, &lw.wkv, &self.ctx_n.view(0, rows * h)?, h as u32, &mut self.kv.view_mut(0, rows * 2 * kvw as usize)?, &ids)?;
+            gv(gemv, st, &lw.wkv, &self.ctx_n.view(0, rows * h)?, h as u32, &mut self.kv.view_mut(0, rows * 2 * kvw as usize)?, &ids)?;
             let kp = self.kv.dptr();
             self.ops.head_prep(st, kp, 2 * kvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, ru, kvh, theta, eps)?;
             self.ops.head_prep(st, kp + 4 * u64::from(kvw), 2 * kvw, HeadDst::Cache(Self::kv_ref(&self.vc[l], self.ring, kvw)), None, false, at, ru, kvh, theta, eps)?;
@@ -495,6 +544,10 @@ impl GpuDraft {
         Ok(())
     }
 
+    fn shape(&self) -> DraftShape {
+        DraftShape { heads: self.spec.heads as u32, kv_heads: self.spec.kv_heads as u32, window: self.spec.window as u32, ring: self.ring }
+    }
+
     /// The kernels of [`Self::propose`] after its uploads, on `st` (captured by Q4-20).
     fn propose_kernels(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, rows: bool) -> Result<()> {
         let s = &self.spec;
@@ -506,9 +559,11 @@ impl GpuDraft {
         let (heads, kvh) = (s.heads as u32, s.kv_heads as u32);
         let (qw, kvw) = (heads * HEAD_DIM, kvh * HEAD_DIM);
         let qkvw = qw + 2 * kvw;
+        let shape = self.shape();
         let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
         let at = DevIndex::of(&self.pos, 0)?;
         let ids = self.zero_ids.view(0, nb)?;
+        let fuse = rt.filter(|r| r.ops.fuse());
         for (l, lw) in self.layers.iter().enumerate() {
             // res = x (+ the previous layer's MLP output); hn = input_norm(res).
             let (xp, add) = if l == 0 { (self.xin.dptr(), None) } else { (self.res.dptr(), Some(&self.cbuf as &dyn Dev<f32>)) };
@@ -524,27 +579,36 @@ impl GpuDraft {
                     gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wqkv, x: &q.cin, y: &mut self.qkv }], nbu)?;
                 }
                 None => {
-                    self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-                    gemv.launch_ids(st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
+                    if l == 0 || fuse.is_none() {
+                        self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
+                    }
+                    gv(gemv, st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
                     match rt {
                         Some(r) => r.ops.conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
                         None => self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu)?,
                     }
-                    gemv.launch_ids(st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
+                    gv(gemv, st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
                 }
             }
             let qp = self.qkv.dptr();
             if let Some(r) = rt {
-                r.ops.head_prep(st, qp, qkvw, PrepTo::Rows(qp), Some(&lw.q_norm), true, &r.tab, false, nbu, heads, theta, eps)?;
-                r.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, false, nbu, kvh, theta, eps)?;
-                r.ops.head_prep(st, qp + 4 * u64::from(qw + kvw), qkvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, false, nbu, kvh, theta, eps)?;
+                if r.ops.fuse() {
+                    r.ops.head_prep3(st, qp, qkvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, false, nbu, shape, theta, eps)?;
+                } else {
+                    r.ops.head_prep(st, qp, qkvw, PrepTo::Rows(qp), Some(&lw.q_norm), true, &r.tab, false, nbu, heads, theta, eps)?;
+                    r.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, false, nbu, kvh, theta, eps)?;
+                    r.ops.head_prep(st, qp + 4 * u64::from(qw + kvw), qkvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, false, nbu, kvh, theta, eps)?;
+                }
+                if let Some(x) = &r.lane {
+                    st.wait_event(&x.ready[l])?;
+                }
             } else {
                 self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut self.qkv, stride: qkvw }, Some(&lw.q_norm), true, at, nbu, heads, theta, eps)?;
                 self.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, nbu, kvh, theta, eps)?;
                 self.ops.head_prep(st, qp + 4 * u64::from(qw + kvw), qkvw, HeadDst::Cache(Self::kv_ref(&self.vc[l], self.ring, kvw)), None, false, at, nbu, kvh, theta, eps)?;
             }
             if let Some(r) = rt {
-                r.ops.attn(st, &self.qkv, qkvw, r.kc[l], r.vc[l], &mut self.att_part, &mut self.att, &r.tab, nbu, DraftShape { heads, kv_heads: kvh, window: s.window as u32, ring: self.ring })?;
+                r.ops.attn(st, &self.qkv, qkvw, r.kc[l], r.vc[l], &mut self.att_part, &mut self.att, &r.tab, nbu, shape)?;
             } else if self.q4.draft_attn2() {
                 self.q4.draft_attn_split(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att_part, &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
             } else {
@@ -555,9 +619,10 @@ impl GpuDraft {
                     self.ops.quant(st, &self.att, qw, nbu, &mut q.att)?;
                     gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wo, x: &q.att, y: &mut self.tmp }], nbu)?;
                 }
-                None => gemv.launch_ids(st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?,
+                None => gv(gemv, st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?,
             }
             match rt {
+                Some(r) if r.ops.fuse() => r.ops.conv_rms(st, &self.tmp, &self.dyn_a, &lw.abase, &mut self.res, &lw.post_ln, &mut self.hn, nbu, hu, &r.tab, eps)?,
                 Some(r) => r.ops.conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu, &r.tab)?,
                 None => self.ops.df2_conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu)?,
             }
@@ -575,23 +640,31 @@ impl GpuDraft {
                     gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wdown, x: &q.act, y: &mut self.mlp }], nbu)?;
                 }
                 None => {
-                    self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-                    gemv.launch_ids(st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
+                    if fuse.is_none() {
+                        self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
+                    }
+                    gv(gemv, st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
                     match rt {
                         Some(r) => r.ops.conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
                         None => self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu)?,
                     }
-                    gemv.launch_ids(st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
+                    gv(gemv, st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
                     self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
-                    gemv.launch_ids(st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
+                    gv(gemv, st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
                 }
             }
             match rt {
+                Some(r) if r.ops.fuse() => {
+                    let (w, y) = self.layers.get(l + 1).map_or((&self.norm, &mut self.hid), |n| (&n.in_ln, &mut self.hn));
+                    r.ops.conv_rms(st, &self.mlp, &self.dyn_m, &lw.mbase, &mut self.res, w, y, nbu, hu, &r.tab, eps)?
+                }
                 Some(r) => r.ops.conv(st, &self.mlp, &self.dyn_m, &lw.mbase, 1, Some(&mut self.cbuf), None, nbu, hu, &r.tab)?,
                 None => self.ops.df2_conv(st, &self.mlp, &self.dyn_m, &lw.mbase, 1, Some(&mut self.cbuf), None, nbu, hu)?,
             }
         }
-        self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &self.norm, Some(&mut self.hid), None, nbu, hu, eps)?;
+        if fuse.is_none() {
+            self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &self.norm, Some(&mut self.hid), None, nbu, hu, eps)?;
+        }
         // Rows 1..block: the target LM head, top-16, the selector's gate and its walk.
         let rows = self.hid.view(h, nd * h)?;
         let ids = self.zero_ids.view(0, nd)?;
@@ -600,12 +673,15 @@ impl GpuDraft {
             Some((m, _)) => (m, m.n),
             None => (lm_head, s.vocab as u32),
         };
-        gemv.launch_ids(st, lm, &rows, hu, &mut self.logits, &ids)?;
-        self.ops.df2_topk(st, &self.logits, lm.n, nv, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
+        gv(gemv, st, lm, &rows, hu, &mut self.logits, &ids)?;
+        match fuse.filter(|_| nv <= DraftRows::TOPK_MAX) {
+            Some(r) => r.ops.topk(st, &self.logits, lm.n, nv, nd as u32, (&mut self.part_v, &mut self.part_i), (&mut self.cand_v, &mut self.cand_i))?,
+            None => self.ops.df2_topk(st, &self.logits, lm.n, nv, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?,
+        }
         if let Some((_, map)) = &self.vocab_sub {
             self.q4.draft_remap(st, &mut self.cand_i, map, nd as u32 * DF2_TOPK)?;
         }
-        gemv.launch_ids(st, &self.sel, &rows, hu, &mut self.gate, &ids)?;
+        gv(gemv, st, &self.sel, &rows, hu, &mut self.gate, &ids)?;
         match rt {
             Some(r) => {
                 r.ops.select(st, (&self.cand_i, &self.cand_v), &self.gate, (&self.pred, &self.succ), s.selector_rank as u32, s.vocab as u32, &mut self.token, nd as u32, &mut self.drawn, &r.tab)
@@ -624,7 +700,26 @@ impl GpuDraft {
         }
         let off = |v: &[DeviceBuffer<f32>]| v.iter().map(|b| StateOff::of(b, base)).collect::<Result<Vec<_>>>();
         let (kc, vc) = (off(&self.kc)?, off(&self.vc)?);
-        self.rows = Some(RowsMode { ops: DraftRows::new(reg)?, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
+        let mut ops = DraftRows::new(reg)?;
+        match std::env::var("ASTRAL_Q4_DRAFT_ATTN_TC").as_deref() {
+            Err(_) | Ok("0") => {}
+            Ok("1") => {
+                ops.set_tc(true);
+                self.att_part = DeviceBuffer::zeroed(ctx, ops.part_len(ROWS_MAX as u32, self.shape()))?;
+            }
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_ATTN_TC={v} (0 or 1)"))),
+        }
+        let lane = match std::env::var("ASTRAL_Q4_DRAFT_PAR").as_deref() {
+            Err(_) | Ok("0") => None,
+            Ok("1") => Some(FeedLane::new(ctx, self.spec.layers)?),
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_PAR={v} (0 or 1)"))),
+        };
+        match std::env::var("ASTRAL_Q4_DRAFT_FUSE").as_deref() {
+            Err(_) | Ok("0") => {}
+            Ok("1") if self.s8.is_none() => ops.set_fuse(true),
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_FUSE={v} (0 or 1, without ASTRAL_Q4_DRAFT_S8)"))),
+        }
+        self.rows = Some(RowsMode { ops, lane, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
         Ok(true)
     }
 
@@ -637,15 +732,34 @@ impl GpuDraft {
         let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
         let r = self.rows.as_ref().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
         let ids = self.zero_ids.view(0, n)?;
-        gemv.launch_ids(st, &self.fc, &cat.view(0, n * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, n * h)?, &ids)?;
+        let lane = r.lane.as_ref();
+        if let Some(x) = lane {
+            x.start.record(st)?;
+            x.stream.wait_event(&x.start)?;
+        }
+        let st = lane.map_or(st, |x| &x.stream);
+        gv(gemv, st, &self.fc, &cat.view(0, n * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, n * h)?, &ids)?;
         self.ops.add_rms_q8(st, self.ctx_raw.dptr(), n * h, None, None, &self.hidden_norm, Some(&mut self.ctx_n), None, nu, h as u32, eps)?;
         for (l, lw) in self.layers.iter().enumerate() {
-            gemv.launch_ids(st, &lw.wkv, &self.ctx_n.view(0, n * h)?, h as u32, &mut self.kv.view_mut(0, n * 2 * kvw as usize)?, &ids)?;
+            gv(gemv, st, &lw.wkv, &self.ctx_n.view(0, n * h)?, h as u32, &mut self.kv.view_mut(0, n * 2 * kvw as usize)?, &ids)?;
             let kp = self.kv.dptr();
-            r.ops.head_prep(st, kp, 2 * kvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, true, nu, kvh, theta, eps)?;
-            r.ops.head_prep(st, kp + 4 * u64::from(kvw), 2 * kvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, true, nu, kvh, theta, eps)?;
+            if r.ops.fuse() {
+                r.ops.head_prep3(st, kp, 2 * kvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, true, nu, self.shape(), theta, eps)?;
+            } else {
+                r.ops.head_prep(st, kp, 2 * kvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, true, nu, kvh, theta, eps)?;
+                r.ops.head_prep(st, kp + 4 * u64::from(kvw), 2 * kvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, true, nu, kvh, theta, eps)?;
+            }
+            if let Some(x) = lane {
+                x.ready[l].record(st)?;
+            }
         }
         Ok(())
+    }
+
+    /// The context rows alone: `st` waits for all of them.
+    fn feed_alone(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>) -> Result<()> {
+        self.feed_kernels(gemv, st, cat)?;
+        self.rows.iter().flat_map(|r| &r.lane).flat_map(|x| &x.ready).try_for_each(|e| st.wait_event(e))
     }
 
     /// KV-3: captures the graphs of [`GpuDraft::propose_rows`] and [`GpuDraft::feed_rows`] when graphs are on.
@@ -654,7 +768,7 @@ impl GpuDraft {
             return Ok(());
         }
         st.begin_capture()?;
-        let body = self.feed_kernels(gemv, st, cat);
+        let body = self.feed_alone(gemv, st, cat);
         let feed = st.end_capture();
         body?;
         st.begin_capture()?;
@@ -675,7 +789,7 @@ impl GpuDraft {
         r.tab.copy_prefix_from_pinned_async(&r.tab_pin, tab.len(), st)?;
         match &r.feed {
             Some(g) => g.launch(st)?,
-            None => self.feed_kernels(gemv, st, cat)?,
+            None => self.feed_alone(gemv, st, cat)?,
         }
         st.synchronize()
     }
@@ -769,7 +883,13 @@ impl GpuDraft {
             if sp.rows != ids {
                 return Err(bad(format!("draft vocabulary of {} ids is not the split head's {} Q8_0 rows", ids.len(), sp.rows.len())));
             }
-            let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &sp.q8.qs.to_vec()?, &sp.q8.aux.to_vec()?, None)?;
+            let (qs, sc) = (sp.q8.qs.to_vec()?, sp.q8.aux.to_vec()?);
+            if self.dense == "q6" {
+                let (q, s) = q8_rows_max31(&qs, &sc);
+                let m = GemvMatrix::upload_q6(ctx, sp.q8.n, sp.q8.k, &astral_quant::pack_q6_rows(&q, sp.q8.n as usize, sp.q8.k as usize)?, &s)?;
+                return self.set_vocab_rows(ctx, m, &ids);
+            }
+            let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &qs, &sc, None)?;
             m.b128 = sp.q8.b128;
             return self.set_vocab_rows(ctx, m, &ids);
         }
@@ -995,5 +1115,27 @@ impl GpuDraft {
             d.copy_range_from_host_async(0, hs.mem(e.chunk)?, e.off, elems, st)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Values of at most 31, the largest of each block at 31, each product with the scale within half a step (and the scale's f16 rounding).
+    #[test]
+    fn q8_rows_become_six_bit_rows() {
+        let q: Vec<i8> = (0..96).map(|i| if i < 64 { ((i * 37) % 255 - 127) as i8 } else { 0 }).collect();
+        let d = [0.0123f32, 3.5e-4, 0.0].map(astral_quant::f32_to_f16);
+        let (qs, sc): (Vec<u8>, Vec<u8>) = (q.iter().map(|v| *v as u8).collect(), d.iter().flat_map(|v| v.to_le_bytes()).collect());
+        let (a, b) = super::q8_rows_max31(&qs, &sc);
+        assert_eq!((a.len(), b.len()), (96, 6));
+        for (i, blk) in a.chunks(32).enumerate() {
+            let s = astral_quant::f16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+            assert_eq!(blk.iter().map(|v| (*v as i8).unsigned_abs()).max(), Some(if i < 2 { 31 } else { 0 }));
+            for (j, v) in blk.iter().enumerate() {
+                let want = f32::from(q[32 * i + j]) * astral_quant::f16_to_f32(d[i]);
+                assert!((f32::from(*v as i8) * s - want).abs() <= 0.5 * s * 1.05, "block {i} value {j}");
+            }
+        }
+        assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
     }
 }
