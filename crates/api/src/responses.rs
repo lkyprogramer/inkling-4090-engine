@@ -59,6 +59,12 @@ pub(crate) fn release_sampling<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> (
     (Value::Object(s), filled)
 }
 
+/// The longest tool or namespace name, in bytes: a namespace's name is part of every member's.
+const MAX_TOOL_NAME: usize = 128;
+/// The most bytes of tool names and descriptions a request may turn into: a namespace's description counts once for the
+/// namespace and once for each member it is written into.
+const MAX_TOOL_TEXT: usize = 4 << 20;
+
 /// The namespace whose members keep their bare names (Codex's default).
 const DEFAULT_NAMESPACE: &str = "functions";
 
@@ -116,6 +122,9 @@ impl Names {
     }
 
     fn add(&mut self, ns: Option<&str>, name: &str, param: &str) -> Result<String, ApiErr> {
+        if name.len() > MAX_TOOL_NAME || ns.is_some_and(|n| n.len() > MAX_TOOL_NAME) {
+            return Err(ApiErr::bad(param, format!("tool and namespace names may have at most {MAX_TOOL_NAME} bytes")));
+        }
         if name.is_empty() || name.contains(['>', '<']) || name.chars().any(char::is_whitespace) {
             return Err(ApiErr::bad(param, format!("tool name {name:?}: names must be non-empty, without whitespace, < or >")));
         }
@@ -147,7 +156,6 @@ struct Request {
     parallel: bool,
     /// Echoed in the response object.
     instructions: Value,
-    tools_given: Value,
 }
 
 /// Fields read below.
@@ -176,6 +184,17 @@ const READ: &[&str] = &[
     "top_logprobs",
 ];
 
+/// The fields of `o` no one reads, for the log: the first few by name (cut), the rest counted.
+fn unknown_fields(o: &Map<String, Value>) -> Option<String> {
+    let mut unknown = o.keys().filter(|k| !READ.contains(&k.as_str()) && !HINTS.contains(&k.as_str()));
+    let named: Vec<String> = unknown.by_ref().take(5).map(|k| format!("{:?}", k.chars().take(64).collect::<String>())).collect();
+    let more = match unknown.count() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    (!named.is_empty()).then(|| format!("{}{more}", named.join(", ")))
+}
+
 fn absent(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Null))
 }
@@ -184,8 +203,8 @@ impl Request {
     fn parse(body: &Value, model: &str, default_seed: impl Fn() -> u64) -> Result<Self, ApiErr> {
         let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
         validate_model(o, model)?;
-        for (k, _) in o.iter().filter(|(k, _)| !READ.contains(&k.as_str()) && !HINTS.contains(&k.as_str())) {
-            eprintln!("astral: /v1/responses ignores the unknown field {k:?}");
+        if let Some(fields) = unknown_fields(o) {
+            eprintln!("astral: /v1/responses ignores unknown fields: {fields}");
         }
         if o.get("store").is_some_and(|v| v != &Value::Bool(false) && !v.is_null()) {
             return Err(ApiErr::unsupported("store", "this server keeps no responses: send store false (or leave it out) and the whole conversation in input"));
@@ -267,7 +286,6 @@ impl Request {
             stream,
             parallel,
             instructions: instructions.map_or(Value::Null, |s| json!(s)),
-            tools_given: o.get("tools").cloned().unwrap_or_else(|| json!([])),
         })
     }
 }
@@ -289,35 +307,73 @@ fn chat_function(t: &Map<String, Value>, name: &str, prefix: Option<&str>) -> Va
     json!({ "type": "function", "function": f })
 }
 
+/// The request's tools as the response object repeats them: only the fields this server reads. Everything here is in the prompt or
+/// counted by [`convert_tools`], so a request that fits the context has a small one.
+fn echo_tools(tools: Option<&Value>) -> Value {
+    fn echo(t: &Value) -> Value {
+        let Some(o) = t.as_object() else { return Value::Null };
+        let namespace = o.get("type").and_then(Value::as_str) == Some("namespace");
+        let keep = |(k, v): (&String, &Value)| {
+            let v = match k.as_str() {
+                "type" | "name" | "description" if v.is_string() => v.clone(),
+                "strict" if !namespace && (v.is_boolean() || v.is_null()) => v.clone(),
+                "parameters" if !namespace => v.clone(),
+                "tools" if namespace => Value::Array(v.as_array().into_iter().flatten().map(echo).collect()),
+                _ => return None,
+            };
+            Some((k.clone(), v))
+        };
+        Value::Object(o.iter().filter_map(keep).collect())
+    }
+    match tools {
+        None => json!([]),
+        Some(Value::Array(a)) => Value::Array(a.iter().map(echo).collect()),
+        Some(_) => Value::Null,
+    }
+}
+
 /// Responses tools to chat tools: functions, and the function members of namespaces.
 fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
     let mut names = Names::default();
     let mut out = Vec::new();
     let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok((out, names)) };
     let list = list.as_array().ok_or_else(|| ApiErr::bad("tools", "tools must be a list"))?;
+    // Counted before anything is copied: a namespace's description goes into each of its members.
+    let mut text = 0usize;
+    let mut spend = |bytes: usize, param: &str| {
+        text = text.saturating_add(bytes);
+        if text > MAX_TOOL_TEXT {
+            return Err(ApiErr::bad(param, format!("the tools' names and descriptions, a namespace's once per member, exceed {MAX_TOOL_TEXT} bytes")));
+        }
+        Ok(())
+    };
+    let size = |o: &Map<String, Value>| ["name", "description"].iter().filter_map(|k| o.get(*k).and_then(Value::as_str)).map(str::len).sum::<usize>();
     for (i, t) in list.iter().enumerate() {
         let param = format!("tools[{i}]");
         let o = t.as_object().ok_or_else(|| ApiErr::bad(&param, "a tool must be an object"))?;
         let name = |o: &Map<String, Value>, p: &str| o.get("name").and_then(Value::as_str).map(str::to_string).ok_or_else(|| ApiErr::bad(p, "a tool needs a name"));
         match o.get("type").and_then(Value::as_str) {
             Some("function") => {
+                spend(size(o), &param)?;
                 let n = name(o, &param)?;
                 let m = names.add(None, &n, &param)?;
                 out.push(chat_function(o, &m, None));
             }
             Some("namespace") => {
+                spend(size(o), &param)?;
                 let ns = name(o, &param)?;
                 let members = o.get("tools").and_then(Value::as_array).ok_or_else(|| ApiErr::bad(&param, "a namespace needs a tools list"))?;
-                let prefix = o.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty());
+                let prefix = o.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty() && Names::namespace(Some(&ns)).is_some());
                 for (j, mt) in members.iter().enumerate() {
                     let mp = format!("{param}.tools[{j}]");
                     let mo = mt.as_object().ok_or_else(|| ApiErr::bad(&mp, "a tool must be an object"))?;
                     if mo.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "function") {
                         return Err(ApiErr::unsupported(&mp, format!("namespace member type {} is not supported (function only)", mo["type"])));
                     }
+                    spend(size(mo) + prefix.map_or(0, str::len), &mp)?;
                     let n = name(mo, &mp)?;
                     let m = names.add(Some(&ns), &n, &mp)?;
-                    out.push(chat_function(mo, &m, prefix.filter(|_| Names::namespace(Some(&ns)).is_some())));
+                    out.push(chat_function(mo, &m, prefix));
                 }
             }
             Some(ty) => {
@@ -401,9 +457,10 @@ fn convert_input(input: Option<&Value>, instructions: Option<&str>) -> Result<Ve
         Some(v) => return Err(ApiErr::bad("input", format!("input must be a string or a list of items, got {v}"))),
     };
     let mut turn: Option<Turn> = None;
-    // Calls without an output yet, in order; every call id seen.
-    let mut open: Vec<String> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    // Every call id seen: its place among the calls while it has no output, None once it has; and how many have none.
+    let mut calls: HashMap<&str, Option<usize>> = HashMap::new();
+    let mut open = 0usize;
+    let first_open = |calls: &HashMap<&str, Option<usize>>| calls.iter().filter_map(|(c, at)| at.map(|at| (at, c.to_string()))).min().map(|(_, c)| c).unwrap_or_default();
     for (i, item) in items.iter().enumerate() {
         let param = format!("input[{i}]");
         let o = item.as_object().ok_or_else(|| ApiErr::bad(&param, "an input item must be an object"))?;
@@ -414,8 +471,8 @@ fn convert_input(input: Option<&Value>, instructions: Option<&str>) -> Result<Ve
         };
         let role = o.get("role").and_then(Value::as_str);
         let assistant_part = matches!(kind, "reasoning" | "function_call") || (kind == "message" && role == Some("assistant"));
-        if !open.is_empty() && kind != "function_call_output" && !(kind == "function_call" && turn.is_some()) {
-            return Err(ApiErr::bad(&param, format!("function_call {:?} has no function_call_output before this item", open[0])));
+        if open > 0 && kind != "function_call_output" && !(kind == "function_call" && turn.is_some()) {
+            return Err(ApiErr::bad(&param, format!("function_call {:?} has no function_call_output before this item", first_open(&calls))));
         }
         if !assistant_part && let Some(t) = turn.take() {
             msgs.push(t.message());
@@ -476,21 +533,23 @@ fn convert_input(input: Option<&Value>, instructions: Option<&str>) -> Result<Ve
                     Some(Value::String(a)) => a.as_str(),
                     Some(v) => return Err(ApiErr::bad(&format!("{param}.arguments"), format!("arguments must be a JSON string, got {v}"))),
                 };
-                if seen.iter().any(|c| c == call_id) {
+                if calls.contains_key(call_id) {
                     return Err(ApiErr::bad(&format!("{param}.call_id"), format!("call_id {call_id:?} is used twice")));
                 }
-                seen.push(call_id.to_string());
-                open.push(call_id.to_string());
+                calls.insert(call_id, Some(calls.len()));
+                open += 1;
                 let model_name = Names::model_name(s("namespace"), name);
                 turn.get_or_insert_with(Turn::default).calls.push(json!({ "id": call_id, "type": "function", "function": { "name": model_name, "arguments": args } }));
             }
             "function_call_output" => {
                 let call_id = o.get("call_id").and_then(Value::as_str).ok_or_else(|| ApiErr::bad(&format!("{param}.call_id"), "a function_call_output needs a call_id"))?;
-                let Some(at) = open.iter().position(|c| c == call_id) else {
-                    let why = if seen.iter().any(|c| c == call_id) { "answers a call that already has an output" } else { "answers no earlier function_call" };
+                let state = calls.get_mut(call_id);
+                if !matches!(state, Some(Some(_))) {
+                    let why = if state.is_some() { "answers a call that already has an output" } else { "answers no earlier function_call" };
                     return Err(ApiErr::bad(&format!("{param}.call_id"), format!("call_id {call_id:?} {why}")));
-                };
-                open.remove(at);
+                }
+                calls.insert(call_id, None);
+                open -= 1;
                 let parts = text_parts(o.get("output"), &format!("{param}.output"), &["input_text", "output_text", "text"])?;
                 msgs.push(json!({ "role": "tool", "tool_call_id": call_id, "content": chat_content(parts) }));
             }
@@ -498,8 +557,8 @@ fn convert_input(input: Option<&Value>, instructions: Option<&str>) -> Result<Ve
             other => return Err(ApiErr::unsupported(&format!("{param}.type"), format!("input item type {other:?} is not supported"))),
         }
     }
-    if let Some(c) = open.first() {
-        return Err(ApiErr::bad("input", format!("function_call {c:?} has no function_call_output")));
+    if open > 0 {
+        return Err(ApiErr::bad("input", format!("function_call {:?} has no function_call_output", first_open(&calls))));
     }
     if let Some(t) = turn.take() {
         msgs.push(t.message());
@@ -753,7 +812,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         "incomplete_details": null, "instructions": req.instructions, "max_output_tokens": max_tokens, "model": app.model,
         "output": [], "parallel_tool_calls": req.parallel, "previous_response_id": null,
         "reasoning": { "effort": req.effort, "summary": null }, "store": false, "temperature": t, "top_p": p,
-        "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": req.tools_given, "truncation": "disabled",
+        "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echo_tools(body.get("tools")), "truncation": "disabled",
         "usage": null, "metadata": {},
     });
     let streaming = req.stream;
@@ -1084,6 +1143,72 @@ mod tests {
         // The request's own settings win over the release's sampling and the cap.
         let r = Request::parse(&json!({"model": "qwen4", "input": "hi", "temperature": 0, "max_output_tokens": 9, "parallel_tool_calls": false}), "qwen4", || 1).unwrap();
         assert_eq!((r.sampling, r.max_output, r.parallel), (None, Some(9), false));
+    }
+
+    #[test]
+    fn a_namespace_cannot_multiply_its_text() {
+        let member = |n: &str| json!({"type": "function", "name": n});
+        let parse = |tools: Value| Request::parse(&json!({"model": "qwen4", "input": "hi", "tools": tools}), "qwen4", || 1);
+        let space = |name: &str, desc: &str, n: usize| json!([{"type": "namespace", "name": name, "description": desc, "tools": (0..n).map(|i| member(&format!("f{i}"))).collect::<Vec<_>>()}]);
+        // A 1 MiB description in 3 members (and once itself) is at the limit without the names, so past it with them.
+        let mib = "d".repeat(1 << 20);
+        let e = parse(space("ns", &mib, 3)).err().unwrap();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("tools[0].tools[2]")), "{}", e.message.len());
+        assert!(e.message.len() < 200);
+        assert!(parse(space("ns", &mib, 2)).is_ok());
+        // The default namespace's description goes into no member.
+        let r = parse(space(DEFAULT_NAMESPACE, &mib, 100)).unwrap();
+        assert!(r.tools[0]["function"].get("description").is_none());
+        // Names: 128 bytes at most, a namespace's too.
+        let (ok, long) = ("n".repeat(MAX_TOOL_NAME), "n".repeat(MAX_TOOL_NAME + 1));
+        assert!(parse(space(&ok, "", 2)).is_ok());
+        assert!(parse(json!([member(&ok)])).is_ok());
+        assert_eq!(parse(space(&long, "", 1)).err().unwrap().param.as_deref(), Some("tools[0].tools[0]"));
+        assert_eq!(parse(json!([member(&long)])).err().unwrap().param.as_deref(), Some("tools[0]"));
+    }
+
+    #[test]
+    fn the_echoed_tools_hold_only_the_fields_read() {
+        let f = json!({"type": "function", "name": "f", "description": "d", "strict": false, "parameters": {"type": "object"}});
+        let mut junk = f.clone();
+        junk["x_blob"] = json!("junk");
+        junk["tools"] = json!(["junk"]);
+        let ns = json!([{"type": "namespace", "name": "n", "description": "e", "tools": [junk], "parameters": "junk", "strict": "junk"}, junk]);
+        assert_eq!(echo_tools(Some(&ns)), json!([{"type": "namespace", "name": "n", "description": "e", "tools": [f]}, f]));
+        assert_eq!((echo_tools(None), echo_tools(Some(&Value::Null))), (json!([]), Value::Null));
+    }
+
+    #[test]
+    fn call_ids_are_matched_in_any_order() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "f", "arguments": "{}"});
+        let out = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "x"});
+        let parse = |items: Vec<Value>| convert_input(Some(&Value::Array(items)), None);
+        assert_eq!(parse(vec![call("a"), call("b"), call("c"), out("c"), out("a"), out("b")]).unwrap().len(), 4);
+        for (items, param, message) in [
+            // The first call without an output is the one named, whatever was answered.
+            (vec![call("a"), call("b"), call("c"), out("a")], "input", "function_call \"b\" has no function_call_output"),
+            (vec![call("b"), call("a"), json!({"role": "user", "content": "x"})], "input[2]", "function_call \"b\" has no function_call_output before this item"),
+            (vec![call("a"), out("a"), out("a")], "input[2].call_id", "call_id \"a\" answers a call that already has an output"),
+            (vec![call("a"), out("z")], "input[1].call_id", "call_id \"z\" answers no earlier function_call"),
+            (vec![call("a"), out("a"), call("a")], "input[2].call_id", "call_id \"a\" is used twice"),
+        ] {
+            let e = parse(items).err().unwrap();
+            assert_eq!((e.param.as_deref(), e.message.as_str()), (Some(param), message));
+        }
+        // Many calls, answered from the last: linear, so this ends at once.
+        let n = 50_000;
+        let ids: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        assert_eq!(parse(ids.iter().map(|c| call(c)).chain(ids.iter().rev().map(|c| out(c))).collect()).unwrap().len(), n + 1);
+    }
+
+    #[test]
+    fn unknown_fields_make_one_short_line() {
+        let of = |v: Value| unknown_fields(v.as_object().unwrap());
+        assert_eq!(of(json!({"model": "m", "input": "x"})), None);
+        assert_eq!(of(json!({"model": "m", "x_a": 1, "x\nb": 2})).unwrap(), r#""x_a", "x\nb""#);
+        let many: Map<String, Value> = (0..1000).map(|i| (format!("x{i}{}", "y".repeat(500)), json!(0))).collect();
+        let line = unknown_fields(&many).unwrap();
+        assert!(line.ends_with(" and 995 more") && line.len() < 400, "{line}");
     }
 
     #[test]

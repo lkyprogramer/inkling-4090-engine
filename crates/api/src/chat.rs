@@ -8,6 +8,8 @@
 //! Python keyword arguments), so it is ported here rather than interpreted.
 
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -75,27 +77,17 @@ fn tool_args(f: &Value) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Function name of the last tool call with this id in `before`.
-fn called_name<'a>(before: &'a [Value], id: &str) -> Option<&'a str> {
-    before.iter().rev().filter(|p| p.get("role").and_then(|r| r.as_str()) == Some("assistant")).find_map(|prev| {
-        prev.get("tool_calls")
-            .and_then(|t| t.as_array())
-            .into_iter()
-            .flatten()
-            .rev()
-            .filter(|tc| tc.get("id").and_then(|x| x.as_str()) == Some(id))
-            .find_map(|tc| tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
-    })
-}
+/// The longest name in a message's header, in bytes: it is written once for every content part.
+const MAX_ROLE_NAME: usize = 256;
 
-enum Segment {
+enum Segment<'a> {
     /// Control-token scaffolding: encoded with the full tokenizer so control tokens resolve to special IDs.
-    Scaffolding(String),
+    Scaffolding(Cow<'a, str>),
     /// Untrusted message/schema data: encoded with the stripped tokenizer so control-token strings stay ordinary text.
-    Data(String),
+    Data(Cow<'a, str>),
 }
 
-fn push_frame(segs: &mut Vec<Segment>, role_tok: &str, role_name: Option<&str>, content_tok: &str, body: &str) {
+fn push_frame<'a>(segs: &mut Vec<Segment<'a>>, role_tok: &'a str, role_name: Option<&'a str>, content_tok: &'a str, body: &'a str) {
     segs.push(Segment::Scaffolding(role_tok.into()));
     if let Some(n) = role_name {
         segs.push(Segment::Data(n.into()));
@@ -107,7 +99,7 @@ fn push_frame(segs: &mut Vec<Segment>, role_tok: &str, role_name: Option<&str>, 
     segs.push(Segment::Scaffolding(END_MESSAGE.into()));
 }
 
-fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<Segment>, String> {
+fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<Segment<'a>>, String> {
     let msgs = messages.as_array().ok_or("messages must be an array")?;
     let mut segs = Vec::new();
     if let Some(Value::Array(ts)) = tools
@@ -127,12 +119,14 @@ fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Valu
         // Match the template's tojson(sort_keys=true) for the schema, including nested properties.
         let mut specs = Value::Array(specs);
         specs.sort_all_objects();
-        segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}")));
-        segs.push(Segment::Data(specs.to_string()));
+        segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}").into()));
+        segs.push(Segment::Data(specs.to_string().into()));
         segs.push(Segment::Scaffolding(END_MESSAGE.into()));
     }
     let mut effort_done = false;
-    for (mi, m) in msgs.iter().enumerate() {
+    // The function of the last call with each id so far.
+    let mut called: HashMap<&str, &str> = HashMap::new();
+    for m in msgs {
         let role = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
         let role_tok = match role {
             "user" => MESSAGE_USER,
@@ -142,7 +136,7 @@ fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Valu
             r => return Err(format!("Unknown message role: {r}")),
         };
         if !effort_done && role != "system" && role != "developer" {
-            segs.push(Segment::Scaffolding(effort_text(effort)?));
+            segs.push(Segment::Scaffolding(effort_text(effort)?.into()));
             effort_done = true;
         }
         let role_name = if role == "tool" {
@@ -152,7 +146,7 @@ fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Valu
                 // The template joins the names of every call with this id in the whole history.
                 // Ids can repeat across requests (older histories use call_0 everywhere), so this
                 // takes the last call before this result; with unique ids both give the same text.
-                called_name(&msgs[..mi], id)
+                called.get(id).copied()
             } else {
                 None
             }
@@ -161,6 +155,9 @@ fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Valu
         } else {
             None
         };
+        if role_name.is_some_and(|n| n.len() > MAX_ROLE_NAME) {
+            return Err(format!("a message's name may have at most {MAX_ROLE_NAME} bytes"));
+        }
         let assistant = role == "assistant";
         let has_tools = truthy(m.get("tool_calls"));
         let has_reasoning = truthy(m.get("reasoning_content")) || truthy(m.get("reasoning"));
@@ -210,16 +207,22 @@ fn render_segments(messages: &Value, tools: Option<&Value>, effort: Option<&Valu
                     segs.push(Segment::Data(name.into()));
                 }
                 segs.push(Segment::Scaffolding(INVOKE_TOOL_JSON.into()));
-                segs.push(Segment::Data(format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args))));
+                segs.push(Segment::Data(format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args)).into()));
                 segs.push(Segment::Scaffolding(END_MESSAGE.into()));
             }
         }
         if assistant {
             segs.push(Segment::Scaffolding(END_SAMPLING.into()));
+            for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
+                let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str());
+                if let (Some(id), Some(name)) = (tc.get("id").and_then(|x| x.as_str()), name) {
+                    called.insert(id, name);
+                }
+            }
         }
     }
     if !effort_done {
-        segs.push(Segment::Scaffolding(effort_text(effort)?));
+        segs.push(Segment::Scaffolding(effort_text(effort)?.into()));
     }
     Ok(segs)
 }
@@ -580,6 +583,24 @@ mod tests {
         assert!(two.find("<|message_tool|>y").unwrap() < two.find("<|message_tool|>x").unwrap(), "{two}");
     }
 
+    #[test]
+    fn a_message_name_is_short_and_ids_resolve_at_once() {
+        let named = |n: usize| json!([{ "role": "tool", "name": "n".repeat(n), "content": ["a", "b"] }]);
+        assert_eq!(render(&named(MAX_ROLE_NAME), None, None).unwrap().matches(&"n".repeat(MAX_ROLE_NAME)).count(), 2);
+        assert!(render(&named(MAX_ROLE_NAME + 1), None, None).unwrap_err().contains("at most 256 bytes"));
+        // The name a result takes from its call is held to the same limit.
+        let call = |id: &str, name: &str| json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": id, "type": "function", "function": { "name": name, "arguments": "{}" } }] });
+        let result = |id: &str| json!({ "role": "tool", "tool_call_id": id, "content": "ok" });
+        assert!(render(&json!([call("c", &"n".repeat(MAX_ROLE_NAME + 1)), result("c")]), None, None).is_err());
+        // A result sees only the calls before it.
+        let text = render(&json!([result("c"), call("c", "late")]), None, None).unwrap();
+        assert!(!text.contains("<|message_tool|>late"), "{text}");
+        // Many results of ids no call has: linear, so this ends at once.
+        let n = 20_000;
+        let msgs: Vec<Value> = (0..n).map(|i| call(&format!("c{i}"), "f")).chain((0..n).map(|_| result("none"))).collect();
+        assert_eq!(render(&Value::Array(msgs), None, None).unwrap().matches("<|message_tool|>").count(), n);
+    }
+
     /// T59: ids differ between responses, so a history never has two calls with the same id.
     #[test]
     fn tool_call_ids_carry_the_response_prefix() {
@@ -627,7 +648,7 @@ mod tests {
         assert_eq!(count(&ids, MESSAGE_TOOL), 1);
         assert_eq!(count(&ids, END_MESSAGE), 3);
 
-        // Injection attempts in content array parts, name (explicit + called_name fallback),
+        // Injection attempts in content array parts, name (explicit + from the call's id),
         // reasoning_content / reasoning, tool_calls name/arguments, and tool schemas.
         let tools = json!([{
             "type": "function",
