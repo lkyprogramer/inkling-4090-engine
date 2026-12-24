@@ -2092,7 +2092,13 @@ impl HostParked {
 
     /// Whether it holds the conversation's prompt-end checkpoint.
     pub fn has_chain_checkpoint(&self) -> bool {
-        self.chain.is_some()
+        self.own_chain().is_some()
+    }
+
+    /// The prompt-end checkpoint, when it is of the parked run: one of another run has other K / V rows below it, and must not
+    /// become valid with this state.
+    fn own_chain(&self) -> Option<&HostCk> {
+        self.chain.as_ref().filter(|c| c.resets == self.ck.resets)
     }
 
     /// Host bytes it holds.
@@ -2638,11 +2644,18 @@ impl PrefixCache {
                 return Ok((n, "mark"));
             }
         }
-        self.hist = None;
-        self.drop_marks(|_| false);
-        self.kv.clear();
+        self.start_over();
         s.reset()?;
         Ok((0, "cold"))
+    }
+
+    /// Nothing the cache knows holds for the session's next run. The device checkpoint's buffers stay for the next one, but not the
+    /// prompt it was taken for: a request parked before its prefill ended would take it along as its own.
+    fn start_over(&mut self) {
+        self.hist = None;
+        self.ck_prompt.clear();
+        self.drop_marks(|_| false);
+        self.kv.clear();
     }
 
     /// Q4-23 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
@@ -3956,7 +3969,8 @@ impl Session {
     }
 
     /// Q4-23: back to a parked state (see [`Session::park`]); the checkpoints taken on this session before are void after it
-    /// (their QSA rows are gone) except `also`, a checkpoint of the parked run below its boundary, which is valid again.
+    /// (their QSA rows are gone) except `also`, a checkpoint of the parked run below its boundary, which is valid again (one of
+    /// another run stays void).
     pub fn unpark(&mut self, p: &Parked, also: Option<&mut Checkpoint>) -> Result<()> {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("unpark: an open step, an MTP draft or a looped plan".into()));
@@ -3981,7 +3995,7 @@ impl Session {
         self.poisoned = false;
         self.load_checkpoint(&p.ck)?;
         self.new_run();
-        if let Some(c) = also {
+        if let Some(c) = also.filter(|c| c.resets == p.ck.resets) {
             if c.pos > p.ck.pos {
                 return Err(bad(format!("unpark: a checkpoint at {} past the parked boundary {}", c.pos, p.ck.pos)));
             }
@@ -4107,7 +4121,7 @@ impl Session {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
         let lens = self.live_checkpoint_lens()?;
-        if !same_shape_lens(&h.ck, &lens) || h.chain.as_ref().is_some_and(|c| !same_shape_lens(c, &lens) || c.pos > h.ck.pos) {
+        if !same_shape_lens(&h.ck, &lens) || h.own_chain().is_some_and(|c| !same_shape_lens(c, &lens) || c.pos > h.ck.pos) {
             return Err(bad(format!("unpark at {n}: not this session's state")));
         }
         let (e, s) = (n * kvh * hd, n * kvh);
@@ -4130,7 +4144,7 @@ impl Session {
         if !self.reserve_rows(n)? {
             return Err(bad(format!("unpark at {n}: the block pool has no room")));
         }
-        let chain_ck = if h.chain.is_some() { Some(self.alloc_empty_checkpoint()?) } else { None };
+        let chain_ck = if h.own_chain().is_some() { Some(self.alloc_empty_checkpoint()?) } else { None };
         // A failure part-way leaves the session poisoned (reset() clears it).
         self.poisoned = true;
         self.forget_kept();
@@ -4192,7 +4206,7 @@ impl Session {
         self.pending.clear();
         self.poisoned = false;
         self.new_run();
-        *chain = match (chain_ck, &h.chain) {
+        *chain = match (chain_ck, h.own_chain()) {
             (Some(mut ck), Some(c)) => {
                 ck_from_host(&mut ck, c, hs, &self.stream)?;
                 ck.resets = self.resets;
@@ -4573,7 +4587,7 @@ impl Session {
         if n > sl.mem.rows || h.kv.len() != sl.qsa.len() || h.bkeys.len() != sl.qsa.len() {
             return Err(other());
         }
-        let ck = match &h.chain {
+        let ck = match h.own_chain() {
             Some(c) => {
                 let Some(k) = self.pooled_checkpoint()? else { return Ok(None) };
                 if !same_shape(c, &k) || c.pos > h.ck.pos {
@@ -4600,7 +4614,7 @@ impl Session {
         if part().is_ok() {
             return Err(other());
         }
-        if let (Some(k), Some(c)) = (&ck, &h.chain) {
+        if let (Some(k), Some(c)) = (&ck, h.own_chain()) {
             for (b, p) in k.parts().zip(&c.parts) {
                 whole(b, p, b.len())?;
             }
@@ -4650,7 +4664,7 @@ impl Session {
         sl.pos = h.ck.pos;
         sl.txn.reset();
         sl.txn.advance(u64::from(h.ck.pos)).map_err(txn_err)?;
-        if let (Some(k), Some(c)) = (ck.as_mut(), &h.chain) {
+        if let (Some(k), Some(c)) = (ck.as_mut(), h.own_chain()) {
             k.ple_history.clone_from(&c.ple_history);
             (k.pos, k.resets) = (c.pos, sl.resets);
         }
@@ -7844,6 +7858,29 @@ mod tests {
         assert!(same_shape_lens(&ck_draft, &with_draft));
         assert!(!same_shape_lens(&ck_draft, &no_draft));
         assert!(!same_shape_lens(&ck_draft, &[24576, 524288, 384, 73728, 526336, 526335]));
+    }
+
+    #[test]
+    fn a_request_parked_in_its_prefill_takes_no_earlier_checkpoint_along() {
+        // A ran to its end (prompt [1, 2, 3]); B starts cold, gives way after 2 tokens and is parked. A's next prompt must not
+        // find A's checkpoint on B's state.
+        let mut pc = super::PrefixCache::default();
+        (pc.hist, pc.ck_prompt, pc.kv) = (Some(vec![1, 2, 3, 4]), vec![1, 2, 3], vec![1, 2, 3, 4]);
+        pc.start_over();
+        (pc.hist, pc.kv) = (Some(vec![8, 9]), vec![8, 9]);
+        let b = pc.take_chain().unwrap();
+        assert_eq!(b.hit_with(&[1, 2, 3, 5], true), 0);
+        assert_eq!(b.hit_with(&[8, 9, 10], true), 2);
+    }
+
+    #[test]
+    fn a_host_checkpoint_of_another_run_is_not_the_parked_conversations() {
+        use super::{HostCk, HostParked};
+        let ck = |pos: u32, resets: u64| HostCk { pos, resets, ple_history: Vec::new(), parts: Vec::new() };
+        let parked = |chain: Option<HostCk>| HostParked { ck: ck(20, 7), kv: Vec::new(), bkeys: Vec::new(), chain };
+        assert!(parked(Some(ck(11, 7))).has_chain_checkpoint());
+        assert!(!parked(Some(ck(11, 6))).has_chain_checkpoint());
+        assert!(!parked(None).has_chain_checkpoint());
     }
 
     #[test]
