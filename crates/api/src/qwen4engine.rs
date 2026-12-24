@@ -173,6 +173,15 @@ fn longest_prefix<'a>(prefixes: impl Iterator<Item = &'a [u32]>, prompt: &[u32])
     prefixes.enumerate().filter(|(_, p)| !p.is_empty() && p.len() < prompt.len() && prompt.starts_with(p)).map(|(i, p)| (p.len(), i)).max()
 }
 
+/// Q4-24: where the lane of version `ver` is now, of the lanes' versions.
+fn place_of(mut vers: impl Iterator<Item = u64>, ver: u64) -> Option<usize> {
+    vers.position(|v| v == ver)
+}
+
+fn lane_gone() -> AstralError {
+    AstralError::Invalid("host park: lane gone".into())
+}
+
 /// Q4-26: the index of the oldest of `times`.
 fn oldest(times: impl Iterator<Item = Instant>) -> Option<usize> {
     times.enumerate().min_by_key(|&(_, t)| t).map(|(i, _)| i)
@@ -504,11 +513,14 @@ impl Park {
     /// Device-parked lane `i` off the device, as [`Park::demote_one`].
     fn demote(&mut self, s: &Session, i: usize) -> Result<bool> {
         let t = Instant::now();
+        // By version from here: making room on the host drops other lanes, which moves this one's place.
+        let ver = self.lanes[i].ver;
         let moved = self.move_to_host(s, i);
         self.split_ms.0 += t.elapsed().as_secs_f64() * 1e3;
         if moved? {
             self.moves.0 += 1;
         } else {
+            let i = place_of(self.lanes.iter().map(|l| l.ver), ver).ok_or_else(lane_gone)?;
             match self.lanes.remove(i) {
                 Lane { state: Tier::Slot(sl), .. } => s.release_state(sl)?,
                 l => self.release(l.state),
@@ -556,7 +568,7 @@ impl Park {
                 None => return Ok(false),
             },
         };
-        let i = self.lanes.iter().position(|l| l.ver == ver).ok_or_else(|| AstralError::Invalid("host park: lane gone".into()))?;
+        let i = place_of(self.lanes.iter().map(|l| l.ver), ver).ok_or_else(lane_gone)?;
         let lane = &mut self.lanes[i];
         drop(lane.chain.take_checkpoint());
         if let Tier::Slot(sl) = std::mem::replace(&mut lane.state, Tier::Host(h)) {
@@ -779,7 +791,12 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     let here = pc.hit(prompt);
     let best = park.lanes.iter().enumerate().map(|(i, l)| (l.hit(prompt), i)).filter(|&(h, _)| h > here).max();
     // Q4-26: a shared prefix the prompt extends, when it skips more than the session's state and the parked conversations would.
-    let shared = longest_prefix(park.pool.iter().map(|e| e.tokens.as_slice()), prompt).filter(|&(h, _)| h > here && best.is_none_or(|(b, _)| h > b));
+    // Kept by its tokens: making room below may drop shared prefixes, which moves or removes it ([`shared_back`] looks it up again).
+    let shared = longest_prefix(park.pool.iter().map(|e| e.tokens.as_slice()), prompt).filter(|&(h, _)| h > here && best.is_none_or(|(b, _)| h > b)).map(|(_, i)| {
+        let e = &mut park.pool[i];
+        e.at = Instant::now();
+        e.tokens.clone()
+    });
     let best = if shared.is_some() { None } else { best };
     let held = pc.parkable(s);
     let lose = held.map_or(0, |n| n.saturating_sub(here));
@@ -789,7 +806,7 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
     }
     let target = best.map(|(_, i)| park.lanes.remove(i));
     if park.pooled {
-        return switch_pool(s, pc, park, held.filter(|_| keep), target, shared.map(|(_, i)| i));
+        return switch_pool(s, pc, park, held.filter(|_| keep), target, shared);
     }
     let mut did = "";
     if keep && let Some(n) = held {
@@ -841,24 +858,11 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
             Tier::Slot(_) => return Err(AstralError::Invalid("a pooled lane without a KV pool".into())),
         }
         pc.put_chain(l.chain)?;
-    } else if let Some((_, i)) = shared {
-        // Q4-26: a copy of the shared prefix (it stays in the pool); the conversation continues from its end.
+    } else if let Some(tokens) = shared {
         drop(pc.take_chain()?);
-        let Some(ht) = park.host.as_mut() else { return Err(AstralError::Invalid("a shared prefix without a host tier".into())) };
-        let e = &mut park.pool[i];
-        let mut ck = None;
-        let t = Instant::now();
-        let r = s.unpark_host(&e.h, &ht.hs, &mut ck);
-        park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
-        drop(ck);
-        if let Err(err) = r {
-            s.reset()?;
-            eprintln!("astral: shared prefix restore failed ({err}); cold start");
+        if !shared_back(s, pc, park, tokens)? {
             return Ok("unpark-failed");
         }
-        e.at = Instant::now();
-        e.hits += 1;
-        pc.put_chain(Chain::prefix(e.tokens.clone()))?;
         did = if did.is_empty() { "pool" } else { "switched-pool" };
     }
     Ok(did)
@@ -867,7 +871,7 @@ fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]
 /// KV-1 (`ASTRAL_Q4_KVPOOL`): [`switch`] once it knows what to do, with states in the block pool: `keep` (its tokens) parks the
 /// session's conversation where it is; then the session runs on `target`'s state, on the shared prefix `shared`, or on an empty one.
 /// Only a conversation coming from or going to the host is copied.
-fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, keep: Option<usize>, target: Option<Lane>, shared: Option<usize>) -> Result<&'static str> {
+fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, keep: Option<usize>, target: Option<Lane>, shared: Option<Vec<u32>>) -> Result<&'static str> {
     // The state the session goes on with: the target's own, a fresh one beside a kept conversation, or (None) the current one.
     let (mut lane, mut next, mut from_host) = (None, None, None);
     match target {
@@ -925,8 +929,7 @@ fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, keep: Opt
             }
             None => pc.put_chain(chain)?,
         }
-    } else if let Some(i) = shared {
-        let tokens = park.pool[i].tokens.clone();
+    } else if let Some(tokens) = shared {
         if !shared_back(s, pc, park, tokens)? {
             return Ok("unpark-failed");
         }
@@ -3675,8 +3678,8 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, round_log_json, share_rows, unit, Class, CopyState,
-        Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
+        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, place_of, round_log_json, share_rows, unit, Class,
+        CopyState, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
     };
     use crate::engine::{self, Event, Job};
     use std::cell::Cell;
@@ -3697,6 +3700,19 @@ mod tests {
         let later = t + std::time::Duration::from_secs(1);
         assert_eq!(oldest([later, t, later].into_iter()), Some(1));
         assert_eq!(oldest(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_lane_is_found_again_after_others_were_dropped() {
+        // Lane 7 leaves the device while the host-parked ones before it are dropped for room: its old index is another lane's, or
+        // past the end.
+        let mut lanes = vec![3u64, 5, 7, 9];
+        let i = place_of(lanes.iter().copied(), 7).unwrap();
+        lanes.remove(0);
+        assert_ne!(lanes[i], 7);
+        assert_eq!(place_of(lanes.iter().copied(), 7), Some(1));
+        lanes.truncate(1);
+        assert_eq!(place_of(lanes.iter().copied(), 7), None);
     }
 
     #[test]

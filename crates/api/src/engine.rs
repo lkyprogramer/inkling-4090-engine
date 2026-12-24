@@ -458,6 +458,11 @@ impl Engine {
         Ok(Arc::new(Engine { tx, capacity, draft, k, request_log }))
     }
 
+    /// Whether the engine still takes requests (false once its thread ended).
+    pub fn running(&self) -> bool {
+        self.tx.pending.lock().is_ok_and(|p| !p.closed)
+    }
+
     /// Whether a new request would be queued now: the engine runs and its queue has room.
     pub fn ready(&self) -> bool {
         let p = self.tx.pending.lock().unwrap();

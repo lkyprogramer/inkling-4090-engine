@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Synthetic Minds LTD
 //! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini and (Q4-15) Qwen4.
 //!
-//! Endpoints: `GET /health` (the process is up), `GET /ready` (a request would be queued now),
+//! Endpoints: `GET /health` (the engine runs; 503 once it stopped), `GET /ready` (a request would be queued now),
 //! `GET /v1/models`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
 //! `POST /tokenize`; with ASTRAL_RESPONSES=1 (Qwen4) also `POST /v1/responses` and `GET /v1/codex/models` ([`responses`]). One engine thread owns the GPU and runs requests one at a time from a
@@ -359,6 +359,7 @@ fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, 
     let cors = app.cors_origin(&req);
     if fast_only {
         return match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
             ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
             ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
             ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
@@ -372,6 +373,7 @@ fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, 
         };
     }
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
         ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
         ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
         ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
@@ -1552,6 +1554,33 @@ mod tests {
     }
 
     #[test]
+    fn health_fails_once_the_engine_stopped() {
+        use std::io::Read;
+
+        let (app, jobs) = test_app();
+        let probe = |path: &str, fast_only: bool| {
+            use std::io::Write;
+            let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+            client.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            super::handle_connection(&app, server, None, super::http::HEAD_READ_TIME, super::http::READ_TIME, fast_only).unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            wire.split_whitespace().nth(1).unwrap().to_string()
+        };
+        for fast_only in [false, true] {
+            assert_eq!((probe("/health", fast_only).as_str(), probe("/ready", fast_only).as_str()), ("200", "200"));
+        }
+        // The engine thread ended (a panic drops its end of the queue).
+        drop(jobs);
+        for fast_only in [false, true] {
+            assert_eq!((probe("/health", fast_only).as_str(), probe("/ready", fast_only).as_str()), ("503", "503"));
+        }
+    }
+
+    #[test]
     fn idle_sockets_cannot_starve_health_probes() {
         use std::sync::atomic::Ordering;
 
@@ -1750,12 +1779,10 @@ mod tests {
         client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         client.write_all(request.as_bytes()).unwrap();
         let worker = std::thread::spawn(move || {
-            if !answer_job {
-                return;
-            }
-            if let Ok(job) = jobs.recv() {
+            if answer_job && let Ok(job) = jobs.recv() {
                 let _ = job.tx.send(super::Event::Done { finish: "stop", cached: 0 });
             }
+            jobs // the engine runs until the exchange is over
         });
         let (server, _) = listener.accept().unwrap();
         super::handle(&app, server).unwrap();
