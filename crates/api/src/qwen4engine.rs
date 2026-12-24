@@ -132,6 +132,9 @@ struct Park {
     pool_max: usize,
     /// Q4-26 (`ASTRAL_Q4_PREFIX_MIN=<tokens>`, default 1024): the shortest prefix stored.
     pool_min: usize,
+    /// `ASTRAL_Q4_PREFIX_FIRST=1` (default off): of two ends of leading system turns fewer than `pool_min` tokens apart the first is stored,
+    /// not the second ([`spaced`]).
+    pool_first: bool,
     /// KV-1 (`ASTRAL_Q4_KVPOOL`): device-parked conversations stay where they ran, in the session's block pool ([`Tier::Slot`]).
     pooled: bool,
     /// KV-1: whether the last request of the session's own conversation was a background one.
@@ -171,6 +174,21 @@ struct Shared {
 /// Q4-26: of `prefixes`, the longest that `prompt` extends (shorter than it), as (tokens, index).
 fn longest_prefix<'a>(prefixes: impl Iterator<Item = &'a [u32]>, prompt: &[u32]) -> Option<(usize, usize)> {
     prefixes.enumerate().filter(|(_, p)| !p.is_empty() && p.len() < prompt.len() && prompt.starts_with(p)).map(|(i, p)| (p.len(), i)).max()
+}
+
+/// Of the ascending `ends` of a prompt's leading system turns, those a shared prefix is stored at when each has to add at least `min` tokens
+/// to the one before it (the first: to nothing). A client sends the tools alike in every conversation; the system messages after them may
+/// name its working directory, so that a prefix up to their end is of no use to another conversation: the earlier end goes first.
+fn spaced(ends: impl Iterator<Item = usize>, min: usize) -> Vec<usize> {
+    let mut at = 0;
+    ends.filter(|&e| {
+        let far = e >= at + min;
+        if far {
+            at = e;
+        }
+        far
+    })
+    .collect()
 }
 
 /// Q4-24: where the lane of version `ver` is now, of the lanes' versions.
@@ -1250,6 +1268,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 pool: Vec::new(),
                 pool_max: 0,
                 pool_min: 1024,
+                pool_first: false,
                 pooled: kvpool > 0,
                 bg: false,
                 copies: Vec::new(),
@@ -1302,7 +1321,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 p.pool_min = m.parse::<usize>().ok().filter(|&m| m > 0).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_Q4_PREFIX_MIN={m}: tokens")))?;
             }
             p.pool_max = n;
+            p.pool_first = flag("ASTRAL_Q4_PREFIX_FIRST");
             eprintln!("astral: shared prefix pool: up to {n} prefixes (a prompt's leading system turns, at least {} tokens) on the host tier", p.pool_min);
+            if p.pool_first {
+                eprintln!("astral: shared prefixes: the first of two ends close together is stored");
+            }
         }
     }
     let log_tokens = !std::env::var_os("ASTRAL_REQUEST_LOG_TOKENS").is_some_and(|v| v == "0");
@@ -3192,6 +3215,7 @@ impl Prefill {
     /// Of `job`'s prompt after its first `start` tokens, which the state holds.
     fn new(park: Option<&Park>, job: &Job, start: usize) -> Self {
         let anchors = match park.filter(|p| p.pool_max > 0) {
+            Some(p) if p.pool_first => spaced(job.anchors.iter().copied().filter(|&a| a < job.prompt.len()), p.pool_min),
             Some(p) => job.anchors.iter().copied().filter(|&a| a >= p.pool_min && a < job.prompt.len()).collect(),
             None => Vec::new(),
         };
@@ -3678,8 +3702,8 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, place_of, round_log_json, share_rows, unit, Class,
-        CopyState, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
+        block_rows, emit_round, first_out, first_to_go, host_cands, host_cands_into, judge, judge_drawn, log_round, longest_prefix, oldest, pick, place_of, round_log_json, share_rows, spaced, unit,
+        Class, CopyState, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, PARK_STALE, SAMPLE_CAP,
     };
     use crate::engine::{self, Event, Job};
     use std::cell::Cell;
@@ -3700,6 +3724,19 @@ mod tests {
         let later = t + std::time::Duration::from_secs(1);
         assert_eq!(oldest([later, t, later].into_iter()), Some(1));
         assert_eq!(oldest(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_prefix_is_stored_at_the_first_of_two_ends_close_together() {
+        let at = |ends: &[usize], min| spaced(ends.iter().copied(), min);
+        // pi: the tools, then a system message with the working directory; Codex: both ends far apart.
+        assert_eq!(at(&[1516, 1659], 1024), [1516]);
+        assert_eq!(at(&[4047, 8028], 1024), [4047, 8028]);
+        // Few tools: the first end alone is too short, the second is not.
+        assert_eq!(at(&[612, 1106], 1024), [1106]);
+        assert_eq!(at(&[1024, 2048], 1024), [1024, 2048]);
+        assert_eq!(at(&[1023, 2046], 1024), [2046]);
+        assert!(at(&[500, 900], 1024).is_empty() && at(&[], 1024).is_empty());
     }
 
     #[test]
