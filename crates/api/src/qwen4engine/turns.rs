@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Synthetic Minds LTD
+//! Several conversations at once: whose turn it is, and rounds they share.
+
+use super::*;
+
+/// KV-2: whose turn it is among the running requests. Time is shared by class first (interactive `share`, background the rest, while both
+/// have one that can run), then evenly within a class, a prefill counting half (its launch is some forty rounds long, and until its
+/// end its client sees nothing).
+pub(super) struct Turns {
+    pub(super) max: usize,
+    pub(super) share: f64,
+    /// Time each class used over its share (interactive, background).
+    pub(super) vt: [f64; 2],
+    pub(super) ids: u64,
+    /// A background request waits for lanes that have no host copy yet ([`write_ahead`]); and none can be written between the turns, so
+    /// that they are copied at once.
+    pub(super) short: Cell<bool>,
+    pub(super) at_once: bool,
+    /// MiB of the moves queued for a round of 8 ms (`ASTRAL_Q4_SESSIONS_MOVE`).
+    pub(super) pace: usize,
+    /// When the last turn ended.
+    pub(super) last: Option<Instant>,
+    /// KV-3: the rows of a merged verify (0: rounds are not merged), and the background requests in one beside an interactive one.
+    pub(super) merge: usize,
+    pub(super) side: usize,
+}
+
+/// KV-2: a running request to choose from: its class, the time it used over its weight, and in its prefill the prompt tokens left and how
+/// long ago it was queued.
+pub(super) struct Turn {
+    pub(super) class: Class,
+    pub(super) vt: f64,
+    pub(super) prefill: Option<(usize, Duration)>,
+}
+
+impl Turns {
+    /// The index in `t` of the next one to run. One prefill per class goes on at a time, the one the queue's rule picks.
+    pub(super) fn next(&mut self, t: &[Turn]) -> Option<usize> {
+        let has = |c: Class| t.iter().any(|x| x.class == c);
+        let class = match (has(Class::Interactive), has(Class::Background)) {
+            (true, true) if self.vt[0] <= self.vt[1] => Class::Interactive,
+            (_, true) => Class::Background,
+            (true, false) => Class::Interactive,
+            (false, false) => return None,
+        };
+        // A class with nothing to run saves up no time.
+        if !has(Class::Interactive) {
+            self.vt[0] = self.vt[0].max(self.vt[1]);
+        }
+        if !has(Class::Background) {
+            self.vt[1] = self.vt[1].max(self.vt[0]);
+        }
+        let of = |prefill: bool| t.iter().enumerate().filter(move |(_, x)| x.class == class && x.prefill.is_some() == prefill);
+        let (at, w): (Vec<usize>, Vec<Waiting>) = of(true).filter_map(|(i, x)| x.prefill.map(|(cost, waited)| (i, Waiting { class, cost, waited }))).unzip();
+        let first = engine::pick(&w).map(|k| at[k]);
+        first.into_iter().chain(of(false).map(|(i, _)| i)).min_by(|&a, &b| t[a].vt.total_cmp(&t[b].vt))
+    }
+
+    /// Counts `ms` of one of `class`; returns what its own time grows by.
+    pub(super) fn charge(&mut self, class: Class, prefill: bool, ms: f64) -> f64 {
+        match class {
+            Class::Interactive => self.vt[0] += ms / self.share,
+            Class::Background => self.vt[1] += ms / (1.0 - self.share),
+        }
+        if prefill {
+            ms / 2.0
+        } else {
+            ms
+        }
+    }
+}
+
+/// KV-2 (`ASTRAL_Q4_SESSIONS`): runs the jobs, up to [`Turns::max`] at once. Every request keeps its state in the block pool and its part of
+/// the prefix cache; a turn is one prefill launch or one decode round on the session with that state exchanged in, so each computes
+/// exactly what it computes alone. Alone, a request exchanges nothing.
+pub(super) fn serve_turns(b: &mut Backend, rx: &JobReceiver) {
+    let mut run: Vec<Active> = Vec::new();
+    loop {
+        if run.is_empty() {
+            if let Some(Err(e)) = b.park.as_mut().map(Park::stop_out) {
+                eprintln!("astral: {e}");
+            }
+            let job = match wait_job(b, rx) {
+                Ok(Some(job)) => job,
+                Ok(None) => continue,
+                Err(_) => return,
+            };
+            if over_already(b, &job) {
+                continue;
+            }
+            let mut a = new_turn(b, &run, job);
+            match begin(b, &mut a) {
+                Ok(()) => run.push(a),
+                Err(e) => {
+                    finish(b, &mut a, Err(e));
+                    after_job(b, rx);
+                }
+            }
+        }
+        while let Some(id) = run.iter().find(|a| a.job.cancel.load(Ordering::Relaxed)).map(|a| a.id) {
+            end_turns(b, rx, &mut run, id, Ok("cancelled"));
+        }
+        back_from_host(b, rx, &mut run);
+        admit(b, rx, &mut run);
+        if run.iter().any(runs) {
+            let ms = take_turn(b, rx, &mut run);
+            move_along(b, rx, &mut run, ms);
+            if let Err(e) = write_ahead(b, &run) {
+                eprintln!("astral: a copy to the host between the turns failed ({e})");
+            }
+        } else {
+            // Nothing to run meanwhile: the copies all at once.
+            move_along(b, rx, &mut run, f64::INFINITY);
+        }
+        if let Some(t) = b.turns.as_mut() {
+            t.last = (!run.is_empty()).then_some(t.last).flatten();
+        }
+    }
+}
+
+/// KV-2: `job` as a running request beside `run`: it starts level with the one of its class that used the least time.
+pub(super) fn new_turn(b: &mut Backend, run: &[Active], job: Job) -> Active {
+    let mut a = Active::new(b, job);
+    if let Some(t) = b.turns.as_mut() {
+        t.ids += 1;
+        a.id = t.ids;
+    }
+    a.vt = level(run, a.job.class);
+    a
+}
+
+/// KV-2: ends a request whose state is gone or was never the session's.
+pub(super) fn drop_turn(b: &Backend, a: Active, result: Result<&'static str>) {
+    trace_end(b, &a.job, result.as_ref().ok().copied().unwrap_or("error"), &a.st, 0);
+    if let Err(e) = result {
+        eprintln!("astral: a request failed without a state: {e}");
+        let _ = a.job.tx.send(Event::Error(e.to_string()));
+    }
+}
+
+/// KV-2: one launch or one round of the request whose turn it is; its milliseconds.
+fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
+    let (ids, t): (Vec<u64>, Vec<Turn>) = run
+        .iter()
+        .filter(|a| runs(a))
+        .map(|a| {
+            let prefill = match &a.ph {
+                Phase::Prefill(p) => Some((p.left(a.job.prompt.len()), a.job.queued.elapsed())),
+                Phase::Decode(_) => None,
+            };
+            (a.id, Turn { class: a.job.class, vt: a.vt, prefill })
+        })
+        .unzip();
+    let Some(mut id) = b.turns.as_mut().and_then(|x| x.next(&t)).map(|i| ids[i]) else { return 0.0 };
+    match company(b, run, id) {
+        Company::Alone => {}
+        Company::First(one) => id = one,
+        Company::These(ids) => return merged_turn(b, rx, run, &ids),
+    }
+    let Some((class, prefill)) = prepare(b, rx, run, id) else { return 0.0 };
+    let n = run.len();
+    let moving = b.park.as_ref().is_some_and(|p| p.out.is_some()) || run.iter().any(|a| matches!(a.place, Place::Coming(_)));
+    let t = Instant::now();
+    if let Some(l) = b.turns.as_ref().and_then(|x| x.last) {
+        let between = t.duration_since(l).as_secs_f64() * 1e3;
+        for a in run.iter_mut().filter(|a| a.st.turns > 0) {
+            a.st.between_ms = a.st.between_ms.max(between);
+        }
+    }
+    // KV-3: a launch of this one alone writes over the rows the others' states or draft contexts still lack.
+    let r = settle_aside(b, run);
+    let Some(a) = run.iter_mut().find(|a| a.id == id) else { return 0.0 };
+    a.st.now_moving = moving;
+    let r = r.and_then(|()| advance(b, a, &|_, _| false));
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let st = &mut a.st;
+    (st.turns, st.sessions) = (st.turns + 1, st.sessions.max(n));
+    *(if prefill { &mut st.own_ms.0 } else { &mut st.own_ms.1 }) += ms;
+    if !prefill {
+        let m = &mut st.moving[usize::from(!moving)];
+        *m = (m.0 + 1, m.1 + ms);
+    }
+    if let Some(x) = b.turns.as_mut() {
+        a.vt += x.charge(class, prefill, ms);
+        x.last = Some(Instant::now());
+    }
+    match r {
+        Ok(None) => {}
+        Ok(Some(f)) => end_turns(b, rx, run, id, Ok(f)),
+        Err(e) => end_turns(b, rx, run, id, Err(e)),
+    }
+    ms
+}
+
+/// KV-3: who shares the next decode round with the request whose turn it is.
+pub(super) enum Company {
+    Alone,
+    /// This one runs alone first: its rows have to grow.
+    First(u64),
+    These(Vec<u64>),
+}
+
+/// KV-3 (`ASTRAL_Q4_MERGE`): the requests whose rounds go into one verify with `id`'s: every one that decodes in speculative rounds, but
+/// at most [`Turns::side`] background ones beside an interactive one (those that used the least time). While a prefill waits for turns only
+/// those of `id`'s class: the interactive ones then keep their share of the time to themselves.
+fn company(b: &Backend, run: &[Active], id: u64) -> Company {
+    let Some((t, me)) = b.turns.as_ref().filter(|t| t.merge > 0).zip(run.iter().find(|a| a.id == id)) else { return Company::Alone };
+    let (block, cap) = (b.block, b.s.capacity as usize);
+    let at = |a: &Active| match &a.place {
+        Place::Here => Some((b.s.committed() as usize, b.s.rows_ready())),
+        Place::Aside(k) => Some((k.slot.pos() as usize, k.slot.rows_ready())),
+        _ => None,
+    };
+    let able = |a: &Active| matches!(&a.ph, Phase::Decode(d) if d.spec && d.lead == 0) && at(a).is_some_and(|(p, _)| p + block <= cap);
+    if !able(me) {
+        return Company::Alone;
+    }
+    let waits = run.iter().any(|a| runs(a) && matches!(a.ph, Phase::Prefill(_)));
+    let mut with: Vec<&Active> = run.iter().filter(|a| able(a) && (!waits || a.job.class == me.job.class)).collect();
+    with.sort_by(|a, b| a.job.class.cmp(&b.job.class).then(a.vt.total_cmp(&b.vt)));
+    let main = with.iter().filter(|a| a.job.class == Class::Interactive).count();
+    if main > 0 {
+        with.truncate(main + t.side);
+    }
+    with.truncate(t.merge);
+    if with.len() < 2 {
+        return Company::Alone;
+    }
+    // Rows are mapped in a round of its own ([`take_turn`]): at once when few are left, now and then while copies can still make room.
+    let short = |a: &&&Active| at(a).is_some_and(|(p, r)| r < (p + ROWS_ROUND).min(cap) || (r < (p + ROWS_AHEAD / 2).min(cap) && a.st.rounds.is_multiple_of(64)));
+    if let Some(a) = with.iter().find(short) {
+        return Company::First(a.id);
+    }
+    Company::These(with.iter().map(|a| a.id).collect())
+}
+
+/// KV-3: one request in a merged round.
+pub(super) struct Part {
+    /// Its index among the running ones, and its state (None: the session's own).
+    pub(super) i: usize,
+    pub(super) kept: Option<Box<Kept>>,
+    pub(super) c0: u64,
+    /// The anchor, then the drafts to verify (empty: it only gets its state's updates).
+    pub(super) step: Vec<u32>,
+    chance: Vec<f32>,
+    pub(super) dist: Vec<Vec<(u32, f64)>>,
+    pub(super) looked: bool,
+    pub(super) acc: usize,
+    pub(super) left: usize,
+    pub(super) propose: Duration,
+}
+
+/// KV-3: how many of the drafts of each (their chances to be right so far, the most likely first in each) go into a verify of `rows` rows:
+/// every one's anchor, then the likeliest drafts, an interactive one's before a background one's.
+pub(super) fn share_rows(rows: usize, of: &[(bool, &[f32])]) -> Vec<usize> {
+    let mut n = vec![0usize; of.len()];
+    for _ in of.len()..rows {
+        let best = of.iter().enumerate().filter_map(|(i, (main, c))| c.get(n[i]).map(|&p| (*main, p, i))).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(b.2.cmp(&a.2)));
+        let Some((_, _, i)) = best else { break };
+        n[i] += 1;
+    }
+    n
+}
+
+/// KV-3: how many of `rows` further rows of a proposal each gets, by its class (true: interactive) and how often its drafts were right
+/// lately (q: its k-th draft counts q^k, an interactive one's double).
+pub(super) fn block_rows(rows: usize, of: &[(bool, f32)]) -> Vec<usize> {
+    let mut n = vec![0usize; of.len()];
+    for _ in 0..rows {
+        let worth = |i: usize| of[i].1.clamp(0.05, 0.98).powi(n[i] as i32 + 1) * if of[i].0 { 2.0 } else { 1.0 };
+        let Some(i) = (0..of.len()).max_by(|&a, &b| worth(a).total_cmp(&worth(b)).then(b.cmp(&a))) else { break };
+        n[i] += 1;
+    }
+    n
+}
+
+/// KV-3: one decode round of the requests `ids` in one verify; its milliseconds.
+fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[u64]) -> f64 {
+    let n = run.len();
+    let moving = b.park.as_ref().is_some_and(|p| p.out.is_some()) || run.iter().any(|a| matches!(a.place, Place::Coming(_)));
+    let t = Instant::now();
+    if let Some(l) = b.turns.as_ref().and_then(|x| x.last) {
+        let between = t.duration_since(l).as_secs_f64() * 1e3;
+        for a in run.iter_mut().filter(|a| a.st.turns > 0) {
+            a.st.between_ms = a.st.between_ms.max(between);
+        }
+    }
+    // Their states are taken out of their places for the round.
+    let mut parts: Vec<Part> = Vec::with_capacity(run.len());
+    for (i, a) in run.iter_mut().enumerate() {
+        let member = ids.contains(&a.id);
+        let (lacks, c0) = match &a.place {
+            Place::Here => (b.s.lacks(), b.s.committed()),
+            Place::Aside(k) => (k.slot.lacks(), u64::from(k.slot.pos())),
+            _ => continue,
+        };
+        if !member && !lacks {
+            continue;
+        }
+        let kept = match std::mem::replace(&mut a.place, Place::Here) {
+            Place::Aside(k) => Some(k),
+            _ => None,
+        };
+        a.st.now_moving = moving;
+        let step = match &a.ph {
+            Phase::Decode(d) if member => vec![d.t],
+            _ => Vec::new(),
+        };
+        parts.push(Part { i, kept, c0, step, chance: Vec::new(), dist: Vec::new(), looked: false, acc: 0, left: 0, propose: Duration::ZERO });
+    }
+    let r = merged_round(b, run, &mut parts);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let rows: usize = parts.iter().map(|p| p.step.len()).sum();
+    for p in parts.iter_mut() {
+        let a = &mut run[p.i];
+        if let Some(k) = p.kept.take() {
+            a.place = Place::Aside(k);
+        }
+        if p.step.is_empty() {
+            continue;
+        }
+        let part = ms * p.step.len() as f64 / rows.max(1) as f64;
+        let st = &mut a.st;
+        (st.turns, st.sessions) = (st.turns + 1, st.sessions.max(n));
+        st.own_ms.1 += ms;
+        let m = &mut st.moving[usize::from(!moving)];
+        *m = (m.0 + 1, m.1 + ms);
+        if let Some(x) = b.turns.as_mut() {
+            a.vt += x.charge(a.job.class, false, part);
+        }
+    }
+    if let Some(x) = b.turns.as_mut() {
+        x.last = Some(Instant::now());
+    }
+    let mut over: Vec<(u64, Result<&'static str>)> = Vec::new();
+    match r {
+        Ok(()) => {
+            for id in parts.iter().filter(|p| !p.step.is_empty()).map(|p| run[p.i].id).collect::<Vec<_>>() {
+                match close_after(b, run, id) {
+                    Ok(None) => {}
+                    Ok(Some(f)) => over.push((id, Ok(f))),
+                    Err(e) => over.push((id, Err(e))),
+                }
+            }
+        }
+        // Every state in it is undefined: the session's own first, so that the others can take the session over to end.
+        Err(e) => {
+            let mut of: Vec<(bool, u64)> = parts.iter().map(|p| (!matches!(run[p.i].place, Place::Here), run[p.i].id)).collect();
+            of.sort_unstable();
+            over.extend(of.into_iter().map(|(_, id)| (id, Err(AstralError::Invalid(format!("a round of several requests failed: {e}"))))));
+        }
+    }
+    for (id, f) in over {
+        end_turns(b, rx, run, id, f);
+    }
+    ms
+}
+
+/// KV-3: after a merged round: the closing text of a request whose thinking budget it spent ([`force_close`]); the finish of one that is over.
+fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option<&'static str>> {
+    let fin = |a: &Active| match &a.ph {
+        Phase::Decode(d) => (d.fin, d.t),
+        Phase::Prefill(_) => (None, 0),
+    };
+    let Some((f, last)) = index(run, id).map(|i| fin(&run[i])) else { return Ok(None) };
+    if f == Some("budget") {
+        if !activate(b, run, id) {
+            return Ok(None);
+        }
+        settle_aside(b, run)?;
+        let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
+        if let Phase::Decode(d) = &mut a.ph {
+            (d.t, d.fin) = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch)?;
+        }
+    }
+    let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
+    let Phase::Decode(d) = &a.ph else { return Ok(None) };
+    if d.fin.is_some() {
+        a.st.decode_ms = d.td.elapsed().as_secs_f64() * 1e3;
+    }
+    Ok(d.fin)
+}
+
+/// KV-3: proposes, verifies all rows at once, then judges, sends and commits each request's.
+fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Result<()> {
+    let most = b.turns.as_ref().map_or(0, |t| t.merge);
+    let (gpu, temp) = (b.gpu_sample, b.draft_temp);
+    let s = &mut b.s;
+    let members = parts.iter().filter(|p| !p.step.is_empty()).count();
+    // The interactive ones propose first; the others only while rows are left.
+    let mut order: Vec<usize> = (0..parts.len()).filter(|&j| !parts[j].step.is_empty()).collect();
+    order.sort_by(|&x, &y| run[parts[x].i].job.class.cmp(&run[parts[y].i].job.class).then(run[parts[x].i].vt.total_cmp(&run[parts[y].i].vt)));
+    let mut spare = most.saturating_sub(members);
+    let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); parts.len()];
+    let one = s.proposes_shares();
+    if one {
+        // One proposal for all: its rows are shared out before it by how often each one's drafts were right lately. The prompt lookup's
+        // hits come first.
+        let t = Instant::now();
+        let mut rows = vec![0usize; parts.len()];
+        for &j in &order {
+            let a = &mut run[parts[j].i];
+            let Phase::Decode(d) = &mut a.ph else { continue };
+            match d.lk.as_mut().and_then(|l| l.propose(&a.st.tokens)) {
+                Some(h) => {
+                    parts[j].looked = true;
+                    parts[j].chance = (1..=h.len()).map(|k| 0.9f32.powi(k as i32)).collect();
+                    drafts[j] = h;
+                }
+                None => rows[j] = 1,
+            }
+        }
+        let hits: usize = order.iter().map(|&j| drafts[j].len().min(if run[parts[j].i].job.class == Class::Interactive { most } else { 1 })).sum();
+        let left = spare.saturating_sub(hits);
+        let who: Vec<usize> = order.iter().copied().filter(|&j| rows[j] == 1).collect();
+        let of: Vec<(bool, f32)> = who.iter().map(|&j| (run[parts[j].i].job.class == Class::Interactive, run[parts[j].i].st.right.unwrap_or(0.75))).collect();
+        for (&j, n) in who.iter().zip(block_rows(left, &of)) {
+            rows[j] += n;
+        }
+        let draws: Vec<Draw> = parts
+            .iter()
+            .map(|p| match (temp, &run[p.i].ph) {
+                (Some(r), Phase::Decode(Decode { sp: Some(sp), .. })) => sp.draw(r, p.c0),
+                _ => Draw::default(),
+            })
+            .collect();
+        let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
+        let got = s.propose_shares(&mut shares, &rows, &draws)?;
+        drop(shares);
+        for (j, g) in got.into_iter().enumerate().filter(|(j, _)| rows[*j] > 1) {
+            (drafts[j], parts[j].chance, parts[j].dist) = (g.ids, g.chance, g.dist);
+        }
+        for &j in &order {
+            parts[j].propose = t.elapsed();
+        }
+    }
+    for &j in order.iter().filter(|_| !one) {
+        if spare == 0 {
+            break;
+        }
+        let p = &mut parts[j];
+        let a = &mut run[p.i];
+        let Phase::Decode(d) = &mut a.ph else { continue };
+        let t = Instant::now();
+        let hit = d.lk.as_mut().and_then(|l| l.propose(&a.st.tokens));
+        p.looked = hit.is_some();
+        (drafts[j], p.chance) = match hit {
+            // A lookup hit is right more often than the draft's guesses.
+            Some(h) => {
+                let c = (1..=h.len()).map(|k| 0.9f32.powi(k as i32)).collect();
+                (h, c)
+            }
+            None => s.propose_for(p.kept.as_mut().map(|k| &mut k.slot), d.t)?,
+        };
+        p.propose = t.elapsed();
+        if run[p.i].job.class == Class::Interactive {
+            spare = spare.saturating_sub(drafts[j].len());
+        }
+    }
+    let of: Vec<(bool, &[f32])> = order.iter().map(|&j| (run[parts[j].i].job.class == Class::Interactive, parts[j].chance.as_slice())).collect();
+    let take = share_rows(most, &of);
+    for (&j, k) in order.iter().zip(take) {
+        parts[j].left = drafts[j].len() - k;
+        parts[j].step.extend_from_slice(&drafts[j][..k]);
+    }
+    // Candidates for the widest span and top_k among them; each row's are then cut to its own request's.
+    let sps = |a: &Active| match &a.ph {
+        Phase::Decode(d) => d.sp.as_ref().map(|sp| (sp.span(), sp.top_k as usize)),
+        Phase::Prefill(_) => None,
+    };
+    let asked: Vec<(f32, usize)> = order.iter().filter_map(|&j| sps(&run[parts[j].i])).collect();
+    let span = asked.iter().map(|a| a.0).fold(0.0, f32::max);
+    let top_k = if asked.iter().any(|a| a.1 == 0) { 0 } else { asked.iter().map(|a| a.1).max().unwrap_or(0) };
+    if gpu && !asked.is_empty() {
+        s.expect_cands(span, top_k);
+    }
+    let tv = Instant::now();
+    let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
+    let rows = s.verify_shares(&mut shares)?;
+    drop(shares);
+    let found = if gpu && !asked.is_empty() { Some(s.cand_rows(rows, span, top_k)?) } else { None };
+    let choice = if order.iter().any(|&j| sps(&run[parts[j].i]).is_none()) { s.choices(rows)? } else { Vec::new() };
+    let mut r0 = 0;
+    for (j, p) in parts.iter_mut().enumerate() {
+        let (at, t) = (r0, p.step.len());
+        r0 += t;
+        if t == 0 {
+            continue;
+        }
+        let Active { job, st, ph: Phase::Decode(d), .. } = &mut run[p.i] else { continue };
+        let ds = &p.step[1..];
+        let (acc, next) = match &d.sp {
+            None => {
+                let c = &choice[at..at + t];
+                let acc = ds.iter().zip(c).take_while(|(d, c)| d == c).count();
+                (acc, c[acc])
+            }
+            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &Round { step: &p.step, dist: &p.dist, c0: p.c0 }, &mut b.sample_scratch)?,
+        };
+        d.t = next;
+        let kept = emit_round(job, st, &ds[..acc], next, &mut d.fin);
+        let mut share = Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step };
+        s.commit_share(j, &mut share, kept)?;
+        if d.fin == Some("budget") {
+            // The closing text follows this token ([`close_after`]).
+            d.t = if kept < acc { ds[kept] } else { next };
+        }
+        p.acc = acc;
+        if !ds.is_empty() {
+            let q = acc as f32 / (acc + usize::from(acc < ds.len())) as f32;
+            st.right = Some(st.right.map_or(q, |r| 0.9 * r + 0.1 * q));
+        }
+        st.rounds += 1;
+        st.accepted += acc;
+        let m = &mut st.merged;
+        *m = (m.0 + 1, m.1 + members, m.2 + rows, m.3 + p.left);
+        log_round(st, p.c0, ds.to_vec(), acc, kept, p.looked, tv.checked_sub(p.propose), Some(tv));
+    }
+    Ok(())
+}
