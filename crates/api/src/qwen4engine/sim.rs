@@ -1051,7 +1051,8 @@ fn random_requests_always_go_on_from_their_own_state() {
 #[test]
 fn failures_anywhere_leave_the_other_conversations_whole() {
     let mut all = Seen::default();
-    for seed in 1..=seeds() {
+    // Seed 62 found host memory kept for ever when a copy failed while the session's state was left for a conversation on the host.
+    for seed in 1..=seeds().max(80) {
         let s = std::panic::catch_unwind(|| World::play(seed, 40, 1500)).unwrap_or_else(|_| panic!("seed {seed}"));
         all.failed += s.failed;
         all.faults += s.faults;

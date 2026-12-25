@@ -784,6 +784,42 @@ pub(super) fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park
         None => {}
     }
     let on_device = next.is_some();
+    let mut did = match leave_state(s, pc, park, keep, next) {
+        Ok(d) => d,
+        Err(e) => {
+            if let (Some(h), Some(ht)) = (from_host, park.host.as_mut()) {
+                h.release(&mut ht.hs);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(chain) = lane {
+        did = match (on_device, did.is_empty()) {
+            (true, true) => "unparked",
+            (true, false) => "switched",
+            (false, true) => "unparked-host",
+            (false, false) => "switched-host",
+        };
+        match from_host {
+            Some(h) => {
+                if !lane_back(s, pc, park, chain, h)? {
+                    return Ok("unpark-failed");
+                }
+            }
+            None => pc.put_chain(chain)?,
+        }
+    } else if let Some(k) = shared {
+        if !shared_back(s, pc, park, k)? {
+            return Ok("unpark-failed");
+        }
+        did = if did.is_empty() { "pool" } else { "switched-pool" };
+    }
+    Ok(did)
+}
+
+/// [`switch_pool`]'s first half: the session leaves its state, kept as a parked conversation when `keep` (its tokens) says so, and goes on
+/// with `next`, else with a fresh one beside the kept one, else with the one it has. Returns what it did ("" for nothing).
+fn leave_state(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, keep: Option<usize>, mut next: Option<StateSlot>) -> Result<&'static str> {
     let mut did = "";
     if keep.is_some() && next.is_none() {
         next = park.fresh(s)?;
@@ -814,27 +850,6 @@ pub(super) fn switch_pool(s: &mut Session, pc: &mut PrefixCache, park: &mut Park
             }
         }
         (None, None) => drop(old),
-    }
-    if let Some(chain) = lane {
-        did = match (on_device, did.is_empty()) {
-            (true, true) => "unparked",
-            (true, false) => "switched",
-            (false, true) => "unparked-host",
-            (false, false) => "switched-host",
-        };
-        match from_host {
-            Some(h) => {
-                if !lane_back(s, pc, park, chain, h)? {
-                    return Ok("unpark-failed");
-                }
-            }
-            None => pc.put_chain(chain)?,
-        }
-    } else if let Some(k) = shared {
-        if !shared_back(s, pc, park, k)? {
-            return Ok("unpark-failed");
-        }
-        did = if did.is_empty() { "pool" } else { "switched-pool" };
     }
     Ok(did)
 }

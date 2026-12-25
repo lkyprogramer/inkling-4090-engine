@@ -56,6 +56,7 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Fixed
 
+- Qwen4 sessions: a failed copy while the session's state was left for a conversation parked on the host kept that conversation's host memory until the server stopped.
 - Qwen4 server: a conversation parked before its prefill ended no longer takes an earlier conversation's prompt-end checkpoint along, which could let a later request continue on another conversation's K/V rows (`ASTRAL_Q4_REUSE` with `ASTRAL_Q4_PARK` and `ASTRAL_SCHED`); a checkpoint of another run is not made valid again when a state comes back.
 - Qwen4 server: making room on the host while a shared prefix or a parked conversation was being moved could leave a stale index, which ended the engine thread or dropped another conversation. `GET /health` now answers `503` once the engine stopped.
 - API: tool and namespace names on `/v1/responses` have at most 128 bytes and the tools' text 4 MiB, with a namespace's description counted for each member; its response objects repeat only the tool fields the server reads; an Inkling message `name` has at most 256 bytes. Call ids are looked up in constant time, and unknown `/v1/responses` fields are logged in one line per request.
