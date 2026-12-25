@@ -238,7 +238,7 @@ impl Session {
     }
 
     /// KV-3: makes the state updates the last commit left to the next verify. A no-op without any.
-    pub(super) fn settle(&mut self) -> Result<()> {
+    pub fn settle(&mut self) -> Result<()> {
         self.feed(true, &mut [])?;
         if self.unmade.k == 0 {
             return Ok(());
@@ -385,6 +385,9 @@ impl Session {
         let rows: usize = shares.iter().map(|s| s.tokens.len()).sum();
         if !self.merges() || rows == 0 || rows > self.s.lmax || shares.len() > SEGS_MAX || shares.iter().filter(|s| s.slot.is_none()).count() > 1 {
             return Err(bad(format!("a merged verify of {rows} rows of {} conversations", shares.len())));
+        }
+        if self.lacks() && shares.iter().all(|s| s.slot.is_some()) {
+            return Err(bad("a merged verify that would write over the updates the session's own state lacks".into()));
         }
         for s in shares.iter_mut().filter(|s| !s.tokens.is_empty()) {
             let t = s.tokens.len();

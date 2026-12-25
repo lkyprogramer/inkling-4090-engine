@@ -29,7 +29,7 @@ To launch `astral serve-qwen4` directly with custom options:
 ./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 --draft /path/to/qwen4-dflash2 --ctx 8192 --tmax 128
 ```
 
-Pass `--no-draft` instead of `--draft <dir>` to serve without speculative decoding. Defaults are `--ctx 8192`, `--tmax 128`, `--host 0.0.0.0`, `--port 8000`, `--name qwen4-35b-a3b`, and `--queue 64`. See the [Qwen4-35B-A3B server reference](../serving/openai_compatible_server.md#qwen4-35b-a3b) for all options and environment variables.
+Pass `--no-draft` instead of `--draft <dir>` to serve without speculative decoding. Defaults are `--ctx 8192`, `--tmax 128`, `--host 127.0.0.1`, `--port 8000`, `--name qwen4-35b-a3b`, and `--queue 64`. See the [Qwen4-35B-A3B server reference](../serving/openai_compatible_server.md#qwen4-35b-a3b) for all options and environment variables.
 
 ### 3. Send a request
 
@@ -60,7 +60,7 @@ A GGUF file of the model works too: pass it as the model and the checkpoint dire
 Loading takes about half a minute: weights, draft, and CUDA graph capture. The server is ready when it prints:
 
 ```text
-astral: serving inkling-2-mini on http://0.0.0.0:8000 (context 8192, DSpark draft, k = 6)
+astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, DSpark draft, k = 6)
 ```
 
 Add `--no-draft` to serve without speculative decoding. See the [server reference](../serving/openai_compatible_server.md) for every option.

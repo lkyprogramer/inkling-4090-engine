@@ -388,7 +388,7 @@ fn cmd_verify_embd(path: &str, log_path: &str) -> Result<bool> {
 }
 
 /// `serve <model> [--checkpoint <dir>] [--no-draft] [--k N] [--host H] [--port P] [--ctx N]
-/// [--name S] [--queue N] [--cors-allow-origin O]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
+/// [--name S] [--queue N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
 /// DSpark draft (used unless `--no-draft`); it defaults to `<model>` when that is a directory.
 fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
@@ -400,8 +400,9 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
     let gguf = a.first().ok_or_else(|| bad("serve: missing model (a .gguf file or a checkpoint directory)".into()))?.clone();
     let mut draft_dir = None::<String>;
     let (mut alt_dir, mut alt_from) = (None::<String>, 4096usize);
-    let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) = (None::<String>, true, 6usize, "0.0.0.0".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
-    let mut cors_allowed_origins = Vec::new();
+    let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) =
+        (None::<String>, true, 6usize, "127.0.0.1".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
+    let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
     let mut i = 1;
     while i < a.len() {
         let val = |i: usize| a.get(i + 1).cloned().ok_or_else(|| bad(format!("serve: {} needs a value", a[i])));
@@ -451,6 +452,10 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
                 cors_allowed_origins.push(val(i)?);
                 i += 1;
             }
+            "--allowed-host" => {
+                allowed_hosts.push(val(i)?);
+                i += 1;
+            }
             o => return Err(bad(format!("serve: unknown option {o}"))),
         }
         i += 1;
@@ -465,12 +470,12 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
         ctx,
         queue,
     };
-    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins })?;
+    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
     Ok(true)
 }
 
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
-/// [--queue N] [--cors-allow-origin O] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
+/// [--queue N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
 fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     if a.iter().any(|arg| help::is_help_flag(arg)) {
@@ -480,9 +485,9 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     let bad = |m: String| usage_err("serve-qwen4", format!("serve-qwen4: {m}"));
     let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
     let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
-    let (mut host, mut port, mut name, mut queue) = ("0.0.0.0".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
+    let (mut host, mut port, mut name, mut queue) = ("127.0.0.1".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
-    let mut cors_allowed_origins = Vec::new();
+    let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
     let mut i = 1;
     while i < a.len() {
         let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
@@ -513,6 +518,7 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
                 queue = v.parse().map_err(|_| bad(format!("queue {v}")))?;
             }
             "--cors-allow-origin" => cors_allowed_origins.push(val(i)?.clone()),
+            "--allowed-host" => allowed_hosts.push(val(i)?.clone()),
             "--loop" => loop_dir = Some(val(i)?.clone()),
             "--passes" => {
                 let v = val(i)?;
@@ -540,7 +546,7 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     let (ctx, tmax) = (ctx.unwrap_or(preset.map_or(8192, |p| p.ctx)), tmax.unwrap_or(preset.map_or(128, |p| p.tmax)));
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins })?;
+    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
     Ok(true)
 }
 

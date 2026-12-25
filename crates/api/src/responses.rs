@@ -174,6 +174,7 @@ const READ: &[&str] = &[
     "top_p",
     "top_k",
     "seed",
+    "cache_salt",
     "max_output_tokens",
     "previous_response_id",
     "background",
@@ -734,7 +735,7 @@ impl Output<'_> {
 }
 
 /// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crate::engine::Class, Option<String>), cors: Option<&str>) -> io::Result<()> {
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crate::Caller, cors: Option<&str>) -> io::Result<()> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
         return http::respond_error_with_cors(stream, 404, "not found", cors);
@@ -743,12 +744,17 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crat
         Ok(r) => r,
         Err(e) => return e.respond(stream, cors),
     };
+    let salt = match body.json.as_object().map_or(Ok(0), |o| caller.salt(o)) {
+        Ok(s) => s,
+        Err(e) => return e.respond(stream, cors),
+    };
     let echoed = echo_tools(body.json.get("tools"));
     drop(body);
     let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored(&req.messages, Some(&req.tools), req.opt)) {
         Ok(p) => p,
         Err(e) => return e.respond(stream, cors),
     };
+    let parser = q.parser(req.opt, Some(&req.tools)).given(Some(&req.messages));
     // Rendered: the messages are not held while the request waits and runs.
     req.messages = Value::Null;
     let spec_sampled = astral_core::settings::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
@@ -772,7 +778,6 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crat
         Some(m) => m.min(room),
     }
     .min(app.limits.max_output);
-    let parser = q.parser(req.opt, Some(&req.tools));
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
@@ -781,10 +786,8 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crat
     let tag = format!("{:x}_{n}", app.boot);
     let id = format!("resp_{tag}");
     let trace = app.engine.request_trace(app.boot, &id);
-    if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1 }));
-    }
-    let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
+    let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
+    let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
     // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
     let think = match crate::think_budget(q, &Value::Null, &prompt) {
         Ok(t) => t,
@@ -800,7 +803,8 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crat
         cancel,
         halt: halt.clone(),
         tx,
-        trace,
+        trace: trace.clone(),
+        salt,
         class,
         marks,
         queued,
@@ -810,6 +814,9 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crat
     };
     if let Err(e) = app.engine.submit(job) {
         return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
+    }
+    if let Some(t) = &trace {
+        t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent }));
     }
     let created = crate::now();
     let (t, p) = req.sampling.map_or((0.0, 1.0), |(t, p, _)| (f64::from(t), f64::from(p)));
@@ -995,6 +1002,7 @@ mod tests {
                 boot: 0xab,
                 responses,
                 cors_allowed_origins: Vec::new(),
+                hosts: crate::Hosts::any(),
                 keepalive: http::SSE_KEEPALIVE,
                 limits: Default::default(),
             },

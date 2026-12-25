@@ -442,8 +442,10 @@ fn a_request_parked_in_its_prefill_takes_no_earlier_checkpoint_along() {
     pc.start_over();
     (pc.hist, pc.kv) = (Some(vec![8, 9]), vec![8, 9]);
     let b = pc.take_chain().unwrap();
-    assert_eq!(b.hit_with(&[1, 2, 3, 5], true), 0);
-    assert_eq!(b.hit_with(&[8, 9, 10], true), 2);
+    assert_eq!(b.hit_with(&[1, 2, 3, 5], 0, true), 0);
+    assert_eq!(b.hit_with(&[8, 9, 10], 0, true), 2);
+    // Another salt's request finds nothing of it.
+    assert_eq!(b.hit_with(&[8, 9, 10], 1, true), 0);
 }
 
 #[test]

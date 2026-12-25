@@ -49,6 +49,10 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Changed
 
+- `serve` and `serve-qwen4` listen on `127.0.0.1` unless told otherwise; pass `--host 0.0.0.0` to serve other machines. The server warns at the start when it can be reached from them, since it has no authentication.
+- A request whose `Host` header names neither an address, `localhost`, `--host` nor a name given with `--allowed-host` or `ASTRAL_ALLOWED_HOSTS` gets `403`, except `/health` and `/ready`: a web page could rebind its own name to the server and pass the CORS allowlist. Clients that use a DNS name need it allowed.
+- The request log and the draft log are created readable by their owner only, and the request log ends at `ASTRAL_REQUEST_LOG_MIB` (1024). A request is logged once it is queued, not when the queue refuses it.
+- `/tokenize` no longer reads the caches of tokenised text, whose timing told which texts other clients had sent.
 - HTTP limits: request bodies of at most 8 MiB instead of 64 (`ASTRAL_MAX_BODY_MIB`) and 64 MiB of them at once (`ASTRAL_BODIES_MIB`), freed before the request is queued; a body must come in at 16 KB/s on average after 5 seconds and has reader slots of its own; the write timeout covers a whole answer or event; probes have slots beside all others; at most 16 `stop` strings of 256 bytes; error messages of at most 1,000 bytes. A prompt past the context is refused without tokenising the rest of it, `/tokenize` counts up to 16 contexts, and half the cores tokenise at once (`ASTRAL_TOKENIZERS`). Off by default: `ASTRAL_MAX_OUTPUT_TOKENS`, `ASTRAL_MAX_REQUEST_SECONDS`, `ASTRAL_CLIENT_REQUESTS`, `ASTRAL_CLIENT_READS`, `ASTRAL_IGNORE_EOS=0`.
 - `spec-generate` reports acceptance as accepted / verified drafts (it divided by rounds × k, which undercounts with the adaptive policy).
 - On the RTX 4090 (sm_89) the Q8_0 products of 2–8-token passes (DSpark verify and draft, including the LM head) run with dp4a instead of int8 tensor cores: DSpark 173.9 → 206.3 tok/s on the 32-prompt benchmark. Other GPUs keep tensor cores; `ASTRAL_SMALL_DP4A=1` or `ASTRAL_SMALL_TC=1` forces either.
@@ -56,6 +60,11 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Fixed
 
+- Qwen4 prefix reuse can be kept apart: `cache_salt` in a request, or `ASTRAL_CACHE_PER_CLIENT=1` for every client. By default all clients share it, as before.
+- Qwen4 sessions: the draft's context is cleared when a conversation starts over. Rows of the conversation before could take part in the first drafts after a resume from an early checkpoint, and with sampling in its output.
+- Qwen4 sessions: a verify of several requests, none of them on the session's own state, no longer writes over the updates that an ended conversation there still lacked; the requests of that round failed.
+- Qwen4 tool calls: a parameter that begins as one in the request's own messages does is not taken from a value the model copies; the call goes out raw.
+- Model files: buffer sizes are computed in 64 bits, configuration values and draft windows beyond what the kernels index are refused, and a safetensors header has at most 100 MB. Names from a file are escaped before they are printed, and sequence names in a dump manifest, which become file names, take letters, digits, `_`, `-` and `.` only.
 - Qwen4 sessions: a failed copy while the session's state was left for a conversation parked on the host kept that conversation's host memory until the server stopped.
 - Qwen4 server: a conversation parked before its prefill ended no longer takes an earlier conversation's prompt-end checkpoint along, which could let a later request continue on another conversation's K/V rows (`ASTRAL_Q4_REUSE` with `ASTRAL_Q4_PARK` and `ASTRAL_SCHED`); a checkpoint of another run is not made valid again when a state comes back.
 - Qwen4 server: making room on the host while a shared prefix or a parked conversation was being moved could leave a stale index, which ended the engine thread or dropped another conversation. `GET /health` now answers `503` once the engine stopped.

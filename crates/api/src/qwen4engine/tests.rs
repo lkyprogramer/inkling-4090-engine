@@ -204,10 +204,11 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
     // closing text is computed after it); a close of the model's own ends the count.
     let run = |budget: usize, acc: &[u32], next: u32| {
         let (tx, rx) = mpsc::channel();
-        let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1]);
+        let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1], 0);
         let think = Some(crate::engine::ThinkBudget { budget, close: 77, end: vec![76, 77, 78] });
         let job = Job {
             prompt: vec![1],
+            salt: 0,
             max_tokens: 100,
             stop_ids: vec![99],
             use_draft: true,
@@ -260,9 +261,10 @@ fn a_round_keeps_only_the_tokens_it_sent() {
     // length end keeps the token that reached it; a round that does not end keeps every accepted draft.
     let run = |max_tokens: usize, acc: &[u32], next: u32| {
         let (tx, rx) = mpsc::channel();
-        let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1]);
+        let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1], 0);
         let job = Job {
             prompt: vec![1],
+            salt: 0,
             max_tokens,
             stop_ids: vec![99],
             use_draft: true,

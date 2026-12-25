@@ -33,6 +33,9 @@ With or without a preset, `serve-qwen4` checks the settings before it loads anyt
 | `ASTRAL_IGNORE_EOS` | on | `0` refuses requests with `ignore_eos: true` |
 | `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, the client being its `Authorization` header, else its address; one more gets `429`. Leave it off behind a gateway that sends all requests with one key |
 | `ASTRAL_CLIENT_READS` | none | Connections of one address still sending their request |
+| `ASTRAL_ALLOWED_HOSTS` | none | Comma-separated names taken in the `Host` header beside addresses, `localhost` and `--host`, as `--allowed-host`; `*` takes any |
+| `ASTRAL_CACHE_PER_CLIENT` | off | `1`: a request reuses only prefixes kept from its own client (its `Authorization` header, else its address) |
+| `ASTRAL_REQUEST_LOG_MIB` | `1024` | Size at which the request log ends |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |
 | `ASTRAL_ATT_SPLITS` | `32` | Most attention splits in graph-captured multi-token passes |

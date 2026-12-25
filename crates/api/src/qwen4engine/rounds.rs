@@ -99,7 +99,7 @@ impl Prefill {
             // prefill is split there all the same, so that every path to the rest runs the same launches.
             let keep = self.anchors.get(self.next + 1).is_none_or(|&n| n - a >= p.pool_min);
             let t = Instant::now();
-            let stored = keep && p.store(s, &job.prompt[..a])?;
+            let stored = keep && p.store(s, &job.prompt[..a], job.salt)?;
             st.pool = if stored || st.pool == "stored" { "stored" } else { "split" };
             st.pool_ms += t.elapsed().as_secs_f64() * 1e3;
             self.start = a;

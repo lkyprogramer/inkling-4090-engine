@@ -38,6 +38,7 @@ const MIB: u64 = 1 << 24;
 
 /// Every variable the workspace reads, sorted (a test compares it with the sources).
 pub const SETTINGS: &[(&str, Kind)] = &[
+    ("ASTRAL_ALLOWED_HOSTS", Text),
     ("ASTRAL_ATTN_F16ACC", Flag),
     ("ASTRAL_ATTN_Q", Text),
     ("ASTRAL_ATTN_QK", Flag),
@@ -46,6 +47,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_ATTN_SPLIT_PREFILL", Set),
     ("ASTRAL_ATT_SPLITS", Text),
     ("ASTRAL_BODIES_MIB", Num(1, MIB)),
+    ("ASTRAL_CACHE_PER_CLIENT", Flag),
     ("ASTRAL_CARVEOUT", Text),
     ("ASTRAL_CLAMP_MAX_TOKENS", Flag),
     ("ASTRAL_CLIENT_READS", Num(1, ANY)),

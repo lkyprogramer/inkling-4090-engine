@@ -17,6 +17,7 @@
 pub mod chat;
 pub mod engine;
 mod error;
+mod hosts;
 pub mod http;
 mod limits;
 pub mod qwen4chat;
@@ -27,6 +28,7 @@ use astral_core::{AstralError, Result};
 use chat::{InklingChat, OutputParser, Part};
 use engine::{Engine, EngineConfig, Event, Job};
 use error::ApiErr;
+use hosts::Hosts;
 use limits::{Cap, Limits};
 use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
@@ -47,6 +49,8 @@ pub struct ServerConfig {
     pub model_name: String,
     /// Explicit origins allowed to read responses cross-origin (empty disables CORS).
     pub cors_allowed_origins: Vec<String>,
+    /// Names this server is addressed by beside addresses, `localhost` and `host` (`*`: any).
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Q4-15: a model's chat protocol.
@@ -133,6 +137,7 @@ struct App {
     responses: Option<responses::Responses>,
     /// Exact origins allowed for CORS responses; empty means no CORS headers are emitted.
     cors_allowed_origins: Vec<String>,
+    hosts: Hosts,
     /// SSE keepalive interval for streaming endpoints.
     keepalive: Duration,
     limits: Limits,
@@ -196,6 +201,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
         boot: boot_id(),
         responses: None,
         cors_allowed_origins,
+        hosts: Hosts::new(&cfg.host, &cfg.allowed_hosts),
         keepalive: http::SSE_KEEPALIVE,
         limits,
     };
@@ -212,6 +218,8 @@ pub struct Qwen4ServerConfig {
     pub model_name: String,
     /// Explicit origins allowed to read responses cross-origin (empty disables CORS).
     pub cors_allowed_origins: Vec<String>,
+    /// Names this server is addressed by beside addresses, `localhost` and `host` (`*`: any).
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Q4-15: loads Qwen4 and serves until the process is stopped.
@@ -244,6 +252,7 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         boot: boot_id(),
         responses,
         cors_allowed_origins,
+        hosts: Hosts::new(&cfg.host, &cfg.allowed_hosts),
         keepalive: http::SSE_KEEPALIVE,
         limits,
     };
@@ -366,6 +375,9 @@ fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<(
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
+    if listener.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
+        eprintln!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key");
+    }
     let counters = ListenCounters::default();
     serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
     Ok(())
@@ -427,12 +439,16 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
             _ => http::respond_error_with_cors(&mut stream, 503, "server busy: too many connections", cors),
         };
     }
+    if !matches!(req.path.as_str(), "/health" | "/ready") && !app.hosts.takes(req.host.as_deref()) {
+        return http::respond_error(&mut stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)");
+    }
     if req.method == "OPTIONS" {
         return match cors {
             Some(origin) => http::respond_preflight(&mut stream, origin),
             None => http::respond_error(&mut stream, 403, "CORS origin not allowed"),
         };
     }
+    let caller = Caller::of(&stream, &req);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
         ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
@@ -455,7 +471,7 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
                 return too_many(&mut stream, cors);
             };
             match parse(raw) {
-                Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, sched_of(&req), cors),
+                Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, caller, cors),
                 Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
             }
         }
@@ -472,8 +488,8 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
             };
             match p {
                 "/tokenize" => tokenize(app, &mut stream, body, cors),
-                "/v1/completions" => generate(app, &mut stream, body, false, sched_of(&req), cors),
-                _ => generate(app, &mut stream, body, true, sched_of(&req), cors),
+                "/v1/completions" => generate(app, &mut stream, body, false, caller, cors),
+                _ => generate(app, &mut stream, body, true, caller, cors),
             }
         }
         (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error_with_cors(&mut stream, 405, "method not allowed", cors),
@@ -494,8 +510,12 @@ fn parse(raw: Vec<u8>) -> serde_json::Result<Value> {
 
 /// A turn among the requests of this one's client; None when it has too many.
 fn client_turn(app: &App, stream: &TcpStream, req: &http::Request) -> Option<limits::Counted<u64>> {
-    let key = req.client.unwrap_or_else(|| http::client_key(stream.peer_addr().ok().map(|a| a.ip())));
-    app.limits.client_requests.take(key)
+    app.limits.client_requests.take(client_of(stream, req))
+}
+
+/// The client: by its `Authorization` header, else by its address.
+fn client_of(stream: &TcpStream, req: &http::Request) -> u64 {
+    req.client.unwrap_or_else(|| http::client_key(stream.peer_addr().ok().map(|a| a.ip())))
 }
 
 fn too_many(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<()> {
@@ -517,9 +537,31 @@ fn tokenized<T>(app: &App, param: &str, f: impl FnOnce() -> std::result::Result<
     })
 }
 
-/// Q4-25: a request's scheduling class and the `x-openai-subagent` value it came with (for the request log).
-fn sched_of(req: &http::Request) -> (engine::Class, Option<String>) {
-    (engine::Class::from_headers(req.priority.as_deref(), req.subagent.as_deref()), req.subagent.clone())
+/// What a request's headers and connection say of who sent it.
+struct Caller {
+    /// Q4-25: its scheduling class, and the `x-openai-subagent` value it came with (for the request log).
+    class: engine::Class,
+    subagent: Option<String>,
+    /// ASTRAL_CACHE_PER_CLIENT=1: the client, whose cached states no other one gets.
+    client: Option<u64>,
+}
+
+impl Caller {
+    fn of(stream: &TcpStream, req: &http::Request) -> Self {
+        let apart = astral_core::settings::var_os("ASTRAL_CACHE_PER_CLIENT").is_some_and(|v| v == "1");
+        Caller { class: engine::Class::from_headers(req.priority.as_deref(), req.subagent.as_deref()), subagent: req.subagent.clone(), client: apart.then(|| client_of(stream, req)) }
+    }
+
+    /// Whose cached states the request `o` may start from ([`Job::salt`]): those of requests with the same `cache_salt`, or of all
+    /// without one.
+    fn salt(&self, o: &serde_json::Map<String, Value>) -> std::result::Result<u64, ApiErr> {
+        let salt = match o.get("cache_salt") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s),
+            Some(_) => return Err(ApiErr::bad("cache_salt", "cache_salt must be a string that is not empty")),
+        };
+        Ok(if salt.is_none() && self.client.is_none() { 0 } else { http::client_key((salt, self.client)) | 1 })
+    }
 }
 
 /// `enable_thinking` (top level, else `chat_template_kwargs`), the boolean switch other servers
@@ -652,7 +694,7 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<()> {
-    let ids = qwen4chat::without_cache_insert(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
+    let ids = qwen4chat::without_cache(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
     drop(body);
     match ids {
         Ok(ids) => {
@@ -761,7 +803,7 @@ fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sched: (engine::Class, Option<String>), cors: Option<&str>) -> std::io::Result<()> {
+fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, caller: Caller, cors: Option<&str>) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
     let body = &whole.json;
     let Some(o) = body.as_object() else {
@@ -774,6 +816,10 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
     if let Err(e) = error::validate_openai_params(o, chat_req) {
         return e.respond(stream, cors);
     }
+    let salt = match caller.salt(o) {
+        Ok(s) => s,
+        Err(e) => return e.respond(stream, cors),
+    };
     let speculative_flag = match error::opt_bool(o, "speculative", "speculative", true) {
         Ok(b) => b,
         Err(e) => return e.respond(stream, cors),
@@ -854,7 +900,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
         Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
-            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools"))),
+            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages"))),
             Err(e) => return ApiErr::bad("reasoning_effort", e).respond(stream, cors),
         },
     };
@@ -866,9 +912,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
     // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
-    if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": t_prompt.elapsed().as_secs_f64() * 1e3, "prompt_tokens": prompt.len(), "subagent": sched.1, "sampling_filled": filled }));
-    }
+    let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     // v3.0.465: the thinking budget of a Qwen4 chat request.
     let think = match &app.proto {
         Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
@@ -882,7 +926,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
     };
     // The request is read: nothing of it is held while it waits and runs.
     drop(whole);
-    let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
+    let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
     let job = Job {
         prompt: prompt.clone(),
         max_tokens,
@@ -893,7 +937,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
         cancel,
         halt: halt.clone(),
         tx,
-        trace,
+        trace: trace.clone(),
+        salt,
         class,
         marks,
         queued,
@@ -903,6 +948,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sche
     };
     if let Err(e) = app.engine.submit(job) {
         return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
+    }
+    if let Some(t) = &trace {
+        t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent, "sampling_filled": filled }));
     }
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
@@ -1158,6 +1206,7 @@ mod tests {
             boot: 0xab,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -1443,6 +1492,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -1677,6 +1727,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         });
@@ -1998,6 +2049,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -2054,6 +2106,7 @@ mod tests {
             boot: 0xab,
             responses: None,
             cors_allowed_origins,
+            hosts: super::Hosts::default(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -2074,6 +2127,22 @@ mod tests {
         let mut wire = String::new();
         client.read_to_string(&mut wire).unwrap();
         wire
+    }
+
+    #[test]
+    fn a_page_that_rebinds_its_name_is_refused() {
+        let ask = |head: &str| {
+            raw_exchange(vec!["https://evil.example".into()], &format!("{head}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"), false)
+        };
+        for line in ["POST /v1/chat/completions", "POST /tokenize", "GET /v1/models", "OPTIONS /v1/chat/completions"] {
+            let r = ask(&format!("{line} HTTP/1.1\r\nHost: evil.example:8000"));
+            assert!(r.starts_with("HTTP/1.1 403 ") && !r.contains("Access-Control"), "{line}: {r}");
+            let r = ask(&format!("{line} HTTP/1.1\r\nHost: localhost:8000"));
+            assert!(!r.starts_with("HTTP/1.1 403 "), "{line}: {r}");
+        }
+        // A probe tells nothing.
+        assert!(ask("GET /health HTTP/1.1\r\nHost: engine.internal").starts_with("HTTP/1.1 200 "));
+        assert!(ask("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nHost: evil.example").starts_with("HTTP/1.1 400 "));
     }
 
     #[test]
@@ -2209,6 +2278,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -2250,6 +2320,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -2280,10 +2351,11 @@ mod tests {
 
         // Queue full -> 503 server_is_overloaded
         let (tx, _rx) = super::mpsc::channel();
-        let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1]);
+        let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1], 0);
         app.engine
             .submit(super::Job {
                 prompt: vec![1],
+                salt: 0,
                 max_tokens: 1,
                 stop_ids: vec![],
                 use_draft: false,
@@ -2326,6 +2398,7 @@ mod tests {
             boot: 0,
             responses: None,
             cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
         };
@@ -2448,6 +2521,7 @@ mod tests {
                 boot: 0,
                 responses: None,
                 cors_allowed_origins: Vec::new(),
+                hosts: crate::Hosts::any(),
                 keepalive: super::Duration::from_millis(30),
                 limits: Limits::default(),
             };

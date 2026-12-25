@@ -13,6 +13,8 @@ use astral_core::Result;
 /// other launches than a cold one, so the P1 path's results are close to, not bit-identical with, a cold prefill.
 #[derive(Default)]
 pub struct PrefixCache {
+    /// Whose conversation it is: one of another salt finds nothing of it.
+    pub(super) salt: u64,
     pub(super) hist: Option<Vec<u32>>,
     pub(super) ck_prompt: Vec<u32>,
     pub(super) ck: Option<Checkpoint>,
@@ -57,6 +59,7 @@ pub struct PrefixCache {
 /// through the cache ([`PrefixCache::chain_of`]), which waits for the copies its marks may still be in.
 #[derive(Default)]
 pub struct Held {
+    pub(super) salt: u64,
     pub(super) hist: Option<Vec<u32>>,
     pub(super) ck_prompt: Vec<u32>,
     pub(super) ck: Option<Checkpoint>,
@@ -66,7 +69,7 @@ pub struct Held {
 
 impl Held {
     pub fn of(c: Chain) -> Self {
-        Held { hist: c.hist, ck_prompt: c.ck_prompt, ck: c.ck, kv: c.kv, marks: Vec::new() }
+        Held { salt: c.salt, hist: c.hist, ck_prompt: c.ck_prompt, ck: c.ck, kv: c.kv, marks: Vec::new() }
     }
 
     /// The prompt-end checkpoint, when it holds one.
@@ -82,6 +85,7 @@ impl Held {
 
 /// Q4-23 (`ASTRAL_Q4_PARK`): a parked conversation's [`PrefixCache`] part (without marks).
 pub struct Chain {
+    pub(super) salt: u64,
     pub(super) hist: Option<Vec<u32>>,
     pub(super) ck_prompt: Vec<u32>,
     pub(super) ck: Option<Checkpoint>,
@@ -90,12 +94,15 @@ pub struct Chain {
 
 impl Chain {
     /// Q4-26: a shared prefix's chain: its history is the prefix (no prompt-end checkpoint).
-    pub fn prefix(tokens: Vec<u32>) -> Self {
-        Chain { hist: Some(tokens.clone()), ck_prompt: Vec::new(), ck: None, kv: tokens }
+    pub fn prefix(tokens: Vec<u32>, salt: u64) -> Self {
+        Chain { salt, hist: Some(tokens.clone()), ck_prompt: Vec::new(), ck: None, kv: tokens }
     }
 
     /// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
-    fn hit(&self, prompt: &[u32], ck: bool) -> usize {
+    fn hit(&self, prompt: &[u32], salt: u64, ck: bool) -> usize {
+        if salt != self.salt {
+            return 0;
+        }
         match &self.hist {
             Some(h) if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) => h.len(),
             _ if ck && !self.ck_prompt.is_empty() && self.ck_prompt.len() < prompt.len() && prompt.starts_with(&self.ck_prompt) => self.ck_prompt.len(),
@@ -104,8 +111,8 @@ impl Chain {
     }
 
     /// [`Chain::hit`] with its own checkpoint.
-    pub fn hit_of(&self, prompt: &[u32]) -> usize {
-        self.hit(prompt, self.ck.is_some())
+    pub fn hit_of(&self, prompt: &[u32], salt: u64) -> usize {
+        self.hit(prompt, salt, self.ck.is_some())
     }
 
     /// The tokens the parked state holds.
@@ -125,8 +132,8 @@ impl Chain {
 
     /// Q4-24: [`Chain::hit`] with or without the rewind to the prompt-end checkpoint (a host-parked conversation holds it on the
     /// host, not here).
-    pub fn hit_with(&self, prompt: &[u32], ck: bool) -> usize {
-        self.hit(prompt, ck)
+    pub fn hit_with(&self, prompt: &[u32], salt: u64, ck: bool) -> usize {
+        self.hit(prompt, salt, ck)
     }
 
     /// Q4-24: the prompt-end checkpoint taken out (its device memory goes with it).
@@ -157,9 +164,13 @@ impl Drop for PrefixCache {
 
 impl PrefixCache {
     /// Prepares `s` for `prompt` (reset, rewound or left as it is); returns how many of its tokens the state holds
-    /// and the path: "continue", "rewind" or "cold".
-    pub fn begin(&mut self, s: &mut Session, prompt: &[u32]) -> Result<(usize, &'static str)> {
+    /// and the path: "continue", "rewind" or "cold" (always when the cache is of another `salt`).
+    pub fn begin(&mut self, s: &mut Session, prompt: &[u32], salt: u64) -> Result<(usize, &'static str)> {
         self.settle()?;
+        if salt != self.salt {
+            self.start_over();
+            self.salt = salt;
+        }
         if let Some(h) = &self.hist
             && !h.is_empty()
             && h.len() < prompt.len()
@@ -214,11 +225,14 @@ impl PrefixCache {
     }
 
     /// Q4-23 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
-    pub fn hit(&self, prompt: &[u32]) -> usize {
+    pub fn hit(&self, prompt: &[u32], salt: u64) -> usize {
+        if salt != self.salt {
+            return 0;
+        }
         let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let mark = self.marks.iter().map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
-        let chain = Chain { hist: self.hist.clone(), ck_prompt: self.ck_prompt.clone(), ck: None, kv: Vec::new() };
-        chain.hit(prompt, self.ck.is_some()).max(mark)
+        let chain = Chain { salt, hist: self.hist.clone(), ck_prompt: self.ck_prompt.clone(), ck: None, kv: Vec::new() };
+        chain.hit(prompt, salt, self.ck.is_some()).max(mark)
     }
 
     /// Q4-23: the tokens the session's state holds when they are known and `s` is at their end (a state worth parking).
@@ -231,13 +245,14 @@ impl PrefixCache {
         self.settle()?;
         self.drop_marks(|_| false);
         let kv = std::mem::take(&mut self.kv);
-        Ok(Chain { hist: self.hist.take(), ck_prompt: std::mem::take(&mut self.ck_prompt), ck: self.ck.take(), kv })
+        Ok(Chain { salt: self.salt, hist: self.hist.take(), ck_prompt: std::mem::take(&mut self.ck_prompt), ck: self.ck.take(), kv })
     }
 
     /// Q4-23: a parked conversation's history and checkpoint back, after [`Session::unpark`] restored its state.
     pub fn put_chain(&mut self, c: Chain) -> Result<()> {
         self.settle()?;
         self.drop_marks(|_| false);
+        self.salt = c.salt;
         self.hist = c.hist;
         self.ck_prompt = c.ck_prompt;
         if c.ck.is_some() {
@@ -249,6 +264,7 @@ impl PrefixCache {
 
     /// KV-2: exchanges what the cache knows of its conversation for `h`. No wait: a mark's host copy may go on.
     pub fn exchange(&mut self, h: &mut Held) {
+        std::mem::swap(&mut self.salt, &mut h.salt);
         std::mem::swap(&mut self.hist, &mut h.hist);
         std::mem::swap(&mut self.ck_prompt, &mut h.ck_prompt);
         std::mem::swap(&mut self.ck, &mut h.ck);
@@ -261,7 +277,7 @@ impl PrefixCache {
         let w = self.settle();
         self.pool.extend(h.marks.into_iter().map(|m| m.buf));
         w?;
-        Ok(Chain { hist: h.hist, ck_prompt: h.ck_prompt, ck: h.ck, kv: h.kv })
+        Ok(Chain { salt: h.salt, hist: h.hist, ck_prompt: h.ck_prompt, ck: h.ck, kv: h.kv })
     }
 
     /// KV-2: the prompt-end checkpoint of the cache's conversation back from the host.

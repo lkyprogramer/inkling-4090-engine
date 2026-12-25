@@ -69,6 +69,8 @@ pub(super) enum Goes {
 /// last stored or used, and how often a request started from it.
 pub(super) struct Shared {
     pub(super) tokens: Vec<u32>,
+    /// Requests of other salts do not get it.
+    pub(super) salt: u64,
     pub(super) marks: Vec<u64>,
     pub(super) h: HostParked,
     pub(super) at: Instant,
@@ -181,10 +183,10 @@ impl Lane {
     }
 
     /// Prompt tokens `prompt` would skip on it.
-    pub(super) fn hit(&self, prompt: &[u32]) -> usize {
+    pub(super) fn hit(&self, prompt: &[u32], salt: u64) -> usize {
         match &self.state {
-            Tier::Dev { .. } | Tier::Slot(_) => self.chain.hit_of(prompt),
-            Tier::Host(h) => self.chain.hit_with(prompt, h.has_chain_checkpoint()),
+            Tier::Dev { .. } | Tier::Slot(_) => self.chain.hit_of(prompt, salt),
+            Tier::Host(h) => self.chain.hit_with(prompt, salt, h.has_chain_checkpoint()),
         }
     }
 
@@ -517,8 +519,8 @@ impl Park {
     }
 
     /// Q4-26: the shared prefixes' tokens.
-    pub(super) fn prefixes(&self) -> impl Iterator<Item = (Key<Shared>, &[u32])> {
-        self.pool.iter().map(|(k, e)| (k, e.tokens.as_slice()))
+    pub(super) fn prefixes(&self, salt: u64) -> impl Iterator<Item = (Key<Shared>, &[u32])> {
+        self.pool.iter().filter(move |(_, e)| e.salt == salt).map(|(k, e)| (k, e.tokens.as_slice()))
     }
 
     /// KV-2: the shared prefix `k` stays until [`Park::unpin`]: a request starts from it. Its tokens' number.
@@ -548,15 +550,15 @@ impl Park {
     /// Q4-26: the session's state, which holds `prefix` (and nothing after it), stored as a shared prefix on the host unless one
     /// holds it already: past `pool_max` the least recently used goes first, and when the host tier has no room the oldest go
     /// (parked conversations stay). Returns whether it was stored.
-    pub(super) fn store(&mut self, s: &mut Session, prefix: &[u32]) -> Result<bool> {
-        if self.pool_max == 0 || self.pool.values().any(|e| e.tokens == prefix) {
+    pub(super) fn store(&mut self, s: &mut Session, prefix: &[u32], salt: u64) -> Result<bool> {
+        if self.pool_max == 0 || self.pool.values().any(|e| e.salt == salt && e.tokens == prefix) {
             return Ok(false);
         }
         while self.pool.len() >= self.pool_max && self.drop_shared() {}
         loop {
             let Some(ht) = self.host.as_mut() else { return Ok(false) };
             if let Some(h) = s.park_host_direct(None, &mut ht.hs)? {
-                self.pool.put(Shared { tokens: prefix.to_vec(), marks: prefix_marks(prefix), h, at: Instant::now(), hits: 0, pins: 0 });
+                self.pool.put(Shared { tokens: prefix.to_vec(), salt, marks: prefix_marks(prefix, salt), h, at: Instant::now(), hits: 0, pins: 0 });
                 return Ok(true);
             }
             if !self.drop_shared() {
@@ -685,16 +687,16 @@ pub(super) fn park_held(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, 
 /// session's own state would), and first parks the session's conversation when the request would leave at least `min` of its
 /// tokens. Returns what it did ("" for nothing). Q4-24: a state that does not fit the device goes to the host tier instead of being
 /// dropped, and a host-parked conversation comes back from there.
-pub(super) fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32]) -> Result<&'static str> {
+pub(super) fn switch(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, prompt: &[u32], salt: u64) -> Result<&'static str> {
     park.clock += 1;
     park.moves = (0, 0);
     park.split_ms = (0.0, 0.0);
     park.upkeep(true);
-    let here = pc.hit(prompt);
-    let best = park.lanes.iter().map(|(k, l)| (l.hit(prompt), k)).filter(|&(h, _)| h > here).max();
+    let here = pc.hit(prompt, salt);
+    let best = park.lanes.iter().map(|(k, l)| (l.hit(prompt, salt), k)).filter(|&(h, _)| h > here).max();
     // Q4-26: a shared prefix the prompt extends, when it skips more than the session's state and the parked conversations would.
     // Making room below may drop it: [`shared_back`] then finds nothing under its key.
-    let shared = longest_prefix(park.prefixes(), prompt).filter(|&(h, _)| h > here && best.is_none_or(|(b, _)| h > b)).map(|(_, k)| k);
+    let shared = longest_prefix(park.prefixes(salt), prompt).filter(|&(h, _)| h > here && best.is_none_or(|(b, _)| h > b)).map(|(_, k)| k);
     if let Some(e) = shared.and_then(|k| park.pool.get_mut(k)) {
         e.at = Instant::now();
     }
@@ -887,7 +889,7 @@ fn shared_back(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, k: Key<Sh
             let room = park.grow(s, rows);
             park.unpin(k);
             room.and_then(|()| match (park.pool.get(k), &park.host) {
-                (Some(e), Some(ht)) => s.unpark_host(&e.h, &ht.hs, &mut ck).map(|()| e.tokens.clone()),
+                (Some(e), Some(ht)) => s.unpark_host(&e.h, &ht.hs, &mut ck).map(|()| Chain::prefix(e.tokens.clone(), e.salt)),
                 _ => Err(prefix_gone()),
             })
         }
@@ -896,8 +898,8 @@ fn shared_back(s: &mut Session, pc: &mut PrefixCache, park: &mut Park, k: Key<Sh
     park.split_ms.1 = t.elapsed().as_secs_f64() * 1e3;
     drop(ck);
     match r {
-        Ok(tokens) => {
-            pc.put_chain(Chain::prefix(tokens))?;
+        Ok(chain) => {
+            pc.put_chain(chain)?;
             Ok(true)
         }
         Err(err) => {
@@ -1233,13 +1235,13 @@ pub(super) fn room(b: &Backend, run: &[Active], class: Class, copied: bool, own:
 /// KV-2: whether a request of the class that needs `need` pool bytes has them; of a new one, whose prompt is `prompt`, those of the parked
 /// conversation it continues are its already. A background one that would stop running ones for copies waits until those are written
 /// between their turns ([`write_ahead`]).
-pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, prompt: &[u32]) -> bool {
+pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<&Job>) -> bool {
     let (Some(t), Some(park)) = (b.turns.as_ref(), b.park.as_ref()) else { return false };
     let copied = class == Class::Background && !t.at_once && run.iter().any(runs);
     if need <= room(b, run, class, copied, None) {
         return true;
     }
-    let own = park.lanes.iter().filter(|(_, l)| l.on_device()).map(|(k, l)| (l.hit(prompt), k)).filter(|&(h, _)| h > 0).max().map(|(_, k)| k);
+    let own = park.lanes.iter().filter(|(_, l)| l.on_device()).map(|(k, l)| (job.map_or(0, |j| l.hit(&j.prompt, j.salt)), k)).filter(|&(h, _)| h > 0).max().map(|(_, k)| k);
     let need = need.saturating_sub(own.and_then(|k| park.lanes.get(k)).map_or(0, Lane::bytes));
     if own.is_some() && need <= room(b, run, class, copied, own) {
         return true;
@@ -1258,7 +1260,7 @@ pub(super) fn admit(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) {
         let bg = run.iter().filter(|a| a.job.class == Class::Background).count();
         let fits = |j: &Job| {
             let bgj = j.class == Class::Background;
-            !(bgj && bg + 1 >= max) && enough(b, run, j.class, b.s.pool_need(j.prompt.len() + ROWS_AHEAD), &j.prompt)
+            !(bgj && bg + 1 >= max) && enough(b, run, j.class, b.s.pool_need(j.prompt.len() + ROWS_AHEAD), Some(j))
         };
         let Some(job) = rx.try_recv(fits) else { return };
         if over_already(b, &job) {
@@ -1288,8 +1290,8 @@ pub(super) fn begin_beside(b: &mut Backend, run: &mut [Active], a: &mut Active) 
     park.clock += 1;
     (park.moves, park.split_ms) = ((0, 0), (0.0, 0.0));
     park.upkeep(true);
-    let best = park.lanes.iter().map(|(k, l)| (l.hit(&a.job.prompt), k)).filter(|&(h, _)| h > 0).max();
-    let shared = longest_prefix(park.prefixes(), &a.job.prompt).filter(|&(h, _)| best.is_none_or(|(b, _)| h > b));
+    let best = park.lanes.iter().map(|(k, l)| (l.hit(&a.job.prompt, a.job.salt), k)).filter(|&(h, _)| h > 0).max();
+    let shared = longest_prefix(park.prefixes(a.job.salt), &a.job.prompt).filter(|&(h, _)| best.is_none_or(|(b, _)| h > b));
     // Taken out before room is made, so that it does not go for it.
     let lane = best.filter(|_| shared.is_none()).and_then(|(_, k)| park.lanes.take(k));
     park.sweep()?;
@@ -1303,7 +1305,7 @@ pub(super) fn begin_beside(b: &mut Backend, run: &mut [Active], a: &mut Active) 
         (None, Some((_, k))) => {
             park.pin(k);
             let tokens = park.pool.get(k).ok_or_else(prefix_gone)?.tokens.clone();
-            return come(b, run, a, From::Shared(k), Held::of(Chain::prefix(tokens)), t);
+            return come(b, run, a, From::Shared(k), Held::of(Chain::prefix(tokens, a.job.salt)), t);
         }
         (None, None) => {
             let slot = make_state(b, run, class)?.ok_or_else(no_room)?;
@@ -1370,7 +1372,7 @@ pub(super) fn come(b: &mut Backend, run: &mut [Active], a: &mut Active, from: Fr
 pub(super) fn open_turn(b: &mut Backend, run: &mut [Active], a: &mut Active) -> Result<()> {
     (a.began, a.opened) = (true, true);
     let class = a.job.class;
-    let (n, how) = b.pc.as_mut().ok_or_else(no_pool)?.begin(&mut b.s, &a.job.prompt)?;
+    let (n, how) = b.pc.as_mut().ok_or_else(no_pool)?.begin(&mut b.s, &a.job.prompt, a.job.salt)?;
     let t = Instant::now();
     if !make_rows(b, run, a.job.prompt.len() + ROWS_AHEAD, class)? {
         return Err(no_room());
@@ -1539,7 +1541,7 @@ pub(super) fn back_from_host(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Ac
         .min()
     {
         let alone = run.iter().all(|a| matches!(a.place, Place::Host(_)));
-        if !alone && !enough(b, run, class, b.s.pool_need(pos + 2 * ROWS_AHEAD), &[]) {
+        if !alone && !enough(b, run, class, b.s.pool_need(pos + 2 * ROWS_AHEAD), None) {
             return;
         }
         if let Err(e) = resume(b, run, id) {
@@ -1586,14 +1588,14 @@ pub(super) fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
         Some(pc) => {
             if let Some(park) = b.park.as_mut() {
                 let t = Instant::now();
-                st.park = switch(&mut b.s, pc, park, &job.prompt)?;
+                st.park = switch(&mut b.s, pc, park, &job.prompt, job.salt)?;
                 st.park_ms = t.elapsed().as_secs_f64() * 1e3;
                 (st.lanes, st.host) = park.stats();
                 st.moves = park.moves;
                 st.split_ms = park.split_ms;
                 park.bg = job.class == Class::Background;
             }
-            let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
+            let (n, how) = pc.begin(&mut b.s, &job.prompt, job.salt)?;
             if let Some(park) = b.park.as_mut().filter(|p| p.pooled) {
                 let t = Instant::now();
                 park.grow(&mut b.s, job.prompt.len() + ROWS_AHEAD)?;
@@ -1612,6 +1614,21 @@ pub(super) fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
     a.began = true;
     a.ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &a.job, start));
     Ok(())
+}
+
+/// KV-3: before a verify that no running request has on the session's own state: what the ended conversation there still lacks is made up
+/// now, because the verify writes over the record of it. When that fails the conversation is dropped, and the verify goes on.
+pub(super) fn settle_left(b: &mut Backend, run: &[Active]) -> Result<()> {
+    if !b.s.lacks() || run.iter().any(|a| matches!(a.place, Place::Here)) {
+        return Ok(());
+    }
+    b.s.settle().or_else(|e| {
+        eprintln!("astral: the last updates of an ended conversation failed ({e}); it is dropped");
+        if let Some(pc) = b.pc.as_mut() {
+            pc.forget();
+        }
+        b.s.reset()
+    })
 }
 
 /// KV-3: the running requests' states beside the session's brought up to date ([`Session::settle_slots`]).

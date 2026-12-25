@@ -387,7 +387,7 @@ pub(super) fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[Str
             ids[..a].to_vec()
         };
         let tp = Instant::now();
-        let (start, how) = pc.begin(&mut sess, &prompt)?;
+        let (start, how) = pc.begin(&mut sess, &prompt, 0)?;
         match how {
             "cold" => lineage.clear(),
             "rewind" => lineage.clone_from(&ck_lineage),

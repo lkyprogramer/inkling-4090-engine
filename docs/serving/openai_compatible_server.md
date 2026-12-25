@@ -15,12 +15,13 @@ astral serve <model> [options]
 | `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
 | `--no-draft` | off | Serve without speculative decoding |
 | `--k <n>` | `6` | Most drafted tokens verified per round (1–7) |
-| `--host <addr>` | `0.0.0.0` | Listen address |
+| `--host <addr>` | `127.0.0.1` | Listen address. `0.0.0.0` serves other machines too; there is no authentication, so put a gateway in front of it |
 | `--port <port>` | `8000` | Listen port |
 | `--ctx <n>` | `8192` | Context length in tokens (prompt + output); Inkling 2 Mini: up to 205,824, FP8 global K/V above 132,096 |
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
 | `--queue <n>` | `64` | Requests that may wait; more get `503` |
 | `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent |
+| `--allowed-host <name>` | none | Name clients may address the server by, beside addresses, `localhost` and `--host`; repeatable, or a comma-separated list in `ASTRAL_ALLOWED_HOSTS`; `*` takes any. A request with another name in its `Host` header gets `403` (except `/health` and `/ready`), so that a web page cannot reach the server by rebinding its own name |
 
 ## Endpoints
 
@@ -56,6 +57,7 @@ astral serve <model> [options]
 | `tools` | chat | Function tools; calls come back in `tool_calls`. For Inkling a message's `name`, or the function name a tool result takes from its call, may have at most 256 bytes. On `/v1/responses` tool and namespace names may have at most 128 bytes, and all names and descriptions together 4 MiB, a namespace's description counted once more for each member |
 | `tool_choice` | chat | Absent, `null`, or `"auto"` only (enforced on both Inkling and Qwen4); other values return `400` with `unsupported_value` |
 | `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
+| `cache_salt` | both, `/v1/responses` | A string that is not empty (as in vLLM): the request reuses only prefixes kept from requests with the same one, and leaves its own to them. See [shared caches](#shared-caches) |
 
 Boolean flags (`stream`, `ignore_eos`, `speculative`, `stream_options.include_usage`, `parallel_tool_calls`) are strictly validated and reject non-boolean values with `400` (`invalid_value`) and the exact `param` path.
 
@@ -124,9 +126,17 @@ What differs from the Inkling 2 Mini server:
 | Scheduling | With `ASTRAL_SCHED=1`, `x-astral-priority: interactive \| background`, or else Codex's `x-openai-subagent`, sets a request's class: interactive requests go first, a waiting background request is promoted after a while, and a background prefill gives way at a launch boundary |
 | Concurrent requests | With `ASTRAL_Q4_KVPOOL=<MiB>` and `ASTRAL_Q4_SESSIONS=<n>`, up to `n` requests decode in turns on one pool of K/V blocks; without them, requests run one at a time |
 
+## Shared caches
+
+Qwen4's prefix reuse (`ASTRAL_Q4_REUSE`, parked conversations, the shared prefix pool) is common to all clients. `cached_tokens` and the time to the first token therefore tell a client whether someone else recently sent a prompt that it can guess up to a stored boundary. Where clients do not trust each other, let the gateway set a `cache_salt` for each, or set `ASTRAL_CACHE_PER_CLIENT=1`, which keeps clients apart by their `Authorization` header, else by their address. `/tokenize` does not use the caches of tokenised text.
+
+## Tool calls that hold their own markup
+
+Qwen4's tool call format does not escape its delimiters: a value that contains `</parameter>` and `<parameter=...>` lines can read as another parameter. The server returns such a call with its raw text as `arguments` when the reading is not certain, and when a parameter begins just as one does in the text of the request's messages (a file the model copies). A model that alters such text while it copies it can still produce a parameter it did not mean; clients should check arguments that matter.
+
 ## Request diagnostics
 
-Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An open failure prevents the server from starting. If a write or flush fails after startup, the server reports it once on stderr, disables the request trace, and continues serving. The trace may end with a partial line or lack the terminal event.
+Set `ASTRAL_REQUEST_LOG=/path/to/requests.jsonl` for `astral serve` to append per-request observations. A new file is readable by its owner only, and it ends at `ASTRAL_REQUEST_LOG_MIB` (default 1024): the server then says so once and records nothing more. Use a separate file per serving process. Without the variable, the serving path creates no trace records and performs no additional device reads. An open failure prevents the server from starting. If a write or flush fails after startup, the server reports it once on stderr, disables the request trace, and continues serving. The trace may end with a partial line or lack the terminal event.
 
 Each JSON line has `version`, `boot`, `request_id`, `event`, `elapsed_us` and `data`. The request ID is the ID in the HTTP completion or stream. Pair it with the server's `boot` value to distinguish process restarts. Elapsed times are host wall-clock intervals from the request's submission. Warm-up runs are outside request events.
 

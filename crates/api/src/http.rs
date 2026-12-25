@@ -12,6 +12,7 @@ pub struct Request {
     pub path: String,
     pub body: Vec<u8>,
     pub origin: Option<String>,
+    pub host: Option<String>,
     pub content_type: Option<String>,
     /// Q4-25: the scheduling headers kept (at most 64 characters each): `x-astral-priority` and Codex's `x-openai-subagent`.
     pub priority: Option<String>,
@@ -115,7 +116,7 @@ pub(crate) fn read_request_admitted<G>(
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return refused(400, "bad request line") };
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len: Option<usize> = None;
-    let (mut origin, mut content_type) = (None, None);
+    let (mut origin, mut content_type, mut host) = (None, None, None);
     let (mut priority, mut subagent, mut client) = (None, None, None);
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
@@ -145,6 +146,10 @@ pub(crate) fn read_request_admitted<G>(
             return refused(501, "transfer-encoding is not supported: send the body with a content-length");
         } else if k.eq_ignore_ascii_case("origin") {
             origin = Some(v.to_string());
+        } else if k.eq_ignore_ascii_case("host") {
+            if host.replace(v.to_string()).is_some() {
+                return refused(400, "two host headers");
+            }
         } else if k.eq_ignore_ascii_case("content-type") {
             content_type = Some(v.to_string());
         } else if k.eq_ignore_ascii_case("x-astral-priority") {
@@ -179,7 +184,7 @@ pub(crate) fn read_request_admitted<G>(
         r.consume(n);
     }
     stream.set_read_timeout(None)?;
-    Ok(Some((Request { method: method.to_string(), path, body, origin, content_type, priority, subagent, client }, held)))
+    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, priority, subagent, client }, held)))
 }
 
 /// The longest the first `got` bytes of a body may have taken when the next ones come.

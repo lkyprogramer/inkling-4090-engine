@@ -16,7 +16,8 @@ use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS, SAMPLE_CAP};
 use residency::{
-    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, round_room, runs, settle_aside, spaced, write_ahead, HostTier, Kept, Park, Place, ROWS_AHEAD, ROWS_ROUND,
+    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, round_room, runs, settle_aside, settle_left, spaced, write_ahead, HostTier, Kept, Park, Place, ROWS_AHEAD,
+    ROWS_ROUND,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -650,7 +651,7 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
             let mut held = job.prompt.clone();
             held.extend_from_slice(&st.tokens);
             held.truncate(b.s.committed() as usize);
-            b.remember(prefix_marks(&held));
+            b.remember(prefix_marks(&held, job.salt));
         }
     }
 }

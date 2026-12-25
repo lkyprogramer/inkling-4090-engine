@@ -286,6 +286,7 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
             a.st.between_ms = a.st.between_ms.max(between);
         }
     }
+    let left = settle_left(b, run);
     // Their states are taken out of their places for the round.
     let mut parts: Vec<Part> = Vec::with_capacity(run.len());
     for (i, a) in run.iter_mut().enumerate() {
@@ -309,7 +310,7 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
         };
         parts.push(Part { i, kept, c0, step, chance: Vec::new(), dist: Vec::new(), looked: false, acc: 0, left: 0, propose: Duration::ZERO });
     }
-    let r = merged_round(b, run, &mut parts);
+    let r = left.and_then(|()| merged_round(b, run, &mut parts));
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let rows: usize = parts.iter().map(|p| p.step.len()).sum();
     for p in parts.iter_mut() {

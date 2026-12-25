@@ -79,8 +79,8 @@ impl Class {
 /// shares with it ([`JobReceiver::publish`]).
 pub const MARK: usize = 1024;
 
-/// Q4-25: the running FNV-1a hash of `tokens` at each multiple of [`MARK`] tokens.
-pub fn prefix_marks(tokens: &[u32]) -> Vec<u64> {
+/// Q4-25: the running FNV-1a hash of `tokens` at each multiple of [`MARK`] tokens, apart for each [`Job::salt`].
+pub fn prefix_marks(tokens: &[u32], salt: u64) -> Vec<u64> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut out = Vec::with_capacity(tokens.len() / MARK);
     for (i, &t) in tokens.iter().enumerate() {
@@ -89,7 +89,7 @@ pub fn prefix_marks(tokens: &[u32]) -> Vec<u64> {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
         if (i + 1) % MARK == 0 {
-            out.push(h);
+            out.push(h ^ salt);
         }
     }
     out
@@ -179,6 +179,8 @@ pub struct Job {
     pub halt: Arc<AtomicBool>,
     pub tx: Sender<Event>,
     pub trace: Option<RequestTrace>,
+    /// Only states kept from jobs of the same salt are reused for it: how long its prefill takes tells nothing of the others' prompts.
+    pub salt: u64,
     /// Q4-25: its class, its prompt's [`prefix_marks`], when it was queued and how often it gave way.
     pub class: Class,
     pub marks: Vec<u64>,
@@ -192,15 +194,16 @@ pub struct Job {
 }
 
 impl Job {
-    /// Q4-25: the scheduling fields of a new job of `class` with `prompt`.
-    pub fn sched(class: Class, prompt: &[u32]) -> (Class, Vec<u64>, Instant, u32) {
-        (class, prefix_marks(prompt), Instant::now(), 0)
+    /// Q4-25: the scheduling fields of a new job of `class` with `prompt` and `salt`.
+    pub fn sched(class: Class, prompt: &[u32], salt: u64) -> (Class, Vec<u64>, Instant, u32) {
+        (class, prefix_marks(prompt, salt), Instant::now(), 0)
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(prompt: Vec<u32>) -> Self {
-        let (class, marks, queued, yields) = Self::sched(Class::Interactive, &prompt);
+        let (class, marks, queued, yields) = Self::sched(Class::Interactive, &prompt, 0);
         Job {
+            salt: 0,
             prompt,
             max_tokens: 1,
             stop_ids: vec![],
@@ -655,6 +658,7 @@ mod queue_tests {
     fn job(token: u32) -> Job {
         Job {
             prompt: vec![token],
+            salt: 0,
             max_tokens: 1,
             stop_ids: vec![],
             use_draft: false,
@@ -778,13 +782,14 @@ mod sched_tests {
         let a: Vec<u32> = (0..5000).collect();
         let mut b = a[..3000].to_vec();
         b.extend(9000..9500u32);
-        let ma = prefix_marks(&a);
+        let ma = prefix_marks(&a, 0);
+        assert!(prefix_marks(&a, 7).iter().all(|m| !ma.contains(m)));
         assert_eq!(ma.len(), 4);
-        assert_eq!(prefix_marks(&b)[..2], ma[..2]);
-        assert_ne!(prefix_marks(&b)[2], ma[2]);
+        assert_eq!(prefix_marks(&b, 0)[..2], ma[..2]);
+        assert_ne!(prefix_marks(&b, 0)[2], ma[2]);
         let known: HashSet<u64> = ma.iter().copied().collect();
         let mut j = Job::new_for_test(b.clone());
-        j.marks = prefix_marks(&b);
+        j.marks = prefix_marks(&b, 0);
         // b shares 3000 tokens with a; the marks at 1024 and 2048 match, the one at 3072 does not.
         assert_eq!(j.cost(&known), 3500 - 2048);
         assert_eq!(j.cost(&HashSet::new()), 3500);

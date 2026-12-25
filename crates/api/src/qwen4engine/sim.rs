@@ -11,7 +11,7 @@ use astral_core::{AstralError, Result};
 use astral_model::qwen4::hostpark::{Arena, Extent, ALIGN};
 use astral_model::qwen4::session::{RunId, Runs};
 use prefix::{Chain, Held, PrefixCache};
-use residency::{admit, back_from_host, begin, end_turns, move_along, prepare, runs, settle_aside, write_ahead, HostTier, Park, Place, Tier};
+use residency::{admit, back_from_host, begin, end_turns, move_along, prepare, runs, settle_aside, settle_left, write_ahead, HostTier, Park, Place, Tier};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -399,9 +399,13 @@ impl Session {
     fn cur_mut(&mut self) -> &mut StateSlot {
         self.cur.as_mut().unwrap()
     }
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Result<()> {
         let nth = self.nth;
         self.cur_mut().settle(nth);
+        Ok(())
+    }
+    fn lacks(&self) -> bool {
+        self.cur().lacks.is_some()
     }
     /// The boundary and the run as fields of the session, where the prefix cache reads them.
     fn shown(&mut self) {
@@ -425,7 +429,7 @@ impl Session {
             self.poisoned = true;
             return Err(e);
         }
-        self.settle();
+        self.settle()?;
         if !std::mem::take(&mut self.joined) {
             self.nth += 1;
         }
@@ -454,7 +458,7 @@ impl Session {
 
     fn checkpoint(&mut self, ck: &mut Option<Checkpoint>) -> Result<()> {
         self.usable()?;
-        self.settle();
+        self.settle()?;
         let c = ck.get_or_insert_with(|| self.pooled_checkpoint().unwrap_or(Checkpoint { pos: 0, run: RunId::NONE, rec: Vec::new(), _mem: Blocks::none(&self.free) }));
         c.rec.clone_from(&self.cur().rec);
         (c.pos, c.run) = (self.cur().pos, self.cur().run);
@@ -514,7 +518,7 @@ impl Session {
         if self.poisoned {
             self.cur_mut().lacks = None;
         }
-        self.settle();
+        self.settle()?;
         let mut old = self.cur.replace(sl).unwrap();
         old.trim(old.pos as usize);
         self.poisoned = false;
@@ -565,7 +569,7 @@ impl Session {
     }
     fn park_host_direct(&mut self, chain: Option<&Checkpoint>, hs: &mut HostStore) -> Result<Option<HostParked>> {
         self.usable()?;
-        self.settle();
+        self.settle()?;
         self.out(self.cur(), chain, hs, true)
     }
     fn mv(&self, sl: &StateSlot, h: &HostParked) -> HostMove {
@@ -650,8 +654,18 @@ struct Backend {
     pc: Option<PrefixCache>,
     park: Option<Park>,
     turns: Option<Turns>,
-    ended: Vec<(Vec<u32>, std::result::Result<&'static str, String>)>,
+    ended: Vec<Ended>,
     how: Vec<(&'static str, usize)>,
+}
+
+/// A request that is over: its prompt and answer, how many of the prompt's tokens it did not compute, and for whom.
+struct Ended {
+    said: Vec<u32>,
+    reused: usize,
+    salt: u64,
+    /// Which one it was to start.
+    id: u64,
+    result: std::result::Result<&'static str, String>,
 }
 
 struct Active {
@@ -713,11 +727,11 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
     }
     b.how.push((a.st.park, a.st.suspends.0));
     let said = a.job.prompt.iter().chain(&a.st.tokens).copied().collect();
-    b.ended.push((said, result.map_err(|e| e.to_string())));
+    b.ended.push(Ended { said, reused: a.st.reused, salt: a.job.salt, id: a.id, result: result.map_err(|e| e.to_string()) });
 }
 
 fn drop_turn(b: &mut Backend, a: Active, result: Result<&'static str>) {
-    b.ended.push((a.job.prompt, result.map_err(|e| e.to_string())));
+    b.ended.push(Ended { said: a.job.prompt, reused: 0, salt: a.job.salt, id: a.id, result: result.map_err(|e| e.to_string()) });
 }
 
 fn after_job(b: &mut Backend, _: &JobReceiver) {
@@ -751,6 +765,9 @@ impl Rng {
 struct Seen {
     requests: usize,
     merged: usize,
+    /// Shared rounds without a request on the session's own state.
+    without: usize,
+    reused: usize,
     /// How they started ([`Stats::park`]), and how often one gave way to the host.
     how: std::collections::BTreeMap<&'static str, usize>,
     suspended: usize,
@@ -813,23 +830,25 @@ impl World {
     /// A request: a conversation that ended goes on (or an earlier turn of it is asked again), or a new one of one of three clients.
     fn ask(&mut self, clients: &[Vec<u32>]) {
         let r = self.rng.clone();
-        let old = (!self.b.ended.is_empty() && r.below(3) > 0).then(|| self.b.ended[self.b.ended.len() - 1 - r.below(self.b.ended.len().min(8))].0.clone());
-        let (mut prompt, anchors) = match old {
-            Some(mut p) if p.len() < 14 * ROWS => {
+        let old = (!self.b.ended.is_empty() && r.below(3) > 0).then(|| &self.b.ended[self.b.ended.len() - 1 - r.below(self.b.ended.len().min(8))]).map(|e| (e.said.clone(), e.salt));
+        let (mut prompt, anchors, salt) = match old {
+            Some((mut p, salt)) if p.len() < 14 * ROWS => {
                 if r.below(4) == 0 {
                     p.truncate(1 + r.below(p.len()));
                 }
-                (p, Vec::new())
+                // Now and then someone else has the same conversation.
+                (p, Vec::new(), if r.below(6) == 0 { 1 - salt } else { salt })
             }
             _ => {
                 let c = &clients[r.below(clients.len())];
-                (c.clone(), vec![c.len()])
+                (c.clone(), vec![c.len()], r.below(2) as u64)
             }
         };
         prompt.extend(r.tokens(1 + r.below(if r.below(4) == 0 { 6000 } else { 600 })));
         let mut job = Job::new_for_test(prompt);
         job.class = if r.below(2) == 0 { Class::Interactive } else { Class::Background };
         job.anchors = anchors;
+        job.salt = salt;
         job.max_tokens = 1 + r.below(if r.below(3) == 0 { 5000 } else { 400 });
         self.seen.requests += 1;
         self.rx.0.borrow_mut().push_back(job);
@@ -847,7 +866,7 @@ impl World {
             b.s.launch(&a.job.prompt[p.at..end])?;
             p.at = end;
             if stop == Some(end) {
-                park.store(&mut b.s, &a.job.prompt[..end])?;
+                park.store(&mut b.s, &a.job.prompt[..end], a.job.salt)?;
             } else if end < len && rng.below(2) == 0 {
                 pc.mark(&mut b.s, &a.job.prompt[..end], false)?;
             }
@@ -864,6 +883,9 @@ impl World {
         }
         let t = rng.tokens(n);
         b.s.launch(&t)?;
+        // As a verify leaves it: the next one makes the updates up, unless something needs them before.
+        let nth = b.s.nth;
+        b.s.cur_mut().lacks = Some(nth);
         a.st.tokens.extend(t);
         Self::whole(a, &b.s.cur().rec);
         Ok((a.st.tokens.len() == a.job.max_tokens).then_some("stop"))
@@ -871,6 +893,33 @@ impl World {
 
     fn whole(a: &Active, rec: &[u32]) {
         assert!(rec.iter().eq(a.job.prompt.iter().chain(&a.st.tokens)), "a decode on another conversation's state");
+    }
+
+    /// The rows of the requests beside the session in a shared round.
+    fn beside(b: &Backend, run: &mut [Active], rng: &Rng, seen: &mut Seen) {
+        for a in run.iter_mut().filter(|a| matches!(a.ph, Phase::Decode)) {
+            let (n, left) = (1 + rng.below(4), a.job.max_tokens - a.st.tokens.len());
+            if let Place::Aside(k) = &mut a.place
+                && n < left
+                && k.slot.pos() as usize + n <= k.slot.rows.n * ROWS
+            {
+                let t = rng.tokens(n);
+                k.slot.launch(&t);
+                k.slot.lacks = Some(b.s.nth);
+                a.st.tokens.extend(t);
+                assert!(k.slot.rec.iter().eq(a.job.prompt.iter().chain(&a.st.tokens)), "a shared round on another conversation's state");
+                seen.merged += 1;
+            }
+        }
+    }
+
+    /// Every request went on only from tokens that an earlier one of its own salt had said.
+    fn apart(&self) {
+        let of = &self.b.ended;
+        for e in of.iter().filter(|e| e.reused > 0) {
+            let known = of.iter().any(|o| o.id < e.id && o.salt == e.salt && o.said.starts_with(&e.said[..e.reused]));
+            assert!(known, "{} tokens reused that only others said", e.reused);
+        }
     }
 
     /// The engine's loop (`serve_turns`), once.
@@ -899,27 +948,22 @@ impl World {
             move_along(b, rx, run, f64::INFINITY);
             return;
         }
+        // Now and then the ones beside the session share a round without a request of its own there.
+        if rng.below(4) == 0 && !run.iter().any(|a| matches!(a.place, Place::Here)) {
+            settle_left(b, run).and_then(|()| settle_aside(b, run)).unwrap();
+            b.s.nth += 1;
+            Self::beside(b, run, rng, seen);
+            seen.without += 1;
+            return;
+        }
         let id = ids[rng.below(ids.len())];
         if let Some((_, prefill)) = prepare(b, rx, run, id) {
             let r = settle_aside(b, run);
             // Now and then the others that decode share the round: their states are written beside the session's.
             if !prefill && r.is_ok() && rng.below(3) == 0 {
-                b.s.settle();
+                b.s.settle().unwrap();
                 (b.s.nth, b.s.joined) = (b.s.nth + 1, true);
-                for a in run.iter_mut().filter(|a| matches!(a.ph, Phase::Decode)) {
-                    let (n, left) = (1 + rng.below(4), a.job.max_tokens - a.st.tokens.len());
-                    if let Place::Aside(k) = &mut a.place
-                        && n < left
-                        && k.slot.pos() as usize + n <= k.slot.rows.n * ROWS
-                    {
-                        let t = rng.tokens(n);
-                        k.slot.launch(&t);
-                        k.slot.lacks = Some(b.s.nth);
-                        a.st.tokens.extend(t);
-                        assert!(k.slot.rec.iter().eq(a.job.prompt.iter().chain(&a.st.tokens)), "a shared round on another conversation's state");
-                        seen.merged += 1;
-                    }
-                }
+                Self::beside(b, run, rng, seen);
             }
             let a = run.iter_mut().find(|a| a.id == id).unwrap();
             assert!(matches!(a.place, Place::Here));
@@ -1012,7 +1056,7 @@ impl World {
             w.check();
         }
         assert!(w.run.is_empty(), "requests that never end: {}", w.run.len());
-        for e in w.b.ended.iter().filter_map(|e| e.1.as_ref().err()) {
+        for e in w.b.ended.iter().filter_map(|e| e.result.as_ref().err()) {
             w.seen.failed += 1;
             *w.seen.why.entry(e.clone()).or_default() += 1;
         }
@@ -1022,6 +1066,8 @@ impl World {
         }
         w.seen.faults = w.b.s.faults.hits.get();
         assert_eq!(w.b.ended.len(), w.seen.requests, "a request without an end");
+        w.apart();
+        w.seen.reused = w.b.ended.iter().filter(|e| e.reused > 0).count();
         w.seen
     }
 }
@@ -1037,13 +1083,15 @@ fn random_requests_always_go_on_from_their_own_state() {
         let s = std::panic::catch_unwind(|| World::play(seed, 0, 1500)).unwrap_or_else(|_| panic!("seed {seed}"));
         all.requests += s.requests;
         all.merged += s.merged;
+        all.without += s.without;
+        all.reused += s.reused;
         all.failed += s.failed;
         all.suspended += s.suspended;
         s.why.into_iter().for_each(|(k, n)| *all.why.entry(k).or_default() += n);
         s.how.into_iter().for_each(|(k, n)| *all.how.entry(k).or_default() += n);
     }
     eprintln!("{all:?}");
-    assert!(all.requests > 1000 && all.merged > 1000 && all.suspended > 10);
+    assert!(all.requests > 1000 && all.merged > 1000 && all.without > 20 && all.suspended > 10);
     // Only a host tier too small for the others may turn a request away.
     assert!(all.why.keys().all(|w| w.ends_with("the KV pool has no room for the request")) && all.failed * 100 < all.requests, "{:?}", all.why);
 }
