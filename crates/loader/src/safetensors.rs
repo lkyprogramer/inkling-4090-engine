@@ -21,7 +21,59 @@ pub(crate) fn validate_shard_filename(name: &str) -> bool {
 }
 
 fn bad(m: String) -> AstralError {
-    AstralError::Invalid(format!("safetensors: {m}"))
+    AstralError::Invalid(format!("safetensors: {}", astral_core::printable_error(&m)))
+}
+
+/// Largest header, and index file of a set, as in the reference implementation.
+const MAX_HEADER: u64 = 100_000_000;
+
+/// A set's index file, unless it is too large to be one.
+pub(crate) fn read_index(path: &Path) -> Result<Vec<u8>> {
+    let n = std::fs::metadata(path)?.len();
+    if n > MAX_HEADER {
+        return Err(bad(format!("{}: an index of {n} bytes", path.display())));
+    }
+    Ok(std::fs::read(path)?)
+}
+
+/// A header's entry of one tensor.
+#[derive(serde::Deserialize)]
+struct Entry {
+    dtype: String,
+    shape: Vec<u64>,
+    data_offsets: (u64, u64),
+}
+
+/// A header, read straight into its entries: a JSON tree of it could take many times its size.
+#[derive(Default)]
+struct Header {
+    metadata: BTreeMap<String, String>,
+    entries: BTreeMap<String, Entry>,
+}
+
+impl<'de> serde::Deserialize<'de> for Header {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Header;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of tensors")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> std::result::Result<Header, A::Error> {
+                let mut h = Header::default();
+                while let Some(name) = m.next_key::<String>()? {
+                    if name == "__metadata__" {
+                        h.metadata = m.next_value::<Option<BTreeMap<String, String>>>()?.unwrap_or_default();
+                    } else {
+                        let e = m.next_value().map_err(|e| serde::de::Error::custom(format!("{name}: {e}")))?;
+                        h.entries.insert(name, e);
+                    }
+                }
+                Ok(h)
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,30 +105,16 @@ impl Safetensors {
         let mut lenb = [0u8; 8];
         file.read_exact_at(&mut lenb, 0)?;
         let hlen = u64::from_le_bytes(lenb);
-        if hlen > 512 << 20 || 8 + hlen > size {
+        if hlen > MAX_HEADER || 8 + hlen > size {
             return Err(bad(format!("header of {hlen} bytes does not fit a {size}-byte file")));
         }
         let mut hb = vec![0u8; hlen as usize];
         file.read_exact_at(&mut hb, 8)?;
-        let h: serde_json::Value = serde_json::from_slice(&hb).map_err(|e| bad(format!("header JSON: {e}")))?;
-        let obj = h.as_object().ok_or_else(|| bad("header is not an object".into()))?;
+        let Header { metadata, entries } = serde_json::from_slice(&hb).map_err(|e| bad(format!("header JSON: {e}")))?;
+        drop(hb);
         let base = 8 + hlen;
         let mut tensors = BTreeMap::new();
-        let mut metadata = BTreeMap::new();
-        for (name, v) in obj {
-            if name == "__metadata__" {
-                if let Some(m) = v.as_object() {
-                    for (k, x) in m {
-                        metadata.insert(k.clone(), x.as_str().unwrap_or_default().to_string());
-                    }
-                }
-                continue;
-            }
-            let dtype = v["dtype"].as_str().ok_or_else(|| bad(format!("{name}: no dtype")))?.to_string();
-            let shape: Vec<u64> = v["shape"].as_array().ok_or_else(|| bad(format!("{name}: no shape")))?.iter().map(|x| x.as_u64().unwrap_or(u64::MAX)).collect();
-            let off = v["data_offsets"].as_array().ok_or_else(|| bad(format!("{name}: no data_offsets")))?;
-            let (a, b) = (off.first().and_then(|x| x.as_u64()), off.get(1).and_then(|x| x.as_u64()));
-            let (Some(a), Some(b)) = (a, b) else { return Err(bad(format!("{name}: bad data_offsets"))) };
+        for (name, Entry { dtype, shape, data_offsets: (a, b) }) in entries {
             if a > b || base.checked_add(b).is_none_or(|end| end > size) || shape.contains(&u64::MAX) {
                 return Err(bad(format!("{name}: data [{a}, {b}) outside the file")));
             }
@@ -92,7 +130,7 @@ impl Safetensors {
             if n.checked_mul(esize) != Some(b - a) {
                 return Err(bad(format!("{name}: {} bytes for {n} x {dtype}", b - a)));
             }
-            tensors.insert(name.clone(), StTensor { name: name.clone(), dtype, shape, offset, len: b - a });
+            tensors.insert(name.clone(), StTensor { name, dtype, shape, offset, len: b - a });
         }
         Ok(Self { file, tensors, metadata })
     }
@@ -217,6 +255,31 @@ mod tests {
         let hdr = serde_json::json!({"t": {"dtype": "F32", "shape": [1u64 << 62], "data_offsets": [0, 0]}}).to_string();
         let f = write_raw("bytes-overflow", hdr.as_bytes(), &[]);
         assert_invalid(Safetensors::open(&f.0).err().expect("open must fail"));
+    }
+
+    #[test]
+    fn reads_metadata_and_names_a_bad_entry() {
+        let hdr = r#"{"__metadata__":{"format":"pt"},"t":{"dtype":"U8","shape":[2],"data_offsets":[0,2],"more":[1]}}"#;
+        let f = write_raw("metadata", hdr.as_bytes(), &[1, 2]);
+        let st = Safetensors::open(&f.0).unwrap();
+        assert_eq!((st.metadata["format"].as_str(), st.tensor("t").unwrap().shape.as_slice()), ("pt", &[2u64][..]));
+        for (i, hdr) in [r#"{"aDEL":{"dtype":"U8","shape":[-1],"data_offsets":[0,1]}}"#, r#"{"aDEL":{"shape":[1],"data_offsets":[0,1]}}"#, "[]"].iter().enumerate() {
+            let f = write_raw(&format!("bad-entry-{i}"), hdr.replace("DEL", "\x7f").as_bytes(), &[1]);
+            let e = Safetensors::open(&f.0).err().expect("open must fail");
+            assert!(!e.to_string().contains('\x7f'), "{e}");
+            assert_invalid(e);
+        }
+    }
+
+    #[test]
+    fn rejects_a_header_past_the_limit() {
+        let t = TempFile(std::env::temp_dir().join(format!("astral-st-long-{}.safetensors", std::process::id())));
+        let f = File::create(&t.0).unwrap();
+        // A sparse file: nothing of it may be read into memory.
+        f.set_len(MAX_HEADER + 100).unwrap();
+        f.write_all_at(&(MAX_HEADER + 1).to_le_bytes(), 0).unwrap();
+        assert_invalid(Safetensors::open(&t.0).err().expect("open must fail"));
+        assert_invalid(read_index(&t.0).err().expect("an index of that size"));
     }
 
     #[test]

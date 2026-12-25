@@ -4,7 +4,7 @@
 //! launching; device-side indices (token, position) are clamped by the kernels.
 
 use crate::ops::QAct;
-use crate::KernelRegistry;
+use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, Function, LaunchConfig, Stream};
 
@@ -131,9 +131,9 @@ impl QwenOps {
 
     /// `out[t] = table[token[t]]` from a BF16 table of `rows x dim`.
     pub fn embed(&self, s: &Stream, table: &impl Dev<u16>, rows: u32, dim: u32, token: &impl Dev<i32>, out: &mut impl DevMut<f32>, ntok: u32) -> Result<()> {
-        need("embed table", table.dlen(), (rows * dim) as usize)?;
+        need("embed table", table.dlen(), product(&[rows, dim]))?;
         need("embed token", token.dlen(), ntok as usize)?;
-        need("embed out", out.dlen(), (ntok * dim) as usize)?;
+        need("embed out", out.dlen(), product(&[ntok, dim]))?;
         let (mut pt, mut pk, mut po, mut d, mut r) = (table.dptr(), token.dptr(), out.dptr(), dim, rows);
         let mut p = [param(&mut pt), param(&mut pk), param(&mut po), param(&mut d), param(&mut r)];
         Self::go(&self.embed, s, LaunchConfig { grid: (ntok, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
@@ -315,7 +315,7 @@ impl QwenOps {
         if ntok == 0 || z_stride < (vh * dv) as usize {
             return Err(invalid("gated_norm: need tokens > 0 and z_stride >= vh * dv".into()));
         }
-        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + (vh * dv) as usize)?;
+        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + product(&[vh, dv]))?;
         need("gated_norm w", w.dlen(), dv as usize)?;
         let (mut pq, mut pd, mut ph) = qa.planes_for(ntok)?;
         let (mut px, mut pz, mut zs, mut pw, mut v, mut d, mut e) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), vh, dv, eps);
@@ -355,10 +355,10 @@ impl QwenOps {
         need("attn qkv", qkv.dlen(), (nt - 1) * row_stride + width)?;
         need("attn q norm", qn.dlen(), hd as usize)?;
         need("attn k norm", kn.dlen(), hd as usize)?;
-        need("attn q out", q_out.dlen(), nt * (heads * hd) as usize)?;
-        need("attn gate out", gate_out.dlen(), nt * (heads * hd) as usize)?;
-        need("attn k cache", kc.dlen(), (capacity * kvh * hd) as usize)?;
-        need("attn v cache", vc.dlen(), (capacity * kvh * hd) as usize)?;
+        need("attn q out", q_out.dlen(), nt * product(&[heads, hd]))?;
+        need("attn gate out", gate_out.dlen(), nt * product(&[heads, hd]))?;
+        need("attn k cache", kc.dlen(), product(&[capacity, kvh, hd]))?;
+        need("attn v cache", vc.dlen(), product(&[capacity, kvh, hd]))?;
         need("attn pos", pos.dlen(), 1)?;
         let kp = qkv.dptr() + (2 * heads * hd) as u64 * 4;
         let vp = kp + (kvh * hd) as u64 * 4;
@@ -409,11 +409,11 @@ impl QwenOps {
             return Err(invalid(format!("attention: heads {heads} kv {kvh} splits {max_splits}")));
         }
         let nt = ntok as usize;
-        need("attn q", q.dlen(), nt * (heads * ATTN_HD) as usize)?;
-        need("attn k cache", kc.dlen(), (capacity * kvh * ATTN_HD) as usize)?;
-        need("attn v cache", vc.dlen(), (capacity * kvh * ATTN_HD) as usize)?;
+        need("attn q", q.dlen(), nt * product(&[heads, ATTN_HD]))?;
+        need("attn k cache", kc.dlen(), product(&[capacity, kvh, ATTN_HD]))?;
+        need("attn v cache", vc.dlen(), product(&[capacity, kvh, ATTN_HD]))?;
         need("attn work", work.dlen(), attn_workspace(ntok, heads, max_splits))?;
-        need("attn out", out.dlen(), nt * (heads * ATTN_HD) as usize)?;
+        need("attn out", out.dlen(), nt * product(&[heads, ATTN_HD]))?;
         need("attn pos", pos.dlen(), 1)?;
         let (mut pq, mut pk, mut pv, mut pw, mut pp, mut hh, mut kk, mut cap, mut ms) = (q.dptr(), kc.dptr(), vc.dptr(), work.dptr(), pos.dptr(), heads, kvh, capacity, max_splits);
         let mut sc = 1.0f32 / (ATTN_HD as f32).sqrt();
@@ -471,10 +471,10 @@ impl QwenOps {
             return Err(invalid(format!("attention prefill: heads {heads} kv {kvh}")));
         }
         let nt = ntok as usize;
-        need("attn q", q.dlen(), nt * (heads * ATTN_HD) as usize)?;
-        need("attn k cache", kc.dlen(), (capacity * kvh * ATTN_HD) as usize)?;
-        need("attn v cache", vc.dlen(), (capacity * kvh * ATTN_HD) as usize)?;
-        need("attn out", out.dlen(), nt * (heads * ATTN_HD) as usize)?;
+        need("attn q", q.dlen(), nt * product(&[heads, ATTN_HD]))?;
+        need("attn k cache", kc.dlen(), product(&[capacity, kvh, ATTN_HD]))?;
+        need("attn v cache", vc.dlen(), product(&[capacity, kvh, ATTN_HD]))?;
+        need("attn out", out.dlen(), nt * product(&[heads, ATTN_HD]))?;
         need("attn pos", pos.dlen(), 1)?;
         let (mut pq, mut pk, mut pv, mut po, mut pp, mut n, mut hh, mut kk, mut cap) = (q.dptr(), kc.dptr(), vc.dptr(), out.dptr(), pos.dptr(), ntok, heads, kvh, capacity);
         let mut sc = 1.0f32 / (ATTN_HD as f32).sqrt();

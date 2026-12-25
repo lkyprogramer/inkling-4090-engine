@@ -6,7 +6,7 @@
 //! `astral_model::qwen4::{reference, gdn_ref, qsa_ref, model_ref}`.
 
 use crate::ops::{GemvMatrix, GemvType, QAct};
-use crate::KernelRegistry;
+use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, DevicePtr, Function, LaunchConfig, Stream};
 
@@ -87,7 +87,7 @@ pub fn sparse_max_splits(max_kept: u32) -> u32 {
 
 /// Floats of sparse-reader workspace.
 pub fn sparse_workspace(ntok: u32, heads: u32, max_splits: u32) -> usize {
-    ntok as usize * (heads * max_splits * (Q4_HD + 2)) as usize
+    product(&[ntok, heads, max_splits, Q4_HD + 2])
 }
 
 pub struct Qwen4Ops {
@@ -642,7 +642,7 @@ impl Qwen4Ops {
         ntok: u32,
     ) -> Result<()> {
         Self::check_match(u.dlen(), u_stride, r.dlen(), r_stride, group, groups, ntok)?;
-        need("rms_match y", y.dlen(), (ntok as usize - 1) * y_stride + (group * groups) as usize)?;
+        need("rms_match y", y.dlen(), (ntok as usize - 1) * y_stride + product(&[group, groups]))?;
         self.rms_match_raw(s, u.dptr(), u_stride, r.dptr(), r_stride, y.dptr(), y_stride, group, groups, eps, by_ref_only, ntok)
     }
 
@@ -725,8 +725,8 @@ impl Qwen4Ops {
     /// L4: f16 streams when `x` holds u16.
     pub fn embed_streams<T: DeviceCopy>(&self, s: &Stream, e: &impl Dev<u16>, x: &mut impl DevMut<T>, hidden: u32, streams: u32, ntok: u32) -> Result<()> {
         let xb = f16_streams::<T>("embed_streams")?;
-        need("embed rows", e.dlen(), (ntok * hidden) as usize)?;
-        need("embed streams", x.dlen(), (ntok * streams * hidden) as usize)?;
+        need("embed rows", e.dlen(), product(&[ntok, hidden]))?;
+        need("embed streams", x.dlen(), product(&[ntok, streams, hidden]))?;
         let (mut pe, mut px, mut h, mut st) = (e.dptr(), x.dptr(), hidden, streams);
         let mut p = [param(&mut pe), param(&mut px), param(&mut h), param(&mut st)];
         Self::go(if xb { &self.embed_streams_h } else { &self.embed_streams }, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
@@ -930,7 +930,7 @@ impl Qwen4Ops {
         if ntok == 0 {
             return Err(invalid("qwen4 hc_inject_inv: no tokens".into()));
         }
-        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject x", x.dlen(), nt * product(&[streams, hidden]))?;
         need("inject y", y.dlen(), nt * hidden as usize)?;
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         need("inject inv", inv.dlen(), nt * streams as usize)?;
@@ -968,11 +968,11 @@ impl Qwen4Ops {
         if ntok == 0 || sg_stride == 0 {
             return Err(invalid("qwen4 moe_combine_inject_inv: need tokens and a shared-gate stride".into()));
         }
-        need("combine y", y.dlen(), nt * (k * hidden) as usize)?;
+        need("combine y", y.dlen(), nt * product(&[k, hidden]))?;
         need("combine w", w.dlen(), nt * k as usize)?;
         need("combine shared", sy.dlen(), nt * hidden as usize)?;
         need("combine shared gate", sg.dlen(), (nt - 1) * sg_stride + 1)?;
-        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject x", x.dlen(), nt * product(&[streams, hidden]))?;
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         need("inject inv", inv.dlen(), nt * streams as usize)?;
         let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
@@ -1010,7 +1010,7 @@ impl Qwen4Ops {
     pub fn hc_inject<T: DeviceCopy>(&self, s: &Stream, x: &mut impl DevMut<T>, y: &impl Dev<f32>, inj: &impl Dev<f32>, streams: u32, hidden: u32, ntok: u32) -> Result<()> {
         let xb = f16_streams::<T>("hc_inject")?;
         let nt = ntok as usize;
-        need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
+        need("inject x", x.dlen(), nt * product(&[streams, hidden]))?;
         need("inject y", y.dlen(), nt * hidden as usize)?;
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         let (mut px, mut py, mut pj, mut st, mut h) = (x.dptr(), y.dptr(), inj.dptr(), streams, hidden);
@@ -1132,7 +1132,7 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 gated_norm: dv {dv} z_stride {z_stride}")));
         }
         need("gated_norm x", x.dlen(), n)?;
-        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + (vh * dv) as usize)?;
+        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + product(&[vh, dv]))?;
         need("gated_norm w", w.dlen(), dv as usize)?;
         need("gated_norm y", y.dlen(), n)?;
         let (mut px, mut pz, mut zs, mut pw, mut py, mut v, mut d, mut e, mut kind) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), y.dptr(), vh, dv, eps, gate as u32);
@@ -1162,7 +1162,7 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 gated_norm_q8: dv {dv} z_stride {z_stride}, activations k {}", out.k)));
         }
         need("gated_norm x", x.dlen(), n)?;
-        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + (vh * dv) as usize)?;
+        need("gated_norm z", z.dlen(), (ntok as usize - 1) * z_stride + product(&[vh, dv]))?;
         need("gated_norm w", w.dlen(), dv as usize)?;
         let (pq, pd, _) = out.planes_for(ntok)?;
         let (mut px, mut pz, mut zs, mut pw, mut q, mut d_, mut v, mut d, mut e, mut kind) = (x.dptr(), z.dptr(), z_stride as u32, w.dptr(), pq, pd, vh, dv, eps, gate as u32);
@@ -1221,12 +1221,12 @@ impl Qwen4Ops {
         need("idx qk", qk.dlen(), (nt - 1) * row_stride + off + w)?;
         need("idx q norm", qn.dlen(), idim as usize)?;
         need("idx k norm", kn.dlen(), idim as usize)?;
-        need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
+        need("idx qi", qi.dlen(), nt * product(&[ih, idim]))?;
         let ring = (raw.dlen() / idim as usize).min(u32::MAX as usize) as u32;
         if ring < capacity.min(ntok + c - 1) {
             return Err(invalid(format!("qwen4 idx_prep: raw key ring of {ring} rows; a launch of {ntok} needs {} (or the capacity {capacity})", ntok + c - 1)));
         }
-        need("idx block keys", bkeys.dlen(), (capacity / c * idim) as usize)?;
+        need("idx block keys", bkeys.dlen(), product(&[capacity / c, idim]))?;
         need("idx pos", pos.dlen(), 1)?;
         let (mut pq, mut rs, mut of, mut pqn, mut pqi, mut pr, mut pp, mut h, mut d, mut ro, mut th, mut e, mut cap) =
             (qk.dptr(), row_stride as u32, off as u32, qn.dptr(), qi.dptr(), raw.dptr(), pos.dptr(), ih, idim, rot, theta, eps, capacity);
@@ -1278,8 +1278,8 @@ impl Qwen4Ops {
         if ntok == 0 || nbmax == 0 || k == 0 || idim == 0 {
             return Err(invalid(format!("qwen4 idx_select: nbmax {nbmax} k {k}")));
         }
-        need("idx qi", qi.dlen(), nt * (ih * idim) as usize)?;
-        need("idx block keys", bkeys.dlen(), (nbmax * idim) as usize)?;
+        need("idx qi", qi.dlen(), nt * product(&[ih, idim]))?;
+        need("idx block keys", bkeys.dlen(), product(&[nbmax, idim]))?;
         need("idx kept", kept.dlen(), nt * k as usize)?;
         need("idx nkept", nkept.dlen(), nt)?;
         let rows = (scores.dlen() / nbmax as usize).min(nt) as u32;
@@ -1377,11 +1377,11 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 attn_sparse: heads {heads} kv {kvh} c {c}")));
         }
         let max_splits = sparse_max_splits(k);
-        need("sparse q", q.dlen(), nt * (heads * Q4_HD) as usize)?;
-        need("sparse k cache", kc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
-        need("sparse v cache", vc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
+        need("sparse q", q.dlen(), nt * product(&[heads, Q4_HD]))?;
+        need("sparse k cache", kc.dlen(), product(&[capacity, kvh, Q4_HD]))?;
+        need("sparse v cache", vc.dlen(), product(&[capacity, kvh, Q4_HD]))?;
         need("sparse workspace", work.dlen(), sparse_workspace(ntok, heads, max_splits))?;
-        need("sparse out", out.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse out", out.dlen(), nt * product(&[heads, Q4_HD]))?;
         need("sparse kept", kept.dlen(), nt * k as usize)?;
         need("sparse nkept", nkept.dlen(), nt)?;
         let scale = 1.0 / (Q4_HD as f32).sqrt();
@@ -1444,12 +1444,12 @@ impl Qwen4Ops {
         need("attn8 qkv", qkv.dlen(), (nt - 1) * row_stride + width)?;
         need("attn8 q norm", qn.dlen(), hd as usize)?;
         need("attn8 k norm", kn.dlen(), hd as usize)?;
-        need("attn8 q out", q_out.dlen(), nt * (heads * hd) as usize)?;
-        need("attn8 gate out", gate_out.dlen(), nt * (heads * hd) as usize)?;
-        need("attn8 k cache", kc.dlen(), (capacity * kvh * hd) as usize)?;
-        need("attn8 v cache", vc.dlen(), (capacity * kvh * hd) as usize)?;
-        need("attn8 k scales", ks.dlen(), (capacity * kvh) as usize)?;
-        need("attn8 v scales", vs.dlen(), (capacity * kvh) as usize)?;
+        need("attn8 q out", q_out.dlen(), nt * product(&[heads, hd]))?;
+        need("attn8 gate out", gate_out.dlen(), nt * product(&[heads, hd]))?;
+        need("attn8 k cache", kc.dlen(), product(&[capacity, kvh, hd]))?;
+        need("attn8 v cache", vc.dlen(), product(&[capacity, kvh, hd]))?;
+        need("attn8 k scales", ks.dlen(), product(&[capacity, kvh]))?;
+        need("attn8 v scales", vs.dlen(), product(&[capacity, kvh]))?;
         need("attn8 pos", pos.dlen(), 1)?;
         let kp = qkv.dptr() + (2 * heads * hd) as u64 * 4;
         let vp = kp + (kvh * hd) as u64 * 4;
@@ -1509,13 +1509,13 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 attn_sparse8: heads {heads} kv {kvh} c {c}")));
         }
         let max_splits = sparse_max_splits(k);
-        need("sparse8 q", q.dlen(), nt * (heads * Q4_HD) as usize)?;
-        need("sparse8 k cache", kc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
-        need("sparse8 v cache", vc.dlen(), (capacity * kvh * Q4_HD) as usize)?;
-        need("sparse8 k scales", ks.dlen(), (capacity * kvh) as usize)?;
-        need("sparse8 v scales", vs.dlen(), (capacity * kvh) as usize)?;
+        need("sparse8 q", q.dlen(), nt * product(&[heads, Q4_HD]))?;
+        need("sparse8 k cache", kc.dlen(), product(&[capacity, kvh, Q4_HD]))?;
+        need("sparse8 v cache", vc.dlen(), product(&[capacity, kvh, Q4_HD]))?;
+        need("sparse8 k scales", ks.dlen(), product(&[capacity, kvh]))?;
+        need("sparse8 v scales", vs.dlen(), product(&[capacity, kvh]))?;
         need("sparse8 workspace", work.dlen(), sparse_workspace(ntok, heads, max_splits))?;
-        need("sparse8 out", out.dlen(), nt * (heads * Q4_HD) as usize)?;
+        need("sparse8 out", out.dlen(), nt * product(&[heads, Q4_HD]))?;
         need("sparse8 kept", kept.dlen(), nt * k as usize)?;
         need("sparse8 nkept", nkept.dlen(), nt)?;
         let scale = 1.0 / (Q4_HD as f32).sqrt();
@@ -1770,8 +1770,8 @@ impl Qwen4Ops {
 
     /// `xr[t * k + j] = x[t]` (rows of `dim`).
     pub fn rep_rows(&self, s: &Stream, x: &impl Dev<f32>, xr: &mut impl DevMut<f32>, dim: u32, k: u32, ntok: u32) -> Result<()> {
-        need("rep x", x.dlen(), (ntok * dim) as usize)?;
-        need("rep out", xr.dlen(), (ntok * k * dim) as usize)?;
+        need("rep x", x.dlen(), product(&[ntok, dim]))?;
+        need("rep out", xr.dlen(), product(&[ntok, k, dim]))?;
         let (mut px, mut pr, mut d, mut kk) = (x.dptr(), xr.dptr(), dim, k);
         let mut p = [param(&mut px), param(&mut pr), param(&mut d), param(&mut kk)];
         Self::go(&self.rep_rows, s, Self::cfg((dim.div_ceil(256), ntok * k, 1), 256, 0), &mut p)
@@ -1783,7 +1783,7 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 swiglu: n {n} stride {gu_stride}")));
         }
         need("swiglu in", gu.dlen(), (rows as usize - 1) * gu_stride + 2 * n as usize)?;
-        need("swiglu out", out.dlen(), (rows * n) as usize)?;
+        need("swiglu out", out.dlen(), product(&[rows, n]))?;
         let (mut pg, mut gs, mut nn, mut po) = (gu.dptr(), gu_stride as u32, n, out.dptr());
         let mut p = [param(&mut pg), param(&mut gs), param(&mut nn), param(&mut po)];
         Self::go(&self.swiglu, s, Self::cfg((n.div_ceil(256), rows, 1), 256, 0), &mut p)
@@ -1808,7 +1808,7 @@ impl Qwen4Ops {
         if ntok == 0 || sg_stride == 0 {
             return Err(invalid("qwen4 moe_combine: need tokens and a shared-gate stride".into()));
         }
-        need("combine y", y.dlen(), nt * (k * dim) as usize)?;
+        need("combine y", y.dlen(), nt * product(&[k, dim]))?;
         need("combine w", w.dlen(), nt * k as usize)?;
         need("combine shared", sy.dlen(), nt * dim as usize)?;
         need("combine shared gate", sg.dlen(), (nt - 1) * sg_stride + 1)?;
@@ -1858,10 +1858,10 @@ impl Qwen4Ops {
         if nblk == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || window == 0 || rows < window + nblk || q_stride < heads * HD || !q_stride.is_multiple_of(4) {
             return Err(invalid(format!("qwen4 draft_attn: {nblk} rows, {heads} / {kv_heads} heads, window {window}, {rows} cache rows, q stride {q_stride}")));
         }
-        need("draft_attn q", q.dlen(), (nblk - 1) as usize * q_stride as usize + (heads * HD) as usize)?;
-        need("draft_attn kc", kc.dlen(), (rows * kv_heads * HD) as usize)?;
-        need("draft_attn vc", vc.dlen(), (rows * kv_heads * HD) as usize)?;
-        need("draft_attn out", out.dlen(), (nblk * heads * HD) as usize)?;
+        need("draft_attn q", q.dlen(), (nblk - 1) as usize * q_stride as usize + product(&[heads, HD]))?;
+        need("draft_attn kc", kc.dlen(), product(&[rows, kv_heads, HD]))?;
+        need("draft_attn vc", vc.dlen(), product(&[rows, kv_heads, HD]))?;
+        need("draft_attn out", out.dlen(), product(&[nblk, heads, HD]))?;
         need("draft_attn pos", pos.dlen(), 1)?;
         let (mut pq, mut qs, mut pk, mut pv, mut po, mut pp) = (q.dptr(), q_stride, kc.dptr(), vc.dptr(), out.dptr(), pos.dptr());
         let (mut h, mut kh, mut win, mut r, mut sc) = (heads, kv_heads, window, rows, 1.0f32 / (HD as f32).sqrt());
@@ -1899,11 +1899,11 @@ impl Qwen4Ops {
         if nblk == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || heads / kv_heads > 8 || window == 0 || rows < window + nblk || q_stride < heads * HD || !q_stride.is_multiple_of(4) {
             return Err(invalid(format!("qwen4 draft_attn_split: {nblk} rows, {heads} / {kv_heads} heads, window {window}, {rows} cache rows, q stride {q_stride}")));
         }
-        need("draft_attn_split q", q.dlen(), (nblk - 1) as usize * q_stride as usize + (heads * HD) as usize)?;
-        need("draft_attn_split kc", kc.dlen(), (rows * kv_heads * HD) as usize)?;
-        need("draft_attn_split vc", vc.dlen(), (rows * kv_heads * HD) as usize)?;
+        need("draft_attn_split q", q.dlen(), (nblk - 1) as usize * q_stride as usize + product(&[heads, HD]))?;
+        need("draft_attn_split kc", kc.dlen(), product(&[rows, kv_heads, HD]))?;
+        need("draft_attn_split vc", vc.dlen(), product(&[rows, kv_heads, HD]))?;
         need("draft_attn_split part", part.dlen(), Self::draft_attn_part_len(nblk, heads))?;
-        need("draft_attn_split out", out.dlen(), (nblk * heads * HD) as usize)?;
+        need("draft_attn_split out", out.dlen(), product(&[nblk, heads, HD]))?;
         need("draft_attn_split pos", pos.dlen(), 1)?;
         let (mut pq, mut qs, mut pk, mut pv, mut pw, mut pp) = (q.dptr(), q_stride, kc.dptr(), vc.dptr(), part.dptr(), pos.dptr());
         let (mut h, mut kh, mut win, mut r, mut sc) = (heads, kv_heads, window, rows, 1.0f32 / (HD as f32).sqrt());

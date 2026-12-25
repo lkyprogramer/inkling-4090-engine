@@ -49,6 +49,11 @@ pub struct DraftConfig {
     pub taps: Vec<usize>,
 }
 
+/// A draft's sliding window from its config. The kernels compute key positions with signed 32 bits.
+pub(crate) fn window(n: usize) -> Result<u32> {
+    u32::try_from(n).ok().filter(|&n| n <= 1 << 20).ok_or_else(|| bad(format!("a sliding window of {n} tokens")))
+}
+
 impl DraftConfig {
     fn df2_shell(c: &Df2Config) -> Self {
         Self { hidden: c.hidden, layers: 0, heads: 1, kv_heads: 1, inter: 32, rank: 32, eps: c.eps, theta: c.theta, window: c.window, block: c.block, local: Vec::new(), taps: c.taps.clone() }
@@ -74,7 +79,7 @@ impl DraftConfig {
             rank: u("markov_rank")?,
             eps: f("rms_norm_eps")?,
             theta: f("rope_theta")?,
-            window: u("sliding_window_size")? as u32,
+            window: window(u("sliding_window_size")?)?,
             block: u("block_size")?,
             local: (0..layers).map(|i| local_ids.contains(&i)).collect(),
             taps: list("target_layer_ids")?,
@@ -344,6 +349,9 @@ impl DraftWeights {
         let w_h = f32m(ctx, &slice(2 * r, d), 3 * r, d)?;
         let w_f = f32m(ctx, &slice(2 * r + d, d), 3 * r, d)?;
         let (w1h, w1s) = get("markov_head.markov_w1.weight")?;
+        if w1s.len() != 2 || w1s[1] != r as u64 || w1s[0] == 0 || w1s[0] > i32::MAX as u64 {
+            return Err(bad(format!("markov_w1 shape {w1s:?}, expected [rows, {r}]")));
+        }
         let w1_rows = w1s[0] as u32;
         let w1 = DeviceBuffer::from_slice(ctx, &w1h)?;
         bytes += w1.bytes() + w_s.bytes() + w_h.bytes() + w_f.bytes();

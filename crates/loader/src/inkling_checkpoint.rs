@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn bad(m: String) -> AstralError {
-    AstralError::Invalid(format!("inkling checkpoint: {m}"))
+    AstralError::Invalid(format!("inkling checkpoint: {}", astral_core::printable_error(&m)))
 }
 
 /// Layout change applied to an F32 tensor.
@@ -64,7 +64,7 @@ impl Source {
         let mut files: Vec<PathBuf> = Vec::new();
         let idx = dir.join("model.safetensors.index.json");
         if idx.exists() {
-            let j: Json = serde_json::from_slice(&std::fs::read(&idx)?).map_err(|e| bad(format!("{}: {e}", idx.display())))?;
+            let j: Json = serde_json::from_slice(&crate::safetensors::read_index(&idx)?).map_err(|e| bad(format!("{}: {e}", idx.display())))?;
             let map = j["weight_map"].as_object().ok_or_else(|| bad("index has no weight_map".into()))?;
             for (tensor_name, value) in map {
                 let f = value.as_str().ok_or_else(|| bad(format!("{tensor_name}: shard is not a string")))?;

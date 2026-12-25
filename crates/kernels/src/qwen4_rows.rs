@@ -8,7 +8,7 @@
 use crate::ops::QAct;
 use crate::qwen::{GdnShape, GDN_D};
 use crate::qwen4::{sparse_max_splits, sparse_workspace, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
-use crate::KernelRegistry;
+use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchConfig, Stream};
 
@@ -388,10 +388,10 @@ impl Qwen4Rows {
         need("idx qk", qk.dlen(), (n - 1) * stride + off + w)?;
         need("idx q norm", qn.dlen(), dim)?;
         need("idx k norm", kn.dlen(), dim)?;
-        need("idx qi", qi.dlen(), n * (x.heads * x.dim) as usize)?;
+        need("idx qi", qi.dlen(), n * product(&[x.heads, x.dim]))?;
         let ring = u32::try_from(raw.len / dim).map_err(|_| invalid("idx ring".into()))?;
         need("idx raw keys", ring as usize, x.capacity.min(ROWS_MAX as u32 + x.compress - 1) as usize)?;
-        need("idx block keys", bkeys.len, (x.capacity / x.compress * x.dim) as usize)?;
+        need("idx block keys", bkeys.len, product(&[x.capacity / x.compress, x.dim]))?;
         need("table", tab.dlen(), TABLE_WORDS)?;
         launch!(self.idx_store, s, (x.heads + 1, rows, 1), x.dim, 0;
             a = qk.dptr(), rs = stride as u32, of = off as u32, q = qn.dptr(), i = qi.dptr(), r = raw.off, t = tab.dptr(), h = x.heads, d = x.dim, ro = x.rotary, th = x.theta, e = x.eps, cap = x.capacity, rg = ring)?;
@@ -433,8 +433,8 @@ impl Qwen4Rows {
             return Err(invalid(format!("qwen4 rows idx_select: {x:?} k {k} rows {rows}")));
         }
         let nb = x.capacity / x.compress;
-        need("idx qi", qi.dlen(), n * (x.heads * x.dim) as usize)?;
-        need("idx block keys", bkeys.len, (nb * x.dim) as usize)?;
+        need("idx qi", qi.dlen(), n * product(&[x.heads, x.dim]))?;
+        need("idx block keys", bkeys.len, product(&[nb, x.dim]))?;
         need("idx scores", scores.dlen(), n * nb as usize)?;
         need("idx kept", kept.dlen(), Self::kept_rows(x, k, rows) * k as usize)?;
         need("idx nkept", nkept.dlen(), n)?;
@@ -482,8 +482,8 @@ impl Qwen4Rows {
         need("attn qkv", qkv.dlen(), (n - 1) * stride + width)?;
         need("attn q norm", qn.dlen(), hd as usize)?;
         need("attn k norm", kn.dlen(), hd as usize)?;
-        need("attn q out", q_out.dlen(), n * (a.heads * hd) as usize)?;
-        need("attn gate out", gate_out.dlen(), n * (a.heads * hd) as usize)?;
+        need("attn q out", q_out.dlen(), n * product(&[a.heads, hd]))?;
+        need("attn gate out", gate_out.dlen(), n * product(&[a.heads, hd]))?;
         Self::kv_need(kv, a)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
         let kp = qkv.dptr() + u64::from(2 * a.heads * hd) * 4;
@@ -524,15 +524,15 @@ impl Qwen4Rows {
             return Err(invalid(format!("qwen4 rows attn_sparse8: {a:?} c {compress} rows {rows}")));
         }
         let max_splits = sparse_max_splits(k);
-        need("sparse q", q.dlen(), n * (a.heads * Q4_HD) as usize)?;
+        need("sparse q", q.dlen(), n * product(&[a.heads, Q4_HD]))?;
         Self::kv_need(kv, a)?;
         need("sparse workspace", work.dlen(), sparse_workspace(rows, a.heads, max_splits))?;
-        need("sparse out", out.dlen(), n * (a.heads * Q4_HD) as usize)?;
+        need("sparse out", out.dlen(), n * product(&[a.heads, Q4_HD]))?;
         need("sparse kept", kept.dlen(), n * k as usize)?;
         need("sparse nkept", nkept.dlen(), n)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
         if let Some((gate, cnt)) = fuse {
-            need("sparse gates", gate.dlen(), n * (a.heads * Q4_HD) as usize)?;
+            need("sparse gates", gate.dlen(), n * product(&[a.heads, Q4_HD]))?;
             need("sparse counters", cnt.len(), n * a.heads as usize)?;
             if max_splits > 64 {
                 return Err(invalid(format!("qwen4 rows attention in one launch: {max_splits} splits")));
@@ -688,7 +688,7 @@ impl DraftRows {
         let (dst, ds, ring) = match to {
             PrepTo::Rows(p) => (p, stride, 0),
             PrepTo::Ring(o, ring) => {
-                need("draft ring", o.len, (ring * heads * HD) as usize)?;
+                need("draft ring", o.len, product(&[ring, heads, HD]))?;
                 (o.off, heads * HD, ring)
             }
         };
@@ -775,8 +775,8 @@ impl DraftRows {
             return Err(invalid(format!("draft topk: {rows} rows of {n}")));
         }
         need("draft topk x", x.dlen(), (rows as usize - 1) * stride as usize + n as usize)?;
-        need("draft topk parts", pv.dlen().min(pi.dlen()), (rows * DF2_PARTS * DF2_TOPK) as usize)?;
-        need("draft topk cand", cv.dlen().min(ci.dlen()), (rows * DF2_TOPK) as usize)?;
+        need("draft topk parts", pv.dlen().min(pi.dlen()), product(&[rows, DF2_PARTS, DF2_TOPK]))?;
+        need("draft topk cand", cv.dlen().min(ci.dlen()), product(&[rows, DF2_TOPK]))?;
         launch!(self.topk[0], s, (DF2_PARTS, rows, 1), 256, 0; px = x.dptr(), xs = stride, nn = n, a = pv.dptr(), b = pi.dptr())?;
         launch!(self.topk[1], s, (rows, 1, 1), 256, 0; a = pv.dptr(), b = pi.dptr(), c = cv.dptr(), d = ci.dptr())
     }
@@ -804,7 +804,7 @@ impl DraftRows {
             return Err(invalid(format!("draft head_prep3: {rows} rows, {a:?}, stride {stride}")));
         }
         need("draft head_prep3 w", qw.dlen().min(kw.dlen()), HD as usize)?;
-        need("draft ring", kc.len.min(vc.len), (a.ring * a.kv_heads * HD) as usize)?;
+        need("draft ring", kc.len.min(vc.len), product(&[a.ring, a.kv_heads, HD]))?;
         launch!(self.head_prep3, s, (rows, heads + 2 * a.kv_heads, 1), 64, 0;
             p = src, st = stride, k = kc.off, v = vc.off, w0 = qw.dptr(), w1 = kw.dptr(), t = Self::part(tab, feed)?, h = heads, kh = a.kv_heads, n = a.ring, th = theta, e = eps)
     }
@@ -838,10 +838,10 @@ impl DraftRows {
         {
             return Err(invalid(format!("draft attn: {rows} rows, {a:?}, q stride {q_stride}")));
         }
-        need("draft attn q", q.dlen(), (rows * q_stride) as usize)?;
-        need("draft attn ring", kc.len.min(vc.len), (ring * kv_heads * HD) as usize)?;
+        need("draft attn q", q.dlen(), product(&[rows, q_stride]))?;
+        need("draft attn ring", kc.len.min(vc.len), product(&[ring, kv_heads, HD]))?;
         need("draft attn part", part.dlen(), self.part_len(rows, a))?;
-        need("draft attn out", out.dlen(), (rows * heads * HD) as usize)?;
+        need("draft attn out", out.dlen(), product(&[rows, heads, HD]))?;
         if self.tc {
             let nc = Self::key_blocks(window);
             if rows as usize != ROWS_MAX || heads != 8 * kv_heads || nc > 64 {
@@ -872,9 +872,9 @@ impl DraftRows {
         tab: &impl Dev<u64>,
     ) -> Result<()> {
         need("draft select rows", ROWS_MAX, n as usize + 1)?;
-        need("draft select cand", cand.0.dlen().min(cand.1.dlen()), (n * crate::dspark::DF2_TOPK) as usize)?;
-        need("draft select gate", gate.dlen(), (n * rank) as usize)?;
-        need("draft select codebooks", books.0.dlen().min(books.1.dlen()), (vocab * rank) as usize)?;
+        need("draft select cand", cand.0.dlen().min(cand.1.dlen()), product(&[n, crate::dspark::DF2_TOPK]))?;
+        need("draft select gate", gate.dlen(), product(&[n, rank]))?;
+        need("draft select codebooks", books.0.dlen().min(books.1.dlen()), product(&[vocab, rank]))?;
         need("draft select token", token.dlen(), n as usize + 1)?;
         need("draft select drawn", drawn.dlen(), n as usize * DRAWN_WORDS)?;
         launch!(self.select, s, (1, 1, 1), 512, 0;

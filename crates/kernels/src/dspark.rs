@@ -5,7 +5,7 @@
 //! device-side indices (tokens, positions) are clamped by the kernels.
 
 use crate::ops::QAct;
-use crate::KernelRegistry;
+use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DevicePtr, Function, LaunchConfig, Stream};
 
@@ -195,8 +195,8 @@ impl DsparkOps {
     /// of `dim`; `row0` from the device when given (else 0).
     #[allow(clippy::too_many_arguments)]
     pub fn mix4(&self, s: &Stream, feat: &dyn Dev<f32>, tap_stride: usize, row0: Option<DevIndex>, alpha: [f32; 4], out: &mut dyn DevMut<f32>, rows: u32, dim: u32) -> Result<()> {
-        need("mix4 feat", feat.dlen(), 3 * tap_stride + (rows * dim) as usize)?;
-        need("mix4 out", out.dlen(), (rows * dim) as usize)?;
+        need("mix4 feat", feat.dlen(), 3 * tap_stride + product(&[rows, dim]))?;
+        need("mix4 out", out.dlen(), product(&[rows, dim]))?;
         let rp = row0.map_or(0, |r| r.ptr + 4 * r.idx as u64);
         let (mut pf, mut ts, mut pr, mut po, mut d) = (feat.dptr(), tap_stride as u64, rp, out.dptr(), dim);
         let [mut a0, mut a1, mut a2, mut a3] = alpha;
@@ -293,7 +293,7 @@ impl DsparkOps {
         }
         kc.check("dspark attn kc")?;
         vc.check("dspark attn vc")?;
-        need("dspark attn out", out.dlen(), (nblk * heads * HEAD_DIM) as usize)?;
+        need("dspark attn out", out.dlen(), product(&[nblk, heads, HEAD_DIM]))?;
         let (mut pq, mut qs, mut pk, mut pv, mut po, mut pp, mut pi) = (q, q_stride, kc.ptr, vc.ptr, out.dptr(), pos.ptr, pos.idx);
         let (mut nb, mut h, mut kh, mut win, mut sc, mut cap) = (nblk, heads, kv_heads, window, 1.0f32 / (HEAD_DIM as f32).sqrt(), capacity);
         let (mut rows, mut ring, mut half, mut rs) = (kc.rows, kc.ring as u32, kc.half as u32, row_shift as u32);
@@ -322,7 +322,7 @@ impl DsparkOps {
     /// `silu(gate) * up` of `rows` rows of `[gate (n_ff) | up (n_ff)]`, quantised into `qa`.
     pub fn swiglu_q8(&self, s: &Stream, gu: &dyn Dev<f32>, rows: u32, qa: &mut QAct) -> Result<()> {
         let n_ff = qa.k;
-        need("swiglu gu", gu.dlen(), (2 * n_ff * rows) as usize)?;
+        need("swiglu gu", gu.dlen(), product(&[2, n_ff, rows]))?;
         let (mut pq, mut pd, mut ph) = qa.planes_for(rows)?;
         let (mut pg, mut n) = (gu.dptr(), n_ff);
         let mut p = [param(&mut pg), param(&mut n), param(&mut pq), param(&mut pd), param(&mut ph)];
@@ -333,7 +333,7 @@ impl DsparkOps {
     #[allow(clippy::too_many_arguments)]
     pub fn markov_in(&self, s: &Stream, state: &dyn Dev<f32>, w1: &dyn Dev<f32>, prev: DevIndex, vocab: u32, first: bool, x: &mut dyn DevMut<f32>, rank: u32) -> Result<()> {
         need("markov_in state", state.dlen(), rank as usize)?;
-        need("markov_in w1", w1.dlen(), (vocab * rank) as usize)?;
+        need("markov_in w1", w1.dlen(), product(&[vocab, rank]))?;
         need("markov_in x", x.dlen(), 2 * rank as usize)?;
         let (mut ps, mut pw, mut pp, mut v, mut f, mut px) = (state.dptr(), w1.dptr(), prev.ptr + 4 * prev.idx as u64, vocab, first as u32, x.dptr());
         let mut p = [param(&mut ps), param(&mut pw), param(&mut pp), param(&mut v), param(&mut f), param(&mut px)];
@@ -408,7 +408,7 @@ impl DsparkOps {
     #[allow(clippy::too_many_arguments)]
     pub fn argmax_rows(&self, s: &Stream, x: &dyn Dev<f32>, x_stride: u32, n: u32, rows: u32, part_v: &mut dyn DevMut<f32>, part_i: &mut dyn DevMut<u32>, out: &mut dyn DevMut<i32>) -> Result<()> {
         need("argmax_rows x", x.dlen(), (rows as usize - 1) * x_stride as usize + n as usize)?;
-        need("argmax_rows parts", part_v.dlen().min(part_i.dlen()), (rows * ARGMAX_PARTS) as usize)?;
+        need("argmax_rows parts", part_v.dlen().min(part_i.dlen()), product(&[rows, ARGMAX_PARTS]))?;
         need("argmax_rows out", out.dlen(), rows as usize)?;
         let (mut px, mut xs, mut nn, mut pv, mut pi) = (x.dptr(), x_stride, n, part_v.dptr(), part_i.dptr());
         let mut p = [param(&mut px), param(&mut xs), param(&mut nn), param(&mut pv), param(&mut pi)];
@@ -453,8 +453,8 @@ impl DsparkOps {
     /// DFlash2 context input: `out[t] = [feat[0][t] | feat[1][t] | feat[2][t] | feat[3][t]]` for
     /// `rows` rows of `dim` (taps `tap_stride` floats apart).
     pub fn df2_gather4(&self, s: &Stream, feat: &dyn Dev<f32>, tap_stride: usize, out: &mut dyn DevMut<f32>, rows: u32, dim: u32) -> Result<()> {
-        need("df2_gather4 feat", feat.dlen(), 3 * tap_stride + (rows * dim) as usize)?;
-        need("df2_gather4 out", out.dlen(), (4 * rows * dim) as usize)?;
+        need("df2_gather4 feat", feat.dlen(), 3 * tap_stride + product(&[rows, dim]))?;
+        need("df2_gather4 out", out.dlen(), product(&[4, rows, dim]))?;
         let (mut pf, mut ts, mut po, mut d) = (feat.dptr(), tap_stride as u64, out.dptr(), dim);
         let mut p = [param(&mut pf), param(&mut ts), param(&mut po), param(&mut d)];
         Self::go(&self.df2_gather4, s, LaunchConfig { grid: ((4 * dim).div_ceil(256), rows, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
@@ -481,7 +481,7 @@ impl DsparkOps {
         }
         let n = (rows * dim) as usize;
         need("df2_conv x", x.dlen(), n)?;
-        need("df2_conv dyn", dynamic.dlen(), (rows * dim / 4) as usize)?;
+        need("df2_conv dyn", dynamic.dlen(), product(&[rows, dim / 4]))?;
         need("df2_conv base", base.dlen(), 4 * dim as usize)?;
         let po = match out {
             Some(o) => {
@@ -524,8 +524,8 @@ impl DsparkOps {
             return Err(invalid(format!("df2_topk: {rows} rows of {n}")));
         }
         need("df2_topk x", x.dlen(), (rows as usize - 1) * x_stride as usize + n as usize)?;
-        need("df2_topk parts", part_v.dlen().min(part_i.dlen()), (rows * DF2_PARTS * DF2_TOPK) as usize)?;
-        need("df2_topk cand", cand_v.dlen().min(cand_i.dlen()), (rows * DF2_TOPK) as usize)?;
+        need("df2_topk parts", part_v.dlen().min(part_i.dlen()), product(&[rows, DF2_PARTS, DF2_TOPK]))?;
+        need("df2_topk cand", cand_v.dlen().min(cand_i.dlen()), product(&[rows, DF2_TOPK]))?;
         let (mut px, mut xs, mut nn, mut pv, mut pi) = (x.dptr(), x_stride, n, part_v.dptr(), part_i.dptr());
         let mut p = [param(&mut px), param(&mut xs), param(&mut nn), param(&mut pv), param(&mut pi)];
         Self::go(&self.df2_topk_part, s, LaunchConfig { grid: (DF2_PARTS, rows, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)?;
@@ -557,9 +557,9 @@ impl DsparkOps {
         chance: &mut dyn DevMut<f32>,
         c1k: Option<(&dyn Dev<u32>, DevIndex, f32)>,
     ) -> Result<()> {
-        need("df2_select cand", cand_i.dlen().min(cand_v.dlen()), (n * DF2_TOPK) as usize)?;
-        need("df2_select gate", gate.dlen(), (n * rank) as usize)?;
-        need("df2_select codebooks", pred.dlen().min(succ.dlen()), (vocab * rank) as usize)?;
+        need("df2_select cand", cand_i.dlen().min(cand_v.dlen()), product(&[n, DF2_TOPK]))?;
+        need("df2_select gate", gate.dlen(), product(&[n, rank]))?;
+        need("df2_select codebooks", pred.dlen().min(succ.dlen()), product(&[vocab, rank]))?;
         need("df2_select token", token.dlen(), n as usize + 1)?;
         need("df2_select chance", chance.dlen(), n as usize)?;
         let (mut pm, mut pst, mut rh) = match c1k {

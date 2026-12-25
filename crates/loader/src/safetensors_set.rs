@@ -7,13 +7,13 @@
 //! names must be plain file names. Reads are bounded byte ranges of one tensor (positioned reads,
 //! no mmap), so a caller can take one row of a large table without reading the rest.
 
-use crate::safetensors::{validate_shard_filename, Safetensors, StTensor};
+use crate::safetensors::{read_index, validate_shard_filename, Safetensors, StTensor};
 use astral_core::{AstralError, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn bad(m: String) -> AstralError {
-    AstralError::Invalid(format!("safetensors set: {m}"))
+    AstralError::Invalid(format!("safetensors set: {}", astral_core::printable_error(&m)))
 }
 
 /// A tensor found once by name ([`SafetensorsSet::locate`]), for repeated reads without the name lookups
@@ -43,7 +43,7 @@ impl SafetensorsSet {
         let mut shards = Vec::new();
         let mut index = BTreeMap::new();
         if idx_path.is_file() {
-            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx_path)?).map_err(|e| bad(format!("index JSON: {e}")))?;
+            let v: serde_json::Value = serde_json::from_slice(&read_index(&idx_path)?).map_err(|e| bad(format!("index JSON: {e}")))?;
             let map = v.get("weight_map").and_then(|m| m.as_object()).ok_or_else(|| bad("index has no weight_map object".into()))?;
             let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (name, f) in map {

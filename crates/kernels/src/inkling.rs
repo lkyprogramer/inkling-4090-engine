@@ -5,7 +5,7 @@
 //! the kernels, so callers never need `unsafe`.
 
 use crate::ops::{GemvMatrix, GemvType, QAct};
-use crate::KernelRegistry;
+use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DevicePtr, Function, LaunchConfig, Stream};
 
@@ -295,7 +295,7 @@ impl InklingOps {
             return Err(invalid("embed: table must be a single Q8_0 matrix".into()));
         }
         need("embed token", token.dlen(), ntok as usize)?;
-        need("embed out", out.dlen(), (table.k * ntok) as usize)?;
+        need("embed out", out.dlen(), product(&[table.k, ntok]))?;
         let (mut q, mut d, mut t, mut o, mut dim, mut rows) = (table.qs.device_ptr(), table.aux.device_ptr(), token.dptr(), out.dptr(), table.k, table.n);
         let mut p = [param(&mut q), param(&mut d), param(&mut t), param(&mut o), param(&mut dim), param(&mut rows)];
         Self::go(&self.embed, s, LaunchConfig { grid: (ntok, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
@@ -429,13 +429,13 @@ impl InklingOps {
         }
         a.check_rows()?;
         let width = (a.kv_heads * a.head_dim) as usize;
-        need("attn q", q.dlen(), (a.heads * a.head_dim) as usize)?;
-        need("attn r", r.dlen(), (a.heads * a.n_rel) as usize)?;
+        need("attn q", q.dlen(), product(&[a.heads, a.head_dim]))?;
+        need("attn r", r.dlen(), product(&[a.heads, a.n_rel]))?;
         need("attn sink", sink.dlen(), a.heads as usize)?;
         need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
-        need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
-        need("attn out", out.dlen(), (a.heads * a.head_dim) as usize)?;
+        need("attn rel bias", rel_bias.dlen(), product(&[a.extent, a.n_rel]))?;
+        need("attn out", out.dlen(), product(&[a.heads, a.head_dim]))?;
         need("attn pos", pos.dlen(), 1)?;
         let (mut pq, mut pr, mut ps, mut pk, mut pv, mut pb, mut po, mut pp): (DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr) =
             (q.dptr(), r.dptr(), sink.dptr(), kc.dptr(), vc.dptr(), rel_bias.dptr(), out.dptr(), pos.dptr());
@@ -481,12 +481,12 @@ impl InklingOps {
         if n_expert > 256 || k == 0 || k > 32 || k > n_expert || ntok == 0 {
             return Err(invalid(format!("router: need k <= 32, k <= n_expert <= 256 (got {k}, {n_expert})")));
         }
-        need("router logits", logits.dlen(), (n_expert * ntok) as usize)?;
+        need("router logits", logits.dlen(), product(&[n_expert, ntok]))?;
         if let Some(b) = bias {
             need("router bias", b.dlen(), n_expert as usize)?;
         }
-        need("router ids", ids.dlen(), (k * ntok) as usize)?;
-        need("router weights", weights.dlen(), (k * ntok) as usize)?;
+        need("router ids", ids.dlen(), product(&[k, ntok]))?;
+        need("router weights", weights.dlen(), product(&[k, ntok]))?;
         let (mut pl, mut pb, mut pi, mut pw, mut ne, mut kk, mut ws) = (logits.dptr(), bias.map_or(0, |b| b.dptr()), ids.dptr(), weights.dptr(), n_expert, k, w_scale);
         let mut p = [param(&mut pl), param(&mut pb), param(&mut pi), param(&mut pw), param(&mut ne), param(&mut kk), param(&mut ws)];
         Self::go(&self.router, s, LaunchConfig { grid: (ntok, 1, 1), block: (n_expert.next_multiple_of(32), 1, 1), shared_mem_bytes: 0 }, &mut p)
@@ -513,13 +513,13 @@ impl InklingOps {
         if router.ty != GemvType::F32 || router.n_mats != 1 || ne > 256 || k == 0 || k > 32 || k > ne || ntok == 0 || !router.k.is_multiple_of(4) {
             return Err(invalid(format!("router_fused: {:?} n {ne} k {} top-{k}", router.ty, router.k)));
         }
-        need("router x", x.dlen(), (router.k * ntok) as usize)?;
-        need("router logits", logits.dlen(), (ne * ntok) as usize)?;
+        need("router x", x.dlen(), product(&[router.k, ntok]))?;
+        need("router logits", logits.dlen(), product(&[ne, ntok]))?;
         if let Some(b) = bias {
             need("router bias", b.dlen(), ne as usize)?;
         }
-        need("router ids", ids.dlen(), (k * ntok) as usize)?;
-        need("router weights", weights.dlen(), (k * ntok) as usize)?;
+        need("router ids", ids.dlen(), product(&[k, ntok]))?;
+        need("router weights", weights.dlen(), product(&[k, ntok]))?;
         need("router counter", counter.dlen(), ntok as usize)?;
         let (mut pw, mut px, mut kk0, mut pl, mut pb, mut pi, mut pws) = (router.qs.device_ptr(), x.dptr(), router.k, logits.dptr(), bias.map_or(0, |b| b.dptr()), ids.dptr(), weights.dptr());
         let (mut n, mut kk, mut ws, mut pc) = (ne, k, w_scale, counter.dptr());
@@ -572,7 +572,7 @@ impl InklingOps {
         }
         let py = match y {
             Some(y) => {
-                need("rms_q8 y", y.dlen(), (dim * ntok) as usize)?;
+                need("rms_q8 y", y.dlen(), product(&[dim, ntok]))?;
                 y.dptr()
             }
             None => 0,
@@ -749,7 +749,7 @@ impl InklingOps {
             need("rms_q8_multi x", x.dlen(), (ntok as usize - 1) * x_stride + dim as usize)?;
             need("rms_q8_multi w", w.dlen(), dim as usize)?;
             if let Some(y) = y {
-                need("rms_q8_multi y", y.dlen(), (dim * ntok) as usize)?;
+                need("rms_q8_multi y", y.dlen(), product(&[dim, ntok]))?;
                 r.y[j] = y.dptr();
             }
             let (q, dd, h) = qa.planes_for(ntok)?;
@@ -809,7 +809,7 @@ impl InklingOps {
     /// SITU over `slots` fused gate_up rows, quantised into `qa` (`qa.k == n_ff`).
     pub fn situ_q8(&self, s: &Stream, gu: &dyn Dev<f32>, qa: &mut QAct, slots: u32, beta: f32, lb: f32) -> Result<()> {
         let n_ff = qa.k;
-        need("situ_q8 gate_up", gu.dlen(), (2 * n_ff * slots) as usize)?;
+        need("situ_q8 gate_up", gu.dlen(), product(&[2, n_ff, slots]))?;
         let (mut pq, mut pd, mut ph) = qa.planes_for(slots)?;
         let (mut pg, mut n, mut sl, mut b, mut l) = (gu.dptr(), n_ff, slots, beta, lb);
         let mut p = [param(&mut pg), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut n), param(&mut sl), param(&mut b), param(&mut l)];
@@ -882,14 +882,14 @@ impl InklingOps {
         }
         a.check_rows()?;
         let (width, nt) = ((a.kv_heads * a.head_dim) as usize, ntok as usize);
-        need("attn q", q.dlen(), nt * (a.heads * a.head_dim) as usize)?;
-        need("attn r", r.dlen(), nt * (a.heads * a.n_rel) as usize)?;
+        need("attn q", q.dlen(), nt * product(&[a.heads, a.head_dim]))?;
+        need("attn r", r.dlen(), nt * product(&[a.heads, a.n_rel]))?;
         need("attn sink", sink.dlen(), nt * a.heads as usize)?;
         need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
-        need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
+        need("attn rel bias", rel_bias.dlen(), product(&[a.extent, a.n_rel]))?;
         need("attn work", work.dlen(), attn_workspace(ntok, a.heads, a.head_dim, max_splits))?;
-        need("attn out", out.dlen(), nt * (a.heads * a.head_dim) as usize)?;
+        need("attn out", out.dlen(), nt * product(&[a.heads, a.head_dim]))?;
         need("attn pos", pos.dlen(), 1)?;
         let (mut pq, mut pr, mut ps, mut pk, mut pv, mut pb, mut pw, mut pp) = (q.dptr(), r.dptr(), sink.dptr(), kc.dptr(), vc.dptr(), rel_bias.dptr(), work.dptr(), pos.dptr());
         let (mut h, mut kh, mut nr, mut ex, mut win, mut cap, mut ms) = (a.heads, a.kv_heads, a.n_rel, a.extent, a.window, a.capacity, max_splits);
@@ -938,7 +938,7 @@ impl InklingOps {
         match gate {
             // Merge + output gate + quantisation for the O projection (gate_q8) in one kernel.
             Some((g, qa)) => {
-                need("attn gate", g.dlen(), nt * (a.heads * a.head_dim) as usize)?;
+                need("attn gate", g.dlen(), nt * product(&[a.heads, a.head_dim]))?;
                 if qa.k != a.heads * a.head_dim {
                     return Err(invalid(format!("attn gate: activations k {} != {}", qa.k, a.heads * a.head_dim)));
                 }
@@ -1073,9 +1073,9 @@ impl InklingOps {
 
     /// `out[t][c] = sum_s w[t][s] y[t][s][c]` over `ntok` tokens.
     pub fn moe_combine_t(&self, s: &Stream, y: &dyn Dev<f32>, w: &dyn Dev<f32>, out: &mut dyn DevMut<f32>, dim: u32, slots: u32, ntok: u32) -> Result<()> {
-        need("combine y", y.dlen(), (dim * slots * ntok) as usize)?;
-        need("combine w", w.dlen(), (slots * ntok) as usize)?;
-        need("combine out", out.dlen(), (dim * ntok) as usize)?;
+        need("combine y", y.dlen(), product(&[dim, slots, ntok]))?;
+        need("combine w", w.dlen(), product(&[slots, ntok]))?;
+        need("combine out", out.dlen(), product(&[dim, ntok]))?;
         let (mut py, mut pw, mut po, mut d, mut sl, mut nt) = (y.dptr(), w.dptr(), out.dptr(), dim, slots, ntok);
         let mut p = [param(&mut py), param(&mut pw), param(&mut po), param(&mut d), param(&mut sl), param(&mut nt)];
         Self::go(&self.moe_combine_t, s, Self::grid_ct(dim, ntok), &mut p)
@@ -1238,7 +1238,7 @@ impl InklingOps {
             return Err(invalid(format!("gemm_f32: need one F32 matrix, m > 0, lda >= k (got {:?}, m {m}, lda {lda})", w.ty)));
         }
         need("gemm_f32 a", a.dlen(), (m as usize - 1) * lda + w.k as usize)?;
-        need("gemm_f32 c", c.len(), (m * w.n) as usize)?;
+        need("gemm_f32 c", c.len(), product(&[m, w.n]))?;
         c.zero_async(s)?;
         let kps = w.k.div_ceil(8).next_multiple_of(32);
         self.sgemm(s, a.dptr(), 0, lda as u32, lda as u32, w.k, 0, w.qs.device_ptr(), w.k, c.device_ptr(), w.n, m, w.n, w.k, kps, 1)
@@ -1252,7 +1252,7 @@ impl InklingOps {
             return Err(invalid(format!("gemm_f32_det: need one F32 matrix, m > 0, lda >= k (got {:?}, m {m}, lda {lda})", w.ty)));
         }
         need("gemm_f32_det a", a.dlen(), (m as usize - 1) * lda + w.k as usize)?;
-        need("gemm_f32_det c", c.dlen(), (m * w.n) as usize)?;
+        need("gemm_f32_det c", c.dlen(), product(&[m, w.n]))?;
         self.sgemm(s, a.dptr(), 0, lda as u32, lda as u32, w.k, 0, w.qs.device_ptr(), w.k, c.dptr(), w.n, m, w.n, w.k, w.k.next_multiple_of(32), 0)
     }
 
@@ -1341,13 +1341,13 @@ impl InklingOps {
             return Err(invalid(format!("attn prefill: unsupported shape {a:?} (head_dim 128, n_rel <= 16 and % 4 == 0)")));
         }
         let (width, nt) = ((a.kv_heads * a.head_dim) as usize, ntok as usize);
-        need("attn q", q.dlen(), nt * (a.heads * a.head_dim) as usize)?;
-        need("attn r", r.dlen(), nt * (a.heads * a.n_rel) as usize)?;
+        need("attn q", q.dlen(), nt * product(&[a.heads, a.head_dim]))?;
+        need("attn r", r.dlen(), nt * product(&[a.heads, a.n_rel]))?;
         need("attn sink", sink.dlen(), nt * a.heads as usize)?;
         need("attn k cache", kc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
         need("attn v cache", vc.dlen(), kv_cache_len(width, a.kv_heads as usize, a.rows as usize, a.kv8))?;
-        need("attn rel bias", rel_bias.dlen(), (a.extent * a.n_rel) as usize)?;
-        need("attn out", out.dlen(), nt * (a.heads * a.head_dim) as usize)?;
+        need("attn rel bias", rel_bias.dlen(), product(&[a.extent, a.n_rel]))?;
+        need("attn out", out.dlen(), nt * product(&[a.heads, a.head_dim]))?;
         need("attn pos", pos.dlen(), 1)?;
         let (mut pq, mut pr, mut ps, mut pk, mut pv, mut pb, mut po, mut pp) = (q.dptr(), r.dptr(), sink.dptr(), kc.dptr(), vc.dptr(), rel_bias.dptr(), out.dptr(), pos.dptr());
         a.check_rows()?;

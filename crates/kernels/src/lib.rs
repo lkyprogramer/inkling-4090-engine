@@ -26,6 +26,11 @@ use std::sync::Arc;
 
 pub use astral_kernels_src::{BUILT_ARCHS, NVCC_VERSION};
 
+/// The product of `f` as a buffer length: in u32 the sizes a model file gives could wrap to a small one, and the check with it.
+pub(crate) fn product(f: &[u32]) -> usize {
+    f.iter().fold(1, |p: usize, &x| p.saturating_mul(x as usize))
+}
+
 /// All kernel modules loaded into one context.
 pub struct KernelRegistry {
     modules: HashMap<&'static str, Arc<Module>>,

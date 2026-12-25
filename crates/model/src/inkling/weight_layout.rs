@@ -51,6 +51,10 @@ pub(super) fn validate(g: &Gguf, c: &Config) -> Result<()> {
     let r = axis("relative projection width", h * rel)?;
     let f = axis("expert_feed_forward_length", c.n_ff_exp as u64)?;
     let e = axis("expert_count", c.n_expert as u64)?;
+    // The router keeps at most 32 picks, and the activation planes of a prefill chunk are indexed with 32 bits.
+    if !(1..=32.min(e)).contains(&(c.n_expert_used as u64)) || f > u64::from(u16::MAX) {
+        return Err(bad(format!("{} of {e} experts used, of width {f}: out of range", c.n_expert_used)));
+    }
     let v = axis("vocab_size", c.vocab_padded as u64)?;
     let taps = axis_key("shortconv.l_cache")?;
     if taps != 4 {

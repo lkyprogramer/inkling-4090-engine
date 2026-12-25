@@ -271,6 +271,10 @@ impl Qwen4Spec {
         };
         check(qsa.heads.is_multiple_of(qsa.kv_heads), || format!("attention heads {} not a multiple of KV heads {}", qsa.heads, qsa.kv_heads))?;
         check(qsa.index_heads.is_multiple_of(qsa.index_kv_heads), || "indexer heads not a multiple of indexer KV heads".into())?;
+        // Far above any release: products of these size device buffers that kernels index.
+        check(hidden <= 1 << 16 && qsa.heads <= 256 && qsa.head_dim <= 1024 && qsa.index_heads <= 256 && qsa.index_head_dim <= 1024 && qsa.budget <= 1 << 16, || {
+            format!("sizes out of range: hidden {hidden}, heads {} of {}, indexer heads {} of {}, indexer budget {}", qsa.heads, qsa.head_dim, qsa.index_heads, qsa.index_head_dim, qsa.budget)
+        })?;
         check(qsa.budget.is_multiple_of(qsa.compress), || format!("indexer budget {} not a multiple of compress ratio {}", qsa.budget, qsa.compress))?;
 
         let (norm_topk_prob, norm_topk_prob_defaulted) = match t.get("norm_topk_prob").and_then(Value::as_bool) {

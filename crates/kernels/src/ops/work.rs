@@ -143,6 +143,11 @@ pub struct QAct {
     pub slots: u32,
 }
 
+/// Values of a [`QAct`] plane. The kernels index them with 32 bits.
+fn plane_len(k: u32, max_slots: u32) -> Result<usize> {
+    k.checked_mul(max_slots).map(|n| n as usize).ok_or_else(|| invalid(format!("qact: {max_slots} vectors of {k} values are too many")))
+}
+
 impl QAct {
     /// Whether these activations carry the f16 copy that the prefill f16 GEMMs read.
     pub fn has_f16(&self) -> bool {
@@ -177,7 +182,7 @@ impl QAct {
     /// Like [`QAct::new`], also keeping an f16 copy (for [`Gemv::launch_mma`]'s f16 kernels).
     pub fn with_f16(ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, max_slots: u32) -> Result<Self> {
         let mut a = Self::new(ctx, k, max_slots)?;
-        a.h = Some(DeviceBuffer::zeroed(ctx, (k * max_slots) as usize)?);
+        a.h = Some(DeviceBuffer::zeroed(ctx, plane_len(k, max_slots)?)?);
         Ok(a)
     }
 
@@ -185,7 +190,21 @@ impl QAct {
         if k == 0 || !k.is_multiple_of(32) || max_slots == 0 {
             return Err(invalid(format!("qact: k {k} must be a positive multiple of 32")));
         }
-        let n = (k * max_slots) as usize;
+        let n = plane_len(k, max_slots)?;
         Ok(Self { q: DeviceBuffer::zeroed(ctx, n)?, d: DeviceBuffer::zeroed(ctx, n / 32)?, h: None, k, max_slots, slots: 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sizes_from_a_model_file_do_not_wrap() {
+        // An expert width of 65600 with 65536 slots is 4,194,304 in u32.
+        assert!(super::plane_len(65600, 65536).is_err());
+        assert_eq!(super::plane_len(64, 65536).unwrap(), 1 << 22);
+        // 256 heads and 65029 splits wrap in u32.
+        assert_eq!(crate::qwen4::sparse_workspace(1, 256, 65029), 256 * 65029 * (crate::qwen4::Q4_HD as usize + 2));
+        assert_eq!(crate::product(&[1 << 24, 256]), 1 << 32);
+        assert_eq!(crate::product(&[u32::MAX; 3]), usize::MAX);
     }
 }
