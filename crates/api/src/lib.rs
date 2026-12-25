@@ -18,6 +18,7 @@ pub mod chat;
 pub mod engine;
 mod error;
 pub mod http;
+mod limits;
 pub mod qwen4chat;
 pub mod qwen4engine;
 mod responses;
@@ -26,6 +27,7 @@ use astral_core::{AstralError, Result};
 use chat::{InklingChat, OutputParser, Part};
 use engine::{Engine, EngineConfig, Event, Job};
 use error::ApiErr;
+use limits::{Cap, Limits};
 use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
 use std::net::{TcpListener, TcpStream};
@@ -58,6 +60,13 @@ impl Proto {
         match self {
             Self::Inkling(ic) => ic.stop_ids(),
             Self::Qwen4(q) => q.stop_ids(),
+        }
+    }
+
+    fn cap(&self) -> Cap {
+        match self {
+            Self::Inkling(ic) => ic.cap,
+            Self::Qwen4(q) => q.cap,
         }
     }
 }
@@ -126,6 +135,7 @@ struct App {
     cors_allowed_origins: Vec<String>,
     /// SSE keepalive interval for streaming endpoints.
     keepalive: Duration,
+    limits: Limits,
 }
 
 impl App {
@@ -171,8 +181,10 @@ fn boot_id() -> u64 {
 
 /// Loads the model and serves until the process is stopped.
 pub fn serve(cfg: ServerConfig) -> Result<()> {
-    let ic = InklingChat::from_file(&cfg.tokenizer_dir.join("tokenizer.json")).map_err(AstralError::Invalid)?;
+    let mut ic = InklingChat::from_file(&cfg.tokenizer_dir.join("tokenizer.json")).map_err(AstralError::Invalid)?;
+    let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
+    ic.cap = Cap::new(&ic.tok, engine.capacity as usize);
     let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
     let app = App {
@@ -185,6 +197,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
         responses: None,
         cors_allowed_origins,
         keepalive: http::SSE_KEEPALIVE,
+        limits,
     };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
@@ -203,8 +216,10 @@ pub struct Qwen4ServerConfig {
 
 /// Q4-15: loads Qwen4 and serves until the process is stopped.
 pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
-    let q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
+    let mut q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
+    let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = qwen4engine::start(cfg.engine.clone())?;
+    q.cap = Cap::new(&q.tok, engine.capacity as usize);
     let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
     let responses = responses::Responses::from_env(&cfg.model_name).map_err(AstralError::Invalid)?;
     if let Some(r) = &responses {
@@ -230,16 +245,21 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         responses,
         cors_allowed_origins,
         keepalive: http::SSE_KEEPALIVE,
+        limits,
     };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
 /// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
 const SPARE_CONNECTIONS: usize = 32;
-/// Slots reserved from `SPARE_CONNECTIONS` for fast `/health` and `/ready` probes when normal pre-request readers are saturated.
+/// Slots beside all others for fast `/health` and `/ready` probes when the open or the pre-request reading connections are at their limit.
 const FAST_PROBE_CONNECTIONS: usize = 8;
 /// Maximum concurrent connections in the normal pre-request reading phase (strictly below the global connection limit).
 const MAX_HEAD_READERS: usize = SPARE_CONNECTIONS - FAST_PROBE_CONNECTIONS;
+/// Request bodies read at once: apart from the heads, so slow bodies do not keep new requests out.
+const MAX_BODY_READERS: usize = MAX_HEAD_READERS;
+/// How long an answer on the fast-probe lane may take to be written.
+const FAST_WRITE_TIME: Duration = Duration::from_secs(1);
 /// Short head/body timeout applied on the reserved fast-probe lane so idle sockets cannot hold reserved slots.
 const FAST_HEAD_READ_TIME: Duration = Duration::from_millis(250);
 
@@ -266,6 +286,7 @@ impl Drop for Slot {
 struct ListenLimits {
     open: usize,
     reading: usize,
+    bodies: usize,
     fast_reading: usize,
     head_time: Duration,
     body_time: Duration,
@@ -276,8 +297,7 @@ impl ListenLimits {
     fn for_queue(queue: usize) -> Self {
         let open = queue.saturating_add(SPARE_CONNECTIONS);
         let reading = MAX_HEAD_READERS.min(open.saturating_sub(1));
-        let fast_reading = FAST_PROBE_CONNECTIONS.min(open.saturating_sub(reading));
-        Self { open, reading, fast_reading, head_time: http::HEAD_READ_TIME, body_time: http::READ_TIME, fast_head_time: FAST_HEAD_READ_TIME }
+        Self { open, reading, bodies: MAX_BODY_READERS, fast_reading: FAST_PROBE_CONNECTIONS, head_time: http::HEAD_READ_TIME, body_time: http::READ_TIME, fast_head_time: FAST_HEAD_READ_TIME }
     }
 }
 
@@ -285,7 +305,20 @@ impl ListenLimits {
 struct ListenCounters {
     open: Arc<AtomicUsize>,
     reading: Arc<AtomicUsize>,
+    bodies: Arc<AtomicUsize>,
     fast_reading: Arc<AtomicUsize>,
+}
+
+/// What a connection holds while its request is read, and how long that may take.
+struct Lane {
+    /// The slot among the head readers, until the head is in.
+    head: Option<Slot>,
+    /// The body readers and their limit.
+    bodies: Option<(Arc<AtomicUsize>, usize)>,
+    head_time: Duration,
+    body_time: Duration,
+    /// A reserved slot: probes only, held until they are answered.
+    fast: Option<Slot>,
 }
 
 fn reject_busy(stream: &mut TcpStream) {
@@ -300,23 +333,30 @@ fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, co
             break;
         }
         let Ok(mut stream) = conn else { continue };
-        let Some(open_slot) = Slot::try_acquire(&counters.open, limits.open) else {
-            reject_busy(&mut stream);
-            continue;
+        let reads = match stream.peer_addr() {
+            Ok(a) => match app.limits.client_reads.take(a.ip()) {
+                Some(r) => r,
+                None => {
+                    reject_busy(&mut stream);
+                    continue;
+                }
+            },
+            Err(_) => continue,
         };
-        let (read_slot, head_time, body_time, fast_only) = if let Some(slot) = Slot::try_acquire(&counters.reading, limits.reading) {
-            (slot, limits.head_time, limits.body_time, false)
-        } else if let Some(slot) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
-            (slot, limits.fast_head_time, limits.fast_head_time, true)
+        let normal = Slot::try_acquire(&counters.open, limits.open).and_then(|open| Some((open, Slot::try_acquire(&counters.reading, limits.reading)?)));
+        let (open_slot, lane) = if let Some((open, head)) = normal {
+            let bodies = Some((counters.bodies.clone(), limits.bodies));
+            (Some(open), Lane { head: Some(head), bodies, head_time: limits.head_time, body_time: limits.body_time, fast: None })
+        } else if let Some(fast) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
+            (None, Lane { head: None, bodies: None, head_time: limits.fast_head_time, body_time: limits.fast_head_time, fast: Some(fast) })
         } else {
-            drop(open_slot);
             reject_busy(&mut stream);
             continue;
         };
         let app = app.clone();
         let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
             let _open_slot = open_slot;
-            let _ = handle_connection(&app, stream, Some(read_slot), head_time, body_time, fast_only);
+            let _ = handle_connection(&app, stream, lane, Some(reads));
         });
     }
 }
@@ -340,24 +380,45 @@ const WRITE_TIME: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 fn handle(app: &App, stream: TcpStream) -> std::io::Result<()> {
-    handle_connection(app, stream, None, http::HEAD_READ_TIME, http::READ_TIME, false)
+    let lane = Lane { head: None, bodies: None, head_time: http::HEAD_READ_TIME, body_time: http::READ_TIME, fast: None };
+    handle_connection(app, stream, lane, None)
 }
 
-fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, head_time: Duration, body_time: Duration, fast_only: bool) -> std::io::Result<()> {
+fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option<limits::Counted<std::net::IpAddr>>) -> std::io::Result<()> {
+    let Lane { head, bodies, head_time, body_time, fast } = lane;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(WRITE_TIME));
-    let req = {
-        // Drop the pre-request reading guard as soon as read_request finishes (success, EOF, refused, or I/O error).
-        let _read_slot = read_slot;
-        match http::read_request_with_timeouts(&stream, head_time, body_time) {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(()),
-            Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
-            Err(http::ReadError::Io(e)) => return Err(e),
+    let _ = stream.set_write_timeout(Some(if fast.is_some() { FAST_WRITE_TIME } else { WRITE_TIME }));
+    // The head in, its slot goes to the next connection; a body needs one of its own while it is read, and its bytes
+    // reserved until the request it was parsed into is freed.
+    let admit = |len: usize| {
+        drop(head);
+        let busy = |msg| Err(http::ReadError::Refused(503, msg));
+        if len == 0 {
+            return Ok((None, None));
+        }
+        let slot = match &bodies {
+            Some((counter, limit)) => match Slot::try_acquire(counter, *limit) {
+                Some(s) => Some(s),
+                None => return busy("server busy: too many requests are being sent"),
+            },
+            None => None,
+        };
+        match app.limits.bodies.take(len) {
+            Some(room) => Ok((slot, Some(room))),
+            None => busy("server busy: too many request bytes are being processed"),
         }
     };
+    let read = http::read_request_admitted(&stream, head_time, body_time, app.limits.max_body, admit);
+    drop(reads);
+    let (mut req, room) = match read {
+        Ok(Some((r, (_slot, room)))) => (r, room),
+        Ok(None) => return Ok(()),
+        Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
+        Err(http::ReadError::Io(e)) => return Err(e),
+    };
+    let raw = std::mem::take(&mut req.body);
     let cors = app.cors_origin(&req);
-    if fast_only {
+    if fast.is_some() {
         return match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
             ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
@@ -390,8 +451,11 @@ fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, 
             if !is_json_content_type(req.content_type.as_deref()) {
                 return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
             }
-            match serde_json::from_slice::<Value>(&req.body) {
-                Ok(body) => responses::handle(app, &mut stream, &body, sched_of(&req), cors),
+            let Some(_turn) = client_turn(app, &stream, &req) else {
+                return too_many(&mut stream, cors);
+            };
+            match parse(raw) {
+                Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, sched_of(&req), cors),
                 Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
             }
         }
@@ -399,19 +463,58 @@ fn handle_connection(app: &App, mut stream: TcpStream, read_slot: Option<Slot>, 
             if !is_json_content_type(req.content_type.as_deref()) {
                 return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
             }
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
+            let Some(_turn) = client_turn(app, &stream, &req) else {
+                return too_many(&mut stream, cors);
+            };
+            let body = match parse(raw) {
+                Ok(json) => Body { json, _room: room },
                 Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
             };
             match p {
-                "/tokenize" => tokenize(app, &mut stream, &body, cors),
-                "/v1/completions" => generate(app, &mut stream, &body, false, sched_of(&req), cors),
-                _ => generate(app, &mut stream, &body, true, sched_of(&req), cors),
+                "/tokenize" => tokenize(app, &mut stream, body, cors),
+                "/v1/completions" => generate(app, &mut stream, body, false, sched_of(&req), cors),
+                _ => generate(app, &mut stream, body, true, sched_of(&req), cors),
             }
         }
         (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error_with_cors(&mut stream, 405, "method not allowed", cors),
         _ => http::respond_error_with_cors(&mut stream, 404, "not found", cors),
     }
+}
+
+/// A parsed request body and the bytes reserved for it, given back with it.
+struct Body {
+    json: Value,
+    _room: Option<limits::Taken>,
+}
+
+/// The JSON of a request body, whose bytes are freed.
+fn parse(raw: Vec<u8>) -> serde_json::Result<Value> {
+    serde_json::from_slice(&raw)
+}
+
+/// A turn among the requests of this one's client; None when it has too many.
+fn client_turn(app: &App, stream: &TcpStream, req: &http::Request) -> Option<limits::Counted<u64>> {
+    let key = req.client.unwrap_or_else(|| http::client_key(stream.peer_addr().ok().map(|a| a.ip())));
+    app.limits.client_requests.take(key)
+}
+
+fn too_many(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<()> {
+    ApiErr::new(429, "rate_limit_exceeded", None, "too many requests of this client at once").respond(stream, cors)
+}
+
+/// Runs `f`, which renders and tokenises a prompt, in one of the turns to do so ([`Limits::tokenizers`]); `param` names the field
+/// its errors are about. Every endpoint tokenises here.
+fn tokenized<T>(app: &App, param: &str, f: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, ApiErr> {
+    let Some(_turn) = app.limits.tokenizers.take(limits::TURN_TIME) else {
+        return Err(ApiErr::new(503, "server_is_overloaded", None, "server busy: too many prompts are being tokenized"));
+    };
+    f().map_err(|e| {
+        if e != limits::TOO_LONG {
+            return ApiErr::bad(param, e);
+        }
+        let (max, cap) = (app.proto.cap().max(qwen4chat::counting()), app.engine.capacity);
+        ApiErr::new(400, "context_length_exceeded", Some(param), format!("prompt of more than {max} tokens exceeds the context window of {cap} tokens"))
+    })
 }
 
 /// Q4-25: a request's scheduling class and the `x-openai-subagent` value it came with (for the request log).
@@ -521,36 +624,55 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
         return match &app.proto {
             Proto::Qwen4(q) => {
                 let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
-                q.render_anchored(msgs, o.get("tools"), opt).map_err(|e| ApiErr::bad("messages", e))
+                tokenized(app, "messages", || q.render_anchored(msgs, o.get("tools"), opt))
             }
             Proto::Inkling(ic) => {
                 let effort = o.get("reasoning_effort").or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
                 let effort = thinking_alias(body, effort).map_err(|e| ApiErr::bad("enable_thinking", e))?;
-                ic.render(msgs, o.get("tools"), effort.as_ref()).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("messages", e))
+                tokenized(app, "messages", || ic.render(msgs, o.get("tools"), effort.as_ref())).map(|ids| (ids, Vec::new()))
             }
         };
     }
     let text = match o.get("prompt") {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => s,
         Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
         Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
-            Value::String(s) => s.clone(),
+            Value::String(s) => s,
             Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
             _ => return Err(ApiErr::bad("prompt", "prompt must be a string or a list of token ids")),
         },
         Some(Value::Array(_)) => return Err(ApiErr::unsupported("prompt", "batched prompts are not supported; send one prompt per request")),
         _ => return Err(ApiErr::bad("prompt", "missing prompt")),
     };
-    let enc = app.tok.encode(text.as_str(), false).map_err(|e| ApiErr::bad("prompt", format!("tokenize: {e}")))?;
-    Ok((enc.get_ids().to_vec(), Vec::new()))
+    let ids = tokenized(app, "prompt", || {
+        app.proto.cap().check(0, text.len(), qwen4chat::counting())?;
+        Ok(app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())
+    })?;
+    Ok((ids, Vec::new()))
 }
 
-fn tokenize(app: &App, stream: &mut TcpStream, body: &Value, cors: Option<&str>) -> std::io::Result<()> {
-    match qwen4chat::without_cache_insert(|| prompt_ids(app, body, body.get("messages").is_some())) {
-        Ok(ids) => http::respond_json_with_cors(stream, 200, &json!({ "tokens": ids, "count": ids.len(), "max_model_len": app.engine.capacity }), cors),
+fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<()> {
+    let ids = qwen4chat::without_cache_insert(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
+    drop(body);
+    match ids {
+        Ok(ids) => {
+            use std::fmt::Write;
+            // Written as text at once: a JSON value for every id would take eight times the ids' memory.
+            let mut out = String::with_capacity(ids.len() * 7 + 64);
+            out.push_str("{\"tokens\":[");
+            for (i, id) in ids.iter().enumerate() {
+                let _ = write!(out, "{}{id}", if i == 0 { "" } else { "," });
+            }
+            let _ = write!(out, "],\"count\":{},\"max_model_len\":{}}}", ids.len(), app.engine.capacity);
+            http::respond_with_cors(stream, 200, "application/json", out.as_bytes(), cors)
+        }
         Err(e) => e.respond(stream, cors),
     }
 }
+
+/// Every stop string is looked for after every token, so there are few and they are short (OpenAI takes 4).
+const MAX_STOPS: usize = 16;
+const MAX_STOP_BYTES: usize = 256;
 
 fn stop_strings(body: &Value) -> std::result::Result<Vec<String>, String> {
     let one = |v: &Value| v.as_str().map(str::to_string).ok_or(format!("stop must be a string or a list of strings, got {v}"));
@@ -559,13 +681,17 @@ fn stop_strings(body: &Value) -> std::result::Result<Vec<String>, String> {
         Some(Value::Array(a)) => a.iter().map(one).collect::<std::result::Result<_, _>>()?,
         Some(v) => vec![one(v)?],
     };
-    Ok(all.into_iter().filter(|s| !s.is_empty()).collect())
+    let all: Vec<String> = all.into_iter().filter(|s| !s.is_empty()).collect();
+    if all.len() > MAX_STOPS || all.iter().any(|s| s.len() > MAX_STOP_BYTES) {
+        return Err(format!("stop takes at most {MAX_STOPS} strings of at most {MAX_STOP_BYTES} bytes"));
+    }
+    Ok(all)
 }
 
 /// Bytes at the end of `text` that may be the start of a stop string (the longest suffix that is a
 /// proper prefix of one): not sent until the next text decides.
 fn held(text: &str, stops: &[String]) -> usize {
-    stops.iter().flat_map(|s| s.char_indices().map(move |(i, _)| &s[..i])).filter(|p| text.ends_with(p)).map(str::len).max().unwrap_or(0)
+    stops.iter().flat_map(|s| s.char_indices().take_while(|&(i, _)| i <= text.len()).map(move |(i, _)| &s[..i])).filter(|p| text.ends_with(p)).map(str::len).max().unwrap_or(0)
 }
 
 /// How far `text` may be shown: up to the first stop string (true: found), else up to what is held back.
@@ -635,8 +761,9 @@ fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sched: (engine::Class, Option<String>), cors: Option<&str>) -> std::io::Result<()> {
+fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, sched: (engine::Class, Option<String>), cors: Option<&str>) -> std::io::Result<()> {
     let t_prompt = std::time::Instant::now();
+    let body = &whole.json;
     let Some(o) = body.as_object() else {
         return ApiErr::bad("body", "the request body must be a JSON object").respond(stream, cors);
     };
@@ -655,6 +782,9 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         Ok(b) => b,
         Err(e) => return e.respond(stream, cors),
     };
+    if ignore_eos && !app.limits.ignore_eos {
+        return ApiErr::unsupported("ignore_eos", "ignore_eos is turned off on this server").respond(stream, cors);
+    }
     let streaming = match error::opt_bool(o, "stream", "stream", false) {
         Ok(b) => b,
         Err(e) => return e.respond(stream, cors),
@@ -714,7 +844,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
-        Ok(m) => m,
+        Ok(m) => m.min(app.limits.max_output),
         Err(e) => return ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e).respond(stream, cors),
     };
     let stops = match stop_strings(body) {
@@ -750,6 +880,8 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         },
         _ => None,
     };
+    // The request is read: nothing of it is held while it waits and runs.
+    drop(whole);
     let (class, marks, queued, yields) = Job::sched(sched.0, &prompt);
     let job = Job {
         prompt: prompt.clone(),
@@ -791,6 +923,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut last_sent = Instant::now();
+    let mut first: Option<Instant> = None;
     let mut error: Option<String> = None;
     let send_delta = |stream: &mut TcpStream, last_sent: &mut Instant, part: Part, text: &str| {
         if !streaming || text.is_empty() {
@@ -892,6 +1025,14 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         if token.is_none() {
             break;
         }
+        // ASTRAL_MAX_REQUEST_SECONDS: ended as if its output budget were used up.
+        if app.limits.time.is_some_and(|t| first.get_or_insert_with(Instant::now).elapsed() >= t) {
+            finish = "length";
+            halt.store(true, Ordering::Relaxed);
+            let Some(c) = halted(&rx, || pending.client_disconnected(stream)) else { return Ok(()) };
+            cached = c.min(prompt.len());
+            break;
+        }
     }
     if let Some(e) = error {
         let err = ApiErr::new(500, "server_error", None, e);
@@ -970,6 +1111,8 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
 
 #[cfg(test)]
 mod tests {
+    use super::Limits;
+
     #[test]
     fn top_k_parses_integers_and_off() {
         // Q4-21 (audit F4): the model card's top_k 20 reaches the engine; -1 / 0 / absent are off; others are refused.
@@ -1016,6 +1159,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1249,6 +1393,8 @@ mod tests {
     fn stop_field() {
         assert_eq!(stop_strings(&json!({ "stop": ["a", "", "b"] })), Ok(vec!["a".to_string(), "b".to_string()]));
         assert_eq!(stop_strings(&json!({ "stop": null })), Ok(vec![]));
+        assert!(stop_strings(&json!({ "stop": vec!["a"; 16] })).is_ok() && stop_strings(&json!({ "stop": vec!["a"; 17] })).is_err());
+        assert!(stop_strings(&json!({ "stop": "a".repeat(256) })).is_ok() && stop_strings(&json!({ "stop": "a".repeat(257) })).is_err());
         assert!(stop_strings(&json!({ "stop": 3 })).is_err() && stop_strings(&json!({ "stop": ["a", 1] })).is_err());
     }
 
@@ -1298,6 +1444,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1531,6 +1678,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         });
         (app, jobs)
     }
@@ -1565,7 +1713,9 @@ mod tests {
             client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
             client.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).unwrap();
             let (server, _) = listener.accept().unwrap();
-            super::handle_connection(&app, server, None, super::http::HEAD_READ_TIME, super::http::READ_TIME, fast_only).unwrap();
+            let fast = if fast_only { super::Slot::try_acquire(&Default::default(), 1) } else { None };
+            let lane = super::Lane { head: None, bodies: None, head_time: super::http::HEAD_READ_TIME, body_time: super::http::READ_TIME, fast };
+            super::handle_connection(&app, server, lane, None).unwrap();
             let mut wire = String::new();
             client.read_to_string(&mut wire).unwrap();
             wire.split_whitespace().nth(1).unwrap().to_string()
@@ -1580,6 +1730,135 @@ mod tests {
         }
     }
 
+    /// The answer to one POST of `body` to `path`, handled on this thread.
+    fn post(app: &super::App, path: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        super::handle(app, server).unwrap();
+        let mut wire = String::new();
+        let _ = client.read_to_string(&mut wire);
+        wire
+    }
+
+    #[test]
+    fn body_bytes_are_reserved_and_come_back() {
+        let (mut app, jobs) = test_app();
+        super::Arc::get_mut(&mut app).unwrap().limits.bodies = super::limits::Room::new(100);
+        assert!(post(&app, "/v1/completions", &" ".repeat(101)).starts_with("HTTP/1.1 503"));
+        assert!(post(&app, "/v1/completions", "{").starts_with("HTTP/1.1 400"));
+        assert!(post(&app, "/v1/completions", r#"{"prompt": 3}"#).starts_with("HTTP/1.1 400"));
+        assert_eq!(app.limits.bodies.left(), 100);
+        // A request that runs holds nothing of its body.
+        std::thread::scope(|s| {
+            let running = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt": [1, 2]}"#));
+            let job = jobs.recv().unwrap();
+            assert_eq!(app.limits.bodies.left(), 100);
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            assert!(running.join().unwrap().starts_with("HTTP/1.1 200"));
+        });
+    }
+
+    #[test]
+    fn a_client_has_a_quota_when_one_is_set() {
+        let (mut app, _jobs) = test_app();
+        super::Arc::get_mut(&mut app).unwrap().limits.client_requests = super::limits::Tally::new(0);
+        assert!(post(&app, "/v1/completions", "{}").starts_with("HTTP/1.1 429 Too Many Requests"));
+    }
+
+    #[test]
+    fn output_limits_of_the_server_hold() {
+        let (mut app, jobs) = test_app();
+        let l = &mut super::Arc::get_mut(&mut app).unwrap().limits;
+        (l.max_output, l.time, l.ignore_eos) = (7, Some(super::Duration::ZERO), false);
+        assert!(post(&app, "/v1/completions", r#"{"prompt": [1], "ignore_eos": true}"#).starts_with("HTTP/1.1 400"));
+        std::thread::scope(|s| {
+            let running = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt": [1], "max_tokens": 100}"#));
+            let job = jobs.recv().unwrap();
+            assert_eq!(job.max_tokens, 7);
+            job.tx.send(super::Event::Token(1)).unwrap();
+            wait_for(super::Duration::from_secs(2), || job.halt.load(super::Ordering::Relaxed));
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            let wire = running.join().unwrap();
+            assert!(wire.contains(r#""finish_reason":"length""#), "{wire}");
+        });
+    }
+
+    #[test]
+    fn a_prompt_past_the_context_is_not_rendered_to_its_end() {
+        let (mut app, _jobs) = test_app();
+        let mut q = crate::qwen4chat::toy();
+        q.cap = super::Cap::new(&q.tok, 40);
+        super::Arc::get_mut(&mut app).unwrap().proto = super::Proto::Qwen4(Box::new(q));
+        let messages = |n: usize| json!({ "messages": vec![json!({"role": "user", "content": "hi"}); n] }).to_string();
+        let wire = post(&app, "/v1/chat/completions", &messages(5000));
+        assert!(wire.starts_with("HTTP/1.1 400") && wire.contains("context_length_exceeded") && wire.contains("exceeds the context window of"), "{wire}");
+        // Only counted: up to 16 contexts.
+        assert!(post(&app, "/tokenize", &messages(20)).starts_with("HTTP/1.1 200"));
+        assert!(post(&app, "/tokenize", &messages(5000)).starts_with("HTTP/1.1 400"));
+        let mut ic = crate::chat::toy();
+        ic.cap = super::Cap::new(&ic.tok, 40);
+        super::Arc::get_mut(&mut app).unwrap().proto = super::Proto::Inkling(Box::new(ic));
+        assert!(post(&app, "/v1/chat/completions", &messages(5000)).contains("context_length_exceeded"));
+    }
+
+    #[test]
+    fn errors_do_not_repeat_whole_values() {
+        let (app, _jobs) = test_app();
+        let wire = post(&app, "/v1/completions", &json!({ "prompt": "a", "stop": { "a": "x".repeat(100_000) } }).to_string());
+        assert!(wire.starts_with("HTTP/1.1 400") && wire.len() < 2000, "{}", wire.len());
+    }
+
+    #[test]
+    fn slow_bodies_and_full_connections_keep_the_server_reachable() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let (app, _jobs) = test_app();
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 3,
+            reading: 1,
+            bodies: 1,
+            fast_reading: 1,
+            head_time: super::Duration::from_secs(2),
+            body_time: super::Duration::from_secs(2),
+            fast_head_time: super::Duration::from_millis(200),
+        };
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (counters, stop) = (counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+        let head = b"POST /v1/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{";
+        let mut slow = super::TcpStream::connect(addr).unwrap();
+        slow.write_all(head).unwrap();
+        wait_for(super::Duration::from_secs(1), || counters.bodies.load(Ordering::Relaxed) == 1 && counters.reading.load(Ordering::Relaxed) == 0);
+        // The slow body holds no head slot: others are read; a second body is one too many.
+        let models = send_raw(addr, b"GET /v1/models HTTP/1.1\r\n\r\n");
+        assert!(models.starts_with("HTTP/1.1 200 OK\r\n"), "{models}");
+        wait_for(super::Duration::from_secs(1), || counters.open.load(Ordering::Relaxed) == 1);
+        let busy = send_raw(addr, &head[..head.len() - 1]);
+        assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+        // All connections taken: probes are still answered.
+        counters.open.fetch_add(3, Ordering::Relaxed);
+        let health = send_raw(addr, b"GET /health HTTP/1.1\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+        counters.open.fetch_sub(3, Ordering::Relaxed);
+        drop(slow);
+        wait_for(super::Duration::from_secs(2), || [&counters.open, &counters.reading, &counters.bodies, &counters.fast_reading].iter().all(|c| c.load(Ordering::Relaxed) == 0));
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
     #[test]
     fn idle_sockets_cannot_starve_health_probes() {
         use std::sync::atomic::Ordering;
@@ -1590,6 +1869,7 @@ mod tests {
         let limits = super::ListenLimits {
             open: 8,
             reading: 3,
+            bodies: 3,
             fast_reading: 2,
             head_time: super::Duration::from_millis(250),
             body_time: super::Duration::from_secs(5),
@@ -1641,6 +1921,7 @@ mod tests {
         let limits = super::ListenLimits {
             open: 8,
             reading: 4,
+            bodies: 4,
             fast_reading: 2,
             head_time: super::Duration::from_millis(80),
             body_time: super::Duration::from_secs(5),
@@ -1718,6 +1999,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
         let post_tokenize = |body: Value| -> Vec<u32> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1773,6 +2055,7 @@ mod tests {
             responses: None,
             cors_allowed_origins,
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1927,6 +2210,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
 
         for path in ["/v1/chat/completions", "/v1/completions"] {
@@ -1967,6 +2251,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
 
         // Prompt overflow on /v1/completions -> 400 context_length_exceeded, param "prompt"
@@ -2042,6 +2327,7 @@ mod tests {
             responses: None,
             cors_allowed_origins: Vec::new(),
             keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
         };
 
         let chat_base = json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] });
@@ -2163,6 +2449,7 @@ mod tests {
                 responses: None,
                 cors_allowed_origins: Vec::new(),
                 keepalive: super::Duration::from_millis(30),
+                limits: Limits::default(),
             };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

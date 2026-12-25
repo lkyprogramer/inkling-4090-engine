@@ -26,7 +26,7 @@ use crate::engine::{Event, Job};
 use crate::error::{opt_bool, validate_model, validate_tool_choice, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
-use crate::{App, CancelOnDrop, Proto, CLIENT_CHECK};
+use crate::{halted, tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io;
@@ -734,19 +734,23 @@ impl Output<'_> {
 }
 
 /// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (crate::engine::Class, Option<String>), cors: Option<&str>) -> io::Result<()> {
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, sched: (crate::engine::Class, Option<String>), cors: Option<&str>) -> io::Result<()> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
         return http::respond_error_with_cors(stream, 404, "not found", cors);
     };
-    let req = match Request::parse(body, &app.model, || crate::now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+    let mut req = match Request::parse(&body.json, &app.model, || crate::now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
         Ok(r) => r,
         Err(e) => return e.respond(stream, cors),
     };
-    let (prompt, anchors) = match q.render_anchored(&req.messages, Some(&req.tools), req.opt) {
+    let echoed = echo_tools(body.json.get("tools"));
+    drop(body);
+    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored(&req.messages, Some(&req.tools), req.opt)) {
         Ok(p) => p,
-        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
+        Err(e) => return e.respond(stream, cors),
     };
+    // Rendered: the messages are not held while the request waits and runs.
+    req.messages = Value::Null;
     let spec_sampled = astral_core::settings::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
     let (use_draft, room) = app.engine.request_room(prompt.len(), req.sampling.is_none() || spec_sampled);
     let cap = app.engine.capacity;
@@ -766,11 +770,13 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
             .respond(stream, cors);
         }
         Some(m) => m.min(room),
-    };
+    }
+    .min(app.limits.max_output);
     let parser = q.parser(req.opt, Some(&req.tools));
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let halt = Arc::new(AtomicBool::new(false));
     let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let tag = format!("{:x}_{n}", app.boot);
     let id = format!("resp_{tag}");
@@ -792,7 +798,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         sampling: req.sampling,
         top_k: req.top_k,
         cancel,
-        halt: Arc::default(),
+        halt: halt.clone(),
         tx,
         trace,
         class,
@@ -812,7 +818,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         "incomplete_details": null, "instructions": req.instructions, "max_output_tokens": max_tokens, "model": app.model,
         "output": [], "parallel_tool_calls": req.parallel, "previous_response_id": null,
         "reasoning": { "effort": req.effort, "summary": null }, "store": false, "temperature": t, "top_p": p,
-        "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echo_tools(body.get("tools")), "truncation": "disabled",
+        "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echoed, "truncation": "disabled",
         "usage": null, "metadata": {},
     });
     let streaming = req.stream;
@@ -823,7 +829,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors)
+    run(app, &mut out, &req, (rx, halt), parser, prompt.len(), &tag, cors)
 }
 
 /// The usage object.
@@ -835,7 +841,7 @@ fn usage(prompt: usize, cached: usize, output: usize, reasoning: usize) -> Value
     })
 }
 
-fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
+fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiver<Event>, Arc<AtomicBool>), mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
     let think_close = match &app.proto {
         Proto::Qwen4(q) => q.c.think_close,
         Proto::Inkling(_) => unreachable!("Responses serves Qwen4 only"),
@@ -845,6 +851,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
     let mut finish = "length";
     let mut error: Option<String> = None;
     let mut checked = Instant::now();
+    let mut first: Option<Instant> = None;
     loop {
         let ev = rx.recv_timeout(CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
@@ -896,6 +903,14 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
             return Ok(()); // client gone: dropping rx cancels the request
         }
         if token.is_none() {
+            break;
+        }
+        // ASTRAL_MAX_REQUEST_SECONDS: ended as if its output budget were used up.
+        if app.limits.time.is_some_and(|t| first.get_or_insert_with(Instant::now).elapsed() >= t) {
+            finish = "length";
+            halt.store(true, Ordering::Relaxed);
+            let Some(c) = halted(&rx, || pending.client_disconnected(out.stream)) else { return Ok(()) };
+            cached = c.min(prompt);
             break;
         }
     }
@@ -981,6 +996,7 @@ mod tests {
                 responses,
                 cors_allowed_origins: Vec::new(),
                 keepalive: http::SSE_KEEPALIVE,
+                limits: Default::default(),
             },
             jobs,
         )

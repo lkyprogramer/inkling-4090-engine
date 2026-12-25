@@ -49,6 +49,7 @@ Changes in this fork on top of upstream `49a0a2b`.
 
 ### Changed
 
+- HTTP limits: request bodies of at most 8 MiB instead of 64 (`ASTRAL_MAX_BODY_MIB`) and 64 MiB of them at once (`ASTRAL_BODIES_MIB`), freed before the request is queued; a body must come in at 16 KB/s on average after 5 seconds and has reader slots of its own; the write timeout covers a whole answer or event; probes have slots beside all others; at most 16 `stop` strings of 256 bytes; error messages of at most 1,000 bytes. A prompt past the context is refused without tokenising the rest of it, `/tokenize` counts up to 16 contexts, and half the cores tokenise at once (`ASTRAL_TOKENIZERS`). Off by default: `ASTRAL_MAX_OUTPUT_TOKENS`, `ASTRAL_MAX_REQUEST_SECONDS`, `ASTRAL_CLIENT_REQUESTS`, `ASTRAL_CLIENT_READS`, `ASTRAL_IGNORE_EOS=0`.
 - `spec-generate` reports acceptance as accepted / verified drafts (it divided by rounds × k, which undercounts with the adaptive policy).
 - On the RTX 4090 (sm_89) the Q8_0 products of 2–8-token passes (DSpark verify and draft, including the LM head) run with dp4a instead of int8 tensor cores: DSpark 173.9 → 206.3 tok/s on the 32-prompt benchmark. Other GPUs keep tensor cores; `ASTRAL_SMALL_DP4A=1` or `ASTRAL_SMALL_TC=1` forces either.
 - Decode is back on tensor cores on the RTX 4090. `3f5a49d` had moved it to dp4a (+10%), but decode then drifts further from prefill than the hold-out check allows (num-3, set B, step vs decode: largest KL 0.082 against 0.023). `ASTRAL_DECODE_DP4A=1` selects dp4a; `ASTRAL_DECODE_MMA` is gone.

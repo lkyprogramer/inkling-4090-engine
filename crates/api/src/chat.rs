@@ -7,6 +7,7 @@
 //! The template uses Hugging Face-only Jinja extensions (`{% generation %}`, `tojson` with
 //! Python keyword arguments), so it is ported here rather than interpreted.
 
+use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -244,6 +245,8 @@ pub struct InklingChat {
     pub tok: Tokenizer,
     data: Tokenizer,
     pub sp: Specials,
+    /// The most a prompt may become ([`InklingChat::render`] stops past it).
+    pub(crate) cap: Cap,
 }
 
 impl InklingChat {
@@ -264,12 +267,12 @@ impl InklingChat {
     /// From the two tokenizers (the second without added tokens).
     pub fn with(tok: Tokenizer, data: Tokenizer) -> Result<Self, String> {
         let sp = Specials::from_tokenizer(&tok)?;
-        Ok(Self { tok, data, sp })
+        Ok(Self { tok, data, sp, cap: Cap::NONE })
     }
 
     #[cfg(test)]
     pub(crate) fn with_specials(tok: Tokenizer, data: Tokenizer, sp: Specials) -> Self {
-        Self { tok, data, sp }
+        Self { tok, data, sp, cap: Cap::NONE }
     }
 
     /// Tokens that end a generation.
@@ -292,8 +295,15 @@ impl InklingChat {
     /// Renders `messages` (and optional `tools` / `effort`) directly into token IDs, encoding
     /// scaffolding delimiters with `tok` and all untrusted data fields with `data`.
     pub fn render(&self, messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<u32>, String> {
+        let counting = crate::qwen4chat::counting();
+        // Every message and content part becomes ids of its own.
+        let parts = |m: &Value| m.get("content").and_then(Value::as_array).map_or(1, |p| p.len().max(1));
+        let least = messages.as_array().map_or(0, |ms| ms.iter().map(parts).sum());
+        self.cap.check(least, 0, counting)?;
         let mut out = Vec::new();
         for seg in render_segments(messages, tools, effort)? {
+            let (Segment::Scaffolding(s) | Segment::Data(s)) = &seg;
+            self.cap.check(out.len(), s.len(), counting)?;
             match seg {
                 Segment::Scaffolding(s) => Self::enc(&self.tok, &mut out, &s)?,
                 Segment::Data(s) => Self::enc(&self.data, &mut out, &s)?,

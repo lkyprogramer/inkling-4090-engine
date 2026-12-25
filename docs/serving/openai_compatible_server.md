@@ -49,7 +49,7 @@ astral serve <model> [options]
 | `seed` | both | Integer seed for reproducible sampling; non-integers return HTTP `400` |
 | `stream` | both | Boolean (`true`/`false`); Server-Sent Events, as the OpenAI API |
 | `stream_options.include_usage` | both | Boolean; emits a final chunk with token usage |
-| `stop` | both | String or list of strings; the text stops before the first match |
+| `stop` | both | String or list of up to 16 strings of up to 256 bytes; the text stops before the first match |
 | `ignore_eos` | both | Boolean; keep generating past the end-of-answer token |
 | `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
 | `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |

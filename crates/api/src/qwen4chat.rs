@@ -12,10 +12,11 @@
 //! them, which can differ from Python's repr (`1e-5` against `1e-05`).
 
 use crate::chat::{Part, TokenDecoder};
+use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::Path;
@@ -237,6 +238,8 @@ struct LruShard {
     nodes: Vec<Option<LruNode>>,
     free: Vec<usize>,
     index: HashMap<SegKey, Bucket>,
+    /// The nodes with cuts, by their first one: what [`LruShard::find_prefix`] looks through.
+    with_cuts: BTreeSet<(usize, usize)>,
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
@@ -246,7 +249,7 @@ struct LruShard {
 
 impl LruShard {
     fn new(budget: usize) -> Self {
-        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
+        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), with_cuts: BTreeSet::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
     }
 
     fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)]) -> usize {
@@ -308,6 +311,9 @@ impl LruShard {
         {
             self.index.remove(&node.key);
         }
+        if let Some(&(first, _)) = node.cuts.first() {
+            self.with_cuts.remove(&(first, slot));
+        }
         self.free.push(slot);
         true
     }
@@ -332,6 +338,7 @@ impl LruShard {
             let n = self.nodes[slot].as_mut().expect("live slot");
             if n.cuts.is_empty() && !cuts.is_empty() {
                 let extra = cuts.len() * std::mem::size_of::<(usize, usize)>();
+                self.with_cuts.insert((cuts[0].0, slot));
                 n.cuts = cuts;
                 n.bytes += extra;
                 self.bytes += extra;
@@ -347,6 +354,7 @@ impl LruShard {
                 break;
             }
         }
+        let first = cuts.first().map(|c| c.0);
         let node = LruNode { key, text, ids, cuts, bytes: entry_bytes, prev: None, next: None };
         let slot = if let Some(s) = self.free.pop() {
             self.nodes[s] = Some(node);
@@ -356,6 +364,9 @@ impl LruShard {
             self.nodes.push(Some(node));
             s
         };
+        if let Some(first) = first {
+            self.with_cuts.insert((first, slot));
+        }
         match self.index.get_mut(&key) {
             Some(b) => b.push(slot),
             None => {
@@ -368,18 +379,18 @@ impl LruShard {
     }
 
     fn find_prefix(&self, text: &str, best: &mut Option<(usize, Vec<u32>, Vec<(usize, usize)>)>) {
-        let mut cur = self.head;
-        while let Some(slot) = cur {
-            let node = self.nodes[slot].as_ref().expect("live slot");
-            if !node.cuts.is_empty() {
-                let lcp = node.text.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(node.text.len().min(text.len()));
-                if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
-                    && best.as_ref().is_none_or(|x| b > x.0)
-                {
-                    *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
-                }
+        // A node whose first cut is not 4 bytes inside `text` has none that is.
+        for &(first, slot) in &self.with_cuts {
+            if first + 4 > text.len() {
+                break;
             }
-            cur = node.next;
+            let node = self.nodes[slot].as_ref().expect("live slot");
+            let lcp = node.text.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(node.text.len().min(text.len()));
+            if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
+                && best.as_ref().is_none_or(|x| b > x.0)
+            {
+                *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
+            }
         }
     }
 }
@@ -654,6 +665,8 @@ pub struct Qwen4Chat {
     /// long start with one it holds keeps that segment's ids up to the last recorded cut inside the shared start and tokenises
     /// only the rest ([`Qwen4Chat::enc_cuts`]): a long first turn whose ask is reworded is not tokenised again.
     prefix: bool,
+    /// The most a prompt may become ([`Qwen4Chat::render`] stops past it).
+    pub(crate) cap: Cap,
 }
 
 #[cfg(test)]
@@ -720,6 +733,11 @@ pub fn without_cache_insert<R>(f: impl FnOnce() -> R) -> R {
     NO_INSERT.set(true);
     let _reset = Reset;
     f()
+}
+
+/// Whether this thread's request only counts tokens ([`without_cache_insert`]).
+pub(crate) fn counting() -> bool {
+    NO_INSERT.get()
 }
 
 const IM_START: &str = "<|im_start|>";
@@ -846,7 +864,7 @@ impl Qwen4Chat {
         let par = astral_core::settings::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
         let par_min = astral_core::settings::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
         let prefix = astral_core::settings::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
-        let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix };
+        let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix, cap: Cap::NONE };
         Ok(if cache { q.with_seg_cache_budget(cache_budget) } else { q })
     }
 
@@ -956,6 +974,7 @@ impl Qwen4Chat {
 
     /// A data segment.
     fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+        self.cap.check(out.len(), text.len(), counting())?;
         let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN) else {
             return self.enc_data(out, text);
         };
@@ -1016,6 +1035,7 @@ impl Qwen4Chat {
         let first = out.len();
         let (mut anchor, mut lead) = (first, true);
         for m in &msgs {
+            self.cap.check(out.len(), 0, counting())?;
             lead &= m.role == Role::System;
             match m.role {
                 Role::System => {
@@ -2135,6 +2155,39 @@ mod tests {
         let (m2, _) = chat.render_anchored(&medium_val, None, opt).unwrap();
         assert_eq!(m2, m1);
         assert_eq!(cache.hits() - hits_before, 20, "all 20 medium turns must hit the cache on replay");
+    }
+
+    #[test]
+    fn find_prefix_matches_a_walk_over_all_nodes() {
+        // The search before the index of nodes with cuts: every live node, whatever it holds.
+        let walk = |s: &LruShard, text: &str| {
+            let lcp = |a: &str| a.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+            s.nodes.iter().flatten().flat_map(|n| n.cuts.iter().filter(|c| c.0 + 4 <= lcp(&n.text)).map(|&(b, k)| (b, n.ids[..k].to_vec()))).max_by_key(|x| x.0)
+        };
+        let mut x = 7u64;
+        let mut rand = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        let mut shard = LruShard::new(6000);
+        let (mut found, mut evicted) = (0, 0);
+        for _ in 0..4000 {
+            // Texts of few letters, so that many share a start; one id a byte, so that a prefix has the same ids everywhere.
+            let len = 1 + rand(40);
+            let text: String = (0..len).map(|i| if i % 9 == 8 { ['x', 'y'][rand(2)] } else { 'a' }).collect();
+            let mut best = None;
+            shard.find_prefix(&text, &mut best);
+            assert_eq!(best.as_ref().map(|b| (b.0, b.1.clone())), walk(&shard, &text), "{text}");
+            found += usize::from(best.is_some());
+            let cuts = if rand(3) == 0 { Vec::new() } else { (1..len).filter(|i| i % 5 == 0).map(|i| (i, i)).collect() };
+            let before = shard.len;
+            shard.insert((len as u64 % 7, len), text.clone(), text.bytes().map(u32::from).collect(), cuts);
+            evicted += usize::from(shard.len <= before);
+            let live: Vec<_> = shard.nodes.iter().enumerate().filter_map(|(i, n)| Some((n.as_ref()?.cuts.first()?.0, i))).collect();
+            assert_eq!(shard.with_cuts.len(), live.len());
+            assert!(live.iter().all(|k| shard.with_cuts.contains(k)));
+        }
+        assert!(found > 1000 && evicted > 1000, "{found} {evicted}");
     }
 
     #[test]

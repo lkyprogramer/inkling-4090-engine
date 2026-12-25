@@ -4,6 +4,7 @@
 //! `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`.
 
 use crate::http;
+use crate::limits::short;
 use serde_json::{json, Map, Value};
 use std::io;
 use std::net::TcpStream;
@@ -34,7 +35,8 @@ pub(crate) struct ApiErr {
 
 impl ApiErr {
     pub(crate) fn new(status: u16, code: &'static str, param: Option<&str>, message: impl Into<String>) -> Self {
-        Self { status, code, param: param.map(str::to_string), message: message.into() }
+        // Messages repeat values of the request: cut, so that an error is never as large as what it is about.
+        Self { status, code, param: param.map(|p| short(p.to_string(), 200)), message: short(message.into(), 1000) }
     }
 
     /// A request this server does not take (400 `invalid_request_error`).

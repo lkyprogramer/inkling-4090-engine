@@ -25,6 +25,14 @@ With or without a preset, `serve-qwen4` checks the settings before it loads anyt
 | Variable | Default | Description |
 |---|---|---|
 | `ASTRAL_CLAMP_MAX_TOKENS` | off | `1` clamps `max_tokens` / `max_completion_tokens` exceeding available context room to the remaining room instead of returning HTTP `400` (on in the preset `qwen4-rtx4090`) |
+| `ASTRAL_MAX_BODY_MIB` | `8` | Largest request body; a larger one gets `413` |
+| `ASTRAL_BODIES_MIB` | `64` | Bytes of all request bodies being read or parsed at once; a request without room gets `503` before its body is read |
+| `ASTRAL_TOKENIZERS` | half the cores | Prompts rendered and tokenised at once; others wait up to 30 seconds, then get `503` |
+| `ASTRAL_MAX_OUTPUT_TOKENS` | none | Most output tokens of a request, whatever it asks for (`finish_reason: "length"`) |
+| `ASTRAL_MAX_REQUEST_SECONDS` | none | Longest time from a request's first token to its end (`finish_reason: "length"`) |
+| `ASTRAL_IGNORE_EOS` | on | `0` refuses requests with `ignore_eos: true` |
+| `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, the client being its `Authorization` header, else its address; one more gets `429`. Leave it off behind a gateway that sends all requests with one key |
+| `ASTRAL_CLIENT_READS` | none | Connections of one address still sending their request |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |
 | `ASTRAL_ATT_SPLITS` | `32` | Most attention splits in graph-captured multi-token passes |

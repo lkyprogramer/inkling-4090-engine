@@ -7,9 +7,6 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-/// Largest request body accepted (prompts are text; 64 MB is far beyond any context).
-const MAX_BODY: usize = 64 << 20;
-
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -19,6 +16,8 @@ pub struct Request {
     /// Q4-25: the scheduling headers kept (at most 64 characters each): `x-astral-priority` and Codex's `x-openai-subagent`.
     pub priority: Option<String>,
     pub subagent: Option<String>,
+    /// A hash of the `Authorization` header, to tell clients apart; the header itself is not kept.
+    pub client: Option<u64>,
 }
 
 /// Limits of a request's head: the bytes of one line, the header lines and the bytes of all lines.
@@ -30,6 +29,9 @@ const MAX_HEAD: usize = 64 << 10;
 pub(crate) const HEAD_READ_TIME: Duration = Duration::from_secs(5);
 /// The longest a client may take to send its request body once the headers are in.
 pub(crate) const READ_TIME: Duration = Duration::from_secs(120);
+/// A body must come in at this rate (bytes a second) on average once BODY_GRACE is over.
+const BODY_RATE: f64 = 16384.0;
+const BODY_GRACE: Duration = Duration::from_secs(5);
 
 /// Why no request was read.
 #[derive(Debug)]
@@ -92,6 +94,19 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
 /// Reads one request with separate deadlines for the request head (request line and headers)
 /// and for the body once valid headers finish.
 pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration, body_time: Duration) -> Result<Option<Request>, ReadError> {
+    let whole = read_request_admitted(stream, head_time, body_time, crate::limits::MAX_BODY, |_| Ok(()))?;
+    Ok(whole.map(|(req, ())| req))
+}
+
+/// [`read_request_with_timeouts`] with bodies of at most `max_body` bytes. Once the head is in, `admit` gets the body's length and
+/// gives what the request holds from then on, or refuses it before any of the body is read.
+pub(crate) fn read_request_admitted<G>(
+    stream: &TcpStream,
+    head_time: Duration,
+    body_time: Duration,
+    max_body: usize,
+    admit: impl FnOnce(usize) -> Result<G, ReadError>,
+) -> Result<Option<(Request, G)>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
     let mut r = BufReader::new(Timed { stream, until: Instant::now() + head_time });
     let mut room = MAX_HEAD;
@@ -101,7 +116,7 @@ pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len: Option<usize> = None;
     let (mut origin, mut content_type) = (None, None);
-    let (mut priority, mut subagent) = (None, None);
+    let (mut priority, mut subagent, mut client) = (None, None, None);
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
     loop {
@@ -136,21 +151,76 @@ pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration
             priority = Some(keep(v));
         } else if k.eq_ignore_ascii_case("x-openai-subagent") {
             subagent = Some(keep(v));
+        } else if k.eq_ignore_ascii_case("authorization") {
+            client = Some(client_key(v));
         }
     }
     let len = len.unwrap_or(0);
-    if len > MAX_BODY {
+    if len > max_body {
         return refused(413, "request body too large");
     }
-    // Valid headers finished: switch from the short head deadline to the body deadline.
-    r.get_mut().until = Instant::now() + body_time;
+    let held = admit(len)?;
+    // Valid headers finished: from the short head deadline to the body's, which a body slower than BODY_RATE meets early.
+    let start = Instant::now();
     // The buffer grows with what arrives, not with what the header claims.
     let mut body = Vec::with_capacity(len.min(1 << 20));
-    if r.take(len as u64).read_to_end(&mut body)? < len {
-        return refused(400, "the request body is cut off");
+    while body.len() < len {
+        r.get_mut().until = start + body_time.min(slowest(body.len()));
+        let n = match r.fill_buf() {
+            Ok([]) => return refused(400, "the request body is cut off"),
+            Ok(b) => {
+                let n = b.len().min(len - body.len());
+                body.extend_from_slice(&b[..n]);
+                n
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        r.consume(n);
     }
     stream.set_read_timeout(None)?;
-    Ok(Some(Request { method: method.to_string(), path, body, origin, content_type, priority, subagent }))
+    Ok(Some((Request { method: method.to_string(), path, body, origin, content_type, priority, subagent, client }, held)))
+}
+
+/// The longest the first `got` bytes of a body may have taken when the next ones come.
+fn slowest(got: usize) -> Duration {
+    BODY_GRACE + Duration::from_secs_f64(got as f64 / BODY_RATE)
+}
+
+/// A number that stands for this client in this process.
+pub(crate) fn client_key(v: impl std::hash::Hash) -> u64 {
+    static KEYS: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    std::hash::BuildHasher::hash_one(KEYS.get_or_init(Default::default), v)
+}
+
+/// Writes all of `bytes` within the stream's write timeout, which alone would bound each of the writes a slow reader splits it into.
+fn send(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    let start = Instant::now();
+    let mut rest = bytes;
+    let mut limit = None;
+    let res = loop {
+        match stream.write(rest) {
+            Ok(n) if n == rest.len() => break Ok(()),
+            Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+        if limit.is_none() {
+            limit = Some(stream.write_timeout()?);
+        }
+        if let Some(Some(t)) = limit {
+            let left = t.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_write_timeout(Some(left))?;
+        }
+    };
+    if let Some(t) = limit {
+        stream.set_write_timeout(t)?;
+    }
+    res
 }
 
 const STATUS_PREFIX: &str = "HTTP/1.1 ";
@@ -159,12 +229,17 @@ const STATUS_PREFIX: &str = "HTTP/1.1 ";
 pub(crate) struct PendingResponse {
     streaming: bool,
     saw_eof: bool,
+    /// Bytes the client sent after its request (read and dropped).
+    extra: usize,
     cors_origin: Option<String>,
 }
 
+/// Most bytes a client may send after its request before it counts as broken.
+const MAX_EXTRA: usize = 4096;
+
 impl PendingResponse {
     pub(crate) fn new(streaming: bool, cors_origin: Option<&str>) -> Self {
-        Self { streaming, saw_eof: false, cors_origin: cors_origin.map(str::to_string) }
+        Self { streaming, saw_eof: false, extra: 0, cors_origin: cors_origin.map(str::to_string) }
     }
 
     pub(crate) fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
@@ -177,7 +252,14 @@ impl PendingResponse {
         if stream.set_nonblocking(true).is_err() {
             return true;
         }
-        let result = stream.peek(&mut [0; 1]);
+        // Bytes after the request are dropped: left unread, they would hide the end of the stream.
+        let mut buf = [0; 1024];
+        let result = loop {
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 && self.extra <= MAX_EXTRA => self.extra += n,
+                r => break r,
+            }
+        };
         if stream.set_nonblocking(false).is_err() {
             return true;
         }
@@ -187,9 +269,9 @@ impl PendingResponse {
                 // response bytes lets TCP report a reset if the peer has abandoned the socket.
                 self.saw_eof = true;
                 let probe = if self.streaming { b":\n\n".as_slice() } else { STATUS_PREFIX.as_bytes() };
-                stream.write_all(probe).is_err()
+                send(stream, probe).is_err()
             }
-            Ok(_) => false,
+            Ok(_) => true,
             Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
         }
     }
@@ -209,6 +291,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -243,9 +326,8 @@ pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
     let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n", reason(status), body.len());
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    send(stream, head.as_bytes())?;
+    send(stream, body)
 }
 
 pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) -> io::Result<()> {
@@ -291,25 +373,21 @@ pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
 pub(crate) fn sse_start_with_cors(stream: &mut TcpStream, cors_origin: Option<&str>) -> io::Result<()> {
     let extra = cors_headers(cors_origin);
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{extra}\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.flush()
+    send(stream, head.as_bytes())
 }
 
 /// A named Server-Sent Event: an `event:` line, then the data (one JSON line), in one write.
 pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<()> {
-    stream.write_all(format!("event: {event}\ndata: {data}\n\n").as_bytes())?;
-    stream.flush()
+    send(stream, format!("event: {event}\ndata: {data}\n\n").as_bytes())
 }
 
 pub fn sse_send(stream: &mut TcpStream, data: &str) -> io::Result<()> {
-    stream.write_all(format!("data: {data}\n\n").as_bytes())?;
-    stream.flush()
+    send(stream, format!("data: {data}\n\n").as_bytes())
 }
 
 /// An SSE comment frame (`: <comment>\n\n`), used as a keepalive on `/v1/completions`.
 pub fn sse_comment(stream: &mut TcpStream, comment: &str) -> io::Result<()> {
-    stream.write_all(format!(": {comment}\n\n").as_bytes())?;
-    stream.flush()
+    send(stream, format!(": {comment}\n\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -484,6 +562,68 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(matches!(err, ReadError::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
         assert!(elapsed < Duration::from_secs(2), "timed out too late: {elapsed:?}");
+    }
+
+    #[test]
+    fn a_body_must_keep_a_rate() {
+        assert_eq!((slowest(0), slowest(16384 * 10)), (BODY_GRACE, BODY_GRACE + Duration::from_secs(10)));
+        assert!(slowest(8 << 20) > READ_TIME, "a body of the largest size may take the whole time");
+    }
+
+    #[test]
+    fn bytes_after_the_request_do_not_hide_a_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        let gone = |server: &mut TcpStream, pending: &mut PendingResponse| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !pending.client_disconnected(server) {
+                if Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        };
+        let (mut client, mut server) = connect();
+        let mut pending = PendingResponse::new(true, None);
+        client.write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!pending.client_disconnected(&mut server), "a byte too many alone is no disconnect");
+        server.write_all(b"unread").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        drop(client);
+        assert!(gone(&mut server, &mut pending));
+
+        // More than a little after the request: refused as broken.
+        let (mut client, mut server) = connect();
+        let mut pending = PendingResponse::new(true, None);
+        client.write_all(&[b'x'; 3 * MAX_EXTRA]).unwrap();
+        assert!(gone(&mut server, &mut pending));
+    }
+
+    #[test]
+    fn a_slow_reader_has_one_deadline_for_the_whole_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+        // Reads some all the time: no single write times out.
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0; 256 << 10];
+            while client.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let err = respond(&mut server, 200, "text/plain", &vec![b'x'; 256 << 20]).unwrap_err();
+        assert!(matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_millis(300)));
+        drop(server);
+        reader.join().unwrap();
     }
 
     #[test]
