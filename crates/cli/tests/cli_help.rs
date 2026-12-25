@@ -35,13 +35,13 @@ fn root_help_flags_and_subcommand_exit_zero_and_show_core_commands() {
 }
 
 #[test]
-fn help_all_lists_all_32_commands_and_kbench_modes() {
+fn help_all_lists_all_33_commands_and_kbench_modes() {
     let out = run_astral(&["help", "--all"]);
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     assert!(stderr(&out).is_empty());
     let text = stdout(&out);
 
-    let all_32 = [
+    let all_33 = [
         "serve",
         "serve-qwen4",
         "hw",
@@ -73,9 +73,10 @@ fn help_all_lists_all_32_commands_and_kbench_modes() {
         "cmp-prefill",
         "ls-diag",
         "t45-diff",
+        "settings",
         "kbench",
     ];
-    for cmd in all_32 {
+    for cmd in all_33 {
         assert!(text.contains(cmd), "help --all missing command '{cmd}'");
     }
     for mode in ["mxfp4-gemv", "mxfp4-mma", "mxfp4-mma-f16", "nvfp4-items", "bf16-shared"] {
@@ -140,7 +141,7 @@ fn unknown_command_and_invalid_flags_exit_two_with_short_stderr_hint() {
     let err = stderr(&out);
     assert!(err.contains("unknown-cmd"), "stderr={err}");
     assert!(err.contains("astral --help"), "stderr={err}");
-    assert!(err.lines().count() <= 4, "error should be concise, not a 32-command dump:\n{err}");
+    assert!(err.lines().count() <= 4, "error should be concise, not a 33-command dump:\n{err}");
 
     // Missing command
     let out = run_astral(&[]);

@@ -390,12 +390,12 @@ impl Qwen4Ops {
             attn_mma: false,
             attn_sparse8_mma_g: f("astral_q4_attn_sparse8_mma_g")?,
             attn_sparse8_mma_g1: f("astral_q4_attn_sparse8_mma_g1")?,
-            attn_kv1: matches!(std::env::var("ASTRAL_Q4_ATTN_KV1").as_deref(), Ok("1")),
+            attn_kv1: matches!(astral_core::settings::var("ASTRAL_Q4_ATTN_KV1").as_deref(), Ok("1")),
             attn_sparse8_mma_g1t: f("astral_q4_attn_sparse8_mma_g1t")?,
             attn_sparse8_mma_g1p: f("astral_q4_attn_sparse8_mma_g1p")?,
             attn_sparse8_mma_g1u: f("astral_q4_attn_sparse8_mma_g1u")?,
             attn_sparse8_mma_g1u_diag: [f("astral_q4_attn_sparse8_mma_g1u_dq")?, f("astral_q4_attn_sparse8_mma_g1u_dp")?],
-            attn_vt: match std::env::var("ASTRAL_Q4_ATTN_VT").as_deref() {
+            attn_vt: match astral_core::settings::var("ASTRAL_Q4_ATTN_VT").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("3") => 3,
@@ -415,7 +415,7 @@ impl Qwen4Ops {
             draft_attn_part: f("astral_q4d_attn_part")?,
             draft_attn_merge: f("astral_q4d_attn_merge")?,
             draft_remap: f("astral_q4d_remap")?,
-            draft_attn2: matches!(std::env::var("ASTRAL_Q4_DRAFT_ATTN2").as_deref(), Ok("1")),
+            draft_attn2: matches!(astral_core::settings::var("ASTRAL_Q4_DRAFT_ATTN2").as_deref(), Ok("1")),
             argmax_rows: f("astral_q4_argmax_rows")?,
             argmax_part: f("astral_q4_argmax_part")?,
             argmax_fin: f("astral_q4_argmax_fin")?,
@@ -440,14 +440,14 @@ impl Qwen4Ops {
             moe_combine_inject_inv_2048_b: [f("astral_q4_moe_combine_inject_inv_2048_b")?, f("astral_q4_moe_combine_inject_inv_2048_h")?],
             moe_combine_inject_inv_2048_hy: f("astral_q4_moe_combine_inject_inv_2048_hy")?,
             moe_combine_y16: f("astral_q4_moe_combine_y16")?,
-            stream_f16: matches!(std::env::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
+            stream_f16: matches!(astral_core::settings::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
             hc_mix_s4r256_mt: f("astral_q4_hc_mix_s4r256_mt")?,
             hc_mix_s4r256_tc: f("astral_q4_hc_mix_s4r256_tc")?,
-            hc_mix_tc_min: std::env::var("ASTRAL_Q4_HC_MIX_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
-            hc_mix_mt: matches!(std::env::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
+            hc_mix_tc_min: astral_core::settings::var("ASTRAL_Q4_HC_MIX_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            hc_mix_mt: matches!(astral_core::settings::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
             router_fused: [
@@ -463,7 +463,7 @@ impl Qwen4Ops {
         };
         // L1 (v3.0.425, default off): ASTRAL_Q4_ROUTER_FUSE=1 (with ASTRAL_Q4_FAST_SMALL=1) lets the session run the router of up to
         // 8 tokens as one launch (Qwen4Ops::router_fused, the same bits); =2 also picks the top k by warp reductions (the same bits).
-        match std::env::var_os("ASTRAL_Q4_ROUTER_FUSE") {
+        match astral_core::settings::var_os("ASTRAL_Q4_ROUTER_FUSE") {
             None => {}
             Some(v) if v == "1" => q.router_fuse = true,
             Some(v) if v == "2" => (q.router_fuse, q.router_sel) = (true, true),
@@ -472,126 +472,126 @@ impl Qwen4Ops {
         }
         // Q4-19 (default off): ASTRAL_Q4_FAST_SMALL=1 runs rms_groups (group 2048), hc_mix (4 streams, lowrank 256,
         // untiled) and the router (128, 256 or 512 experts) through kernels that load ahead (the same bits).
-        match std::env::var_os("ASTRAL_Q4_FAST_SMALL") {
+        match astral_core::settings::var_os("ASTRAL_Q4_FAST_SMALL") {
             None => {}
             Some(v) if v == "1" => q.fast_small = true,
             Some(v) if v == "0" => q.fast_small = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_FAST_SMALL={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-14e (default on): ASTRAL_HC_TILE=0 keeps astral_q4_hc_mix for every launch.
-        match std::env::var_os("ASTRAL_HC_TILE") {
+        match astral_core::settings::var_os("ASTRAL_HC_TILE") {
             None => {}
             Some(v) if v == "1" => q.hc_tile = true,
             Some(v) if v == "0" => q.hc_tile = false,
             Some(v) => return Err(invalid(format!("ASTRAL_HC_TILE={}: want 0 or 1", v.to_string_lossy()))),
         }
         // M4-B (default on): ASTRAL_Q4_IDX_ROWS=0 keeps astral_q4_idx_score for every launch.
-        match std::env::var_os("ASTRAL_Q4_IDX_ROWS") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_ROWS") {
             None => {}
             Some(v) if v == "1" => q.idx_rows = true,
             Some(v) if v == "0" => q.idx_rows = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_ROWS={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off, P1): ASTRAL_Q4_IDX_MMA=1 scores prefill launches' indexer queries on tensor cores.
-        match std::env::var_os("ASTRAL_Q4_IDX_MMA") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_MMA") {
             None => {}
             Some(v) if v == "1" => q.idx_mma = true,
             Some(v) if v == "0" => q.idx_mma = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_TOPK2=1 selects the kept blocks with astral_q4_idx_topk2 (the same output).
-        match std::env::var_os("ASTRAL_Q4_TOPK2") {
+        match astral_core::settings::var_os("ASTRAL_Q4_TOPK2") {
             None => {}
             Some(v) if v == "1" => q.topk2 = true,
             Some(v) if v == "0" => q.topk2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_IDX_MMA2=1 scores 128 block keys per block (with IDX_MMA; the same bits).
-        match std::env::var_os("ASTRAL_Q4_IDX_MMA2") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_MMA2") {
             None => {}
             Some(v) if v == "1" => q.idx_mma2 = true,
             Some(v) if v == "0" => q.idx_mma2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA2={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_IDX_PF=1 prefetches the next head's queries in the tensor-core scores (the same bits).
-        match std::env::var_os("ASTRAL_Q4_IDX_PF") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_PF") {
             None => {}
             Some(v) if v == "1" => q.idx_pf = true,
             Some(v) if v == "0" => q.idx_pf = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_PF={}: want 0 or 1", v.to_string_lossy()))),
         }
         // L4 (default off): ASTRAL_Q4_IDX_MMA3=1 scores with the query fragments in registers (the same bits).
-        match std::env::var_os("ASTRAL_Q4_IDX_MMA3") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_MMA3") {
             None => {}
             Some(v) if v == "1" => q.idx_mma3 = true,
             Some(v) if v == "0" => q.idx_mma3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA3={}: want 0 or 1", v.to_string_lossy()))),
         }
         // L4 (default off, B class): ASTRAL_Q4_IDX_K16=1 stores the indexer's block keys as f16 (see `idx_k16`).
-        match std::env::var_os("ASTRAL_Q4_IDX_K16") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_K16") {
             None => {}
             Some(v) if v == "1" => q.idx_k16 = true,
             Some(v) if v == "0" => q.idx_k16 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_K16={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
-        match std::env::var_os("ASTRAL_Q4_TOPK3") {
+        match astral_core::settings::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
             Some(v) if v == "1" => q.topk3 = true,
             Some(v) if v == "0" => q.topk3 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK3={}: want 0 or 1", v.to_string_lossy()))),
         }
         // L4 (default off): ASTRAL_Q4_TOPK5=1 (with TOPK3) selects them with astral_q4_idx_topk5 (the same output).
-        match std::env::var_os("ASTRAL_Q4_TOPK5") {
+        match astral_core::settings::var_os("ASTRAL_Q4_TOPK5") {
             None => {}
             Some(v) if v == "1" => q.topk5 = true,
             Some(v) if v == "0" => q.topk5 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK5={}: want 0 or 1", v.to_string_lossy()))),
         }
         // L4 (default off): ASTRAL_Q4_TOPK4=1 (with TOPK3) selects them with astral_q4_idx_topk4 (the same output).
-        match std::env::var_os("ASTRAL_Q4_TOPK4") {
+        match astral_core::settings::var_os("ASTRAL_Q4_TOPK4") {
             None => {}
             Some(v) if v == "1" => q.topk4 = true,
             Some(v) if v == "0" => q.topk4 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK4={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_ARGMAX_MB=1 picks the greedy choice over many blocks per row (the same choice).
-        match std::env::var_os("ASTRAL_Q4_ARGMAX_MB") {
+        match astral_core::settings::var_os("ASTRAL_Q4_ARGMAX_MB") {
             None => {}
             Some(v) if v == "1" => q.argmax_mb = true,
             Some(v) if v == "0" => q.argmax_mb = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_ARGMAX_MB={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_TOPK_SEG=1 selects small groups' kept blocks in segments and a merge (the same output).
-        match std::env::var_os("ASTRAL_Q4_TOPK_SEG") {
+        match astral_core::settings::var_os("ASTRAL_Q4_TOPK_SEG") {
             None => {}
             Some(v) if v == "1" => q.topk_seg = true,
             Some(v) if v == "0" => q.topk_seg = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK_SEG={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_IDX_G=1 scores and selects in groups of a multiple of IDX_G queries (the same output).
-        match std::env::var_os("ASTRAL_Q4_IDX_G") {
+        match astral_core::settings::var_os("ASTRAL_Q4_IDX_G") {
             None => {}
             Some(v) if v == "1" => q.idx_g = true,
             Some(v) if v == "0" => q.idx_g = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_G={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off, P1): ASTRAL_Q4_ATTN_MMA=1 runs prefill launches of the sparse attention on tensor cores.
-        match std::env::var_os("ASTRAL_Q4_ATTN_MMA") {
+        match astral_core::settings::var_os("ASTRAL_Q4_ATTN_MMA") {
             None => {}
             Some(v) if v == "1" => q.attn_mma = true,
             Some(v) if v == "0" => q.attn_mma = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_ATTN_MMA={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default 1 = off, P1): ASTRAL_Q4_ATTN_NS=n lets each tensor-core block take n consecutive splits.
-        if let Some(v) = std::env::var_os("ASTRAL_Q4_ATTN_NS") {
+        if let Some(v) = astral_core::settings::var_os("ASTRAL_Q4_ATTN_NS") {
             match v.to_str().and_then(|s| s.parse::<u32>().ok()) {
                 Some(n @ 1..=64) => q.attn_ns = n,
                 _ => return Err(invalid(format!("ASTRAL_Q4_ATTN_NS={}: want 1 to 64", v.to_string_lossy()))),
             }
         }
         // M4-D (default on): ASTRAL_Q4_SPARSE_G=0 keeps astral_q4_attn_sparse8 for every launch.
-        match std::env::var_os("ASTRAL_Q4_SPARSE_G") {
+        match astral_core::settings::var_os("ASTRAL_Q4_SPARSE_G") {
             None => {}
             Some(v) if v == "1" => q.sparse_group = true,
             Some(v) if v == "0" => q.sparse_group = false,

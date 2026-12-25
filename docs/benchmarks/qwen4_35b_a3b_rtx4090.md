@@ -1,7 +1,7 @@
 # Benchmarks: Qwen4-35B-A3B on RTX 4090
 
-One RTX 4090 (24,564 MiB, PCIe Gen3 x16, driver 610.57.04). Requests run one at a time: there is no
-batching across requests, so every figure is single-stream. The measurements were taken between
+One RTX 4090 (24,564 MiB, PCIe Gen3 x16, driver 610.57.04). Every figure is
+single-stream: one request at a time. The measurements were taken between
 2026-12-13 and 2026-12-17 on the production configuration, with production stopped for the
 kernel and gate runs; each figure links to its record in the [lab ledger](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/README.md)
 (Chinese).
@@ -18,7 +18,10 @@ kernel and gate runs; each figure links to its record in the [lab ledger](https:
 | Context | 206,848 tokens (`--ctx`); prefill launches of up to 4,096 tokens (`--tmax`) |
 | Draft | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) `cb9d9b2` in Q8_0: blocks of 8, so up to 7 drafts verified per round, cut where the draft's probability falls below 0.35 |
 
-[examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) sets the full environment.
+[examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts today's production settings, the
+preset `qwen4-rtx4090` (`astral settings qwen4-rtx4090` prints them). They have moved on since the figures below: up to four
+requests in turns on one K/V pool with merged verify rounds, fewer launches a round, and the draft in six bits. Production runs
+them with a draft retrained on its own traffic, which is not published; the script takes the public draft.
 The kernels measured below are those of fork `4fdf4bf`. The commits after it up to `cc8ebbd` changed
 sessions, scheduling and the API, not the kernels; the host-memory tier's gate measured
 single-session prefill, decode and time to first token within 0.3% of the build before it
@@ -116,9 +119,9 @@ request (9K and 114K tokens) was computed cold.
 NInfer, another engine for this model, reports on an RTX 4090 (its author's figures, not run
 here; [record](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/tools/q4/results/q4_l1_20261213/w33/README.md)): greedy decode without a draft at 3.73 ms/token
 for short contexts and 4.17 ms at 127K tokens, with experts from the same IQ3_S family; prefill
-about 10.6K tok/s at 33K tokens with UD-IQ4_XS. Plain decode here is 15–18% slower at short contexts (4.29–4.39 against 3.73 ms) with about the
-same bytes per step (2.67 GB of weights here against the author's 2.8 GB), so the gap is in the
-kernels; prefill is faster here. Seppia, a third engine, reports 3.94 ms per token for short contexts
+about 10.6K tok/s at 33K tokens with UD-IQ4_XS. Run on this card, it decodes at 3.79 / 3.85 / 4.08 ms per token at 8K / 32K / 128K
+tokens, 12–13% faster than plain decode here. It reads fewer weights per step (2.34 GB against 2.67 GB here): the
+hyper-connection matrices, Q8_0 there and BF16 here, are the largest single part of the gap. Prefill is faster here. Seppia, a third engine, reports 3.94 ms per token for short contexts
 and 4.36 ms at 224K tokens without a draft (UD-IQ4_XS experts), and a cold prefill of 17,752 tok/s
 at 224K tokens, 1.4 times the rate here ([its README](https://github.com/sfumato-ai/seppia);
 [comparison](https://github.com/lkyprogramer/CodexGame/blob/85da2311a46b39cda8f2d457aeaef23d3cd2ea91/ledger/tools/q4/results/q4_limit_gap_20261218/README.md)).

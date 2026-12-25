@@ -111,7 +111,7 @@ impl Config {
         // Pass-count override (research): ASTRAL_PASSES=R rebuilds the slots, KV, conv state and
         // the attention-residual bank for R passes. Only varloop checkpoints (loop.varying) were
         // trained on more than one count (1-5).
-        if let Some(r) = std::env::var("ASTRAL_PASSES").ok().filter(|v| !v.is_empty()) {
+        if let Some(r) = astral_core::settings::var("ASTRAL_PASSES").ok().filter(|v| !v.is_empty()) {
             let r: usize = r.parse().map_err(|_| bad(format!("ASTRAL_PASSES={r:?} is not a pass count")))?;
             if !(1..=MAX_PASSES).contains(&r) {
                 return Err(bad(format!("ASTRAL_PASSES={r} outside 1..={MAX_PASSES}")));
@@ -167,7 +167,7 @@ impl Config {
     /// query's window plus the whole pass. Rejected speculative rows only overwrite positions
     /// no later query reads. `ASTRAL_NO_SWA_RING=1` keeps every position.
     pub fn kv_rows(&self, slot: usize, capacity: u32, tmax: usize) -> u32 {
-        if !self.swa[self.slot_layer(slot)] || std::env::var_os("ASTRAL_NO_SWA_RING").is_some() {
+        if !self.swa[self.slot_layer(slot)] || astral_core::settings::var_os("ASTRAL_NO_SWA_RING").is_some() {
             return capacity;
         }
         let ring = (self.n_swa as usize + tmax.max(QITEM_ROWS)).next_multiple_of(64);
@@ -744,7 +744,7 @@ impl Session {
         let kv8 = kv8() || capacity > MAX_CONTEXT;
         let reg = KernelRegistry::load(ctx)?;
         let c = &w.cfg;
-        let tmax = std::env::var("ASTRAL_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_TMAX).clamp(1, PREFILL_TMAX).min(capacity as usize);
+        let tmax = astral_core::settings::var("ASTRAL_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_TMAX).clamp(1, PREFILL_TMAX).min(capacity as usize);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
         let (d, kvw, slots, t, ke) = (c.dim, c.kv_width(), c.n_slots(), tmax, c.n_expert_used);
         let mut kc = Vec::with_capacity(slots);
@@ -815,7 +815,7 @@ impl Session {
             dbg: None,
             probe: None,
             decode_mma: decode_q8_mma(),
-            ls: if std::env::var_os("ASTRAL_LS_DIAG").is_some() {
+            ls: if astral_core::settings::var_os("ASTRAL_LS_DIAG").is_some() {
                 Some(Box::new(LsDiag { cur: z(d)?, conv: z(3 * c.conv_channels())?, next: DeviceBuffer::<i32>::zeroed(ctx, MAX_PASSES)? }))
             } else {
                 None
@@ -831,7 +831,7 @@ impl Session {
                 g.set_small_mma(small_q8_mma(ctx)?);
                 // K22-N2c: by default the NVFP4 prefill GEMMs accumulate in f16, flushed to f32 every 32 k; any
                 // ASTRAL_F16ACC value overrides it (0: f32 accumulation, fp4h32 / fp4 / q8 / 1 as Gemv::new reads them).
-                if std::env::var_os("ASTRAL_F16ACC").is_none() {
+                if astral_core::settings::var_os("ASTRAL_F16ACC").is_none() {
                     g.set_f16acc_fp4_32(true);
                 }
                 g
@@ -875,7 +875,7 @@ impl Session {
     /// Records the one-token forward pass as a CUDA graph (nothing runs), so the first decode
     /// step does not pay for capture and instantiation. No-op with `ASTRAL_NO_GRAPH=1`.
     fn capture_graph(&mut self) -> Result<()> {
-        if self.graph.is_some() || std::env::var_os("ASTRAL_NO_GRAPH").is_some() {
+        if self.graph.is_some() || astral_core::settings::var_os("ASTRAL_NO_GRAPH").is_some() {
             return Ok(());
         }
         let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, graph, .. } = self;
@@ -917,7 +917,7 @@ impl Session {
         s.token.copy_from_slice(&tok)?;
         s.pos.copy_from_slice(&[*pos as i32])?;
         let t1 = std::time::Instant::now();
-        let eager = *capture || s.dbg.is_some() || s.probe.as_ref().is_some_and(|p| p.armed) || std::env::var_os("ASTRAL_NO_GRAPH").is_some();
+        let eager = *capture || s.dbg.is_some() || s.probe.as_ref().is_some_and(|p| p.armed) || astral_core::settings::var_os("ASTRAL_NO_GRAPH").is_some();
         if eager {
             captured.clear();
             let ex = Exec { st: stream, gemv, ops, rms };
@@ -934,7 +934,7 @@ impl Session {
         let t3 = std::time::Instant::now();
         *pos += 1;
         let r = s.next.to_vec()?[0] as u32;
-        if std::env::var_os("ASTRAL_STEP_TIMING").is_some() {
+        if astral_core::settings::var_os("ASTRAL_STEP_TIMING").is_some() {
             eprintln!(
                 "step copy {:.0} us launch {:.0} us sync {:.0} us read {:.0} us",
                 (t1 - t0).as_secs_f64() * 1e6,
@@ -970,7 +970,7 @@ impl Session {
         let mut next = 0;
         let mut done = 0;
         self.captured.clear();
-        let trace = std::env::var_os("ASTRAL_PREFILL_LOG").is_some();
+        let trace = astral_core::settings::var_os("ASTRAL_PREFILL_LOG").is_some();
         let mut block_index = 0usize;
         while done < tokens.len() {
             // Largest chunk whose attention workspace fits.
@@ -1019,7 +1019,7 @@ impl Session {
                 s.work4.upload(&dense4)?;
             }
             let ex = Exec { st: stream, gemv, ops, rms };
-            if let Some(k) = std::env::var("ASTRAL_EAGER_DIAG").ok().and_then(|v| v.parse().ok()) {
+            if let Some(k) = astral_core::settings::var("ASTRAL_EAGER_DIAG").ok().and_then(|v| v.parse().ok()) {
                 DIAG_LIMIT.store(k, std::sync::atomic::Ordering::Relaxed);
                 if let Some(obs) = obs.as_mut() {
                     obs.visit_slot_limit = Some(k);
@@ -1028,12 +1028,13 @@ impl Session {
             // Prefill runs as a one-off CUDA graph: bursts of eager launches (or memsets) leave the
             // process's later graph replays ~6% slower on this driver (measured: decode 135 vs 144
             // tok/s), so a serving process makes none. ASTRAL_PREFILL_EAGER=1 launches eagerly.
-            let graph = std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture;
+            let graph = astral_core::settings::var_os("ASTRAL_PREFILL_EAGER").is_none() && !*capture;
             // K24: a full block (`t == tmax`) on the flash path replays the last captured graph when
             // the same draft is active (the graph reads the position, tokens and item lists from
             // device buffers; only a `tmax`-row capture and the active draft's buffers are fixed).
             let key = (active_draft.as_deref().map_or(0usize, |d| d as *const Spec as usize), *spec_epoch);
-            let reuse_ok = prefill_reuse() && graph && t == s.tmax && t > 8 && !split_prefill() && use_mma() && !host_group() && s.dbg.is_none() && std::env::var_os("ASTRAL_EAGER_DIAG").is_none();
+            let reuse_ok =
+                prefill_reuse() && graph && t == s.tmax && t > 8 && !split_prefill() && use_mma() && !host_group() && s.dbg.is_none() && astral_core::settings::var_os("ASTRAL_EAGER_DIAG").is_none();
             let hit = reuse_ok && prefill_graph.as_ref().is_some_and(|(k, _)| *k == key);
             let r = if hit {
                 static SEEN: std::sync::Once = std::sync::Once::new();
@@ -1043,7 +1044,7 @@ impl Session {
                 let p0 = *pos;
                 let cap = *capacity;
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
-                let prev = stream.context().set_pdl(std::env::var_os("ASTRAL_PREFILL_PDL").is_some());
+                let prev = stream.context().set_pdl(astral_core::settings::var_os("ASTRAL_PREFILL_PDL").is_some());
                 let captured_graph =
                     stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
                 stream.context().set_pdl(prev);
@@ -1114,7 +1115,7 @@ impl Session {
             next = s.next.to_vec()?[0] as u32;
             done += t;
         }
-        if std::env::var_os("ASTRAL_RECAPTURE").is_some() {
+        if astral_core::settings::var_os("ASTRAL_RECAPTURE").is_some() {
             self.graph = None;
             self.capture_graph()?;
         }
@@ -1124,7 +1125,7 @@ impl Session {
     /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
     /// (`config.json` with `mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
     pub fn enable_spec(&mut self, dir: &std::path::Path, k: usize) -> Result<()> {
-        validate_verify_attention(std::env::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
+        validate_verify_attention(astral_core::settings::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
         let ctx = self.stream.context().clone();
         let reg = KernelRegistry::load(&ctx)?;
         let dops = DsparkOps::new(&reg)?;
@@ -1160,7 +1161,7 @@ impl Session {
         sp.table.copy_from_slice(&t)?;
         sp.entries = (t.len() / 3) as u32;
         sp.max_ch = kvw.max(d) as u32;
-        if let Some(p) = std::env::var_os("ASTRAL_SPEC_LOG") {
+        if let Some(p) = astral_core::settings::var_os("ASTRAL_SPEC_LOG") {
             let f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
             sp.log = Some(std::io::BufWriter::new(f));
         }
@@ -1235,7 +1236,7 @@ impl Session {
     /// Diagnostics after a speculative run: times the draft-only graph (`ASTRAL_SPEC_PROFILE=1`;
     /// otherwise nothing).
     pub fn spec_profile(&mut self) -> Result<()> {
-        if std::env::var_os("ASTRAL_SPEC_PROFILE").is_some() {
+        if astral_core::settings::var_os("ASTRAL_SPEC_PROFILE").is_some() {
             let Session { stream, spec, .. } = self;
             let sp = spec.as_deref_mut().ok_or_else(|| bad("spec_profile: speculative decoding is not enabled".into()))?;
             let first = sp.first.as_ref().ok_or_else(|| bad("spec_profile: no speculative run yet".into()))?;
@@ -1374,7 +1375,7 @@ impl Session {
         let kv = sp.policy.cur;
         let round = sp.rounds[kv].as_ref().ok_or_else(|| bad("spec_next: call spec_begin first".into()))?;
         // The round overwrites the current proposals with drafts for the next round.
-        let trace = if sp.log.is_some() && std::env::var_os("ASTRAL_SPEC_LOG_PROPOSALS").is_some() { Some(s.token.to_vec_range(0, kv + 1)?) } else { None };
+        let trace = if sp.log.is_some() && astral_core::settings::var_os("ASTRAL_SPEC_LOG_PROPOSALS").is_some() { Some(s.token.to_vec_range(0, kv + 1)?) } else { None };
         let t0 = std::time::Instant::now();
         round.launch(stream)?;
         stream.synchronize()?;
@@ -1414,11 +1415,11 @@ impl Session {
     /// `ASTRAL_TRACE_LENS=0` skips the per-visit raw-lens head.
     pub fn arm_probe(&mut self) -> Result<()> {
         if self.s.probe.is_none() {
-            let floats = std::env::var("ASTRAL_TRACE_FLOATS").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize << 20);
+            let floats = astral_core::settings::var("ASTRAL_TRACE_FLOATS").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize << 20);
             self.s.probe = Some(Box::new(probe::Probe::new(self.stream.context(), self.w.cfg.dim, self.w.cfg.vocab_padded, floats, self.w.cfg.bank_rows())?));
         }
         let p = self.s.probe.as_deref_mut().expect("allocated above");
-        p.lens = std::env::var("ASTRAL_TRACE_LENS").map_or(true, |v| v != "0");
+        p.lens = astral_core::settings::var("ASTRAL_TRACE_LENS").map_or(true, |v| v != "0");
         p.arm();
         Ok(())
     }
@@ -1852,7 +1853,7 @@ fn spec_io(spec: Option<&mut Spec>) -> SpecIo<'_> {
 
 /// Most attention splits of a graph-captured pass (decode, verify); `ASTRAL_ATT_SPLITS` to tune.
 fn graph_splits() -> u32 {
-    std::env::var("ASTRAL_ATT_SPLITS").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n > 0).unwrap_or(32)
+    astral_core::settings::var("ASTRAL_ATT_SPLITS").ok().and_then(|v| v.parse().ok()).filter(|&n: &u32| n > 0).unwrap_or(32)
 }
 
 // Verify graphs replay at arbitrary positions. This experimental combination captures only
@@ -1879,7 +1880,7 @@ mod verify_attention_tests {
 
 /// Prefill attention through the split-K decode kernel instead of flash attention.
 fn split_prefill() -> bool {
-    std::env::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_some()
+    astral_core::settings::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_some()
 }
 
 /// Whether decode runs the fused attention-input projections (q, gate, rel, k, v and the side
@@ -1890,13 +1891,13 @@ fn split_prefill() -> bool {
 /// fails on its largest KL (0.082 against 0.023 for llama.cpp's own -ub 1 vs batch), so it is not
 /// the default there.
 fn decode_q8_mma() -> bool {
-    std::env::var_os("ASTRAL_DECODE_DP4A").is_none() && std::env::var_os("ASTRAL_SMALL_DP4A").is_none()
+    astral_core::settings::var_os("ASTRAL_DECODE_DP4A").is_none() && astral_core::settings::var_os("ASTRAL_SMALL_DP4A").is_none()
 }
 
 /// T44: full-attention layers keep their K/V cache as e4m3 with a scale per (position, kv head)
 /// (`ASTRAL_KV8=1`, and always above [`MAX_CONTEXT`]); sliding-window rings stay f16.
 fn kv8() -> bool {
-    std::env::var_os("ASTRAL_KV8").is_some()
+    astral_core::settings::var_os("ASTRAL_KV8").is_some()
 }
 
 /// K12 / T45 (default; `ASTRAL_DECODE_LEGACY=1` restores the separate decode kernels below):
@@ -1908,7 +1909,7 @@ fn kv8() -> bool {
 /// accumulation order with every row of a verify pass: speculative output equals plain greedy
 /// output token for token, and decode is ~6% faster on an RTX 4090 (149.9 vs 141.8 tok/s).
 fn decode_mt() -> bool {
-    std::env::var_os("ASTRAL_DECODE_LEGACY").is_none()
+    astral_core::settings::var_os("ASTRAL_DECODE_LEGACY").is_none()
 }
 
 /// Whether the Q8_0 products of 2..=8-token passes (DSpark verify and draft) run on tensor cores
@@ -1917,10 +1918,10 @@ fn decode_mt() -> bool {
 /// at about 390 GB/s; DSpark 171.0 vs 206.3 tok/s there. `ASTRAL_SMALL_DP4A=1` or
 /// `ASTRAL_SMALL_TC=1` forces one of them.
 fn small_q8_mma(ctx: &Context) -> Result<bool> {
-    if std::env::var_os("ASTRAL_SMALL_DP4A").is_some() {
+    if astral_core::settings::var_os("ASTRAL_SMALL_DP4A").is_some() {
         return Ok(false);
     }
-    if std::env::var_os("ASTRAL_SMALL_TC").is_some() {
+    if astral_core::settings::var_os("ASTRAL_SMALL_TC").is_some() {
         return Ok(true);
     }
     let (major, minor) = ctx.device().compute_capability()?;
@@ -1931,60 +1932,60 @@ fn small_q8_mma(ctx: &Context) -> Result<bool> {
 const GEMM_F32_MIN: usize = 1024;
 
 fn gemm_f32() -> bool {
-    std::env::var_os("ASTRAL_GEMM_F32").is_none_or(|v| v != "0")
+    astral_core::settings::var_os("ASTRAL_GEMM_F32").is_none_or(|v| v != "0")
 }
 
 /// Passes of 2..=8 tokens (speculative verification) use the grouped dp4a GEMV instead of the
 /// tensor-core prefill GEMMs (`ASTRAL_SMALL_MMA=1` to keep the latter).
 fn small_batch(ntok: usize) -> bool {
-    ntok > 1 && ntok <= QITEM_ROWS && std::env::var_os("ASTRAL_SMALL_MMA").is_none()
+    ntok > 1 && ntok <= QITEM_ROWS && astral_core::settings::var_os("ASTRAL_SMALL_MMA").is_none()
 }
 
 /// Depth mix fused with the following RMSNorm + quantisation (`ASTRAL_NO_FUSE_MIX=1` to split).
 fn fuse_mix() -> bool {
-    std::env::var_os("ASTRAL_NO_FUSE_MIX").is_none()
+    astral_core::settings::var_os("ASTRAL_NO_FUSE_MIX").is_none()
 }
 
 /// Sink and conv-tap projections as Q8_0 inside the fused projection launch (decode and small
 /// batches); `ASTRAL_SIDE_BF16=1` keeps the separate BF16 GEMVs.
 fn side_q8() -> bool {
-    std::env::var_os("ASTRAL_SIDE_BF16").is_none()
+    astral_core::settings::var_os("ASTRAL_SIDE_BF16").is_none()
 }
 
 /// K25: the decode NVFP4 expert GEMM as the one-row, 6-warp kernel (on by default;
 /// `ASTRAL_NVFP4_ITEMS1=0` restores the 8-row kernel). Same outputs bit for bit.
 fn nvfp4_items1() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_NVFP4_ITEMS1").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| astral_core::settings::var_os("ASTRAL_NVFP4_ITEMS1").is_none_or(|v| v != "0"))
 }
 
 /// K22-B: NVFP4 expert GEMMs of prefill on mma4 (on by default; `ASTRAL_MOE_MMA4=0` keeps mma3).
 fn moe_mma4() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_MOE_MMA4").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| astral_core::settings::var_os("ASTRAL_MOE_MMA4").is_none_or(|v| v != "0"))
 }
 
 /// K22-C: SiTU fused into the NVFP4 gate_up GEMM of prefill (on by default; `ASTRAL_MOE_SITU_FUSE=0` keeps
 /// the separate kernel).
 fn moe_situ_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_MOE_SITU_FUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| astral_core::settings::var_os("ASTRAL_MOE_SITU_FUSE").is_none_or(|v| v != "0"))
 }
 
 /// K24: replay the full-block prefill graph (on by default; `ASTRAL_PREFILL_REUSE=0` turns it off).
 fn prefill_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_PREFILL_REUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| astral_core::settings::var_os("ASTRAL_PREFILL_REUSE").is_none_or(|v| v != "0"))
 }
 
 /// Group MoE picks on the host (one sync per layer) instead of on the GPU.
 fn host_group() -> bool {
-    std::env::var_os("ASTRAL_HOST_MOE_GROUP").is_some()
+    astral_core::settings::var_os("ASTRAL_HOST_MOE_GROUP").is_some()
 }
 
 /// Prefill GEMMs on tensor cores (default) or the dp4a grouped kernel (`ASTRAL_PREFILL_DP4A=1`).
 fn use_mma() -> bool {
-    std::env::var_os("ASTRAL_PREFILL_DP4A").is_none()
+    astral_core::settings::var_os("ASTRAL_PREFILL_DP4A").is_none()
 }
 
 /// K22-E: the fewest blocks a dense Q8_0 GEMM of prefill must have to take the 128 x 128 tile
@@ -1993,10 +1994,10 @@ fn use_mma() -> bool {
 fn q8_mma4_min() -> Option<u32> {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        if std::env::var_os("ASTRAL_Q8_MMA4").is_some_and(|v| v == "0") {
+        if astral_core::settings::var_os("ASTRAL_Q8_MMA4").is_some_and(|v| v == "0") {
             return None;
         }
-        Some(std::env::var("ASTRAL_Q8_MMA4_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+        Some(astral_core::settings::var("ASTRAL_Q8_MMA4_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
     })
 }
 
@@ -2008,7 +2009,7 @@ static DIAG_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 /// Physical layer whose intermediates the debug taps collect (`ASTRAL_TAP_LAYER`, default 0).
 pub fn tap_layer() -> usize {
-    std::env::var("ASTRAL_TAP_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    astral_core::settings::var("ASTRAL_TAP_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 /// Groups the router's (token, expert) picks by expert into gate_up and down work items.
@@ -2064,7 +2065,7 @@ fn layer(
     let rows = (kc.len() / astral_kernels::inkling::kv_cache_len(kvw, cfg.kv_heads, 1, kv8)) as u32;
     let rs = s.tmax * d;
     // Debug taps: decode steps, or (ASTRAL_T45_TAP=1, T45) row 0 of any pass.
-    let tap = (ntok == 1 || std::env::var_os("ASTRAL_T45_TAP").is_some()) && s.dbg.is_some() && loop_i.is_none() && ip == tap_layer();
+    let tap = (ntok == 1 || astral_core::settings::var_os("ASTRAL_T45_TAP").is_some()) && s.dbg.is_some() && loop_i.is_none() && ip == tap_layer();
     macro_rules! tap {
         ($name:literal, $buf:ident) => {
             if tap {
@@ -2118,7 +2119,7 @@ fn layer(
         p.states(st, "attn_mix.states", &s.bank, blocks, rs, &s.cur, d)?;
         p.f(st, "attn_mix.out", &s.mixed, 0, nq * d, vec![nq as u32])?;
     }
-    let batched_ctrl = (ntok == 1 || small_batch(ntok)) && std::env::var_os("ASTRAL_NO_BATCH_CTRL").is_none();
+    let batched_ctrl = (ntok == 1 || small_batch(ntok)) && astral_core::settings::var_os("ASTRAL_NO_BATCH_CTRL").is_none();
     if let (Some(li), true) = (loop_i, batched_ctrl) {
         // Q, K and V controllers in two launches, then their three input norms in one.
         let lp = &w.loops[li];
@@ -2343,7 +2344,7 @@ fn layer(
     let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, n_rel, extent: cfg.rel_extent, window: if l.swa { cfg.n_swa } else { 0 }, capacity, rows, kv8 };
     use astral_kernels::inkling::ATT_CHUNK;
     let mut gated = false;
-    if ntok == 1 && (hd != 128 || n_rel > 32 || std::env::var_os("ASTRAL_ATTN_SIMPLE").is_some()) {
+    if ntok == 1 && (hd != 128 || n_rel > 32 || astral_core::settings::var_os("ASTRAL_ATTN_SIMPLE").is_some()) {
         ex.ops.attn_decode(st, &s.q, &s.r, &s.sinks, &*kc, &*vc, &l.rel_bias, &mut s.attn, &s.pos, shape)?;
     } else if ntok > 1 && !small_batch(ntok) && hd == 128 && n_rel <= 16 && n_rel.is_multiple_of(4) && !split_prefill() {
         ex.ops.attn_prefill(st, &s.q, &s.r, &s.sinks, &*kc, &*vc, &l.rel_bias, &mut s.attn, &s.pos, shape, nt)?;
@@ -2450,7 +2451,7 @@ fn layer(
     }
     tap!("ffn_normed", mn);
     let (ne, k) = (cfg.n_expert as u32, cfg.n_expert_used as u32);
-    if l.router.ty == GemvType::F32 && ntok <= QITEM_ROWS && s.dbg.is_none() && std::env::var_os("ASTRAL_NO_FUSE_ROUTER").is_none() {
+    if l.router.ty == GemvType::F32 && ntok <= QITEM_ROWS && s.dbg.is_none() && astral_core::settings::var_os("ASTRAL_NO_FUSE_ROUTER").is_none() {
         // Router GEMV + top-k in one kernel (the last block per token selects).
         let bias = l.probs_b.as_ref().map(|b| b as &dyn Dev<f32>);
         ex.ops.router_fused(st, &l.router, &s.mn, &mut s.rlogits, bias, &mut s.ids, &mut s.w, k, cfg.expert_scale, nt, &mut s.router_cnt)?;
@@ -2507,7 +2508,7 @@ fn layer(
                 && l.down.k.is_multiple_of(64)
                 && s.qa[0].has_f16()
                 && s.qa_ff.has_f16()
-                && std::env::var_os("ASTRAL_MMA_INT8").is_none();
+                && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none();
             let tok: u32 = if big { 128 } else { 64 };
             let max_items = ((s.work[1].items.len() / 3) as u32).min((p32.div_ceil(tok) + cfg.n_expert as u32).min(p32));
             let [_, w1, w2] = &mut s.work;

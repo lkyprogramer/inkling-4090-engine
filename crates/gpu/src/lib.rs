@@ -282,7 +282,7 @@ impl Context {
         let mut raw = std::ptr::null_mut();
         // SAFETY: out-pointer to a local; released in Drop.
         check("cuDevicePrimaryCtxRetain", unsafe { (d.fns.cuDevicePrimaryCtxRetain)(&mut raw, device.raw) })?;
-        let pdl = device.compute_capability().map(|(m, _)| m >= 9).unwrap_or(false) && std::env::var("ASTRAL_PDL").map_or(true, |v| v != "0");
+        let pdl = device.compute_capability().map(|(m, _)| m >= 9).unwrap_or(false) && astral_core::settings::var("ASTRAL_PDL").map_or(true, |v| v != "0");
         let ctx = Arc::new(Self { device, raw, pdl_supported: pdl, pdl: std::sync::atomic::AtomicBool::new(pdl), bump: std::sync::Mutex::new(None) });
         ctx.bind()?;
         Ok(ctx)

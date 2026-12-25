@@ -195,7 +195,7 @@ impl GemmMxfp4MmaF32 {
         for v in MmaVariant::ALL {
             variants.push((v, reg.function("mxfp4_mma", &format!("astral_gemm_mxfp4_mma_f32_{}", v.name()))?, reg.function("mxfp4_mma", &format!("astral_gemm_mxfp4_mma_f16x_{}", v.name()))?));
         }
-        let want = std::env::var("ASTRAL_MMA_VARIANT").ok();
+        let want = astral_core::settings::var("ASTRAL_MMA_VARIANT").ok();
         let pick = |default: MmaVariant| {
             variants
                 .iter()
@@ -219,7 +219,7 @@ impl GemmMxfp4MmaF32 {
     /// the H100 PCIe was best at 8 (performance is a sawtooth in this value because the split
     /// count quantises into waves). Overridable with `ASTRAL_MMA_BLOCKS_PER_SM`.
     fn blocks_per_sm() -> u32 {
-        std::env::var("ASTRAL_MMA_BLOCKS_PER_SM").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(8)
+        astral_core::settings::var("ASTRAL_MMA_BLOCKS_PER_SM").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(8)
     }
 
     /// Splits K so every SM holds about `blocks_per_sm` blocks. Each split stages only its own
@@ -1058,16 +1058,16 @@ impl Gemv {
             multi: f("astral_gemv_q8_0_multi")?,
             multi_t: (1..=8).map(|t| f(&format!("astral_gemv_q8_0_multi_t{t}"))).collect::<Result<_>>()?,
             multi_mma: f("astral_gemv_q8_0_multi_mma")?,
-            small_mma: std::env::var_os("ASTRAL_SMALL_DP4A").is_none(),
+            small_mma: astral_core::settings::var_os("ASTRAL_SMALL_DP4A").is_none(),
             items: [f("astral_gemm_q8_0_items")?, f("astral_gemm_nvfp4_items")?],
             items1: f("astral_gemm_nvfp4_items1")?,
             mma: [f("astral_gemm_q8_0_mma")?, f("astral_gemm_nvfp4_mma")?],
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
             iq_s8_fn: [f("astral_gemm_iq2_xxs_s8")?, f("astral_gemm_iq3_xxs_s8")?, f("astral_gemm_iq3_s_s8")?],
-            iq_s8: matches!(std::env::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
+            iq_s8: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
             iq_s8_t128_fn: [f("astral_gemm_iq2_xxs_s8_t128")?, f("astral_gemm_iq3_xxs_s8_t128")?, f("astral_gemm_iq3_s_s8_t128")?],
-            iq_t128: matches!(std::env::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
+            iq_t128: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
             iq_s8_t128r_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128r")?,
                 f("astral_gemm_iq3_xxs_s8_t128r")?,
@@ -1076,7 +1076,7 @@ impl Gemv {
                 f("astral_gemm_iq2_s_s8_t128r")?,
                 f("astral_gemm_iq1_m_s8_t128r")?,
             ],
-            iq_raw: matches!(std::env::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
+            iq_raw: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
             iq_s8_t128w_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128w")?,
                 f("astral_gemm_iq3_xxs_s8_t128w")?,
@@ -1125,9 +1125,9 @@ impl Gemv {
                 a.iter().try_for_each(|x| x.set_max_dynamic_shared(IQ_T256_SMEM))?;
                 a
             },
-            iq_t256: matches!(std::env::var("ASTRAL_Q4_IQ_T256").as_deref(), Ok("1")),
-            iq_lb: matches!(std::env::var("ASTRAL_Q4_IQ_LB").as_deref(), Ok("1")),
-            iq_w8: matches!(std::env::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
+            iq_t256: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_T256").as_deref(), Ok("1")),
+            iq_lb: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_LB").as_deref(), Ok("1")),
+            iq_w8: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
@@ -1158,10 +1158,10 @@ impl Gemv {
                 fq
             },
             // K22-N2b: ASTRAL_F16ACC=1 turns on both families, =fp4 only NVFP4 (mma4, mma4_situ), =q8 only Q8_0.
-            f16acc: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "fp4"),
-            f16acc_q8: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "q8"),
+            f16acc: astral_core::settings::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "fp4"),
+            f16acc_q8: astral_core::settings::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "1" || v == "q8"),
             // K22-N2c: =fp4h32, NVFP4 only, flushed to f32 every 32 k.
-            f16acc_fp4_32: std::env::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "fp4h32"),
+            f16acc_fp4_32: astral_core::settings::var_os("ASTRAL_F16ACC").is_some_and(|v| v == "fp4h32"),
             split_ws: None,
             launch_invariant: false,
             shared: [f("astral_gemv_bf16_x2")?, f("astral_gemv_bf16_x4")?, f("astral_gemv_bf16_x8")?],
@@ -1176,26 +1176,26 @@ impl Gemv {
             q6_to_q8: f("astral_q6_to_q8")?,
             q6_ws: std::sync::Mutex::new(Vec::new()),
             q6_cap: std::sync::atomic::AtomicUsize::new(0),
-            q8_rows: match std::env::var("ASTRAL_Q8_WARP_ROWS").as_deref() {
+            q8_rows: match astral_core::settings::var("ASTRAL_Q8_WARP_ROWS").as_deref() {
                 Ok("2") => 2,
                 Ok("4") => 4,
                 _ => 1,
             },
-            q8_rows_min_n: std::env::var("ASTRAL_Q8_WARP_ROWS_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
+            q8_rows_min_n: astral_core::settings::var("ASTRAL_Q8_WARP_ROWS_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096),
             bf16_st_fn: {
                 let x = f("astral_gemv_bf16_st")?;
                 x.set_max_dynamic_shared(BF16_ST_MAX_SMEM)?;
                 x
             },
-            bf16_st: matches!(std::env::var("ASTRAL_Q4_GEMV_ST").as_deref(), Ok("1")),
-            narrow: match std::env::var("ASTRAL_GEMV_NARROW").as_deref() {
+            bf16_st: matches!(astral_core::settings::var("ASTRAL_Q4_GEMV_ST").as_deref(), Ok("1")),
+            narrow: match astral_core::settings::var("ASTRAL_GEMV_NARROW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("4") => 4,
                 _ => 0,
             },
             f_ilp: [f("astral_gemv_bf16_ilp")?, f("astral_gemv_q8_0_ilp")?],
-            ilp: std::env::var("ASTRAL_GEMV_ILP").is_ok_and(|v| v == "1"),
+            ilp: astral_core::settings::var("ASTRAL_GEMV_ILP").is_ok_and(|v| v == "1"),
             shared_rows: 1,
             shared_min_n: 0,
             grouped: f("astral_gemv_nvfp4_grouped")?,
@@ -1214,13 +1214,13 @@ impl Gemv {
                 let v = |t: &str| -> Result<[Function; 3]> { Ok([f(&format!("astral_gemv_{t}_mrx0"))?, f(&format!("astral_gemv_{t}_mrx1"))?, f(&format!("astral_gemv_{t}_mrx2"))?]) };
                 [v("iq1_m")?, v("iq2_xxs")?, v("iq2_xs")?, v("iq2_s")?, v("iq3_xxs")?, v("iq3_s")?]
             },
-            iq_mrx: matches!(std::env::var("ASTRAL_Q4_IQ_MRX").as_deref(), Ok("1")),
+            iq_mrx: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_MRX").as_deref(), Ok("1")),
             dq_iq: [f("astral_gemv_iq3_xxs_dq")?, f("astral_gemv_iq3_s_dq")?],
-            iq_dq: matches!(std::env::var("ASTRAL_Q4_IQ_DQ").as_deref(), Ok("1")),
+            iq_dq: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_DQ").as_deref(), Ok("1")),
             dq3_iq3s: [f("astral_gemv_iq3_s_dq3a")?, f("astral_gemv_iq3_s_dq3b")?, f("astral_gemv_iq3_s_dq3c")?],
-            iq_dq3: matches!(std::env::var("ASTRAL_Q4_IQ_DQ3").as_deref(), Ok("1")),
+            iq_dq3: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_DQ3").as_deref(), Ok("1")),
             dq3_iq3xxs: [f("astral_gemv_iq3_xxs_dq3a")?, f("astral_gemv_iq3_xxs_dq3b")?, f("astral_gemv_iq3_xxs_dq3c")?],
-            iq_dq3x: matches!(std::env::var("ASTRAL_Q4_IQ_DQ3X").as_deref(), Ok("1")),
+            iq_dq3x: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_DQ3X").as_deref(), Ok("1")),
             sorted_iq: [
                 f("astral_gemv_iq1_m_sorted")?,
                 f("astral_gemv_iq2_xxs_sorted")?,
@@ -1230,7 +1230,7 @@ impl Gemv {
                 f("astral_gemv_iq3_s_sorted")?,
             ],
             moe_sort: true,
-            iq_mma: !matches!(std::env::var("ASTRAL_Q4_IQ_MMA").as_deref(), Ok("0")),
+            iq_mma: !matches!(astral_core::settings::var("ASTRAL_Q4_IQ_MMA").as_deref(), Ok("0")),
             tf32: f("astral_gemm_bf16_tf32")?,
             tf32_s: f("astral_gemm_bf16_tf32_s")?,
             tf32q: f("astral_gemm_q8_0_tf32")?,
@@ -1240,17 +1240,17 @@ impl Gemv {
             f16q6: [f("astral_gemm_q6_f16")?, f("astral_gemm_q6_f16_s")?],
             q6_mma: f("astral_gemv_q6_mma")?,
             q6_mma_w: [f("astral_gemv_q6_mma16")?, f("astral_gemv_q6_mma32")?],
-            q6_mma_wide: matches!(std::env::var("ASTRAL_Q4_Q6MMA_WIDE").as_deref(), Ok("1")),
+            q6_mma_wide: matches!(astral_core::settings::var("ASTRAL_Q4_Q6MMA_WIDE").as_deref(), Ok("1")),
             bf16_mma: f("astral_gemv_bf16_mma")?,
             q6_mma_st: f("astral_gemv_q6_mma_st")?,
             bf16_mma_st: f("astral_gemv_bf16_mma_st")?,
-            mma_stage: matches!(std::env::var("ASTRAL_Q4_MMA_STAGE").as_deref(), Ok("1")),
+            mma_stage: matches!(astral_core::settings::var("ASTRAL_Q4_MMA_STAGE").as_deref(), Ok("1")),
             q6_mma_p: {
                 let x = f("astral_gemv_q6_mma_p")?;
                 x.set_max_dynamic_shared(Q6P_MAX_SMEM)?;
                 x
             },
-            q6_mma_pipe: matches!(std::env::var("ASTRAL_Q4_Q6MMA_PIPE").as_deref(), Ok("1")),
+            q6_mma_pipe: matches!(astral_core::settings::var("ASTRAL_Q4_Q6MMA_PIPE").as_deref(), Ok("1")),
             q8_f16: false,
             f16q_l: f("astral_gemm_q8_0_f16_l")?,
             hc_mix_mma: f("astral_q4_hc_mix_mma")?,
@@ -1265,15 +1265,15 @@ impl Gemv {
                 a[3].set_max_dynamic_shared(BF16_MW_SMEM)?;
                 a
             },
-            bf16_mw: match std::env::var("ASTRAL_Q4_BF16_MW").as_deref() {
+            bf16_mw: match astral_core::settings::var("ASTRAL_Q4_BF16_MW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("3") => 3,
                 Ok("4") => 4,
                 _ => 0,
             },
-            hc_mix2: matches!(std::env::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
-            hc_mix64: matches!(std::env::var("ASTRAL_Q4_HC_MIX64").as_deref(), Ok("1")),
+            hc_mix2: matches!(astral_core::settings::var("ASTRAL_Q4_HC_MIX2").as_deref(), Ok("1")),
+            hc_mix64: matches!(astral_core::settings::var("ASTRAL_Q4_HC_MIX64").as_deref(), Ok("1")),
             hc_mix_mma64q: [f("astral_q4_hc_mix_mma64q")?, f("astral_q4_hc_mix_mma64nq")?],
             bf16_mnb_fn: [f("astral_gemm_bf16_f16_mnb")?, f("astral_gemm_bf16_f16_mnh")?],
             bf16_mwb_fn: {
@@ -1286,12 +1286,12 @@ impl Gemv {
             hc_mix_mma_nb: [[f("astral_q4_hc_mix_mma_nb")?, f("astral_q4_hc_mix_mma2nb")?], [f("astral_q4_hc_mix_mma_nh")?, f("astral_q4_hc_mix_mma2nh")?]],
             hc_mix_mma_nqb: [[f("astral_q4_hc_mix_mma_nqb")?, f("astral_q4_hc_mix_mma2nqb")?], [f("astral_q4_hc_mix_mma_nqh")?, f("astral_q4_hc_mix_mma2nqh")?]],
             hc_mix_mma64nqb: [f("astral_q4_hc_mix_mma64nqb")?, f("astral_q4_hc_mix_mma64nqh")?],
-            stream_f16: matches!(std::env::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
+            stream_f16: matches!(astral_core::settings::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
             q8_l: false,
             bf16_l_fn: f("astral_gemm_bf16_f16_l")?,
             bf16_l: false,
             bf16_m_fn: f("astral_gemm_bf16_f16_m")?,
-            bf16_m: matches!(std::env::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
+            bf16_m: matches!(astral_core::settings::var("ASTRAL_Q4_BF16_M").as_deref(), Ok("1")),
             s8_l_fn: f("astral_gemm_q8_0_s8_l")?,
             s8_lc_fn: f("astral_gemm_q8_0_s8_lc")?,
             // Two 47 KB blocks per SM need the largest shared-memory carveout.
@@ -1308,7 +1308,7 @@ impl Gemv {
                 x.set_max_dynamic_shared(S8LWN_SMEM)?;
                 x
             },
-            s8_lw: match std::env::var("ASTRAL_Q4_S8_LW").as_deref() {
+            s8_lw: match astral_core::settings::var("ASTRAL_Q4_S8_LW").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 Ok("4") => 4,
@@ -1323,12 +1323,12 @@ impl Gemv {
                 a[1].set_max_dynamic_shared(4 * S8WS_STAGE)?;
                 a
             },
-            s8_lws: match std::env::var("ASTRAL_Q4_S8_LWS").as_deref() {
+            s8_lws: match astral_core::settings::var("ASTRAL_Q4_S8_LWS").as_deref() {
                 Ok("3") => 3,
                 Ok("4") => 4,
                 _ => 0,
             },
-            s8_sc: matches!(std::env::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
+            s8_sc: matches!(astral_core::settings::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
             dense_s8: false,
             s8_k_fn: [f("astral_gemm_q8_0_s8_k2")?, f("astral_gemm_q8_0_s8_k4")?],
             s8_ks: 1,
@@ -1345,7 +1345,7 @@ impl Gemv {
         })
         .and_then(|mut g| {
             // PW-04 (default off): ASTRAL_SHARED_ROWS=B or B:min_n, see Gemv::set_shared_rows.
-            if let Some(v) = std::env::var_os("ASTRAL_SHARED_ROWS") {
+            if let Some(v) = astral_core::settings::var_os("ASTRAL_SHARED_ROWS") {
                 let v = v.to_string_lossy().into_owned();
                 let (b, n) = v.split_once(':').unwrap_or((v.as_str(), "0"));
                 match (b.parse::<u32>(), n.parse::<u32>()) {
@@ -1354,35 +1354,35 @@ impl Gemv {
                 }
             }
             // M4-C (default tf32; f16 is lossy): ASTRAL_Q4_DENSE_MMA=f16 runs the Q8_0 matrices of launch_tf32 on f16 mma.
-            match std::env::var_os("ASTRAL_Q4_DENSE_MMA") {
+            match astral_core::settings::var_os("ASTRAL_Q4_DENSE_MMA") {
                 None => {}
                 Some(v) if v == "tf32" => g.q8_f16 = false,
                 Some(v) if v == "f16" => g.q8_f16 = true,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_MMA={}: want tf32 or f16", v.to_string_lossy()))),
             }
             // Q4-21 (default off): ASTRAL_Q4_GEMM_L=1 runs f16 Q8_0 launches of at least 256 rows in 128 x 128 tiles (the same bits).
-            match std::env::var_os("ASTRAL_Q4_GEMM_L") {
+            match astral_core::settings::var_os("ASTRAL_Q4_GEMM_L") {
                 None => {}
                 Some(v) if v == "1" => g.q8_l = true,
                 Some(v) if v == "0" => g.q8_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_GEMM_L={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-21 (default off, P1): ASTRAL_Q4_BF16_L=1 runs BF16 launch_tf32 launches of more than 16 rows on f16 mma.
-            match std::env::var_os("ASTRAL_Q4_BF16_L") {
+            match astral_core::settings::var_os("ASTRAL_Q4_BF16_L") {
                 None => {}
                 Some(v) if v == "1" => g.bf16_l = true,
                 Some(v) if v == "0" => g.bf16_l = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_BF16_L={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-21 (default off, P1): ASTRAL_Q4_DENSE_S8=1 runs large Q8_0 launch_tf32 launches on int8 mma (P0's bits).
-            match std::env::var_os("ASTRAL_Q4_DENSE_S8") {
+            match astral_core::settings::var_os("ASTRAL_Q4_DENSE_S8") {
                 None => {}
                 Some(v) if v == "1" => g.dense_s8 = true,
                 Some(v) if v == "0" => g.dense_s8 = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_DENSE_S8={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-21 (default 1): ASTRAL_Q4_S8_KS=2 or 4 gives the int8 dense GEMM 2 or 4 Q8_0 blocks per pipeline stage.
-            if let Some(v) = std::env::var_os("ASTRAL_Q4_S8_KS") {
+            if let Some(v) = astral_core::settings::var_os("ASTRAL_Q4_S8_KS") {
                 match v.to_str() {
                     Some("1") => g.set_s8_ks(1)?,
                     Some("2") => g.set_s8_ks(2)?,
@@ -1391,28 +1391,28 @@ impl Gemv {
                 }
             }
             // Q4-21 (default 4): ASTRAL_Q4_S8_G=2 makes the b128 int8 dense GEMM scale every 2 blocks instead of 4.
-            g.set_s8_g(match std::env::var_os("ASTRAL_Q4_S8_G") {
+            g.set_s8_g(match astral_core::settings::var_os("ASTRAL_Q4_S8_G") {
                 None => 4,
                 Some(v) if v == "2" => 2,
                 Some(v) if v == "4" => 4,
                 Some(v) => return Err(invalid(format!("ASTRAL_Q4_S8_G={}: want 2 or 4", v.to_string_lossy()))),
             })?;
             // Q4-14b (default on): ASTRAL_MOE_GROUP=0 turns off the grouped routed NVFP4 kernel.
-            match std::env::var_os("ASTRAL_MOE_GROUP") {
+            match astral_core::settings::var_os("ASTRAL_MOE_GROUP") {
                 None => {}
                 Some(v) if v == "1" => g.moe_group = true,
                 Some(v) if v == "0" => g.moe_group = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_MOE_GROUP={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14c (default on): ASTRAL_MOE_SORT=0 turns off the sorted routed NVFP4 kernel for long launches.
-            match std::env::var_os("ASTRAL_MOE_SORT") {
+            match astral_core::settings::var_os("ASTRAL_MOE_SORT") {
                 None => {}
                 Some(v) if v == "1" => g.moe_sort = true,
                 Some(v) if v == "0" => g.moe_sort = false,
                 Some(v) => return Err(invalid(format!("ASTRAL_MOE_SORT={}: want 0 or 1", v.to_string_lossy()))),
             }
             // Q4-14d (default off): ASTRAL_P1_PREFILL=dense|moe|all turns on the P1 prefill paths, 0 keeps them off.
-            match std::env::var_os("ASTRAL_P1_PREFILL") {
+            match astral_core::settings::var_os("ASTRAL_P1_PREFILL") {
                 None => {}
                 Some(v) if v == "0" => g.set_p1_prefill(false, false),
                 Some(v) if v == "dense" => g.set_p1_prefill(true, false),
@@ -2525,7 +2525,7 @@ impl Gemv {
     ) -> Result<bool> {
         let Some(si) = self.iq_s8_index(m) else { return Ok(false) };
         let blocks = (m.n / 64) * n_items;
-        let one_split = blocks >= 256 || std::env::var_os("ASTRAL_NO_SPLITK").is_some();
+        let one_split = blocks >= 256 || astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_some();
         if !(self.iq_t128 && self.iq_raw && self.iq_w8) || self.iq_t256w() || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) {
             return Ok(false);
         }
@@ -2582,7 +2582,7 @@ impl Gemv {
         let Some(si) = self.iq_s8_index(m) else { return Ok(false) };
         let units = m.n / 2;
         let blocks = (m.n / 64) * n_items;
-        let one_split = blocks >= 256 || std::env::var_os("ASTRAL_NO_SPLITK").is_some();
+        let one_split = blocks >= 256 || astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_some();
         if !(self.iq_t128 && self.iq_raw && self.iq_w8) || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) || !units.is_multiple_of(32) || out.k != units {
             return Ok(false);
         }
@@ -2657,13 +2657,13 @@ impl Gemv {
         let (mut pq, mut pa, mut px, mut pd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), y.dptr());
         let (mut n, mut k) = (m.n, m.k);
         // f16 path (dequantised weights, f16 activations) when the activations carry an f16 copy.
-        if let Some(h) = x.h.as_ref().filter(|_| fi >= 2 || (m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_INT8").is_none())) {
+        if let Some(h) = x.h.as_ref().filter(|_| fi >= 2 || (m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none())) {
             let mut ph = h.device_ptr();
             // Split K when the grid would be too small to fill the GPU (dense layers, short
             // prompts); partial sums are added atomically into a zeroed y.
             let kt = m.k / 64;
             let blocks = (m.n / 64) * n_items;
-            let mut splits = if blocks >= 256 || std::env::var_os("ASTRAL_NO_SPLITK").is_some() { 1 } else { 256u32.div_ceil(blocks).min(kt).min(8) };
+            let mut splits = if blocks >= 256 || astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_some() { 1 } else { 256u32.div_ceil(blocks).min(kt).min(8) };
             let y_len = y_rows as u64 * m.n as u64;
             if let Some(ws) = self.split_ws.as_ref() {
                 splits = splits.min((ws.len() as u64 / y_len).clamp(1, 8) as u32);
@@ -2782,7 +2782,7 @@ impl Gemv {
             param(&mut w.nm),
         ];
         // The pipelined kernel needs whole 64-row tiles and 64-wide K stages.
-        let v2 = m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && std::env::var_os("ASTRAL_MMA_V1").is_none();
+        let v2 = m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && astral_core::settings::var_os("ASTRAL_MMA_V1").is_none();
         let (f, cfg) = if v2 {
             (&self.mma2[fi], LaunchConfig { grid: (m.n / 64, n_items, 1), block: (128, 1, 1), shared_mem_bytes: 0 })
         } else {
@@ -2830,7 +2830,7 @@ impl Gemv {
             && m.k.is_multiple_of(64)
             && m.k == x.k
             && u64::from(m.n / 64) * u64::from(n_items) >= 256
-            && std::env::var_os("ASTRAL_MMA_INT8").is_none()
+            && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none()
     }
 
     /// Shared 128 x 128 tile mma4 launch path for [`Gemv::launch_q8_mma4`] and [`Gemv::launch_mma4`].
@@ -3033,7 +3033,7 @@ impl Gemv {
         // Split K when the grid is too small to fill the GPU (about 2 blocks per SM resident).
         let kc = m.k / 64;
         let blocks = (m.n / 128) * n_items;
-        let splits = if blocks >= 384 || std::env::var_os("ASTRAL_NO_SPLITK").is_some() { 1 } else { 512u32.div_ceil(blocks).min(kc).min(8) };
+        let splits = if blocks >= 384 || astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_some() { 1 } else { 512u32.div_ceil(blocks).min(kc).min(8) };
         let mut kcps = kc.div_ceil(splits);
         let splits = kc.div_ceil(kcps);
         if splits > 1 {
@@ -3066,8 +3066,8 @@ impl Gemv {
         // v6 (32 x 64 warp tiles, `ASTRAL_MMA6=1`) measured slower than v5 on Qwen3.8 prefill.
         // Hopper (sm_90a build on an sm_90 device): the warpgroup-MMA kernel; else v5.
         let hopper = astral_kernels_src_has_sm90a() && stream.context().device().compute_capability().map(|(m, _)| m == 9).unwrap_or(false);
-        let (f, smem) = if hopper && std::env::var_os("ASTRAL_NO_WGMMA").is_none() {
-            if std::env::var_os("ASTRAL_WGMMA1").is_some() {
+        let (f, smem) = if hopper && astral_core::settings::var_os("ASTRAL_NO_WGMMA").is_none() {
+            if astral_core::settings::var_os("ASTRAL_WGMMA1").is_some() {
                 (&self.wgmma, 0)
             } else {
                 (&self.wgmma2, WGMMA2_SMEM)
@@ -3239,7 +3239,7 @@ impl Gemv {
         }
         let (rq, ra) = m.ty.row_bytes(m.k);
         // Native MXFP4 scales (exact, fewer bytes) when the matrix carries them.
-        let mx = m.mx_scale.as_ref().filter(|_| std::env::var_os("ASTRAL_MX_VIA_NVFP4").is_none());
+        let mx = m.mx_scale.as_ref().filter(|_| astral_core::settings::var_os("ASTRAL_MX_VIA_NVFP4").is_none());
         let (aux_ptr, ra) = match mx {
             Some(e) => (e.device_ptr(), m.k as usize / 32),
             None => (m.aux.device_ptr(), ra),
@@ -3270,7 +3270,7 @@ impl Gemv {
         // one row per warp (ASTRAL_GEMV_R=2|4 to override).
         let (f, rows, smem) = if mx.is_some() {
             // Short, wide matrices: split each row's K over 2 / 4 warps.
-            let wr = match std::env::var("ASTRAL_MX_WR").ok().and_then(|v| v.parse::<u32>().ok()) {
+            let wr = match astral_core::settings::var("ASTRAL_MX_WR").ok().and_then(|v| v.parse::<u32>().ok()) {
                 Some(w @ (1 | 2 | 4)) => w,
                 _ if m.n * slots <= 8192 && m.k >= 4096 => 2,
                 _ => 1,
@@ -3280,8 +3280,8 @@ impl Gemv {
                 4 => (&self.fq_mx_w[1], Self::ROWS_PER_BLOCK / 4, m.k + m.k / 8),
                 _ => (&self.fq_mx, Self::ROWS_PER_BLOCK, m.k + m.k / 8),
             }
-        } else if m.ty == GemvType::Nvfp4 && std::env::var_os("ASTRAL_GEMV_V1").is_none() {
-            let r = match std::env::var("ASTRAL_GEMV_R").ok().and_then(|v| v.parse::<u32>().ok()) {
+        } else if m.ty == GemvType::Nvfp4 && astral_core::settings::var_os("ASTRAL_GEMV_V1").is_none() {
+            let r = match astral_core::settings::var("ASTRAL_GEMV_R").ok().and_then(|v| v.parse::<u32>().ok()) {
                 Some(r @ (1 | 2 | 4)) => r,
                 _ => 1, // fastest on H100 for every shape measured (Qwen3.8 and Inkling decode)
             };
@@ -3291,7 +3291,7 @@ impl Gemv {
                 _ => 2,
             };
             // Long rows: more loads in flight per lane (K/32 units over 32 lanes).
-            let long = match std::env::var("ASTRAL_GEMV_LONG_U").ok().as_deref() {
+            let long = match astral_core::settings::var("ASTRAL_GEMV_LONG_U").ok().as_deref() {
                 Some("12") => Some(0),
                 Some("9") => Some(1),
                 Some(_) => None,

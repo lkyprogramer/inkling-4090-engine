@@ -6,5 +6,6 @@
 
 pub mod arch;
 pub mod error;
+pub mod settings;
 
 pub use error::{AstralError, Result};

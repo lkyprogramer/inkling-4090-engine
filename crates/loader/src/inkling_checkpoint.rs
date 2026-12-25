@@ -856,8 +856,8 @@ mod tests {
     #[test]
     #[ignore]
     fn matches_gguf_conversion() {
-        let ckpt = std::env::var_os("ASTRAL_TEST_CKPT").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_CKPT to the native checkpoint directory");
-        let gguf = std::env::var_os("ASTRAL_TEST_GGUF").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_GGUF to the reference GGUF file");
+        let ckpt = astral_core::settings::var_os("ASTRAL_TEST_CKPT").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_CKPT to the native checkpoint directory");
+        let gguf = astral_core::settings::var_os("ASTRAL_TEST_GGUF").filter(|p| !p.is_empty()).expect("set ASTRAL_TEST_GGUF to the reference GGUF file");
         let a = open(&ckpt).unwrap();
         let b = Gguf::open(&gguf).unwrap();
         let mut names_a: Vec<&str> = a.tensors.iter().map(|t| t.name.as_str()).collect();

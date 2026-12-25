@@ -236,13 +236,13 @@ fn kv_rows(c: &DraftConfig, l: usize, dcap: u32, tmax: usize) -> (usize, bool) {
 }
 
 fn kv_ring() -> bool {
-    std::env::var_os("ASTRAL_DRAFT_KV_FULL").is_none()
+    astral_core::settings::var_os("ASTRAL_DRAFT_KV_FULL").is_none()
 }
 
 /// FP16 draft K/V by default (same drafts as f32 on the T21 workloads, at 16K and at 100K);
 /// `ASTRAL_DRAFT_KV_F32=1` keeps f32.
 pub(crate) fn kv_half() -> bool {
-    std::env::var_os("ASTRAL_DRAFT_KV_F32").is_none()
+    astral_core::settings::var_os("ASTRAL_DRAFT_KV_F32").is_none()
 }
 
 /// Dense rows `(x0 + r, r)` for `r < rows`.
@@ -384,7 +384,8 @@ impl DraftWeights {
             }
         }
         let fold = q8(ctx, &fold, vp, r)?;
-        let head_fp4 = if std::env::var_os("ASTRAL_DRAFT_HEAD_FP4").is_some() && lm.ty == GemvType::Q8_0 && lm.n_mats == 1 && lm.k.is_multiple_of(64) { Some(head_to_nvfp4(ctx, lm)?) } else { None };
+        let head_fp4 =
+            if astral_core::settings::var_os("ASTRAL_DRAFT_HEAD_FP4").is_some() && lm.ty == GemvType::Q8_0 && lm.n_mats == 1 && lm.k.is_multiple_of(64) { Some(head_to_nvfp4(ctx, lm)?) } else { None };
         bytes += head_fp4.as_ref().map_or(0, |m| m.bytes());
         let fold_bias = DeviceBuffer::from_slice(ctx, &fold_t[r * vp..])?;
         bytes += fold.bytes() + fold_bias.bytes();
@@ -469,7 +470,7 @@ impl Policy {
     }
 
     pub fn new(kmax: usize, adaptive: bool) -> Self {
-        let env = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let env = |k: &str, d: f64| astral_core::settings::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let kmin = (env("ASTRAL_SPEC_KMIN", 2.0) as usize).clamp(1, kmax);
         Self {
             adaptive,
@@ -480,15 +481,15 @@ impl Policy {
             acc: vec![0.0; kmax + 1],
             time_ms: vec![0.0; kmax + 1],
             decay: env("ASTRAL_SPEC_DECAY", 0.9),
-            burst: std::env::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v != "model"),
+            burst: astral_core::settings::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v != "model"),
             grow: (env("ASTRAL_SPEC_GROW", 1.0) as usize).max(1),
-            shrink: match std::env::var("ASTRAL_SPEC_SHRINK").as_deref() {
+            shrink: match astral_core::settings::var("ASTRAL_SPEC_SHRINK").as_deref() {
                 Ok("jump") => 1,
                 Ok("half") => 2,
                 _ => 0,
             },
             chance: false,
-            chance_on: adaptive && std::env::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v == "chance"),
+            chance_on: adaptive && astral_core::settings::var("ASTRAL_SPEC_POLICY").map_or(true, |v| v == "chance"),
             chance_from: env("ASTRAL_SPEC_CHANCE_FROM", CHANCE_FROM_DEFAULT as f64) as usize,
             tau: env("ASTRAL_SPEC_TAU", CHANCE_TAU_DEFAULT),
         }
@@ -803,7 +804,7 @@ impl Spec {
             rounds: (0..=k).map(|_| None).collect(),
             rounds_other: (0..=k).map(|_| None).collect(),
             first: None,
-            policy: Policy::new(k, std::env::var_os("ASTRAL_SPEC_FIXED").is_none()),
+            policy: Policy::new(k, astral_core::settings::var_os("ASTRAL_SPEC_FIXED").is_none()),
             last_rows: 1,
             last_verified: 0,
             forced: None,
@@ -939,7 +940,7 @@ mod scratch_tests {
         assert_eq!(p.window(&[0.01; 7]), 7);
         // T55c / T55d: configured on by default for adaptive drafting, never for a fixed k; a request
         // takes it when greedy and decoding from position chance_from (32,768) on.
-        if std::env::var_os("ASTRAL_SPEC_POLICY").is_none() && std::env::var_os("ASTRAL_SPEC_CHANCE_FROM").is_none() {
+        if astral_core::settings::var_os("ASTRAL_SPEC_POLICY").is_none() && astral_core::settings::var_os("ASTRAL_SPEC_CHANCE_FROM").is_none() {
             let p = Policy::new(7, true);
             assert!(p.chance_on && !p.chance && p.chance_from == 32768);
             assert!(!Policy::new(7, false).chance_on);

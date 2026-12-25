@@ -497,7 +497,7 @@ mod tests {
     /// content. Needs the Inkling tokenizer: ASTRAL_TEST_TOKENIZER=<tokenizer.json> (skipped otherwise).
     #[test]
     fn extra_content_channels() {
-        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let Ok(path) = astral_core::settings::var("ASTRAL_TEST_TOKENIZER") else { return };
         let tk = tokenizers::Tokenizer::from_file(&path).unwrap();
         let sp = Specials::from_tokenizer(&tk).unwrap();
         assert_eq!(sp.content_extra.len(), 2);
@@ -538,8 +538,8 @@ mod tests {
             }
         }]);
         let args = r#"{"z":7,"a":{"title":"参数","b":[{"z":2,"a":1}]},"A":true}"#;
-        let tok = std::env::var("ASTRAL_TEST_TOKENIZER").ok().map(|p| tokenizers::Tokenizer::from_file(p).unwrap());
-        let chat = std::env::var("ASTRAL_TEST_TOKENIZER").ok().map(|p| InklingChat::from_file(Path::new(&p)).unwrap());
+        let tok = astral_core::settings::var("ASTRAL_TEST_TOKENIZER").ok().map(|p| tokenizers::Tokenizer::from_file(p).unwrap());
+        let chat = astral_core::settings::var("ASTRAL_TEST_TOKENIZER").ok().map(|p| InklingChat::from_file(Path::new(&p)).unwrap());
         for arguments in [Value::String(args.into()), serde_json::from_str(args).unwrap()] {
             let messages = serde_json::json!([
                 { "role": "user", "content": "Go" },

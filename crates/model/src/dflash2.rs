@@ -45,7 +45,7 @@ pub const C1K_RHO_DEFAULT: f32 = 0.75;
 
 /// `ASTRAL_DF2_C1K` (a finite rho >= 0; 0 disables C1K), else [`C1K_RHO_DEFAULT`].
 fn c1k_rho() -> Result<f32> {
-    match std::env::var("ASTRAL_DF2_C1K") {
+    match astral_core::settings::var("ASTRAL_DF2_C1K") {
         Ok(v) => v.trim().parse::<f32>().ok().filter(|r| r.is_finite() && *r >= 0.0).ok_or_else(|| bad(format!("ASTRAL_DF2_C1K must be a finite number >= 0, got {v:?}"))),
         Err(_) => Ok(C1K_RHO_DEFAULT),
     }

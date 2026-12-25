@@ -107,10 +107,10 @@ Common HTTP statuses and string `error.code` values:
 ## Qwen4-35B-A3B
 
 ```bash
-astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N]
+astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--preset P] [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N]
 ```
 
-The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) is the configuration measured in the [benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; host, port and queue as above.
+The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts the production settings, the preset `qwen4-rtx4090` ([presets](../configuration/environment_variables.md#presets)). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; host, port and queue as above.
 
 What differs from the Inkling 2 Mini server:
 

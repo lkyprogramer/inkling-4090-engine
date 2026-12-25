@@ -156,7 +156,7 @@ fn parse_cors_origins(configured: &[String], env_val: Option<&str>) -> Vec<Strin
 }
 
 fn cors_allowed_origins_from_env(configured: &[String]) -> Vec<String> {
-    let env_val = std::env::var("ASTRAL_CORS_ALLOWED_ORIGINS").ok();
+    let env_val = astral_core::settings::var("ASTRAL_CORS_ALLOWED_ORIGINS").ok();
     parse_cors_origins(configured, env_val.as_deref())
 }
 
@@ -213,7 +213,7 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
     if default_sampling() {
         eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
     }
-    if let Ok(v) = std::env::var("ASTRAL_Q4_THINKING_BUDGET") {
+    if let Ok(v) = astral_core::settings::var("ASTRAL_Q4_THINKING_BUDGET") {
         match default_think_budget() {
             Some(n) => eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)"),
             None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
@@ -460,12 +460,12 @@ fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result
 
 /// v3.0.464: `ASTRAL_Q4_DEFAULT_SAMPLING=1` (default off): Qwen4 chat requests without sampling fields use the release's.
 fn default_sampling() -> bool {
-    std::env::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
+    astral_core::settings::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
 }
 
 /// v3.0.465: `ASTRAL_Q4_THINKING_BUDGET=<n>` (default off): the thinking budget of a request that sends none.
 fn default_think_budget() -> Option<usize> {
-    std::env::var("ASTRAL_Q4_THINKING_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1)
+    astral_core::settings::var("ASTRAL_Q4_THINKING_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1)
 }
 
 /// v3.0.465: a Qwen4 request's thinking budget: `thinking_token_budget` (pi's and vLLM's name) or `thinking_budget`, else the
@@ -700,7 +700,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
     };
     // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
     // ASTRAL_Q4_SPEC_SAMPLE=1.
-    let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
+    let spec_sampled = astral_core::settings::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
     let speculative = speculative_flag && !(matches!(app.proto, Proto::Qwen4(_)) && sampling.is_some() && !spec_sampled);
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
@@ -712,7 +712,7 @@ fn generate(app: &App, stream: &mut TcpStream, body: &Value, chat_req: bool, sch
         Err(e) => return e.respond(stream, cors),
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
-    let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
+    let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
         Ok(m) => m,
         Err(e) => return ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e).respond(stream, cors),
@@ -1060,7 +1060,7 @@ mod tests {
         const NO_ARGS: &str = r#"{"name":"noop"}"#;
         const BAD_ARGS: &str = r#"{"name":"noop","args":[]}"#;
         const BAD_JSON: &str = r#"{"name":"noop","args":"#;
-        let tok = if let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") {
+        let tok = if let Ok(path) = astral_core::settings::var("ASTRAL_TEST_TOKENIZER") {
             tokenizers::Tokenizer::from_file(path).unwrap()
         } else {
             let vocab = [
@@ -1138,7 +1138,7 @@ mod tests {
     #[test]
     fn incremental_decode_http_and_sse() {
         // This fixture uses the individual byte tokens of the production Inkling tokenizer.
-        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let Ok(path) = astral_core::settings::var("ASTRAL_TEST_TOKENIZER") else { return };
         let tok = tokenizers::Tokenizer::from_file(path).unwrap();
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let ids = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();
@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn thinking_effort_and_completion_budget_are_independent() {
-        let Ok(path) = std::env::var("ASTRAL_TEST_TOKENIZER") else { return };
+        let Ok(path) = astral_core::settings::var("ASTRAL_TEST_TOKENIZER") else { return };
         let tok = tokenizers::Tokenizer::from_file(path).unwrap();
         let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
         let ids = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();

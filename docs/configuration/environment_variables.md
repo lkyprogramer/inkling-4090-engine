@@ -2,6 +2,18 @@
 
 The defaults are the fastest measured configuration. The variables below exist for building, tuning and diagnosing.
 
+`astral settings` lists every variable with the values it takes.
+
+## Presets
+
+`astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` runs the settings production uses on an RTX 4090; `astral settings qwen4-rtx4090` prints them. `qwen4-rtx4090@1` names one version: its values never change, and a build that does not have it refuses to start. The preset also sets `--ctx` and `--tmax` when they are not given.
+
+- A variable set in the environment goes before the preset's value; set to nothing (`NAME=`), it takes the value away.
+- Paths are the machine's: `ASTRAL_Q4_EXPERTS_GGUF` and `ASTRAL_Q4_OVERLAY` must be set, `ASTRAL_Q4_DRAFT_VOCAB`, `ASTRAL_REQUEST_LOG` and `ASTRAL_CODEX_CATALOG` may be.
+- `CUDA_MODULE_LOADING=EAGER` is read by the CUDA driver and stays in the environment.
+
+With or without a preset, `serve-qwen4` checks the settings before it loads anything and stops with a list of everything wrong: a name nothing reads (with the nearest one that exists), a value out of range, a variable that does nothing without another one, a file that is not there. The start of its log says which preset runs and what the environment changes.
+
 ## Build
 
 | Variable | Default | Description |
@@ -12,7 +24,7 @@ The defaults are the fastest measured configuration. The variables below exist f
 
 | Variable | Default | Description |
 |---|---|---|
-| `ASTRAL_CLAMP_MAX_TOKENS` | off | `1` clamps `max_tokens` / `max_completion_tokens` exceeding available context room to the remaining room instead of returning HTTP `400` (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
+| `ASTRAL_CLAMP_MAX_TOKENS` | off | `1` clamps `max_tokens` / `max_completion_tokens` exceeding available context room to the remaining room instead of returning HTTP `400` (on in the preset `qwen4-rtx4090`) |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |
 | `ASTRAL_ATT_SPLITS` | `32` | Most attention splits in graph-captured multi-token passes |

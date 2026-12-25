@@ -492,7 +492,7 @@ pub(crate) fn report(st: &Staged, a: &ReportIn) -> Result<Vec<Value>> {
             let scale = 1.0 / (hd as f64).sqrt();
             let (mut mass, mut ents, mut top_d) = (Vec::new(), Vec::new(), Vec::new());
             let mut err_max = 0.0f64;
-            let sparse = window == 0 && std::env::var_os("ASTRAL_TRACE_SPARSE").is_some();
+            let sparse = window == 0 && astral_core::settings::var_os("ASTRAL_TRACE_SPARSE").is_some();
             let mut shadow = Vec::new();
             let gate = one("attn.gate");
             let aout = one("attn.out");

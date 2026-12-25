@@ -220,7 +220,7 @@ pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> R
 
 /// L1 (v3.0.422 / v3.0.428): the token ids of `ASTRAL_Q4_DRAFT_VOCAB` (a file of whitespace-separated ids), if set.
 fn draft_vocab_ids() -> Result<Option<Vec<u32>>> {
-    let Some(p) = std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB") else { return Ok(None) };
+    let Some(p) = astral_core::settings::var_os("ASTRAL_Q4_DRAFT_VOCAB") else { return Ok(None) };
     let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
     txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>().map(Some)
 }
@@ -887,7 +887,7 @@ impl Weights {
         }
         // Q4-17a (default bf16): ASTRAL_Q4_DENSE=q8 loads the dense trunk matrices in Q8_0 (see Weights::dense).
         // Q4-21 (P1): ASTRAL_Q4_DENSE=q8b is q8 with one scale per 128 values of k (see bf16_rows_q8_0_b128).
-        let (dense_q8, dense_b128) = match std::env::var("ASTRAL_Q4_DENSE").as_deref() {
+        let (dense_q8, dense_b128) = match astral_core::settings::var("ASTRAL_Q4_DENSE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
             Ok("q8") => (true, false),
             Ok("q8b") => (true, true),
@@ -895,7 +895,7 @@ impl Weights {
         };
         // ASTRAL_Q4_DENSE_KEEP=g1,g2 (with q8): those groups stay BF16.
         const GROUPS: [&str; 5] = ["lm_head", "gdn", "qsa", "shared", "ple"];
-        let dense_keep: Vec<String> = match std::env::var("ASTRAL_Q4_DENSE_KEEP") {
+        let dense_keep: Vec<String> = match astral_core::settings::var("ASTRAL_Q4_DENSE_KEEP") {
             Ok(v) if !v.is_empty() => v.split(',').map(str::to_string).collect(),
             _ => Vec::new(),
         };
@@ -907,7 +907,7 @@ impl Weights {
         }
         // L4 (v3.0.435, default unset, B class): ASTRAL_Q4_DENSE_LOW=g1,g2 (with q8) limits those groups' Q8_0 values to
         // ±ASTRAL_Q4_DENSE_LOW_MAX (default 31) (see bf16_rows_q8_0_max).
-        let dense_low: Vec<String> = match std::env::var("ASTRAL_Q4_DENSE_LOW") {
+        let dense_low: Vec<String> = match astral_core::settings::var("ASTRAL_Q4_DENSE_LOW") {
             Ok(v) if !v.is_empty() => v.split(',').map(str::to_string).collect(),
             _ => Vec::new(),
         };
@@ -917,14 +917,14 @@ impl Weights {
         if !dense_low.is_empty() && (!dense_q8 || dense_b128) {
             return Err(bad("ASTRAL_Q4_DENSE_LOW needs ASTRAL_Q4_DENSE=q8".into()));
         }
-        let dense_low_max = match std::env::var("ASTRAL_Q4_DENSE_LOW_MAX").as_deref() {
+        let dense_low_max = match astral_core::settings::var("ASTRAL_Q4_DENSE_LOW_MAX").as_deref() {
             Err(std::env::VarError::NotPresent) => 31u8,
             Ok(v) => v.parse::<u8>().ok().filter(|m| (1..=127).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_DENSE_LOW_MAX={v:?}: want 1..=127")))?,
             Err(e) => return Err(bad(format!("ASTRAL_Q4_DENSE_LOW_MAX: {e}"))),
         };
         // L4 (v3.0.435, default 0): ASTRAL_Q4_DENSE_Q6=1 holds the ASTRAL_Q4_DENSE_LOW groups packed in six bits (the same values,
         // so the same outputs; decode reads about a quarter fewer bytes of them). Needs ASTRAL_Q4_DENSE_LOW_MAX <= 31.
-        let dense_q6 = match std::env::var("ASTRAL_Q4_DENSE_Q6").as_deref() {
+        let dense_q6 = match astral_core::settings::var("ASTRAL_Q4_DENSE_Q6").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
             Ok("1") => true,
             v => return Err(bad(format!("ASTRAL_Q4_DENSE_Q6={v:?}: want 0 or 1"))),
@@ -944,7 +944,7 @@ impl Weights {
         // one cuMemAlloc per tensor plane, so planes share their 2 MiB granules. The values are the same bits; only
         // the addresses (256-byte aligned, as cuMemAlloc) and the rounding change. Nothing else is allocated while
         // the scope is open: every buffer made here is a weight kept for the session.
-        let arena = match std::env::var("ASTRAL_Q4_ARENA").as_deref() {
+        let arena = match astral_core::settings::var("ASTRAL_Q4_ARENA").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
             Ok("1") => true,
             v => return Err(bad(format!("ASTRAL_Q4_ARENA={v:?}: want 0 or 1"))),
@@ -953,9 +953,9 @@ impl Weights {
         // Q4-17Q H-S (default unset): ASTRAL_Q4_EXPERTS_GGUF=<file> loads the routed experts of every trunk layer from
         // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0); the MTP block's
         // experts stay as they are.
-        let experts_gguf = std::env::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
+        let experts_gguf = astral_core::settings::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
         // C1 (default 0): ASTRAL_Q4_HC_Q8=1 loads the trunk's HC down / inject stacks (and the final mixer's) in Q8_0.
-        let hc_q8 = match std::env::var("ASTRAL_Q4_HC_Q8").as_deref() {
+        let hc_q8 = match astral_core::settings::var("ASTRAL_Q4_HC_Q8").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
             Ok("1") => true,
             v => return Err(bad(format!("ASTRAL_Q4_HC_Q8={v:?}: want 0 or 1"))),
@@ -963,7 +963,7 @@ impl Weights {
         let dense = if hc_q8 { format!("{dense} + hc q8") } else { dense };
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
-        let overlay = std::env::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
+        let overlay = astral_core::settings::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
         let mut l = Load {
             set: &set,
             ctx,
@@ -1024,7 +1024,7 @@ impl Weights {
                         set.locate(&n).filter(|l| l.tensor().dtype == t0.dtype && l.tensor().shape == t0.shape).ok_or_else(|| bad(format!("PLE table part {n}: missing or unlike shard 0")))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let readers = match std::env::var_os("ASTRAL_Q4_PLE_READERS") {
+                let readers = match astral_core::settings::var_os("ASTRAL_Q4_PLE_READERS") {
                     None => 8,
                     Some(v) => v.to_str().and_then(|x| x.parse::<usize>().ok()).filter(|n| (1..=64).contains(n)).ok_or_else(|| bad(format!("ASTRAL_Q4_PLE_READERS={v:?}: 1 to 64")))?,
                 };
@@ -1094,7 +1094,7 @@ impl Weights {
         // (gemv.cu astral_gemv_nvfp4_tc: half the bytes of the Q8_0 head, the same bits for any number of tokens a launch).
         // L1 (v3.0.428, B class): ASTRAL_Q4_HEAD=hybrid keeps the ASTRAL_Q4_DRAFT_VOCAB rows as the Q8_0 head's and runs the others
         // in NVFP4 on tensor cores (HX35: the all-NVFP4 head moved the target's top token often enough to cost 3-4% of the drafts).
-        let head = match std::env::var("ASTRAL_Q4_HEAD").as_deref() {
+        let head = match astral_core::settings::var("ASTRAL_Q4_HEAD").as_deref() {
             Err(_) | Ok("" | "dense") => HeadKind::Dense,
             Ok("nvfp4") => HeadKind::Nvfp4,
             Ok("hybrid") => HeadKind::Hybrid,
@@ -1447,23 +1447,23 @@ struct Ahead {
 
 impl Ahead {
     fn from_env(ctx: &Arc<Context>) -> Result<Option<Self>> {
-        let grid = match std::env::var("ASTRAL_Q4_AHEAD").as_deref() {
+        let grid = match astral_core::settings::var("ASTRAL_Q4_AHEAD").as_deref() {
             Err(_) | Ok("0") => return Ok(None),
             Ok(v) => v.parse::<u32>().ok().filter(|g| (1..=1024).contains(g)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD={v} (0 to 1024 blocks)")))?,
         };
-        let grid_v = match std::env::var("ASTRAL_Q4_AHEAD_V").as_deref() {
+        let grid_v = match astral_core::settings::var("ASTRAL_Q4_AHEAD_V").as_deref() {
             Err(_) => grid,
             Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_V={v} (0 to 1024 blocks)")))?,
         };
-        let vmax = match std::env::var("ASTRAL_Q4_AHEAD_VMAX").as_deref() {
+        let vmax = match astral_core::settings::var("ASTRAL_Q4_AHEAD_VMAX").as_deref() {
             Err(_) => 8,
             Ok(v) => v.parse::<usize>().ok().filter(|t| (1..=16).contains(t)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VMAX={v} (1 to 16 tokens)")))?,
         };
-        let grid_hc = match std::env::var("ASTRAL_Q4_AHEAD_VHC").as_deref() {
+        let grid_hc = match astral_core::settings::var("ASTRAL_Q4_AHEAD_VHC").as_deref() {
             Err(_) => 0,
             Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VHC={v} (0 to 1024 blocks)")))?,
         };
-        let mb = match std::env::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
+        let mb = match astral_core::settings::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
             Err(_) => 64,
             Ok(v) => v.parse::<usize>().ok().filter(|m| (1..=1024).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_MB={v} (1 to 1024)")))?,
         };
@@ -1480,7 +1480,7 @@ impl Ahead {
             vmax,
             grid_hc,
             budget: mb << 20,
-            up: match std::env::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
+            up: match astral_core::settings::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
                 Err(_) | Ok("0") => false,
                 Ok("1") => true,
                 Ok(v) => return Err(bad(format!("ASTRAL_Q4_AHEAD_UP={v} (0 or 1)"))),
@@ -1593,7 +1593,7 @@ struct DecodeGraph {
 
 impl DecodeGraph {
     fn from_env() -> Result<Self> {
-        let level = match std::env::var("ASTRAL_Q4_GRAPH").as_deref() {
+        let level = match astral_core::settings::var("ASTRAL_Q4_GRAPH").as_deref() {
             Err(_) | Ok("0") => 0,
             Ok("1") => 1,
             Ok("2") => 2,
@@ -1776,7 +1776,7 @@ impl LazyGdn {
 impl Lazy {
     /// None without `ASTRAL_Q4_LAZY=1`.
     fn from_env(ctx: &Arc<Context>, reg: &KernelRegistry, sp: &Qwen4Spec, plan: &ExecutionPlan, s: &Scratch, capacity: u32, kv8: bool, looped: bool) -> Result<Option<Self>> {
-        let on = |k: &str| match std::env::var(k).as_deref() {
+        let on = |k: &str| match astral_core::settings::var(k).as_deref() {
             Err(_) | Ok("0") => Ok(false),
             Ok("1") => Ok(true),
             Ok(v) => Err(bad(format!("{k}={v} (0 or 1)"))),
@@ -2874,7 +2874,7 @@ impl Session {
         gemv.set_launch_invariant(true);
         // LQ-PW04 (PASS, v3.0.215): BF16 launches that share one matrix from n = 2048 up read each weight row once for up to
         // 8 slots; every output bit is the warp-per-row kernel's. ASTRAL_SHARED_ROWS overrides it (1 turns it off).
-        if std::env::var_os("ASTRAL_SHARED_ROWS").is_none() {
+        if astral_core::settings::var_os("ASTRAL_SHARED_ROWS").is_none() {
             gemv.set_shared_rows(8, 2048)?;
         }
         // Q4-21 (ASTRAL_Q4_DENSE_S8=1): the int8 activations of the large dense launches, tmax rows of the widest dense input.
@@ -2900,7 +2900,7 @@ impl Session {
         let kb = q.block_topk() as usize;
         let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
         // Q4-17b (default f16): ASTRAL_Q4_KV=fp8 keeps the trunk's QSA K / V in FP8 E4M3 (see QsaKv).
-        let kv8 = match std::env::var("ASTRAL_Q4_KV").as_deref() {
+        let kv8 = match astral_core::settings::var("ASTRAL_Q4_KV").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("f16") => false,
             Ok("fp8") => true,
             v => return Err(bad(format!("ASTRAL_Q4_KV={v:?}: want f16 or fp8"))),
@@ -2935,14 +2935,14 @@ impl Session {
         let (gdn, qsa): (Vec<MixState>, Vec<MixState>) = (gdn.into_iter().flatten().collect(), qsa.into_iter().flatten().collect());
         let t = tmax;
         let flag = |name: &str| -> Result<bool> {
-            match std::env::var(name).as_deref() {
+            match astral_core::settings::var(name).as_deref() {
                 Err(_) | Ok("0") => Ok(false),
                 Ok("1") => Ok(true),
                 Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
             }
         };
         let flag_on = |name: &str| -> Result<bool> {
-            match std::env::var(name).as_deref() {
+            match astral_core::settings::var(name).as_deref() {
                 Err(_) | Ok("1") => Ok(true),
                 Ok("0") => Ok(false),
                 Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
@@ -2953,7 +2953,7 @@ impl Session {
         // Q4-21: under ASTRAL_Q4_MOE_NOREP=1 every launch of more than 8 tokens takes P1's MoE without rep_rows, so the
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
         let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
-        let norep = p1_moe && std::env::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
+        let norep = p1_moe && astral_core::settings::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
         // Q4-21 (ASTRAL_Q4_SCRATCH_ALIAS=1): the routed-MoE, PLE, GDN and QSA scratch groups are carved from one VMM range at
         // the same offset (the PLE group after the MoE's `y`, which the PLE step also uses), so they share device memory (about
         // 240 KB per token of tmax). Each group is written before it is read within its own phase of a layer (PLE, mixer,
@@ -3016,7 +3016,7 @@ impl Session {
             z(t * vh)?,
             z(t * vh * dv)?,
             // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
-            z(if std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
+            z(if astral_core::settings::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
             z(t * vh * dv)?,
         );
         next_group(&mut group_end)?;
@@ -3044,7 +3044,7 @@ impl Session {
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
-            hc_min: match std::env::var("ASTRAL_Q4_HC_MMA_MIN").ok().as_deref() {
+            hc_min: match astral_core::settings::var("ASTRAL_Q4_HC_MMA_MIN").ok().as_deref() {
                 None => 16,
                 Some(v) => match v.parse::<u32>() {
                     Ok(m) if (1..=16).contains(&m) => m,
@@ -3138,8 +3138,8 @@ impl Session {
             router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
-        let pf_overlap = std::env::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
-        let pf_pin = match pf_overlap && std::env::var_os("ASTRAL_Q4_PF_PIN").is_some_and(|v| v == "1") {
+        let pf_overlap = astral_core::settings::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
+        let pf_pin = match pf_overlap && astral_core::settings::var_os("ASTRAL_Q4_PF_PIN").is_some_and(|v| v == "1") {
             true => Some((PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?, PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?)),
             false => None,
         };
@@ -3150,12 +3150,12 @@ impl Session {
             choice: PinnedBuffer::zeroed(ctx, lmax)?,
         };
         // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
-        let commit_mode = match std::env::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
+        let commit_mode = match astral_core::settings::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
             None | Some("1") => CommitMode::StateOnly,
             Some("0") => CommitMode::Replay,
             Some(v) => return Err(bad(format!("ASTRAL_STATE_COMMIT={v} (0 or 1)"))),
         };
-        let gpu_greedy = match std::env::var("ASTRAL_GPU_GREEDY").ok().as_deref() {
+        let gpu_greedy = match astral_core::settings::var("ASTRAL_GPU_GREEDY").ok().as_deref() {
             None | Some("1") => true,
             Some("0") => false,
             Some(v) => return Err(bad(format!("ASTRAL_GPU_GREEDY={v} (0 or 1)"))),
@@ -3181,7 +3181,7 @@ impl Session {
             pf_overlap,
             prefetch: None,
             staged: None,
-            dfeed_tail: std::env::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
+            dfeed_tail: astral_core::settings::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
             dfeed_skip: false,
             dfeed_first: 0,
             pf_pin,
@@ -4616,12 +4616,12 @@ impl Session {
         // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
         // L1 (v3.0.428, default same): ASTRAL_Q4_HEAD_DRAFT=q8 with the NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives the draft its
         // vocabulary rows in Q8_0, quantised from the checkpoint's BF16 rows as the Q8_0 head's rows are (only the drafts change).
-        let head_draft_q8 = match std::env::var("ASTRAL_Q4_HEAD_DRAFT").as_deref() {
+        let head_draft_q8 = match astral_core::settings::var("ASTRAL_Q4_HEAD_DRAFT").as_deref() {
             Err(_) | Ok("" | "same") => false,
             Ok("q8") => true,
             Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD_DRAFT={v} (same or q8)"))),
         };
-        if head_draft_q8 && std::env::var_os("ASTRAL_Q4_DRAFT_VOCAB").is_none() {
+        if head_draft_q8 && astral_core::settings::var_os("ASTRAL_Q4_DRAFT_VOCAB").is_none() {
             return Err(bad("ASTRAL_Q4_HEAD_DRAFT=q8 needs ASTRAL_Q4_DRAFT_VOCAB".into()));
         }
         if let Some(ids) = draft_vocab_ids()? {
@@ -5380,7 +5380,7 @@ impl Session {
                 gdn.push((z(conv)?, z(ssm)?));
             }
             let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
-            let batch_on = std::env::var_os("ASTRAL_Q4_SNAP_BATCH").is_some_and(|v| v == "1");
+            let batch_on = astral_core::settings::var_os("ASTRAL_Q4_SNAP_BATCH").is_some_and(|v| v == "1");
             self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new(), batch_on, batch: None });
         }
         let Session { gdn, ple_conv, ple_history, stream, snap, ops, ctx, .. } = self;
@@ -5707,7 +5707,7 @@ impl Session {
     /// Call it after attaching the draft: its taps are part of the graphs. Returns the number of graphs held.
     pub fn warm_graphs(&mut self) -> Result<usize> {
         // KV-3 (ASTRAL_Q4_LAZY_DRAFT=1, default off, with ASTRAL_Q4_LAZY and a block pool).
-        if !self.dlazy && self.merges() && std::env::var_os("ASTRAL_Q4_LAZY_DRAFT").is_some_and(|v| v == "1") {
+        if !self.dlazy && self.merges() && astral_core::settings::var_os("ASTRAL_Q4_LAZY_DRAFT").is_some_and(|v| v == "1") {
             let base = self.state_base();
             self.dlazy = self.draft.as_mut().map_or(Ok(false), |d| d.enable_rows(&self.ctx, &self.reg, base))?;
             eprintln!("qwen4 draft: context rows with the next proposal, one for several conversations: {}", self.dlazy);
@@ -6018,10 +6018,10 @@ impl Session {
         // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
         // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
         // output) until its own prefill refills it.
-        run.last = std::env::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
+        run.last = astral_core::settings::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
         // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
         // an earlier launch's logits).
-        run.nl0 = std::env::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
+        run.nl0 = astral_core::settings::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
         Ok(run)
     }
 
@@ -6404,13 +6404,13 @@ fn mm(ops: &Ops, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, y: &mut impl as
 /// L4: `ASTRAL_Q4_BF16_TC_MIN` (default 8, read once).
 fn bf16_tc_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("ASTRAL_Q4_BF16_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    *V.get_or_init(|| astral_core::settings::var("ASTRAL_Q4_BF16_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
 /// L4: `ASTRAL_Q4_DENSE_TC_MIN` (default 8, read once).
 fn dense_tc_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("ASTRAL_Q4_DENSE_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    *V.get_or_init(|| astral_core::settings::var("ASTRAL_Q4_DENSE_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
 /// One gated-residual step: normalise the streams, mix them into `s.inp` (appended to `tap` when

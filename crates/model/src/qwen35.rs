@@ -179,7 +179,7 @@ impl Loader<'_> {
             let mut m = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, n as u32, k as u32, 1, &qs_mx, &c.aux, Some(&[c.mat_scale]))?;
             m.mx_scale = Some(DeviceBuffer::from_slice(self.ctx, &scales)?);
             // Prefill fragment layout (doubles the weight memory of this matrix).
-            if n.is_multiple_of(128) && std::env::var_os("ASTRAL_NO_FRAG").is_none() {
+            if n.is_multiple_of(128) && astral_core::settings::var_os("ASTRAL_NO_FRAG").is_none() {
                 m.add_frag(self.ctx, &c.qs, &c.aux)?;
             }
             self.bytes += m.bytes();
@@ -276,7 +276,7 @@ impl Weights {
         let norm = l.vec(&format!("{P}norm.weight"), true)?;
         // LM head: BF16 as in the checkpoint; ASTRAL_LM_HEAD_Q8=1 quantises it to Q8_0 (half the
         // bytes per decode step; not bit-identical to the reference).
-        let lm_head = if std::env::var_os("ASTRAL_LM_HEAD_Q8").is_some() {
+        let lm_head = if astral_core::settings::var_os("ASTRAL_LM_HEAD_Q8").is_some() {
             let t = l.t("lm_head.weight")?.clone();
             let (n, k) = (t.shape[0] as usize, t.shape[1] as usize);
             let v = st.read_f32(&t)?;
@@ -400,10 +400,10 @@ impl Exec<'_> {
     fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: &DevWork, dense128: &DevWork) -> Result<()> {
         if ntok == 1 {
             self.gemv.launch_q(self.st, m, qa, y, None)
-        } else if m.frag.is_some() && std::env::var_os("ASTRAL_MMA_V3").is_none() {
+        } else if m.frag.is_some() && astral_core::settings::var_os("ASTRAL_MMA_V3").is_none() {
             let (n, d) = (ntok as u32, dense128);
             self.gemv.launch_mma5(self.st, m, qa, n, y, n, &d.items, d.n_items, &d.xidx, &d.yidx, d.idx_len)
-        } else if m.ty == GemvType::Nvfp4 && m.n.is_multiple_of(128) && std::env::var_os("ASTRAL_MMA4").is_some() {
+        } else if m.ty == GemvType::Nvfp4 && m.n.is_multiple_of(128) && astral_core::settings::var_os("ASTRAL_MMA4").is_some() {
             let (n, d) = (ntok as u32, dense128);
             self.gemv.launch_mma4(self.st, m, qa, n, y, n, &d.items, d.n_items, &d.xidx, &d.yidx, d.idx_len)
         } else {
@@ -509,7 +509,7 @@ impl Session {
             reset_graph: None,
             w,
         };
-        if std::env::var_os("ASTRAL_NO_GRAPH").is_none() {
+        if astral_core::settings::var_os("ASTRAL_NO_GRAPH").is_none() {
             let Session { w, stream, gemv, qw, ink, states, s, capacity, graph, .. } = &mut me;
             *graph = Some(stream.capture(|st| forward(&Exec { st, gemv, qw, ink }, w, states, s, *capacity, 0, 1))?);
         }
@@ -564,7 +564,7 @@ impl Session {
             let heads = self.w.cfg.heads as u32;
             let mut t = (tokens.len() - done).min(self.s.tmax);
             // Only the split-K fallback needs workspace (flash-attention prefill does not).
-            while std::env::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_some() && t > 1 && attn_workspace(t as u32, heads, (self.pos + t as u32).div_ceil(ATTN_CHUNK)) > self.s.work.len() {
+            while astral_core::settings::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_some() && t > 1 && attn_workspace(t as u32, heads, (self.pos + t as u32).div_ceil(ATTN_CHUNK)) > self.s.work.len() {
                 t /= 2;
             }
             self.set_tokens(&tokens[done..done + t])?;
@@ -576,9 +576,9 @@ impl Session {
             let Session { w, eager, stream, gemv, qw, ink, states, s, capacity, .. } = self;
             // A one-off CUDA graph, not eager launches: bursts of eager launches leave later graph
             // replays slower on this driver (see the Inkling session). ASTRAL_PREFILL_EAGER=1.
-            if std::env::var_os("ASTRAL_PREFILL_EAGER").is_none() {
+            if astral_core::settings::var_os("ASTRAL_PREFILL_EAGER").is_none() {
                 let cap = *capacity;
-                let prev = stream.context().set_pdl(std::env::var_os("ASTRAL_PREFILL_PDL").is_some());
+                let prev = stream.context().set_pdl(astral_core::settings::var_os("ASTRAL_PREFILL_PDL").is_some());
                 let g = stream.capture(|st| forward(&Exec { st, gemv, qw, ink }, w, states, s, cap, pos0, t));
                 stream.context().set_pdl(prev);
                 let g = g?;
@@ -625,7 +625,7 @@ fn forward(ex: &Exec, w: &Weights, states: &mut [LayerState], s: &mut Scratch, c
     let (st, d, nt) = (ex.st, c.dim, ntok as u32);
     let td = ntok * d;
     ex.qw.embed(st, &w.embed, c.vocab as u32, d as u32, &s.token, &mut s.cur, nt)?;
-    let fuse = std::env::var_os("ASTRAL_NO_ADD_RMS").is_none();
+    let fuse = astral_core::settings::var_os("ASTRAL_NO_ADD_RMS").is_none();
     for (li, (l, state)) in w.layers.iter().zip(states.iter_mut()).enumerate() {
         // Input norm; after layer 0 the previous MLP's residual add is fused into it.
         if li == 0 || !fuse {
@@ -655,7 +655,7 @@ fn forward(ex: &Exec, w: &Weights, states: &mut [LayerState], s: &mut Scratch, c
                 let row = (2 * c.heads + 2 * c.kv_heads) * c.head_dim;
                 ex.mm(wqkv, &s.qa_x, &mut s.qkv, ntok, &s.dense, &s.dense128)?;
                 ex.qw.attn_prep(st, &s.qkv, row, q_norm, k_norm, &mut s.q, &mut s.gate, kc, vc, &s.pos, heads, kvh, c.rot as u32, c.rope_theta, c.eps, capacity, nt)?;
-                if ntok > 1 && std::env::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_none() {
+                if ntok > 1 && astral_core::settings::var_os("ASTRAL_ATTN_SPLIT_PREFILL").is_none() {
                     ex.qw.attention_prefill(st, &s.q, &*kc, &*vc, &mut s.attn, &s.pos, heads, kvh, capacity, nt)?;
                 } else {
                     let splits = if ntok == 1 { capacity.div_ceil(ATTN_CHUNK) } else { (pos0 + nt).div_ceil(ATTN_CHUNK) };

@@ -286,7 +286,7 @@ pub(super) struct JobReceiver(Arc<JobQueue>);
 
 impl JobQueue {
     fn bounded(capacity: usize) -> (Arc<Self>, JobReceiver) {
-        let sched = std::env::var_os("ASTRAL_SCHED").is_some_and(|v| v == "1");
+        let sched = astral_core::settings::var_os("ASTRAL_SCHED").is_some_and(|v| v == "1");
         let pending = Mutex::new(Pending { sched, ..Pending::default() });
         let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new() });
         (queue.clone(), JobReceiver(queue))
@@ -436,8 +436,9 @@ impl Engine {
         load: impl FnOnce() -> Result<(B, u32, bool, usize)> + Send + 'static,
         serve: impl FnOnce(B, JobReceiver) + Send + 'static,
     ) -> Result<Arc<Engine>> {
-        let request_log =
-            std::env::var_os("ASTRAL_REQUEST_LOG").map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}")))).transpose()?;
+        let request_log = astral_core::settings::var_os("ASTRAL_REQUEST_LOG")
+            .map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}"))))
+            .transpose()?;
         let (tx, rx) = JobQueue::bounded(queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
         std::thread::Builder::new()

@@ -180,7 +180,7 @@ pub struct AttnShape {
 /// keeps `astral_ink_sgemm_tn`).
 fn sgemm2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ASTRAL_SGEMM2").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| astral_core::settings::var_os("ASTRAL_SGEMM2").is_none_or(|v| v != "0"))
 }
 
 /// Rows per block of the split attention of a multi-token pass (a verify pass) on a global slot:
@@ -188,7 +188,7 @@ fn sgemm2() -> bool {
 /// decode step), 4 (default) or 8; the output is bit-identical either way.
 fn attn_rows() -> u32 {
     static ROWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| match std::env::var("ASTRAL_ATTN_ROWS").ok().as_deref() {
+    *ROWS.get_or_init(|| match astral_core::settings::var("ASTRAL_ATTN_ROWS").ok().as_deref() {
         Some("1") => 1,
         Some("8") => 8,
         _ => 4,
@@ -253,19 +253,19 @@ impl InklingOps {
                 fq.set_max_dynamic_shared(ATTN_A3_SMEM)?;
                 fq
             },
-            attn_q: match std::env::var("ASTRAL_ATTN_Q").as_deref() {
+            attn_q: match astral_core::settings::var("ASTRAL_ATTN_Q").as_deref() {
                 Ok("0") => 0,
                 Ok("f") => 1,
                 _ => 2,
             },
             // K22-N3L: ASTRAL_ATTN_F16ACC=1 both K/V formats, =kv8 (the default) only the FP8 global K/V (ASTRAL_KV8,
             // contexts above 65,536 by default), =0 neither.
-            attn_f16acc: std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
+            attn_f16acc: astral_core::settings::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "1"),
             // K22-N3L default (step 1 KEEP, T44 KL check passed): on unless ASTRAL_ATTN_F16ACC=0.
-            attn_f16acc_kv8: !std::env::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "0"),
+            attn_f16acc_kv8: !astral_core::settings::var_os("ASTRAL_ATTN_F16ACC").is_some_and(|v| v == "0"),
             // K22-A 2a: Q K^T in int8 on the FP8 global K/V (with the f16 P V above), the default since steps 1 and 1b
             // (T44 KL check, paired flips); ASTRAL_ATTN_QK=0 opts out.
-            attn_qk_i8: !std::env::var_os("ASTRAL_ATTN_QK").is_some_and(|v| v == "0"),
+            attn_qk_i8: !astral_core::settings::var_os("ASTRAL_ATTN_QK").is_some_and(|v| v == "0"),
             moe_group: f("astral_ink_moe_group")?,
             moe_group128: f("astral_ink_moe_group128")?,
             moe_group_q: f("astral_ink_moe_group_q")?,

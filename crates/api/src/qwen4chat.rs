@@ -841,11 +841,11 @@ impl Qwen4Chat {
             return Err("protocol control token ids must be distinct".into());
         }
         let static_ids = StaticIds::new(&tok, &data)?;
-        let cache = std::env::var_os("ASTRAL_Q4_TOK_CACHE").is_none_or(|v| v != "0");
-        let cache_budget = std::env::var("ASTRAL_Q4_TOK_CACHE_BYTES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SEG_CACHE_BUDGET);
-        let par = std::env::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
-        let par_min = std::env::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
-        let prefix = std::env::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
+        let cache = astral_core::settings::var_os("ASTRAL_Q4_TOK_CACHE").is_none_or(|v| v != "0");
+        let cache_budget = astral_core::settings::var("ASTRAL_Q4_TOK_CACHE_BYTES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SEG_CACHE_BUDGET);
+        let par = astral_core::settings::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
+        let par_min = astral_core::settings::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
+        let prefix = astral_core::settings::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
         let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix };
         Ok(if cache { q.with_seg_cache_budget(cache_budget) } else { q })
     }
@@ -1766,7 +1766,7 @@ mod tests {
     /// ids joined equal the whole text's, for the text and for cuts of it at a few offsets (skipped without the files).
     #[test]
     fn par_pieces_keep_real_ids() {
-        let (Some(j), Some(t)) = (std::env::var_os("ASTRAL_Q4_TOK_TEST_JSON"), std::env::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
+        let (Some(j), Some(t)) = (astral_core::settings::var_os("ASTRAL_Q4_TOK_TEST_JSON"), astral_core::settings::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
             return;
         };
         let q = Qwen4Chat::from_file(std::path::Path::new(&j)).unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
     /// a word put in the middle and with its last 1,000 bytes cut, the later ones reusing a cached start (skipped without the files).
     #[test]
     fn prefix_reuse_keeps_real_ids() {
-        let (Some(j), Some(t)) = (std::env::var_os("ASTRAL_Q4_TOK_TEST_JSON"), std::env::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
+        let (Some(j), Some(t)) = (astral_core::settings::var_os("ASTRAL_Q4_TOK_TEST_JSON"), astral_core::settings::var_os("ASTRAL_Q4_TOK_TEST_TEXT")) else {
             return;
         };
         let mut q = Qwen4Chat::from_file(std::path::Path::new(&j)).unwrap().with_seg_cache(true);

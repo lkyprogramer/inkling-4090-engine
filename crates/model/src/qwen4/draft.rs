@@ -280,13 +280,13 @@ impl GpuDraft {
         // BF16 values as the trunk's dense Q8_0 (super::session::bf16_rows_q8_0). Norms, convolution bases and the
         // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
         // q6: values of at most 31 packed in six bits, on tensor cores in proposals.
-        let (q8, q6) = match std::env::var("ASTRAL_Q4_DRAFT").as_deref() {
+        let (q8, q6) = match astral_core::settings::var("ASTRAL_Q4_DRAFT").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
             Ok("q8") => (true, false),
             Ok("q6") => (false, true),
             v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16, q8 or q6"))),
         };
-        let floor = match std::env::var("ASTRAL_Q4_DRAFT_FLOOR").as_deref() {
+        let floor = match astral_core::settings::var("ASTRAL_Q4_DRAFT_FLOOR").as_deref() {
             Err(_) => None,
             Ok(v) => Some(v.parse::<f32>().ok().filter(|f| *f > 0.0 && *f < 1.0).ok_or_else(|| bad(format!("ASTRAL_Q4_DRAFT_FLOOR={v} (0 < f < 1)")))?),
         };
@@ -402,13 +402,13 @@ impl GpuDraft {
             chance: z(nd)?,
             drawn: z(nd * DRAWN_WORDS)?,
             floor,
-            graph: (std::env::var("ASTRAL_Q4_GRAPH").is_ok_and(|v| v == "2"), None),
+            graph: (astral_core::settings::var("ASTRAL_Q4_GRAPH").is_ok_and(|v| v == "2"), None),
             token: DeviceBuffer::zeroed(ctx, nb)?,
             pos: DeviceBuffer::zeroed(ctx, 1)?,
             zero_ids: DeviceBuffer::zeroed(ctx, tmax.max(nb))?,
             ops: DsparkOps::new(reg)?,
             q4,
-            nb: match std::env::var("ASTRAL_Q4_DRAFT_NB").ok().filter(|v| !v.is_empty()) {
+            nb: match astral_core::settings::var("ASTRAL_Q4_DRAFT_NB").ok().filter(|v| !v.is_empty()) {
                 None => s.block,
                 Some(v) => v.parse().ok().filter(|n| (2..=s.block).contains(n)).ok_or_else(|| bad(format!("ASTRAL_Q4_DRAFT_NB={v} (2..={})", s.block)))?,
             },
@@ -422,7 +422,7 @@ impl GpuDraft {
                 chance: PinnedBuffer::zeroed(ctx, nd)?,
                 drawn: PinnedBuffer::zeroed(ctx, nd * DRAWN_WORDS)?,
             },
-            s8: match q8 && std::env::var("ASTRAL_Q4_DRAFT_S8").is_ok_and(|v| v == "1") {
+            s8: match q8 && astral_core::settings::var("ASTRAL_Q4_DRAFT_S8").is_ok_and(|v| v == "1") {
                 true if [h, qw, s.inter].iter().all(|d| d % 128 == 0) => Some(DraftS8 {
                     hn: QAct::new(ctx, h as u32, nb as u32)?,
                     cin: QAct::new(ctx, h as u32, nb as u32)?,
@@ -701,7 +701,7 @@ impl GpuDraft {
         let off = |v: &[DeviceBuffer<f32>]| v.iter().map(|b| StateOff::of(b, base)).collect::<Result<Vec<_>>>();
         let (kc, vc) = (off(&self.kc)?, off(&self.vc)?);
         let mut ops = DraftRows::new(reg)?;
-        match std::env::var("ASTRAL_Q4_DRAFT_ATTN_TC").as_deref() {
+        match astral_core::settings::var("ASTRAL_Q4_DRAFT_ATTN_TC").as_deref() {
             Err(_) | Ok("0") => {}
             Ok("1") => {
                 ops.set_tc(true);
@@ -709,12 +709,12 @@ impl GpuDraft {
             }
             Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_ATTN_TC={v} (0 or 1)"))),
         }
-        let lane = match std::env::var("ASTRAL_Q4_DRAFT_PAR").as_deref() {
+        let lane = match astral_core::settings::var("ASTRAL_Q4_DRAFT_PAR").as_deref() {
             Err(_) | Ok("0") => None,
             Ok("1") => Some(FeedLane::new(ctx, self.spec.layers)?),
             Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_PAR={v} (0 or 1)"))),
         };
-        match std::env::var("ASTRAL_Q4_DRAFT_FUSE").as_deref() {
+        match astral_core::settings::var("ASTRAL_Q4_DRAFT_FUSE").as_deref() {
             Err(_) | Ok("0") => {}
             Ok("1") if self.s8.is_none() => ops.set_fuse(true),
             Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_FUSE={v} (0 or 1, without ASTRAL_Q4_DRAFT_S8)"))),

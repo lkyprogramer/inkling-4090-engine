@@ -48,6 +48,7 @@ pub enum CommandId {
     CmpPrefill,
     LsDiag,
     T45Diff,
+    Settings,
 
     // Kernel benchmarks (Dev)
     Kbench,
@@ -130,8 +131,9 @@ const SERVE_FLAGS: &[FlagSpec] = &[
 const SERVE_QWEN4_FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: "--draft <dir>", description: "DFlash2 draft directory (mutually exclusive with --no-draft)", default: None },
     FlagSpec { flag: "--no-draft", description: "Serve without a speculative draft (mutually exclusive with --draft)", default: None },
-    FlagSpec { flag: "--ctx <n>", description: "Maximum context length in tokens", default: Some("8192") },
-    FlagSpec { flag: "--tmax <n>", description: "Maximum tokens per prefill/verify launch (1..=8192)", default: Some("128") },
+    FlagSpec { flag: "--preset <name[@version]>", description: "A measured configuration for every ASTRAL_* variable the environment does not set (see astral settings)", default: None },
+    FlagSpec { flag: "--ctx <n>", description: "Maximum context length in tokens", default: Some("8192, or the preset's") },
+    FlagSpec { flag: "--tmax <n>", description: "Maximum tokens per prefill/verify launch (1..=8192)", default: Some("128, or the preset's") },
     FlagSpec { flag: "--host <addr>", description: "Bind address", default: Some("0.0.0.0") },
     FlagSpec { flag: "--port <port>", description: "Bind port", default: Some("8000") },
     FlagSpec { flag: "--name <model>", description: "Advertised OpenAI model name", default: Some("qwen4-35b-a3b") },
@@ -609,6 +611,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: HELP_ONLY_FLAGS,
         submodes: &[],
     },
+    CommandSpec {
+        id: CommandId::Settings,
+        name: "settings",
+        category: Category::Dev,
+        group: Group::Diagnostics,
+        summary: "List the ASTRAL_* variables and the values they take, or a preset's values",
+        usage: "astral settings [<preset>[@version]]",
+        notes: "With a preset: NAME=value lines, then the paths the environment must give.",
+        flags: HELP_ONLY_FLAGS,
+        submodes: &[],
+    },
     // --- Kernel benchmarks (Dev, 1 command with 5 sub-modes) ---
     CommandSpec {
         id: CommandId::Kbench,
@@ -750,12 +763,13 @@ mod tests {
         CommandId::CmpPrefill,
         CommandId::LsDiag,
         CommandId::T45Diff,
+        CommandId::Settings,
         CommandId::Kbench,
     ];
 
     #[test]
     fn registry_and_dispatch_ids_stay_synchronized() {
-        assert_eq!(COMMANDS.len(), 32, "expected 32 dispatched commands");
+        assert_eq!(COMMANDS.len(), 33, "expected 33 dispatched commands");
         assert_eq!(ALL_COMMAND_IDS.len(), COMMANDS.len());
 
         let mut seen_ids = HashSet::new();
@@ -778,7 +792,7 @@ mod tests {
         let core: Vec<&str> = COMMANDS.iter().filter(|c| c.category == Category::Core).map(|c| c.name).collect();
         let dev_count = COMMANDS.iter().filter(|c| c.category == Category::Dev).count();
         assert_eq!(core, vec!["serve", "serve-qwen4", "hw", "selftest", "version"]);
-        assert_eq!(dev_count, 27);
+        assert_eq!(dev_count, 28);
     }
 
     #[test]
@@ -832,9 +846,26 @@ mod tests {
         }
 
         let qwen4 = render_command_help(find_command("serve-qwen4").unwrap());
-        for expected in
-            ["--draft", "--no-draft", "--ctx", "--tmax", "--host", "--port", "--name", "--queue", "--cors-allow-origin", "--loop", "--passes", "0.0.0.0", "8000", "8192", "128", "qwen4-35b-a3b", "64"]
-        {
+        for expected in [
+            "--preset",
+            "--draft",
+            "--no-draft",
+            "--ctx",
+            "--tmax",
+            "--host",
+            "--port",
+            "--name",
+            "--queue",
+            "--cors-allow-origin",
+            "--loop",
+            "--passes",
+            "0.0.0.0",
+            "8000",
+            "8192",
+            "128",
+            "qwen4-35b-a3b",
+            "64",
+        ] {
             assert!(qwen4.contains(expected), "serve-qwen4 help missing {expected}:\n{qwen4}");
         }
     }

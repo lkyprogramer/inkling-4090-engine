@@ -78,14 +78,14 @@ pub(crate) struct Responses {
 impl Responses {
     /// None unless ASTRAL_RESPONSES=1.
     pub(crate) fn from_env(model: &str) -> Result<Option<Self>, String> {
-        if !std::env::var_os("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
+        if !astral_core::settings::var_os("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
             return Ok(None);
         }
-        let max_output = match std::env::var("ASTRAL_RESPONSES_MAX_OUTPUT") {
+        let max_output = match astral_core::settings::var("ASTRAL_RESPONSES_MAX_OUTPUT") {
             Ok(v) => v.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| format!("ASTRAL_RESPONSES_MAX_OUTPUT must be a positive integer, got {v:?}"))?,
             Err(_) => DEFAULT_MAX_OUTPUT,
         };
-        let catalog = std::env::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
+        let catalog = astral_core::settings::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
         Ok(Some(Self { max_output, catalog }))
     }
 }
@@ -747,13 +747,13 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: &Value, sched: (cr
         Ok(p) => p,
         Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
     };
-    let spec_sampled = std::env::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
+    let spec_sampled = astral_core::settings::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");
     let (use_draft, room) = app.engine.request_room(prompt.len(), req.sampling.is_none() || spec_sampled);
     let cap = app.engine.capacity;
     if room == 0 {
         return ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
     }
-    let clamp = std::env::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
+    let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match req.max_output {
         None => cfg.max_output.min(room),
         Some(m) if m > room && !clamp => {

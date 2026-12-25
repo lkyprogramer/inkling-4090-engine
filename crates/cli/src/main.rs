@@ -27,13 +27,14 @@
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
 //!   astral kbench nvfp4-items <n> <k> <x_rows> [iters] [rounds]   K25: decode expert GEMM, baseline vs one-row kernel
 //!   astral kbench bf16-shared [n] [k] [slots] [rows] [iters] [rounds]   PW-04: BF16 GEMV, warp-per-row vs shared-matrix (default the LM head, 8 slots)
+//!   astral settings [<preset>]   list the ASTRAL_* variables and the values they take, or a preset's values
 //!   astral version        print version and build information
 
 #![forbid(unsafe_code)]
 
 mod help;
 
-use astral_core::Result;
+use astral_core::{settings, Result};
 use help::CommandId;
 use std::process::ExitCode;
 
@@ -200,6 +201,17 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
         CommandId::SpecGenerate => {
             need_args(spec, rest, 5)?;
             Ok(cmd_spec_generate(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
+        }
+        CommandId::Settings => {
+            if let Some(which) = rest.first() {
+                let p = settings::preset(which)?;
+                p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
+                p.given.iter().for_each(|n| println!("# {n}: from the environment"));
+            } else {
+                settings::SETTINGS.iter().for_each(|(n, kind)| println!("{n} {kind:?}"));
+                settings::PRESETS.iter().for_each(|p| println!("# preset {p}: --ctx {} --tmax {}", p.ctx, p.tmax));
+            }
+            Ok(true)
         }
         CommandId::Kbench => match rest.first().map(String::as_str) {
             None => Err(usage_err("kbench", format!("kbench: missing mode\nUsage: {}", spec.usage))),
@@ -1129,7 +1141,7 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     let (mut capacity, mut decode, mut reps, mut gap_ms) = (0u32, 32usize, 8usize, 300u64);
     let (mut tmax, mut append) = (128usize, 0usize);
     let mut widths = vec![1usize, 2, 4, 8];
-    let greedy_verify = match std::env::var("ASTRAL_PROF_VERIFY").as_deref() {
+    let greedy_verify = match astral_core::settings::var("ASTRAL_PROF_VERIFY").as_deref() {
         Err(_) | Ok("logits") => false,
         Ok("greedy") => true,
         Ok(v) => return Err(bad(format!("ASTRAL_PROF_VERIFY={v}: logits or greedy"))),
@@ -1159,7 +1171,7 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     if append >= ids.len() {
         return Err(bad(format!("append {append} of a {}-token prompt", ids.len())));
     }
-    let marked: Vec<String> = std::env::var("ASTRAL_PROF_PHASES").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default();
+    let marked: Vec<String> = astral_core::settings::var("ASTRAL_PROF_PHASES").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default();
     let kmax = widths.iter().copied().max().unwrap_or(1);
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
     let range = |name: &str, on: bool| -> Result<()> {
@@ -1223,7 +1235,7 @@ fn cmd_qwen4_prof(dir: &str, out: &str, args: &[String]) -> Result<bool> {
     gap();
     range("decode", true)?;
     let t = Instant::now();
-    let want_ids = std::env::var("ASTRAL_PROF_ROUTE_IDS").as_deref() == Ok("1");
+    let want_ids = astral_core::settings::var("ASTRAL_PROF_ROUTE_IDS").as_deref() == Ok("1");
     let mut route_ids = Vec::new();
     for _ in 0..decode {
         let next = argmax(&l);
@@ -1684,7 +1696,7 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
     let plain = if sweep.is_none() {
         let tp = Instant::now();
         // Q4-21 (ASTRAL_SPEC_HASH=1): the prompt's last logits row read back, its bits hashed (FNV-1a), to compare launch sizes.
-        let (mut t, hash) = if std::env::var_os("ASTRAL_SPEC_HASH").is_some_and(|v| v == "1") {
+        let (mut t, hash) = if astral_core::settings::var_os("ASTRAL_SPEC_HASH").is_some_and(|v| v == "1") {
             let l = sess.prefill(&ids)?;
             let h = l.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| x.to_bits().to_le_bytes().iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)));
             (argmax(&l), Some(format!("{h:016x}")))
@@ -1800,11 +1812,11 @@ fn cmd_qwen4_spec(dir: &str, draft_dir: &str, out: &str, args: &[String]) -> Res
         configs.rotate_left(rotate % nc);
         let plain_toks = plain.as_ref().map(|p| p["tokens"].clone()).unwrap_or_default();
         let mut runs = Vec::with_capacity(nc);
-        let want_chance = std::env::var_os("ASTRAL_SPEC_CHANCE").is_some_and(|v| v == "1");
+        let want_chance = astral_core::settings::var_os("ASTRAL_SPEC_CHANCE").is_some_and(|v| v == "1");
         // L1 (v3.0.428, experimental): ASTRAL_Q4_DRAFT_TAIL=one reselects the last fresh proposal's later rows once after its
         // commit (Session::propose_tail; an empty reselection verifies the anchor alone), =fb proposes afresh instead of an
         // empty reselection.
-        let tail_mode = match std::env::var("ASTRAL_Q4_DRAFT_TAIL").as_deref() {
+        let tail_mode = match astral_core::settings::var("ASTRAL_Q4_DRAFT_TAIL").as_deref() {
             Err(_) | Ok("off") => 0u8,
             Ok("one") if !mtp => 1,
             Ok("fb") if !mtp => 2,
@@ -2130,7 +2142,7 @@ fn load_session(path: &str, capacity: u32) -> Result<astral_model::inkling::Sess
     eprintln!("loaded {:.2} GB of weights in {:.1} s", w.bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
     let mut s = astral_model::inkling::Session::new(&ctx, w, capacity)?;
     // ASTRAL_SAMPLE=temperature,top_p,seed: sample instead of greedy decoding.
-    if let Ok(v) = std::env::var("ASTRAL_SAMPLE") {
+    if let Ok(v) = astral_core::settings::var("ASTRAL_SAMPLE") {
         let bad = || astral_core::AstralError::Invalid("ASTRAL_SAMPLE must be temperature,top_p,seed".into());
         let f: Vec<&str> = v.split(',').collect();
         let [t, p, seed] = f[..] else { return Err(bad()) };
@@ -2333,7 +2345,7 @@ fn cmd_dump_logits(path: &str, base: &str, out: &str) -> Result<bool> {
     let mut s = load_session(path, n_ctx as u32 + 1)?;
     // ASTRAL_DUMP_FIRST=k scores positions k..n_ctx-2 instead of the second half (dense
     // long-document diagnosis, T25); the record count then tells readers the first position.
-    let first = match std::env::var("ASTRAL_DUMP_FIRST") {
+    let first = match astral_core::settings::var("ASTRAL_DUMP_FIRST") {
         Ok(v) => v.parse::<usize>().ok().filter(|&k| k >= 1 && k < n_ctx - 1).ok_or_else(|| bad(format!("ASTRAL_DUMP_FIRST={v}: need 1..{}", n_ctx - 1)))?,
         Err(_) => n_ctx / 2,
     };
@@ -2345,7 +2357,7 @@ fn cmd_dump_logits(path: &str, base: &str, out: &str) -> Result<bool> {
     let t0 = std::time::Instant::now();
     // ASTRAL_DUMP_PREFILL=1: the serving path, a batched prefill up to the first scored position,
     // then decode steps.
-    let prefill = std::env::var_os("ASTRAL_DUMP_PREFILL").is_some();
+    let prefill = astral_core::settings::var_os("ASTRAL_DUMP_PREFILL").is_some();
     for c in 0..n_chunk {
         s.reset()?;
         let toks = &tokens[c * n_ctx..(c + 1) * n_ctx];
@@ -2410,7 +2422,7 @@ fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
     use serde_json::{json, Value};
     use std::io::Write;
     let bad = |m: String| astral_core::AstralError::Invalid(m);
-    if std::env::var_os("ASTRAL_SAMPLE").is_some() {
+    if astral_core::settings::var_os("ASTRAL_SAMPLE").is_some() {
         return Err(bad("xm-score decodes greedily: unset ASTRAL_SAMPLE".into()));
     }
     let var = |k: &str| std::env::var(k).unwrap_or_default();
@@ -2471,7 +2483,7 @@ fn cmd_xm_score(path: &str, jobs_path: &str, out: &str) -> Result<bool> {
     let cap = jobs.iter().map(|j| j.ids.len() + j.decode + 1).max().unwrap_or(1);
     let cap = u32::try_from(cap).map_err(|_| bad(format!("capacity {cap}")))?;
     // ASTRAL_Q4_PROFILE (XM profile `qwen4/astral/*`) selects the Qwen4 session; otherwise Inkling.
-    let mut s: Box<dyn XmScorer> = match std::env::var("ASTRAL_Q4_PROFILE") {
+    let mut s: Box<dyn XmScorer> = match astral_core::settings::var("ASTRAL_Q4_PROFILE") {
         Ok(p) => Box::new(Q4Xm::load(path, cap, &p)?),
         Err(_) => Box::new(load_session(path, cap)?),
     };
@@ -2575,7 +2587,7 @@ impl Q4Xm {
         if profile != "P0" {
             return Err(astral_core::AstralError::Invalid(format!("xm-score: ASTRAL_Q4_PROFILE {profile:?}: only P0 exists")));
         }
-        let tmax = match std::env::var("ASTRAL_Q4_TMAX") {
+        let tmax = match astral_core::settings::var("ASTRAL_Q4_TMAX") {
             Ok(v) => v.parse::<usize>().ok().filter(|&t| (1..=8192).contains(&t)).ok_or_else(|| astral_core::AstralError::Invalid(format!("ASTRAL_Q4_TMAX {v}")))?,
             Err(_) => 128,
         };
@@ -2648,7 +2660,7 @@ fn cmd_qwen_generate(dir: &str, n: &str, ids: &[String]) -> Result<bool> {
     let t0 = std::time::Instant::now();
     let w = astral_model::qwen35::load(&ctx, std::path::Path::new(dir))?;
     eprintln!("loaded {:.2} GB in {:.1} s ({} MXFP4 blocks re-encoded)", w.bytes as f64 / 1e9, t0.elapsed().as_secs_f64(), w.reencoded_blocks);
-    let warm: usize = std::env::var("ASTRAL_WARM_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let warm: usize = astral_core::settings::var("ASTRAL_WARM_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut s = astral_model::qwen35::Session::new(&ctx, w, (prompt.len() + n + 1).max(warm).min(8192) as u32)?;
     if warm > 0 {
         let toks: Vec<u32> = prompt.iter().cycle().take(warm).copied().collect();
@@ -2660,7 +2672,7 @@ fn cmd_qwen_generate(dir: &str, n: &str, ids: &[String]) -> Result<bool> {
         s.reset()?;
     }
     let t1 = std::time::Instant::now();
-    let mut next = if std::env::var_os("ASTRAL_NO_PREFILL").is_some() {
+    let mut next = if astral_core::settings::var_os("ASTRAL_NO_PREFILL").is_some() {
         let mut x = 0;
         for &t in &prompt {
             x = s.step(t)?;
@@ -2694,13 +2706,13 @@ fn cmd_generate(path: &str, n: &str, ids: &[String]) -> Result<bool> {
     if prompt.is_empty() {
         return Err(astral_core::AstralError::Invalid("no token ids".into()));
     }
-    let warm_len: usize = std::env::var("ASTRAL_WARM_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 1).max(warm_len).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
+    let warm_len: usize = astral_core::settings::var("ASTRAL_WARM_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let cap = astral_core::settings::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 1).max(warm_len).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
     let mut s = load_session(path, cap)?;
-    if let Ok(w) = std::env::var("ASTRAL_TOUCH") {
+    if let Ok(w) = astral_core::settings::var("ASTRAL_TOUCH") {
         s.touch(&w)?;
     }
-    if let Ok(warm) = std::env::var("ASTRAL_WARM_PREFILL") {
+    if let Ok(warm) = astral_core::settings::var("ASTRAL_WARM_PREFILL") {
         // Time a prefill of `warm` tokens of the prompt repeated (cold start excluded).
         let k: usize = warm.parse().unwrap_or(512);
         let toks: Vec<u32> = prompt.iter().cycle().take(k).copied().collect();
@@ -2712,7 +2724,7 @@ fn cmd_generate(path: &str, n: &str, ids: &[String]) -> Result<bool> {
         s.reset()?;
     }
     let t0 = std::time::Instant::now();
-    let mut next = if std::env::var_os("ASTRAL_NO_PREFILL").is_some() {
+    let mut next = if astral_core::settings::var_os("ASTRAL_NO_PREFILL").is_some() {
         let mut n = 0;
         for &t in &prompt {
             n = s.step(t)?;
@@ -2766,7 +2778,7 @@ fn read_manifest(manifest: &str) -> Result<(Vec<ManifestJob>, usize)> {
 
 // The two dump paths can hold capacity fixed when comparing identical verify and decode prefixes.
 fn dump_capacity(default: usize) -> Result<u32> {
-    if let Some(value) = std::env::var_os("ASTRAL_DUMP_CONTEXT") {
+    if let Some(value) = astral_core::settings::var_os("ASTRAL_DUMP_CONTEXT") {
         return value
             .to_str()
             .and_then(|v| v.parse::<u32>().ok())
@@ -2793,12 +2805,12 @@ fn cmd_dump_final_logits(path: &str, manifest: &str, out: &str) -> Result<bool> 
     };
     let capacity = dump_capacity(cap + 8)?;
     let mut s = load_session(path, capacity)?;
-    if std::env::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
+    if astral_core::settings::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
         println!("dump context {}", s.capacity());
     }
     // ASTRAL_DUMP_KINDS (default "step,prefill,decode") selects the paths, e.g. "prefill,decode"
     // at lengths where stepping from the first token takes too long.
-    let kinds = std::env::var("ASTRAL_DUMP_KINDS").unwrap_or_else(|_| "step,prefill,decode".into());
+    let kinds = astral_core::settings::var("ASTRAL_DUMP_KINDS").unwrap_or_else(|_| "step,prefill,decode".into());
     let want = |k: &str| kinds.split(',').any(|x| x.trim() == k);
     for (name, lens, ids) in &jobs {
         if want("step") {
@@ -2853,7 +2865,7 @@ fn cmd_t45_diff(path: &str, p: &str, k: &str, ids: &[String]) -> Result<bool> {
     if p == 0 || k == 0 || k > 7 || p + k + 1 > ids.len() {
         return Err(bad(format!("t45-diff: need 1 <= p, 1 <= k <= 7, p + k + 1 <= {}", ids.len())));
     }
-    let taps = std::env::var_os("ASTRAL_T45_TAP").is_some();
+    let taps = astral_core::settings::var_os("ASTRAL_T45_TAP").is_some();
     let mut s = load_session(path, (p + k + 16) as u32)?;
     type Caps = (Vec<(usize, Vec<f32>)>, Vec<(&'static str, Vec<f32>)>);
     let mut run = |n: usize| -> Result<Caps> {
@@ -2924,7 +2936,7 @@ fn cmd_ls_diag(path: &str, first: &str, ids: &[String]) -> Result<bool> {
     let prompt = read_ids(ids)?;
     let first: usize = first.parse().ok().filter(|&f: &usize| f >= 1 && f < prompt.len()).ok_or_else(|| bad(format!("first must be in 1..{}", prompt.len())))?;
     // ASTRAL_LS_GEN=n: after the sequence, n more steps on the full-depth greedy picks.
-    let extra: usize = std::env::var("ASTRAL_LS_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let extra: usize = astral_core::settings::var("ASTRAL_LS_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut s = load_session(path, (prompt.len() + extra + 8) as u32)?;
     s.prefill(&prompt[..first])?;
     let (mut n, mut agree) = (0usize, Vec::<usize>::new());
@@ -3100,7 +3112,7 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     }
     let bad = |m: String| usage_err("serve-qwen4", format!("serve-qwen4: {m}"));
     let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
-    let (mut draft, mut no_draft, mut ctx, mut tmax) = (None::<String>, false, 8192u32, 128usize);
+    let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
     let (mut host, mut port, mut name, mut queue) = ("0.0.0.0".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let mut cors_allowed_origins = Vec::new();
@@ -3116,12 +3128,13 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
             "--draft" => draft = Some(val(i)?.clone()),
             "--ctx" => {
                 let v = val(i)?;
-                ctx = v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?;
+                ctx = Some(v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?);
             }
             "--tmax" => {
                 let v = val(i)?;
-                tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?;
+                tmax = Some(v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?);
             }
+            "--preset" => preset = Some(settings::preset(val(i)?).map_err(|e| bad(e.to_string()))?),
             "--host" => host = val(i)?.clone(),
             "--port" => {
                 let v = val(i)?;
@@ -3153,6 +3166,11 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
         return Err(bad("--passes needs --loop".into()));
     }
     let looped = loop_dir.map(|d| (std::path::PathBuf::from(d), passes));
+    if let Some(p) = preset {
+        settings::use_preset(p)?;
+    }
+    eprintln!("astral: {}", settings::check()?);
+    let (ctx, tmax) = (ctx.unwrap_or(preset.map_or(8192, |p| p.ctx)), tmax.unwrap_or(preset.map_or(128, |p| p.tmax)));
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
     astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins })?;
@@ -3183,12 +3201,12 @@ fn cmd_trace(path: &str, manifest: &str, out: &str) -> Result<bool> {
     use std::io::Write;
     let (jobs, cap) = read_manifest(manifest)?;
     std::fs::create_dir_all(out)?;
-    let all = std::env::var("ASTRAL_TRACE_VALIDATE").is_ok_and(|v| v == "all");
+    let all = astral_core::settings::var("ASTRAL_TRACE_VALIDATE").is_ok_and(|v| v == "all");
     let mut s = load_session(path, (cap + 8) as u32)?;
     let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out}/trace.jsonl"))?);
     let t0 = std::time::Instant::now();
     // ASTRAL_TRACE_PREFILL=1: prefill up to the first probed step instead of stepping there.
-    let prefill = std::env::var_os("ASTRAL_TRACE_PREFILL").is_some();
+    let prefill = astral_core::settings::var_os("ASTRAL_TRACE_PREFILL").is_some();
     for (name, lens, ids) in &jobs {
         s.reset()?;
         let mut next = 0;
@@ -3229,14 +3247,14 @@ fn cmd_trace(path: &str, manifest: &str, out: &str) -> Result<bool> {
 fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &str) -> Result<bool> {
     let bad = |m: String| astral_core::AstralError::Invalid(m);
     let k: usize = k.parse().map_err(|_| bad("k must be a number".into()))?;
-    if std::env::var_os("ASTRAL_SPEC_FIXED").is_none() {
+    if astral_core::settings::var_os("ASTRAL_SPEC_FIXED").is_none() {
         return Err(bad("dump-verify-logits: set ASTRAL_SPEC_FIXED=1 so every round verifies k drafts".into()));
     }
     use std::io::Write;
     let (jobs, cap) = read_manifest(manifest)?;
     // With all-row evidence, save the real draft inputs and every LM-head row, including
     // rows after the rejected draft. The usual files still follow the committed sequence.
-    let all_rows = std::env::var_os("ASTRAL_DUMP_VERIFY_ALL_ROWS").is_some();
+    let all_rows = astral_core::settings::var_os("ASTRAL_DUMP_VERIFY_ALL_ROWS").is_some();
     if all_rows
         && jobs.iter().any(|(name, lens, ids)| name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) || lens.len() < 2 || ids.len() < lens[lens.len() - 1] + k + 1)
     {
@@ -3252,7 +3270,7 @@ fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &str, out: &
     };
     let capacity = dump_capacity(cap + k + 16)?;
     let mut s = load_session(path, capacity)?;
-    if std::env::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
+    if astral_core::settings::var_os("ASTRAL_DUMP_CONTEXT").is_some() {
         println!("dump context {}", s.capacity());
     }
     s.enable_spec(std::path::Path::new(dir), k)?;
@@ -3314,12 +3332,12 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
     let k: usize = k.parse().map_err(|_| bad("k must be a number"))?;
     let n: usize = n.parse().map_err(|_| bad("n must be a number"))?;
     let prompt = read_ids(ids)?;
-    let cap = std::env::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 64).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
+    let cap = astral_core::settings::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or((prompt.len() + n + 64).min(astral_model::inkling::MAX_CONTEXT_KV8 as usize) as u32);
     let mut s = load_session(path, cap)?;
     let t = std::time::Instant::now();
     s.enable_spec(std::path::Path::new(dir), k)?;
     // Diagnostics: accept against a fixed continuation (e.g. another engine's output).
-    if let Ok(f) = std::env::var("ASTRAL_SPEC_FORCE") {
+    if let Ok(f) = astral_core::settings::var("ASTRAL_SPEC_FORCE") {
         let cont = read_ids(&[f])?;
         let mut seq = prompt.clone();
         seq.extend(&cont);
@@ -3327,7 +3345,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         eprintln!("forced continuation: {} tokens", cont.len());
     }
     eprintln!("draft loaded in {:.1} s", t.elapsed().as_secs_f64());
-    let reps: usize = std::env::var("ASTRAL_SPEC_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let reps: usize = astral_core::settings::var("ASTRAL_SPEC_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     let mut spec_out = Vec::new();
     for rep in 0..reps {
         s.reset()?;
@@ -3366,7 +3384,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         let _ = first;
     }
     println!("spec tokens: {spec_out:?}");
-    if std::env::var_os("ASTRAL_SPEC_NO_CHECK").is_none() {
+    if astral_core::settings::var_os("ASTRAL_SPEC_NO_CHECK").is_none() {
         s.reset()?;
         let mut next = s.prefill_target(&prompt)?;
         let mut plain = vec![next];
@@ -3386,7 +3404,7 @@ fn cmd_spec_generate(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) ->
         let mut pred = s.prefill_target(&prompt)?;
         let mut logits = s.logits()?;
         let (mut miss, mut worst) = (0usize, 0f32);
-        let score_rows = std::env::var_os("ASTRAL_SPEC_SCORE_ROWS").is_some();
+        let score_rows = astral_core::settings::var_os("ASTRAL_SPEC_SCORE_ROWS").is_some();
         for (i, &t) in spec_out.iter().enumerate() {
             let gap = logits[pred as usize] - logits[t as usize];
             if !gap.is_finite() || (score_rows && logits.iter().any(|x| !x.is_finite())) {

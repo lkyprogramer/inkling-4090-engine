@@ -109,7 +109,7 @@ const GROUPS: [Group; 65] = [
 /// Runs every group, or those `ASTRAL_SELFTEST_ONLY` names (separated by commas): all of them need more device memory than a
 /// running server leaves. An unknown name is an error, so a filter never passes by running nothing.
 pub fn run(ctx: &Arc<Context>) -> Result<Vec<CaseResult>> {
-    let only = std::env::var("ASTRAL_SELFTEST_ONLY").ok();
+    let only = astral_core::settings::var("ASTRAL_SELFTEST_ONLY").ok();
     let only: Option<Vec<&str>> = only.as_deref().map(|o| o.split(',').map(str::trim).collect());
     if let Some(name) = only.iter().flatten().find(|o| !GROUPS.iter().any(|g| g.0 == **o)) {
         let known: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();

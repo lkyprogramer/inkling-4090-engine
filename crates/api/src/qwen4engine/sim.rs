@@ -1027,7 +1027,7 @@ impl World {
 }
 
 fn seeds() -> u64 {
-    std::env::var("ASTRAL_SIM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60)
+    astral_core::settings::var("ASTRAL_SIM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60)
 }
 
 #[test]

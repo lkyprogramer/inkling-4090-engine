@@ -52,7 +52,7 @@ impl KernelRegistry {
     pub fn function(&self, module: &str, symbol: &str) -> Result<Function> {
         let f = self.modules.get(module).ok_or_else(|| AstralError::Invalid(format!("no kernel module `{module}`")))?.function(symbol)?;
         // Experiment / tuning knob: a fixed carveout preference for every kernel.
-        if let Some(p) = std::env::var("ASTRAL_CARVEOUT").ok().and_then(|v| v.parse::<i32>().ok()) {
+        if let Some(p) = astral_core::settings::var("ASTRAL_CARVEOUT").ok().and_then(|v| v.parse::<i32>().ok()) {
             f.set_carveout(p)?;
         }
         Ok(f)

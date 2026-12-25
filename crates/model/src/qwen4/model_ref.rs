@@ -93,7 +93,7 @@ impl Moe {
         let mut top: Vec<(usize, f64)> = idx[..self.top_k].iter().map(|&i| (i, e[i] / z)).collect();
         // Diagnostic (stderr only, off by default): the router logits at the top-k cut, one line per call,
         // so that a near-tie between the k-th and the (k+1)-th expert can be told from a GPU defect.
-        if std::env::var_os("ASTRAL_Q4_ROUTE_LOG").is_some() && self.top_k < self.experts {
+        if astral_core::settings::var_os("ASTRAL_Q4_ROUTE_LOG").is_some() && self.top_k < self.experts {
             let (a, b) = (idx[self.top_k - 1], idx[self.top_k]);
             eprintln!("q4 route: k-th {a} {:.9e} next {b} {:.9e} gap {:.3e}", l[a], l[b], l[a] - l[b]);
         }

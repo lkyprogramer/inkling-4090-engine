@@ -121,11 +121,11 @@ impl QwenOps {
             gdn_scan2: f("astral_qw_gdn_scan2")?,
             gdn_chunk: f("astral_qw_gdn_chunk")?,
             gdn_recur8: f("astral_qw_gdn_recur8")?,
-            gdn_r8: std::env::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
+            gdn_r8: astral_core::settings::var_os("ASTRAL_GDN_R8").is_some_and(|v| v == "1"),
             gdn_recur8v: f("astral_qw_gdn_recur8v")?,
-            gdn_r8v: std::env::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
+            gdn_r8v: astral_core::settings::var_os("ASTRAL_GDN_R8V").is_some_and(|v| v == "1"),
             gdn_recur8u: [f("astral_qw_gdn_recur8u2")?, f("astral_qw_gdn_recur8u4")?, f("astral_qw_gdn_recur8u5")?],
-            gdn_r8u: match std::env::var("ASTRAL_GDN_R8U").as_deref() {
+            gdn_r8u: match astral_core::settings::var("ASTRAL_GDN_R8U").as_deref() {
                 Ok("2") => 2,
                 Ok("4") => 4,
                 Ok("5") => 5,
@@ -133,14 +133,14 @@ impl QwenOps {
             },
             gdn_chunk8: {
                 let fc = f("astral_qw_gdn_chunk8")?;
-                if std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
+                if astral_core::settings::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1") {
                     fc.set_max_dynamic_shared(GDN_C8_SMEM)?;
                 }
                 fc
             },
-            gdn_c8: std::env::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1"),
+            gdn_c8: astral_core::settings::var_os("ASTRAL_GDN_C8").is_some_and(|v| v == "1"),
             gdn_recur16: f("astral_qw_gdn_recur16")?,
-            gdn_r16: std::env::var_os("ASTRAL_GDN_R16").is_some_and(|v| v == "1"),
+            gdn_r16: astral_core::settings::var_os("ASTRAL_GDN_R16").is_some_and(|v| v == "1"),
             gdn_smem: std::sync::OnceLock::new(),
             gated_norm: f("astral_qw_gated_norm_q8")?,
             attn_prep: f("astral_qw_attn_prep")?,
@@ -296,7 +296,7 @@ impl QwenOps {
         let (chunk_ok, two_ok) = self.gdn_paths(s)?;
         // Two-phase (parallel prep + sequential scan) measured slower than one pass on H100
         // (scan 632 us vs one pass 507 us per 512-token layer): opt-in only.
-        if two_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() && std::env::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
+        if two_ok && ntok >= GDN_CHUNK_MIN && astral_core::settings::var_os("ASTRAL_GDN_RECUR").is_none() && astral_core::settings::var_os("ASTRAL_GDN_TWOPASS").is_some() && scratch.is_some() {
             let sc = scratch.expect("checked");
             need("gdn scratch", sc.dlen(), gdn_scratch(ntok, sh.v_heads))?;
             let nch = ntok.div_ceil(64);
@@ -326,7 +326,7 @@ impl QwenOps {
                 param(&mut nc),
             ];
             Self::go(&self.gdn_scan2, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_SCAN2_SMEM }, &mut p)
-        } else if chunk_ok && ntok >= GDN_CHUNK_MIN && std::env::var_os("ASTRAL_GDN_RECUR").is_none() {
+        } else if chunk_ok && ntok >= GDN_CHUNK_MIN && astral_core::settings::var_os("ASTRAL_GDN_RECUR").is_none() {
             Self::go(&self.gdn_chunk, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 64, 1), block: (256, 1, 1), shared_mem_bytes: GDN_CHUNK_SMEM }, &mut p)
         } else if self.gdn_c8 && ntok > 16 && sh.qkv_width().is_multiple_of(4) && qkv.dptr().is_multiple_of(16) {
             Self::go(&self.gdn_chunk8, s, LaunchConfig { grid: (sh.v_heads, GDN_D / 32, 1), block: (256, 1, 1), shared_mem_bytes: GDN_C8_SMEM }, &mut p)
