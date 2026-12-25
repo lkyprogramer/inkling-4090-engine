@@ -1,10 +1,13 @@
 # Benchmarks: Qwen4-35B-A3B on RTX 4090
 
-One RTX 4090 (24,564 MiB, PCIe Gen3 x16, driver 610.57.04). Every figure is
-single-stream: one request at a time. The measurements were taken between
-2026-12-13 and 2026-12-17 on the production configuration, with production stopped for the
-kernel and gate runs; each figure links to its record in the [lab ledger](https://github.com/lkyprogramer/CodexGame/blob/eb3bd81ffd3e8c9c9bc25c829b04d8a3dbce99b1/ledger/README.md)
-(Chinese).
+One RTX 4090 (24,564 MiB, PCIe Gen3 x16, driver 610.57.04) on a 16-core Xeon Silver 4216 host
+(62.46 GiB RAM, no swap). Unless marked multi-session below, figures are single-stream: one request
+at a time. Measurements were taken between 2026-12-13 and 2026-12-25 with production stopped for the
+kernel and gate runs; each figure links to its record in the [lab ledger](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/README.md)
+(Chinese). For the underlying memory layout, VMM block pool, kernel dispatch boundaries, and `Lazy`
+speculative engine, see the [RTX 4090 Architecture, Kernels, and Systems Report](../design/rtx4090-architecture-and-systems-report.md).
+
+![Qwen4 204.8K Cold Prefill Trajectory and 200K Verify Row Scaling](../assets/diagrams/qwen4_prefill_and_verify.svg)
 
 ## Configuration
 
@@ -113,6 +116,40 @@ time to first token; [record](https://github.com/lkyprogramer/CodexGame/blob/eb3
 With real clients (one pi session and two Codex sessions taking turns), all 6 continuations
 resumed from a parked copy, with a first token after 77–128 ms; only each Codex session's first
 request (9K and 114K tokens) was computed cold.
+
+### Prefix checkpoints, VMM block pool, and merged multi-session verify (2026-12-22 to 12-24)
+
+Because Gated DeltaNet updates its 30 recurrent states in place, editing or retrying an earlier turn
+cannot slice K/V in place. The production preset `qwen4-rtx4090@1` combines four host checkpoint
+anchors with a long-message tokenizer cache and a `5,120 MiB` CUDA VMM `2 MiB` block pool
+(`ASTRAL_Q4_KVPOOL=5120`, `ASTRAL_Q4_SESSIONS=4`, `ASTRAL_Q4_LAZY=1`, `ASTRAL_Q4_MERGE=8`):
+
+| Workload / operation (`200K` context unless noted) | Before | Preset `qwen4-rtx4090@1` | Source |
+|---|---|---|---|
+| Appending tool output / follow-up (long-text tokenizer cache) | `379 ms` | **`53 ms`** TTFT | `v3.0.347` (`HX8`) |
+| New conversation sharing tool definitions (`ASTRAL_Q4_PREFIX_FIRST=1`, `360` pi requests) | `277 ms` (`111/360` misses) | **`78 ms`** median TTFT (`8/360` misses) | [`q4_next24_20261224`](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_next24_20261224/README.md) |
+| Growing session rewriting its last turn (prompt-end checkpoint) | `663 ms` (`8K` grid only) | **`89 ms`** TTFT | `v3.0.360` (`HX14`) |
+| Editing the trailing user question (`end − 256` checkpoint + intra-tail split `≥ 64K`) | `667 → 292 ms` | **`108 ms`** TTFT | `v3.0.383` / `v3.0.391` (`HX26`) |
+| Deep mid-history edit (`8,192`-token grid checkpoint) | `19,149 ms` (cold) | **`1,138 ms`** TTFT | `v3.0.344` (`HX5`) |
+| Active session switch in VRAM (`BlockPool` slot swap vs D2D copy park) | `15–46 ms` (min `857 MiB` free) | **`0.6–0.9 ms`** + `1–8 ms` map (min **`1,543 MiB`** free) | [`q4_kv1_20261222`](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_kv1_20261222/README.md) |
+| Main session decode speed alongside `1 / 2 / 3` active background sessions | `0.650 / 0.643 / 0.634×` solo (turn-by-turn) | **`0.91 / 0.81 / 0.82×`** solo (merged verify; `1.108×` 2-way, `1.305×` 4-way total) | [`q4_kv2_20261222`](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_kv2_20261222/README.md), [`q4_kv3_20261222`](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_kv3_20261222/README.md) |
+| Interactive `2K` request arriving during a cold `60K` background prefill (`ASTRAL_SCHED=1`) | `3.39–3.55 s` | **`0.228–0.259 s`** TTFT (`+50–60 ms`, yields at `4,096`-tok launch boundary) | [`q4_sched_20261217`](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_sched_20261217/README.md) |
+
+Additional post-12-21 round improvements in `qwen4-rtx4090@1` (measured individually on paired pi
+replays; the full `32K / 204.8K` document panel above was not re-run after them, so percentages are
+not multiplied together):
+
+- **Small-kernel verify fusion (`IDX_FUSE`, `GDN_FUSE`, `ATTN_FUSE`, fork `2e0310c`):** `102/102`
+  replayed pi requests bit-identical, **`7.512 → 7.366 ms/round` (`−1.94%`)** ([record](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_next24_20261224/README.md)).
+- **6-bit tensor-core DFlash2 draft (`ASTRAL_Q4_DRAFT=q6` + `DRAFT_ATTN_TC` + `DRAFT_FUSE` + `DRAFT_PAR`):**
+  proposal median **`1.05 → 0.70 ms`** with `3.648 → 3.646` kept tokens/round on held-out text
+  ([record](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_next24_20261224/README.md)).
+- **Traffic-adapted draft distillation (private weights, not distributed):** on a held-out full day
+  of same-user pi sessions (`174` requests), decode `ms/token` dropped **`3.106 → 2.555 ms` (`−17.7%`,
+  joint with `KV-3`)**, and a second retraining + 6-bit pass measured **`0.911×` `ms/token`** across
+  `360` requests (`0.905×` on `170` unseen sessions); on a distinct `102`-request task mix, round
+  time changed by only `−3.6%` (`95% CI [−8.3%, +1.2%]`) ([record 1](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_draftft_20261222/README.md),
+  [record 2](https://github.com/lkyprogramer/CodexGame/blob/4090-report/ledger/tools/q4/results/q4_next24_20261224/README.md)). Public examples use the released DFlash2 weights.
 
 ## Same-card reference
 

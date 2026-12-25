@@ -1,6 +1,25 @@
 # Speculative Decoding
 
-Astral accelerates decoding with the draft model that ships with the checkpoint: the DSpark draft of Inkling 2 Mini (`mtp.safetensors`, `mtp_config` in `config.json`). Greedy output is unchanged: every token is verified by the target model.
+Astral accelerates both **Qwen4-35B-A3B** (`astral serve-qwen4`, with the DFlash2 block-diffusion draft and prompt lookup) and **Inkling 2 Mini** (`astral serve`, with DSpark `mtp.safetensors` or DFlash2). In both engines, every drafted token is verified by the target model: greedy decoding is token-for-token identical to plain decoding, and sampled decoding preserves the exact target distribution via residual resampling (`min(1, p/q)`).
+
+---
+
+## Qwen4-35B-A3B (`serve-qwen4`, Preset `qwen4-rtx4090@1`)
+
+![Zero-Snapshot Lazy Recurrent Commit and Multi-Conversation Merged Verify](../assets/diagrams/qwen4_lazy_merged_verify.svg)
+
+Qwen4 combines 30 in-place recurrent Gated DeltaNet (`GDN`) layers, 10 indexed sparse-attention (`QSA`) layers, and a Layer-2 `PLE` short-convolution n-gram table. Making speculative decoding fast and lossless across `206,848` tokens and multiple concurrent sessions relies on five mechanisms (details in the [RTX 4090 Architecture Report](../design/rtx4090-architecture-and-systems-report.md#5-zero-snapshot-lazy-speculative-decoding-and-multi-conversation-merged-verify)):
+
+1. **Zero-snapshot `Lazy` recurrent commit (`ASTRAL_Q4_LAZY=1`):** verifying `7` drafts would normally mutate `~104 MiB` of GDN and PLE state in place, requiring a `61`-buffer snapshot before every round and a rollback/re-run on partial rejection. `Lazy` never overwrites live recurrent state with speculative rows: round `n` records its prepared GDN/PLE inputs in a two-slot ring (`LazyRec[2]`), `O(1)` commit notes the accepted slice `Unmade { nth, k0, k }` (`0` bytes copied on rejection), and round `n + 1` folds those accepted rows into the state before evaluating its own rows. Outputs are **bit-identical** to `CommitMode::StateOnly`.
+2. **Multi-conversation merged verify (`ASTRAL_Q4_MERGE=8`):** because `200K` verify latency grows gently up to `8` rows (`4.85 ms` for `1` row vs `8.10 ms` for `8` rows of `1` session, jumping to `22.3–23.2 ms` above `8` rows), kernels address session buffers through a per-launch base-offset table `tab`. One captured CUDA graph merges up to `8` rows across `1–4` active VMM `StateSlot`s (`8.34 ms` for `2 × 4` rows, `8.52 ms` for `4 × 2` rows), lifting an interactive main session from `0.65 / 0.64 / 0.63×` solo speed (turn-by-turn) to **`0.91 / 0.81 / 0.82×`** alongside `1 / 2 / 3` background sessions.
+3. **6-bit tensor-core DFlash2 + 64K frequency head (`0.70 ms` proposal):** DFlash2 weights and its `65,536` most frequent multilingual LM-head rows run in `6 bits` on tensor cores (`ASTRAL_Q4_DRAFT=q6`, `DRAFT_ATTN_TC=1`, `DRAFT_FUSE=1`, `DRAFT_PAR=1`), cutting proposal latency from `1.58 → 1.05 → 0.70 ms` with `3.648 → 3.646` tokens/round parity. Drafts truncate where the greedy top-1 probability drops below `ASTRAL_Q4_DRAFT_FLOOR=0.35`. The target's remaining `182,751` LM-head rows use `NVFP4` tensor cores (`ASTRAL_Q4_HEAD=hybrid`).
+4. **Sampled draft + GPU parallel `top_k` selection (`ASTRAL_Q4_DRAFT_TEMP=0.7`, `SAMPLE_SEL=1`):** for sampled requests, the draft samples from its top-16 candidates at `0.7 × temperature` (still truncating on the top-1 probability so acceptance stays unbiased), while 64 GPU blocks per verify row compute the exact `top_k` logit threshold and pack surviving candidates in one sync (`7.990 → 7.825 ms/round`, `−2.07%`, bit-identical).
+5. **Prompt n-gram lookup (`ASTRAL_Q4_LOOKUP=8`):** proposes exact n-gram continuations from the prompt (`0.1 µs/round` after a one-time `4.9 ms` `200K` table build) before falling back to DFlash2 (`+3.8%` equal-output wall-clock speedup on long-context agent tasks).
+6. **Width-invariant summation order:** every target matrix uses identical GEMV reduction order across `T = 1..8` so a `~1e-7` rounding shift cannot cascade across `40` layers into divergent Layer-39 `QSA` sparse block selections.
+
+---
+
+## Inkling 2 Mini (`serve`, DSpark & DFlash2)
 
 ## How it works
 

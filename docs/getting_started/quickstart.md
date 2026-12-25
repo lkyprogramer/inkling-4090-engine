@@ -15,15 +15,25 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 ### 2. Start the server
 
-For the measured production RTX 4090 configuration (dense Q8_0 / 6-bit, IQ3_S routed experts, FP8 K/V, DFlash2 draft, 206,848-token context, session caching, and `ASTRAL_CLAMP_MAX_TOKENS=1`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
+For the measured production RTX 4090 configuration (`--preset qwen4-rtx4090@1`: `206,848`-token context, `5,120 MiB` CUDA VMM block pool across `4` active sessions, 6-bit dense & DFlash2 draft, `IQ3_S` routed experts, `FP8` K/V, zero-snapshot `Lazy` merged verify, `30,720 MiB` pinned host tier, and `/v1/responses`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
 
 ```bash
 MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
 ```
 
-The script expects `$MODELS` to contain `qwen4-nvfp4/`, `qwen4-dflash2/`, `qwen4-gsq-rco/`, and `swift-attn/` (see the header comments in [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh) and the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md)). Any trailing flags (such as `--host`, `--port`, or `--name`) are forwarded to `astral serve-qwen4`.
+The script expects `$MODELS` to contain `qwen4-nvfp4/`, `qwen4-dflash2/`, `qwen4-gsq-rco/`, and `swift-attn/` (see the header comments in [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh), the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md), and the [RTX 4090 architecture report](../design/rtx4090-architecture-and-systems-report.md)). Any trailing flags (such as `--host`, `--port`, or `--name`) are forwarded to `astral serve-qwen4`.
 
-To launch `astral serve-qwen4` directly with custom options:
+Or invoke the locked preset directly:
+
+```bash
+ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
+ASTRAL_Q4_OVERLAY=/path/to/swift-attn \
+./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 \
+  --draft /path/to/qwen4-dflash2 \
+  --preset qwen4-rtx4090
+```
+
+To launch `astral serve-qwen4` without the preset using custom options:
 
 ```bash
 ./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 --draft /path/to/qwen4-dflash2 --ctx 8192 --tmax 128
@@ -63,7 +73,7 @@ Loading takes about half a minute: weights, draft, and CUDA graph capture. The s
 astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, DSpark draft, k = 6)
 ```
 
-Add `--no-draft` to serve without speculative decoding. See the [server reference](../serving/openai_compatible_server.md) for every option.
+Add `--no-draft` to serve without speculative decoding, `--dflash2 <dir>` to use a DFlash2 block-diffusion draft instead of DSpark, or `--ctx 205824` (uses FP8 global K/V automatically above `132,096` tokens). See the [server reference](../serving/openai_compatible_server.md) for every option.
 
 ### 3. Send a request
 

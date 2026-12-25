@@ -14,6 +14,19 @@ The defaults are the fastest measured configuration. The variables below exist f
 
 With or without a preset, `serve-qwen4` checks the settings before it loads anything and stops with a list of everything wrong: a name nothing reads (with the nearest one that exists), a value out of range, a variable that does nothing without another one, a file that is not there. The start of its log says which preset runs and what the environment changes.
 
+### What `qwen4-rtx4090@1` locks (`114` values, `--ctx 206848 --tmax 4096`)
+
+Run `astral settings qwen4-rtx4090@1` for the full sorted key-value list. By subsystem (architectural rationale in [RTX 4090 Architecture Report](../design/rtx4090-architecture-and-systems-report.md)):
+
+| Subsystem | Key preset settings | Purpose |
+|---|---|---|
+| **Weights & K/V formats** | `DENSE=q8`, `DENSE_LOW=gdn,qsa,shared,ple`, `DENSE_Q6=1`, `HEAD=hybrid`, `KV=fp8`, `DRAFT=q6`, `ARENA=1` | Fits `206,848` context + `tmax 4096` workspace + draft in `24,564 MiB` alongside `ASTRAL_Q4_EXPERTS_GGUF` (`IQ3_S`) and `ASTRAL_Q4_OVERLAY` (`Swift`) |
+| **Prefill kernels** | `P1_PREFILL=all`, `DENSE_S8=1`, `IQ_S8=1`, `HC_MMA=1`, `PF_F16S=1`, `GDN_R8U=5`, `MOE_NOREP=1`, `PLE_WARM=1`, `PF_OVERLAP=1` | `204.8K` cold HTTP TTFT `16.19 s` (`12.6K tok/s`), `32K` `2.50 s` (`13.1K tok/s`) |
+| **Decode & verify kernels** | `GRAPH=2`, `PAR=1`, `AHEAD=16`, `AHEAD_V=16`, `AHEAD_VMAX=3`, `IQ_DQ3=1`, `DENSE_TC_MIN=2`, `HC_MIX_TC=2`, `Q6MMA_PIPE=1`, `IDX_FUSE=1`, `GDN_FUSE=1`, `ATTN_FUSE=1` | Width-specialized `sm_89` dispatch (`T = 1`, `2..3`, `4..8`), dual-stream overlap, `cp.async` pipelining, and small-kernel verify fusion |
+| **Speculative & sampling** | `LAZY=1`, `LAZY_DRAFT=1`, `DRAFT_FLOOR=0.35`, `DRAFT_TEMP=0.7`, `DRAFT_ATTN_TC=1`, `DRAFT_FUSE=1`, `DRAFT_PAR=1`, `LOOKUP=8`, `SPEC_SAMPLE=1`, `GPU_SAMPLE=1`, `SAMPLE_SEL=1` | Zero-snapshot `Lazy` recurrent commit, `0.70 ms` 6-bit proposals, prompt n-gram lookup, and single-sync GPU `top_k` candidate selection |
+| **VMM pool, reuse & scheduling** | `KVPOOL=5120`, `SESSIONS=4`, `MERGE=8`, `PARK=3400`, `HOST_PARK=30720`, `DROP_LOAD_CACHE=1`, `REUSE=1`, `REUSE_CK=8192`, `REUSE_END=256`, `REUSE_END_IN=1`, `PREFIX_POOL=12`, `PREFIX_FIRST=1`, `TOK_CACHE=1`, `SCHED=1` | `2 MiB` VMM zero-copy slot switching (`0.6–0.9 ms`), `4`-session merged verify, `256 MiB` lazy pinned host arena, `4`-anchor GDN checkpoints (`53–108 ms` common edits), and launch-boundary prefill preemption |
+| **Serving defaults** | `CLAMP_MAX_TOKENS=1`, `DEFAULT_SAMPLING=1`, `THINKING_BUDGET=16384`, `RESPONSES=1` | Release sampling (`1.0 / 0.95 / 20`), runaway-thinking cap with closing-tag injection, and Codex `/v1/responses` |
+
 ## Build
 
 | Variable | Default | Description |

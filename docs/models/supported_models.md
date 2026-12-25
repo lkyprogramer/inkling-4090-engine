@@ -4,9 +4,9 @@ Each architecture in Astral is implemented natively, kernel by kernel, and verif
 
 | Model | Architecture | Weights | Server | Speculative decoding | Notes |
 |---|---|---|---|---|---|
-| Inkling 2 Mini | `inkling2_loop` (looped MoE, attention residuals, short convolutions) | Native safetensors checkpoint, or GGUF | ✅ | ✅ DSpark draft (`mtp.safetensors`) | Verified layer by layer against llama.cpp |
+| Inkling 2 Mini | `inkling2_loop` (looped MoE, 48 layer visits over 8 passes, attention residuals, short convolutions) | Native safetensors checkpoint, or GGUF | ✅ `serve` (up to `205,824` ctx on RTX 4090) | ✅ DSpark (`mtp.safetensors`) or DFlash2 (`--dflash2`) | Verified layer by layer against llama.cpp; see [Inkling RTX 4090 benchmarks](../benchmarks/inkling2_mini_rtx4090.md) |
 | Qwen3.8-27B | Hybrid gated delta-net + attention | Native safetensors checkpoint | CLI only | — | Greedy output matches vLLM |
-| Qwen4-35B-A3B | `qwen4_moe`: 30 Gated DeltaNet and 10 indexed sparse-attention layers, 256 experts (8 active), per-layer n-gram embeddings, 4 hyper-connection streams | Native safetensors checkpoint; experts optionally from an IQ GGUF, attention optionally from an overlay | ✅ `serve-qwen4` (RTX 4090) | ✅ DFlash2 draft | Checked against an f64 CPU reference transcribed from transformers; see the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md) |
+| Qwen4-35B-A3B | `qwen4_moe`: 30 Gated DeltaNet and 10 indexed sparse-attention layers, 256 experts (8 active), per-layer n-gram embeddings, 4 hyper-connection streams | Native safetensors checkpoint; routed experts from an IQ GGUF (`ASTRAL_Q4_EXPERTS_GGUF`), attention optionally from an overlay (`ASTRAL_Q4_OVERLAY`) | ✅ `serve-qwen4 --preset qwen4-rtx4090@1` (`206,848` ctx, `4`-session VMM pool) | ✅ 6-bit DFlash2 + `Lazy` merged verify + prompt lookup | Checked against an f64 CPU reference transcribed from transformers; see [Qwen4 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md) and [architecture report](../design/rtx4090-architecture-and-systems-report.md) |
 
 Support for more models is coming soon.
 
