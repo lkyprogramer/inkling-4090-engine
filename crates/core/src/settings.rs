@@ -47,6 +47,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_ATTN_SPLIT_PREFILL", Set),
     ("ASTRAL_ATT_SPLITS", Text),
     ("ASTRAL_BODIES_MIB", Num(1, MIB)),
+    ("ASTRAL_C32_DELTA", File),
     ("ASTRAL_CACHE_PER_CLIENT", Flag),
     ("ASTRAL_CARVEOUT", Text),
     ("ASTRAL_CLAMP_MAX_TOKENS", Flag),

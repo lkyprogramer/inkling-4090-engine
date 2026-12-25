@@ -18,6 +18,7 @@ use astral_loader::{Gguf, TensorInfo};
 use astral_quant::GgmlType;
 use std::sync::Arc;
 
+mod c32;
 mod probe;
 mod weight_layout;
 
@@ -298,6 +299,21 @@ impl Loader<'_> {
         Ok(m)
     }
 
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        if let Some(s) = name.strip_suffix(".weight").map(|b| format!("{b}.scale")).filter(|s| self.g.tensor(s).is_some()) {
+            return Err(bad(format!("{name}: scaled tensor {s} is not supported for f32 controller delta addition")));
+        }
+        let t = self.info(name)?.clone();
+        astral_quant::dequantize(t.ty, &self.g.read_tensor(&t)?, t.n_elements as usize)
+    }
+
+    fn upload_f32_mat(&mut self, rows: usize, k: usize, data: &[f32]) -> Result<GemvMatrix> {
+        let raw: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let m = GemvMatrix::upload(self.ctx, GemvType::F32, rows as u32, k as u32, 1, &raw, &[], None)?;
+        self.bytes += m.bytes();
+        Ok(m)
+    }
+
     /// Matrices with the same `k`, stacked by rows into one F32 matrix.
     fn stacked_f32(&mut self, names: &[&str]) -> Result<GemvMatrix> {
         let (mut rows, mut k0, mut data) = (0usize, None, Vec::new());
@@ -339,6 +355,23 @@ impl Weights {
     pub fn load(ctx: &Arc<Context>, g: &Gguf) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
         weight_layout::validate(g, &cfg)?;
+        let c32 = match astral_core::settings::var_os("ASTRAL_C32_DELTA").filter(|v| !v.is_empty()) {
+            Some(path) => {
+                let rank = g.arch_key("loop.gate_rank").and_then(|v| v.as_u64()).ok_or_else(|| bad("missing key loop.gate_rank".into()))? as usize;
+                let delta = c32::C32Delta::load(std::path::Path::new(&path), cfg.core_start, cfg.core_end, cfg.dim, rank)?;
+                eprintln!(
+                    "inkling: c32 controller delta loaded (layers {}..{}, {} keys, dim={}, rank={}, max_abs={:.3e})",
+                    delta.core_start,
+                    delta.core_end,
+                    delta.key_count(),
+                    delta.dim,
+                    delta.rank,
+                    delta.max_abs(),
+                );
+                Some(delta)
+            }
+            None => None,
+        };
         let mut l = Loader { g, ctx, bytes: 0 };
         let tok_embd = l.mat("token_embd.weight")?;
         let tok_norm = l.vec("token_embd_norm.weight")?;
@@ -384,21 +417,45 @@ impl Weights {
         let mut loops = Vec::new();
         for i in cfg.core_start..cfg.core_end {
             let b = |s: &str| format!("blk.{i}.{s}");
-            let mut m = |kind: &str| -> Result<[GemvMatrix; 4]> {
-                Ok([
-                    l.mat(&b(&format!("loop_q_ctrl_{kind}.weight")))?,
-                    l.mat(&b(&format!("loop_k_ctrl_{kind}.weight")))?,
-                    l.mat(&b(&format!("loop_v_ctrl_{kind}.weight")))?,
-                    l.mat(&b(&format!("loop_ffn_ctrl_{kind}.weight")))?,
-                ])
+            let (down, gain_forget, msg_query) = if let Some(delta) = &c32 {
+                let li = i - cfg.core_start;
+                let mut down_v = Vec::with_capacity(c32::PORTS.len());
+                let mut gf_v = Vec::with_capacity(c32::PORTS.len());
+                for (port, (_, gg)) in c32::PORTS.iter().enumerate() {
+                    let mut d = l.read_f32(&b(&format!("loop_{gg}_ctrl_down.weight")))?;
+                    delta.apply_down(li, port, &mut d)?;
+                    down_v.push(l.upload_f32_mat(delta.rank, 2 * delta.dim, &d)?);
+
+                    let mut gf = l.read_f32(&b(&format!("loop_{gg}_ctrl_gain.weight")))?;
+                    gf.extend(l.read_f32(&b(&format!("loop_{gg}_ctrl_forget.weight")))?);
+                    delta.apply_gain_forget(li, port, &mut gf)?;
+                    gf_v.push(l.upload_f32_mat(2 * delta.dim, delta.rank, &gf)?);
+                }
+                let down: [GemvMatrix; 4] = down_v.try_into().map_err(|_| bad("loop controllers".into()))?;
+                let gain_forget: [GemvMatrix; 4] = gf_v.try_into().map_err(|_| bad("loop controllers".into()))?;
+                let mut mq = l.read_f32(&b("loop_msg_query.weight"))?;
+                delta.apply_msg_query(li, &mut mq)?;
+                l.bytes += mq.len() * 4;
+                let msg_query = DeviceBuffer::from_slice(l.ctx, &mq)?;
+                (down, gain_forget, msg_query)
+            } else {
+                let mut m = |kind: &str| -> Result<[GemvMatrix; 4]> {
+                    Ok([
+                        l.mat(&b(&format!("loop_q_ctrl_{kind}.weight")))?,
+                        l.mat(&b(&format!("loop_k_ctrl_{kind}.weight")))?,
+                        l.mat(&b(&format!("loop_v_ctrl_{kind}.weight")))?,
+                        l.mat(&b(&format!("loop_ffn_ctrl_{kind}.weight")))?,
+                    ])
+                };
+                let down = m("down")?;
+                let mut gf = Vec::with_capacity(4);
+                for c in ["q", "k", "v", "ffn"] {
+                    gf.push(l.stacked_f32(&[&b(&format!("loop_{c}_ctrl_gain.weight")), &b(&format!("loop_{c}_ctrl_forget.weight"))])?);
+                }
+                let gain_forget: [GemvMatrix; 4] = gf.try_into().map_err(|_| bad("loop controllers".into()))?;
+                (down, gain_forget, l.vec(&b("loop_msg_query.weight"))?)
             };
-            let down = m("down")?;
-            let mut gf = Vec::with_capacity(4);
-            for c in ["q", "k", "v", "ffn"] {
-                gf.push(l.stacked_f32(&[&b(&format!("loop_{c}_ctrl_gain.weight")), &b(&format!("loop_{c}_ctrl_forget.weight"))])?);
-            }
-            let gain_forget: [GemvMatrix; 4] = gf.try_into().map_err(|_| bad("loop controllers".into()))?;
-            loops.push(LoopLayer { msg_query: l.vec(&b("loop_msg_query.weight"))?, down, gain_forget });
+            loops.push(LoopLayer { msg_query, down, gain_forget });
         }
         Ok(Self { cfg, tok_embd, tok_norm, output, output_norm, output_res_query, layers, loops, bytes: l.bytes })
     }
