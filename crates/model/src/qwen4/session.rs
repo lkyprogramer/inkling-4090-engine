@@ -61,7 +61,7 @@ mod prefix;
 mod run;
 pub use prefix::{Chain, Held, PrefixCache, END_MARKS};
 
-use run::{RunId, Runs};
+pub use run::{RunId, Runs};
 
 use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
 use super::draft::{Ask, Draw, GpuDraft, Guess, ProposalDetail};

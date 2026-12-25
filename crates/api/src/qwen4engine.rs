@@ -16,8 +16,7 @@ use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS, SAMPLE_CAP};
 use residency::{
-    activate, admit, back_from_host, end_turns, grow_early, index, level, make_checkpoint_room, make_rows, move_along, open_turn, round_room, runs, set_aside, spaced, switch, write_ahead, HostTier,
-    Kept, Park, Place, ROWS_AHEAD, ROWS_ROUND,
+    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, round_room, runs, settle_aside, spaced, write_ahead, HostTier, Kept, Park, Place, ROWS_AHEAD, ROWS_ROUND,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -29,6 +28,8 @@ use std::time::{Duration, Instant};
 
 mod residency;
 mod shelf;
+#[cfg(test)]
+mod sim;
 
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
@@ -813,41 +814,6 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
     }
 }
 
-/// Makes the session's state the one `a`'s prefill continues (a parked conversation's, a shared prefix, or an empty one).
-fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
-    let (job, st) = (&a.job, &mut a.st);
-    let start = match b.pc.as_mut() {
-        Some(pc) => {
-            if let Some(park) = b.park.as_mut() {
-                let t = Instant::now();
-                st.park = switch(&mut b.s, pc, park, &job.prompt)?;
-                st.park_ms = t.elapsed().as_secs_f64() * 1e3;
-                (st.lanes, st.host) = park.stats();
-                st.moves = park.moves;
-                st.split_ms = park.split_ms;
-                park.bg = job.class == Class::Background;
-            }
-            let (n, how) = pc.begin(&mut b.s, &job.prompt)?;
-            if let Some(park) = b.park.as_mut().filter(|p| p.pooled) {
-                let t = Instant::now();
-                park.grow(&mut b.s, job.prompt.len() + ROWS_AHEAD)?;
-                st.grow_ms = t.elapsed().as_secs_f64() * 1e3;
-                ((st.lanes, st.host), st.moves) = (park.stats(), park.moves);
-            }
-            (st.reuse, st.reused) = (how, n);
-            st.begin_ms = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-            n
-        }
-        None => {
-            b.s.reset()?;
-            0
-        }
-    };
-    a.began = true;
-    a.ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &a.job, start));
-    Ok(())
-}
-
 /// One launch of `a`'s prefill or one round of its decode, on the session's state (its own); Some(finish) when it is over. Before a
 /// prefill launch `gate` is asked with the prompt tokens left: true ends the request there ("cancelled").
 fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
@@ -1106,50 +1072,7 @@ fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
         Company::First(one) => id = one,
         Company::These(ids) => return merged_turn(b, rx, run, &ids),
     }
-    if !activate(b, run, id) {
-        return 0.0;
-    }
-    let Some(i) = index(run, id) else { return 0.0 };
-    if !run[i].opened {
-        let mut a = run.remove(i);
-        let r = open_turn(b, run, &mut a);
-        run.push(a);
-        if let Err(e) = r {
-            end_turns(b, rx, run, id, Err(e));
-            return 0.0;
-        }
-    }
-    let Some(i) = index(run, id) else { return 0.0 };
-    let (class, prefill) = (run[i].job.class, matches!(run[i].ph, Phase::Prefill(_)));
-    let at = b.s.committed() as usize;
-    if !prefill && b.s.rows_ready() < (at + ROWS_ROUND).min(b.s.capacity as usize) {
-        match make_rows(b, run, at + ROWS_AHEAD, class) {
-            Ok(true) => {}
-            // No room to go on: another one's turn, and this one waits on the host.
-            Ok(false) => {
-                let next = run.iter().find(|a| matches!(a.place, Place::Aside(_))).map(|a| a.id);
-                let gone = next.is_some_and(|n| activate(b, run, n)) && matches!(set_aside(b, run, id), Ok(true));
-                if !gone {
-                    end_turns(b, rx, run, id, Err(AstralError::Invalid("the KV pool has no room for the request to go on".into())));
-                }
-                return 0.0;
-            }
-            Err(e) => {
-                end_turns(b, rx, run, id, Err(e));
-                return 0.0;
-            }
-        }
-    } else if !prefill
-        && b.s.rows_ready() < (at + ROWS_AHEAD / 2).min(b.s.capacity as usize)
-        && let Err(e) = grow_early(b, run, id, at + ROWS_AHEAD, class)
-    {
-        end_turns(b, rx, run, id, Err(e));
-        return 0.0;
-    }
-    if prefill && let Err(e) = make_checkpoint_room(b, run, class) {
-        end_turns(b, rx, run, id, Err(e));
-        return 0.0;
-    }
+    let Some((class, prefill)) = prepare(b, rx, run, id) else { return 0.0 };
     let n = run.len();
     let moving = b.park.as_ref().is_some_and(|p| p.out.is_some()) || run.iter().any(|a| matches!(a.place, Place::Coming(_)));
     let t = Instant::now();
@@ -1224,18 +1147,6 @@ fn company(b: &Backend, run: &[Active], id: u64) -> Company {
         return Company::First(a.id);
     }
     Company::These(with.iter().map(|a| a.id).collect())
-}
-
-/// KV-3: the running requests' states beside the session's brought up to date ([`Session::settle_slots`]).
-fn settle_aside(b: &mut Backend, run: &mut [Active]) -> Result<()> {
-    let mut of: Vec<&mut StateSlot> = run
-        .iter_mut()
-        .filter_map(|a| match &mut a.place {
-            Place::Aside(k) if k.slot.lacks() => Some(&mut k.slot),
-            _ => None,
-        })
-        .collect();
-    b.s.settle_slots(&mut of)
 }
 
 /// KV-3: one request in a merged round.
