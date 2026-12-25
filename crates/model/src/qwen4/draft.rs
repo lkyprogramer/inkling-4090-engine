@@ -1112,7 +1112,7 @@ impl GpuDraft {
             if elems != d.len() {
                 return Err(bad(format!("host ring part of {elems} elements for {}", d.len())));
             }
-            d.copy_range_from_host_async(0, hs.mem(e.chunk)?, e.off, elems, st)?;
+            d.copy_range_from_host_async(0, hs.mem(e)?, e.off, elems, st)?;
         }
         Ok(())
     }

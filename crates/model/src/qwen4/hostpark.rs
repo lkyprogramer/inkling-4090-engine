@@ -18,16 +18,18 @@ pub const CHUNK: usize = 256 << 20;
 /// Extents start and end on host pages.
 pub const ALIGN: usize = 4096;
 
-/// A byte range of one chunk.
+/// A byte range of one chunk. `serial` names the chunk itself: another one taken later in the same place has another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub chunk: usize,
+    pub serial: u64,
     pub off: usize,
     pub len: usize,
 }
 
 struct Slot<C> {
     mem: C,
+    serial: u64,
     /// Free ranges (offset, length), ascending and coalesced.
     free: Vec<(usize, usize)>,
     used: usize,
@@ -41,13 +43,15 @@ pub struct Arena<C> {
     max: usize,
     size: usize,
     reserved: usize,
+    /// Chunks taken so far.
+    serial: u64,
 }
 
 impl<C> Arena<C> {
     /// At most `budget / size` chunks (`size` a multiple of [`ALIGN`]).
     pub fn new(budget: usize, size: usize) -> Self {
         assert!(size > 0 && size.is_multiple_of(ALIGN), "chunk size {size} is not a positive multiple of {ALIGN}");
-        Self { slots: Vec::new(), max: budget / size, size, reserved: 0 }
+        Self { slots: Vec::new(), max: budget / size, size, reserved: 0, serial: 0 }
     }
 
     /// Chunks held now.
@@ -83,7 +87,7 @@ impl<C> Arena<C> {
             {
                 s.used += len;
                 s.empty_since = None;
-                return Some(Extent { chunk: i, off, len });
+                return Some(Extent { chunk: i, serial: s.serial, off, len });
             }
         }
         if self.chunks() + self.reserved >= self.max {
@@ -91,18 +95,30 @@ impl<C> Arena<C> {
         }
         let mem = grow()?;
         let free = if len < self.size { vec![(len, self.size - len)] } else { Vec::new() };
-        let slot = Slot { mem, free, used: len, empty_since: None };
+        let (chunk, serial) = self.hold(mem, free, len, None);
+        Some(Extent { chunk, serial, off: 0, len })
+    }
+
+    /// A chunk in the first empty place: that and its serial.
+    fn hold(&mut self, mem: C, free: Vec<(usize, usize)>, used: usize, empty_since: Option<Instant>) -> (usize, u64) {
+        self.serial += 1;
+        let slot = Some(Slot { mem, serial: self.serial, free, used, empty_since });
         let i = match self.slots.iter().position(Option::is_none) {
             Some(i) => {
-                self.slots[i] = Some(slot);
+                self.slots[i] = slot;
                 i
             }
             None => {
-                self.slots.push(Some(slot));
+                self.slots.push(slot);
                 self.slots.len() - 1
             }
         };
-        Some(Extent { chunk: i, off: 0, len })
+        (i, self.serial)
+    }
+
+    /// The chunk `e` lies in, unless it went back.
+    fn slot(&self, e: Extent) -> Option<&Slot<C>> {
+        self.slots.get(e.chunk)?.as_ref().filter(|s| s.serial == e.serial)
     }
 
     /// Q4-24: holds one chunk of the budget for a chunk being taken elsewhere, filled by [`Arena::add`] or given back by
@@ -126,21 +142,19 @@ impl<C> Arena<C> {
         if self.chunks() + self.reserved >= self.max {
             return false;
         }
-        let slot = Slot { mem, free: vec![(0, self.size)], used: 0, empty_since: Some(now) };
-        match self.slots.iter().position(Option::is_none) {
-            Some(i) => self.slots[i] = Some(slot),
-            None => self.slots.push(Some(slot)),
-        }
+        self.hold(mem, vec![(0, self.size)], 0, Some(now));
         true
     }
 
-    /// Gives `e` back (an extent this arena handed out, once); a chunk left empty is marked so from `now`.
-    pub fn free(&mut self, e: Extent, now: Instant) {
-        let Some(Some(s)) = self.slots.get_mut(e.chunk) else {
-            debug_assert!(false, "free of {e:?}: no such chunk");
-            return;
-        };
+    /// Gives `e` back; a chunk left empty is marked so from `now`. False, with nothing changed, when `e` is of a chunk that went back or
+    /// (in part) free already.
+    #[must_use]
+    pub fn free(&mut self, e: Extent, now: Instant) -> bool {
+        let Some(s) = self.slots.get_mut(e.chunk).and_then(Option::as_mut).filter(|s| s.serial == e.serial) else { return false };
         let i = s.free.partition_point(|&(o, _)| o < e.off);
+        if s.free.get(i).is_some_and(|f| f.0 < e.off + e.len) || i > 0 && s.free[i - 1].0 + s.free[i - 1].1 > e.off {
+            return false;
+        }
         s.free.insert(i, (e.off, e.len));
         if i + 1 < s.free.len() && s.free[i].0 + s.free[i].1 == s.free[i + 1].0 {
             s.free[i].1 += s.free[i + 1].1;
@@ -154,6 +168,7 @@ impl<C> Arena<C> {
         if s.used == 0 {
             s.empty_since = Some(now);
         }
+        true
     }
 
     /// Drops the chunks empty for at least `after` at `now` while at least `keep` free bytes stay held; returns how many.
@@ -170,12 +185,13 @@ impl<C> Arena<C> {
         n
     }
 
-    pub fn mem(&self, chunk: usize) -> Option<&C> {
-        self.slots.get(chunk)?.as_ref().map(|s| &s.mem)
+    /// The chunk `e` lies in; None once that chunk went back.
+    pub fn mem(&self, e: Extent) -> Option<&C> {
+        self.slot(e).map(|s| &s.mem)
     }
 
-    pub fn mem_mut(&mut self, chunk: usize) -> Option<&mut C> {
-        self.slots.get_mut(chunk)?.as_mut().map(|s| &mut s.mem)
+    pub fn mem_mut(&mut self, e: Extent) -> Option<&mut C> {
+        self.slots.get_mut(e.chunk)?.as_mut().filter(|s| s.serial == e.serial).map(|s| &mut s.mem)
     }
 }
 
@@ -254,6 +270,10 @@ fn new_chunk(ctx: &Arc<Context>, floor: usize) -> Option<PinnedBuffer<u8>> {
     }
 }
 
+fn gone(e: Extent) -> astral_core::AstralError {
+    astral_core::AstralError::Invalid(format!("host park: the chunk of {e:?} went back"))
+}
+
 /// Q4-24: the page-locked chunks of the host tier, at most `budget` bytes; a new chunk only while the host keeps `floor` bytes
 /// free (MemFree) beside it.
 pub struct HostStore {
@@ -328,7 +348,10 @@ impl HostStore {
     }
 
     pub fn free(&mut self, e: Extent) {
-        self.arena.free(e, Instant::now());
+        if !self.arena.free(e, Instant::now()) {
+            debug_assert!(false, "{e:?} given back twice");
+            eprintln!("astral: host park: {e:?} was given back already");
+        }
     }
 
     /// See [`Arena::release_idle`].
@@ -348,12 +371,12 @@ impl HostStore {
         self.floor
     }
 
-    pub fn mem(&self, chunk: usize) -> Result<&PinnedBuffer<u8>> {
-        self.arena.mem(chunk).ok_or_else(|| astral_core::AstralError::Invalid(format!("host park: no chunk {chunk}")))
+    pub fn mem(&self, e: Extent) -> Result<&PinnedBuffer<u8>> {
+        self.arena.mem(e).ok_or_else(|| gone(e))
     }
 
-    pub fn mem_mut(&mut self, chunk: usize) -> Result<&mut PinnedBuffer<u8>> {
-        self.arena.mem_mut(chunk).ok_or_else(|| astral_core::AstralError::Invalid(format!("host park: no chunk {chunk}")))
+    pub fn mem_mut(&mut self, e: Extent) -> Result<&mut PinnedBuffer<u8>> {
+        self.arena.mem_mut(e).ok_or_else(|| gone(e))
     }
 }
 
@@ -390,7 +413,7 @@ mod tests {
         assert!(a.alloc(5 * ALIGN, &mut g).is_some());
         // Longer than a chunk never fits.
         assert!(a.alloc(size + 1, &mut g).is_none());
-        assert_eq!(*a.mem(1).unwrap(), 2);
+        assert_eq!(*a.mem(e3).unwrap(), 2);
     }
 
     #[test]
@@ -401,14 +424,17 @@ mod tests {
         let x: Vec<Extent> = (0..4).map(|_| a.alloc(2 * ALIGN, &mut g).unwrap()).collect();
         assert!(a.alloc(ALIGN, &mut g).is_none());
         let t = Instant::now();
-        a.free(x[1], t);
-        a.free(x[2], t);
+        assert!(a.free(x[1], t));
+        assert!(a.free(x[2], t));
         // The two freed neighbours make one 4-page range.
         let y = a.alloc(4 * ALIGN, &mut g).unwrap();
         assert_eq!((y.chunk, y.off), (0, 2 * ALIGN));
-        a.free(x[0], t);
-        a.free(y, t);
-        a.free(x[3], t);
+        assert!(a.free(x[0], t));
+        assert!(a.free(y, t));
+        assert!(a.free(x[3], t));
+        assert_eq!(a.used(), 0);
+        // Given back once only.
+        assert!(!a.free(x[0], t) && !a.free(y, t));
         assert_eq!(a.used(), 0);
         assert_eq!(a.alloc(8 * ALIGN, &mut g).unwrap().off, 0);
     }
@@ -421,7 +447,7 @@ mod tests {
         let e0 = a.alloc(size, &mut g).unwrap();
         let e1 = a.alloc(size, &mut g).unwrap();
         let t = Instant::now();
-        a.free(e0, t);
+        assert!(a.free(e0, t));
         assert_eq!(a.release_idle(t + Duration::from_secs(5), Duration::from_secs(10), 0), 0);
         assert_eq!(a.release_idle(t + Duration::from_secs(10), Duration::from_secs(10), 0), 1);
         assert_eq!(a.chunks(), 1);
@@ -429,9 +455,12 @@ mod tests {
         assert_eq!(a.release_idle(t + Duration::from_secs(1000), Duration::ZERO, 0), 0);
         let e2 = a.alloc(size, &mut g).unwrap();
         assert_eq!(e2.chunk, 0);
-        assert_eq!(*a.mem(0).unwrap(), 3);
+        // What is left of the chunk that was there names nothing.
+        assert!(e2.serial != e0.serial && a.mem(e0).is_none() && a.mem_mut(e0).is_none() && !a.free(e0, t));
+        assert_eq!(a.used(), 2 * size);
+        assert_eq!(*a.mem(e2).unwrap(), 3);
         // Reusing a chunk clears its empty mark.
-        a.free(e1, t);
+        assert!(a.free(e1, t));
         let e3 = a.alloc(ALIGN, &mut g).unwrap();
         assert_eq!(e3.chunk, 1);
         assert_eq!(a.release_idle(t + Duration::from_secs(1000), Duration::ZERO, 0), 0);
@@ -485,7 +514,7 @@ mod tests {
         assert_eq!(a.release_idle(later, Duration::from_secs(10), 2 * size), 0);
         assert_eq!(a.release_idle(later, Duration::from_secs(10), size), 1);
         assert_eq!((a.chunks(), a.allocated() - a.used()), (2, 2 * size - ALIGN));
-        a.free(e, later);
+        assert!(a.free(e, later));
         assert_eq!(a.release_idle(later + Duration::from_secs(10), Duration::from_secs(10), 0), 2);
     }
 

@@ -58,7 +58,10 @@
 //! passes' GDN slots out of a restore; the default of each runs the checked code unchanged.
 
 mod prefix;
+mod run;
 pub use prefix::{Chain, Held, PrefixCache, END_MARKS};
+
+use run::{RunId, Runs};
 
 use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
 use super::draft::{Ask, Draw, GpuDraft, Guess, ProposalDetail};
@@ -1908,7 +1911,7 @@ fn snap_chunks(key: &[u64], save: bool) -> Vec<u64> {
 /// The other QSA rows past the boundary need no copy: they are rewritten before anything reads them, as after a rollback.
 pub struct Checkpoint {
     pos: u32,
-    resets: u64,
+    run: RunId,
     gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     raw_tail: Vec<DeviceBuffer<f32>>,
     ple_conv: Vec<DeviceBuffer<f32>>,
@@ -1948,7 +1951,7 @@ pub struct StateSlot {
     ring: (Vec<DeviceBuffer<f32>>, Vec<DeviceBuffer<f32>>),
     pos: u32,
     txn: StateTxn,
-    resets: u64,
+    run: RunId,
     execs: Vec<((usize, usize, bool), astral_gpu::GraphExec)>,
     draft_graph: Option<astral_gpu::GraphExec>,
     /// KV-2: the snapshot's chunk lists for this state's addresses, and a prefill's next rows built ahead.
@@ -2088,7 +2091,7 @@ struct HostPart {
 /// Q4-24: a [`Checkpoint`] in host extents, its parts in [`Checkpoint::parts`] order.
 struct HostCk {
     pos: u32,
-    resets: u64,
+    run: RunId,
     ple_history: Vec<i64>,
     parts: Vec<HostPart>,
 }
@@ -2117,7 +2120,7 @@ impl HostParked {
     /// The prompt-end checkpoint, when it is of the parked run: one of another run has other K / V rows below it, and must not
     /// become valid with this state.
     fn own_chain(&self) -> Option<&HostCk> {
-        self.chain.as_ref().filter(|c| c.resets == self.ck.resets)
+        self.chain.as_ref().filter(|c| c.run.is(self.ck.run))
     }
 
     /// Host bytes it holds.
@@ -2152,7 +2155,8 @@ struct ToHost<'a> {
 struct Piece {
     range: Arc<PagedRange>,
     at: usize,
-    chunk: usize,
+    e: Extent,
+    /// In the chunk.
     off: usize,
     bytes: usize,
 }
@@ -2171,7 +2175,7 @@ fn pieces<T: DeviceCopy>(v: &mut VecDeque<Piece>, b: &DeviceBuffer<T>, from: usi
     let mut o = 0;
     while o < total {
         let bytes = PIECE.min(total - o);
-        v.push_back(Piece { range: range.clone(), at: base + from * w + o, chunk: e.chunk, off: e.off + to + o, bytes });
+        v.push_back(Piece { range: range.clone(), at: base + from * w + o, e, off: e.off + to + o, bytes });
         o += bytes;
     }
     Ok(())
@@ -2205,9 +2209,9 @@ impl HostMove {
             self.queued = true;
             left = left.saturating_sub(p.bytes);
             if self.to_host {
-                p.range.copy_out_async(p.at, p.bytes, hs.mem_mut(p.chunk)?, p.off, st)?;
+                p.range.copy_out_async(p.at, p.bytes, hs.mem_mut(p.e)?, p.off, st)?;
             } else {
-                p.range.copy_in_async(p.at, p.bytes, hs.mem(p.chunk)?, p.off, st)?;
+                p.range.copy_in_async(p.at, p.bytes, hs.mem(p.e)?, p.off, st)?;
             }
         }
         self.done.record(st)?;
@@ -2238,7 +2242,7 @@ impl ToHost<'_> {
         self.got.push(HostPart { e, elems });
         match &mut self.later {
             Some(v) => pieces(v, b, 0, elems, e, 0)?,
-            None => b.copy_range_to_host_async(0, elems, self.hs.mem_mut(e.chunk)?, e.off, self.st)?,
+            None => b.copy_range_to_host_async(0, elems, self.hs.mem_mut(e)?, e.off, self.st)?,
         }
         Ok(true)
     }
@@ -2250,7 +2254,7 @@ impl ToHost<'_> {
                 return Ok(None);
             }
         }
-        Ok(Some(HostCk { pos: ck.pos, resets: ck.resets, ple_history: ck.ple_history.clone(), parts: self.got[k..].to_vec() }))
+        Ok(Some(HostCk { pos: ck.pos, run: ck.run, ple_history: ck.ple_history.clone(), parts: self.got[k..].to_vec() }))
     }
 
     /// KV-1: the in-place state of `sl` as [`Session::checkpoint`] and [`ToHost::ck`] would leave it on the host, read where it is.
@@ -2273,7 +2277,7 @@ impl ToHost<'_> {
                 let p = sl.pos as usize - open + j;
                 match &mut self.later {
                     Some(v) => pieces(v, raw, (p % ring) * idim, idim, e, 4 * j * idim)?,
-                    None => raw.copy_range_to_host_async((p % ring) * idim, idim, self.hs.mem_mut(e.chunk)?, e.off + 4 * j * idim, self.st)?,
+                    None => raw.copy_range_to_host_async((p % ring) * idim, idim, self.hs.mem_mut(e)?, e.off + 4 * j * idim, self.st)?,
                 }
             }
         }
@@ -2282,7 +2286,7 @@ impl ToHost<'_> {
                 return Ok(None);
             }
         }
-        Ok(Some(HostCk { pos: sl.pos, resets: sl.resets, ple_history: sl.ple_history.clone(), parts: self.got[k..].to_vec() }))
+        Ok(Some(HostCk { pos: sl.pos, run: sl.run, ple_history: sl.ple_history.clone(), parts: self.got[k..].to_vec() }))
     }
 
     /// A parked state: `ck`, then per QSA layer its K / V rows and block keys below `ck`'s boundary, then `chain`.
@@ -2339,7 +2343,7 @@ fn from_host<T: DeviceCopy>(b: &mut DeviceBuffer<T>, p: &HostPart, want: usize, 
     if p.elems != want {
         return Err(bad(format!("host part of {} elements for {want}", p.elems)));
     }
-    b.copy_range_from_host_async(0, hs.mem(p.e.chunk)?, p.e.off, want, st)
+    b.copy_range_from_host_async(0, hs.mem(p.e)?, p.e.off, want, st)
 }
 
 /// Q4-24: `h` into `ck` (of the same shapes), on `st`.
@@ -2349,7 +2353,7 @@ fn ck_from_host(ck: &mut Checkpoint, h: &HostCk, hs: &HostStore, st: &Stream) ->
         from_host(b, p, n, hs, st)?;
     }
     ck.ple_history.clone_from(&h.ple_history);
-    (ck.pos, ck.resets) = (h.pos, h.resets);
+    (ck.pos, ck.run) = (h.pos, h.run);
     Ok(())
 }
 
@@ -2411,7 +2415,7 @@ pub struct HostCheckpoint {
     /// Q4-21 (ASTRAL_Q4_REUSE_END): taken at the last launch boundary before a prompt's last `end` tokens
     /// ([`PrefixCache::end_point`]), not at a grid point.
     end: bool,
-    resets: u64,
+    run: RunId,
     buf: PinnedBuffer<f32>,
     ple_history: Vec<i64>,
 }
@@ -2449,7 +2453,7 @@ impl Session {
             self.stream.synchronize()?;
         }
         h.ple_history.clone_from(&ck.ple_history);
-        (h.pos, h.resets) = (ck.pos, ck.resets);
+        (h.pos, h.run) = (ck.pos, ck.run);
         Ok(())
     }
 
@@ -2465,7 +2469,7 @@ impl Session {
             at += n;
         }
         ck.ple_history.clone_from(&h.ple_history);
-        (ck.pos, ck.resets) = (h.pos, h.resets);
+        (ck.pos, ck.run) = (h.pos, h.run);
         Ok(())
     }
 }
@@ -2824,9 +2828,9 @@ pub struct Session {
     /// Q4-20: the captured one-token launch (`ASTRAL_Q4_GRAPH=1`).
     graph: DecodeGraph,
     /// Q4-18: the run the state belongs to (a checkpoint of another run does not match the QSA rows): numbered from `runs`.
-    resets: u64,
+    run: RunId,
     /// Runs begun so far on this session, by whichever state.
-    runs: u64,
+    runs: Runs,
     /// KV-1 (`ASTRAL_Q4_KVPOOL`, [`Session::enable_pool`]): the block pool, and the current state's range.
     kvp: Option<KvPool>,
     mem: Option<SlotMem>,
@@ -3162,6 +3166,8 @@ impl Session {
             ops.gemv.reserve_q6_stream(&stream)?;
         }
         let lazy = Lazy::from_env(ctx, &reg, &w.spec, &plan, &sc, capacity, kv8, lw.is_some())?;
+        let mut runs = Runs::default();
+        let run = runs.start();
         Ok(Self {
             w,
             stream,
@@ -3203,8 +3209,8 @@ impl Session {
             mtp: None,
             ahead: Ahead::from_env(ctx)?,
             graph: DecodeGraph::from_env()?,
-            resets: 0,
-            runs: 0,
+            run,
+            runs,
             kvp: None,
             mem: None,
             lazy,
@@ -3330,10 +3336,10 @@ impl Session {
             let q = &self.w.spec.qsa;
             let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
             let raw_tail = self.qsa.iter().map(|_| DeviceBuffer::<f32>::zeroed(&self.ctx, tail)).collect::<Result<Vec<_>>>()?;
-            *ck = Some(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: Vec::new() });
+            *ck = Some(Checkpoint { pos: 0, run: RunId::NONE, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: Vec::new() });
         }
         let c = ck.as_mut().expect("allocated above");
-        let Session { gdn, qsa, w, ple_conv, ple_history, stream, draft, ctx, pos, resets, .. } = self;
+        let Session { gdn, qsa, w, ple_conv, ple_history, stream, draft, ctx, pos, run, .. } = self;
         let (cmp, idim) = (w.spec.qsa.compress as usize, w.spec.qsa.index_head_dim as usize);
         let open = *pos as usize % cmp;
         for (m, t) in qsa.iter().zip(&mut c.raw_tail) {
@@ -3364,7 +3370,7 @@ impl Session {
             stream.synchronize()?;
         }
         c.ple_history.clone_from(ple_history);
-        (c.pos, c.resets) = (*pos, *resets);
+        (c.pos, c.run) = (*pos, *run);
         Ok(())
     }
 
@@ -3374,7 +3380,7 @@ impl Session {
         if self.txn.open_step().is_some() || self.mtp.is_some() || self.lw.is_some() {
             return Err(bad("rewind: an open step, an MTP draft or a looped plan".into()));
         }
-        if ck.resets != self.resets
+        if !ck.run.is(self.run)
             || u64::from(ck.pos) > self.committed()
             || ck.gdn.len() != self.gdn.len()
             || ck.raw_tail.len() != self.qsa.len()
@@ -3515,11 +3521,11 @@ impl Session {
         self.poisoned = false;
         self.load_checkpoint(&p.ck)?;
         self.new_run();
-        if let Some(c) = also.filter(|c| c.resets == p.ck.resets) {
+        if let Some(c) = also.filter(|c| c.run.is(p.ck.run)) {
             if c.pos > p.ck.pos {
                 return Err(bad(format!("unpark: a checkpoint at {} past the parked boundary {}", c.pos, p.ck.pos)));
             }
-            c.resets = self.resets;
+            c.run = self.run;
         }
         Ok(())
     }
@@ -3627,7 +3633,7 @@ impl Session {
             Some(d) => d.ring_lens().map(|len| DeviceBuffer::<f32>::zeroed(&self.ctx, len)).collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
         };
-        Ok(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft })
+        Ok(Checkpoint { pos: 0, run: RunId::NONE, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft })
     }
 
     fn unpark_host_copies(&mut self, h: &HostParked, hs: &HostStore, chain: &mut Option<Checkpoint>) -> Result<()> {
@@ -3708,7 +3714,7 @@ impl Session {
             let p = parts.next().ok_or_else(other)?;
             let ring = raw.len() / idim;
             for (dst_off, src_off, elems) in raw_tail_scatter_ops(h.ck.pos, cmp, idim, ring, p.e.off) {
-                raw.copy_range_from_host_async(dst_off, hs.mem(p.e.chunk)?, src_off, elems, &self.stream)?;
+                raw.copy_range_from_host_async(dst_off, hs.mem(p.e)?, src_off, elems, &self.stream)?;
             }
         }
         for b in &mut self.ple_conv {
@@ -3729,7 +3735,7 @@ impl Session {
         *chain = match (chain_ck, h.own_chain()) {
             (Some(mut ck), Some(c)) => {
                 ck_from_host(&mut ck, c, hs, &self.stream)?;
-                ck.resets = self.resets;
+                ck.run = self.run;
                 Some(ck)
             }
             _ => None,
@@ -3739,8 +3745,7 @@ impl Session {
 
     /// Q4-18 / KV-1: the state starts a run of its own: checkpoints of other runs do not match it from here.
     fn new_run(&mut self) {
-        self.runs += 1;
-        self.resets = self.runs;
+        self.run = self.runs.start();
     }
 
     /// KV-1 (`ASTRAL_Q4_KVPOOL`): from now on conversations' states live in `bytes` of device memory shared block by block, at most
@@ -3789,9 +3794,9 @@ impl Session {
         }
         self.kvp = Some(KvPool { blocks, shape, spare: Default::default(), alive: Arc::new(()), max });
         let sl = self.fresh_state()?.ok_or_else(|| bad("the block pool: no room for the first state".into()))?;
-        let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, resets, execs, mut draft_graph, mem, .. } = sl;
+        let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, run, execs, mut draft_graph, mem, .. } = sl;
         (self.gdn, self.qsa, self.ple_conv, self.ple_history) = (gdn, qsa, ple_conv, ple_history);
-        (self.pos, self.txn, self.resets, self.graph.execs, self.mem) = (pos, txn, resets, execs, Some(mem));
+        (self.pos, self.txn, self.run, self.graph.execs, self.mem) = (pos, txn, run, execs, Some(mem));
         if let Some(d) = self.draft.as_mut() {
             d.exchange(&mut ring, &mut draft_graph);
         }
@@ -3859,7 +3864,7 @@ impl Session {
         let gdn: Vec<_> = (0..p.shape.gdn.len()).filter_map(|_| Some((it.next()?, it.next()?))).collect();
         let raw_tail: Vec<_> = it.by_ref().take(p.shape.layers).collect();
         let ple_conv: Vec<_> = it.by_ref().take(p.shape.ple.len()).collect();
-        Ok(Some(Checkpoint { pos: 0, resets: 0, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: it.collect() }))
+        Ok(Some(Checkpoint { pos: 0, run: RunId::NONE, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: it.collect() }))
     }
 
     /// KV-1: a state as after a reset: a spare one or a new one, its fixed part mapped. None when the pool has too few free blocks
@@ -3905,7 +3910,7 @@ impl Session {
                     ring,
                     pos: 0,
                     txn: StateTxn::new(u64::from(self.capacity)),
-                    resets: 0,
+                    run: RunId::NONE,
                     execs: Vec::new(),
                     draft_graph: None,
                     snap_batch: None,
@@ -3923,8 +3928,7 @@ impl Session {
         sl.pos = 0;
         sl.txn.reset();
         (sl.unmade, sl.unfed) = (Unmade::default(), Unmade::default());
-        self.runs += 1;
-        sl.resets = self.runs;
+        sl.run = self.runs.start();
         Ok(Some(sl))
     }
 
@@ -3967,7 +3971,7 @@ impl Session {
         std::mem::swap(&mut self.ple_history, &mut sl.ple_history);
         std::mem::swap(&mut self.pos, &mut sl.pos);
         std::mem::swap(&mut self.txn, &mut sl.txn);
-        std::mem::swap(&mut self.resets, &mut sl.resets);
+        std::mem::swap(&mut self.run, &mut sl.run);
         std::mem::swap(&mut self.unmade, &mut sl.unmade);
         std::mem::swap(&mut self.unfed, &mut sl.unfed);
         std::mem::swap(&mut self.graph.execs, &mut sl.execs);
@@ -4178,15 +4182,14 @@ impl Session {
 
     /// KV-2: after the [`HostMove`] of `h` into `sl` finished: the state is at `h`'s boundary, a run of its own, and `ck` its checkpoint.
     pub fn slot_arrived(&mut self, sl: &mut StateSlot, h: &HostParked, ck: &mut Option<Checkpoint>) -> Result<()> {
-        self.runs += 1;
-        sl.resets = self.runs;
+        sl.run = self.runs.start();
         sl.ple_history.clone_from(&h.ck.ple_history);
         sl.pos = h.ck.pos;
         sl.txn.reset();
         sl.txn.advance(u64::from(h.ck.pos)).map_err(txn_err)?;
         if let (Some(k), Some(c)) = (ck.as_mut(), h.own_chain()) {
             k.ple_history.clone_from(&c.ple_history);
-            (k.pos, k.resets) = (c.pos, sl.resets);
+            (k.pos, k.run) = (c.pos, sl.run);
         }
         Ok(())
     }
@@ -7372,9 +7375,9 @@ mod tests {
 
         let make_ck = |lens: &[usize]| HostCk {
             pos: 11,
-            resets: 1,
+            run: super::RunId::of(1),
             ple_history: vec![1, 2],
-            parts: lens.iter().enumerate().map(|(i, &elems)| HostPart { e: Extent { chunk: 0, off: i * 4096, len: (elems * 4).max(4096) }, elems }).collect(),
+            parts: lens.iter().enumerate().map(|(i, &elems)| HostPart { e: Extent { chunk: 0, serial: 1, off: i * 4096, len: (elems * 4).max(4096) }, elems }).collect(),
         };
 
         // GDN (conv, ssm) + QSA raw_tail + PLE conv, without draft
@@ -7408,8 +7411,8 @@ mod tests {
 
     #[test]
     fn a_host_checkpoint_of_another_run_is_not_the_parked_conversations() {
-        use super::{HostCk, HostParked};
-        let ck = |pos: u32, resets: u64| HostCk { pos, resets, ple_history: Vec::new(), parts: Vec::new() };
+        use super::{HostCk, HostParked, RunId};
+        let ck = |pos: u32, run: u64| HostCk { pos, run: RunId::of(run), ple_history: Vec::new(), parts: Vec::new() };
         let parked = |chain: Option<HostCk>| HostParked { ck: ck(20, 7), kv: Vec::new(), bkeys: Vec::new(), chain };
         assert!(parked(Some(ck(11, 7))).has_chain_checkpoint());
         assert!(!parked(Some(ck(11, 6))).has_chain_checkpoint());

@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod residency;
+mod shelf;
 
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
@@ -106,7 +107,7 @@ impl Backend {
 
     fn known(&self) -> HashSet<u64> {
         // Q4-26: and the shared prefixes'.
-        let pool = self.park.iter().flat_map(|p| &p.pool).flat_map(|e| &e.marks);
+        let pool = self.park.iter().flat_map(|p| p.pool.values()).flat_map(|e| &e.marks);
         self.known.iter().flatten().chain(pool).copied().collect()
     }
 }
@@ -348,16 +349,15 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
             };
             eprintln!("astral: parking up to {mib} MiB of conversations (those that leave at least {min} tokens)");
             (mib > 0).then(|| Park {
-                lanes: Vec::new(),
+                lanes: Default::default(),
                 budget: if kvpool > 0 { kvpool } else { mib << 20 },
                 min,
                 clock: 0,
-                ver: 0,
                 host: None,
                 moves: (0, 0),
                 split_ms: (0.0, 0.0),
                 retiring: Vec::new(),
-                pool: Vec::new(),
+                pool: Default::default(),
                 pool_max: 0,
                 pool_min: 1024,
                 pool_first: false,
@@ -2129,7 +2129,7 @@ fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64,
 
 #[cfg(test)]
 mod tests {
-    use super::residency::{first_out, first_to_go, longest_prefix, oldest, place_of, CopyState, PARK_STALE};
+    use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
     use super::{
         block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, log_round, pick, round_log_json, share_rows, spaced, unit, Class, Lookup, Prefill, PrefillRun, PrefixCache,
         SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
@@ -2144,15 +2144,15 @@ mod tests {
     fn a_prompt_starts_from_the_longest_shared_prefix_it_extends() {
         // Q4-26: only prefixes shorter than the prompt that it starts with; the longest of them.
         let p: [&[u32]; 4] = [&[1, 2], &[1, 2, 3], &[1, 9], &[1, 2, 3, 4]];
-        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 5]), Some((3, 1)));
-        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 4]), Some((3, 1)));
-        assert_eq!(longest_prefix(p.iter().copied(), &[1, 2, 3, 4, 0]), Some((4, 3)));
-        assert_eq!(longest_prefix(p.iter().copied(), &[7, 1, 2]), None);
-        assert_eq!(longest_prefix([&[][..]].into_iter(), &[1]), None);
+        assert_eq!(longest_prefix(p.iter().copied().enumerate(), &[1, 2, 3, 5]), Some((3, 1)));
+        assert_eq!(longest_prefix(p.iter().copied().enumerate(), &[1, 2, 3, 4]), Some((3, 1)));
+        assert_eq!(longest_prefix(p.iter().copied().enumerate(), &[1, 2, 3, 4, 0]), Some((4, 3)));
+        assert_eq!(longest_prefix(p.iter().copied().enumerate(), &[7, 1, 2]), None);
+        assert_eq!(longest_prefix([(0, &[][..])].into_iter(), &[1]), None);
         let t = std::time::Instant::now();
         let later = t + std::time::Duration::from_secs(1);
-        assert_eq!(oldest([later, t, later].into_iter()), Some(1));
-        assert_eq!(oldest(std::iter::empty()), None);
+        assert_eq!(oldest([later, t, later].into_iter().enumerate()), Some(1));
+        assert_eq!(oldest(std::iter::empty::<(usize, Instant)>()), None);
     }
 
     #[test]
@@ -2166,19 +2166,6 @@ mod tests {
         assert_eq!(at(&[1024, 2048], 1024), [1024, 2048]);
         assert_eq!(at(&[1023, 2046], 1024), [2046]);
         assert!(at(&[500, 900], 1024).is_empty() && at(&[], 1024).is_empty());
-    }
-
-    #[test]
-    fn a_lane_is_found_again_after_others_were_dropped() {
-        // Lane 7 leaves the device while the host-parked ones before it are dropped for room: its old index is another lane's, or
-        // past the end.
-        let mut lanes = vec![3u64, 5, 7, 9];
-        let i = place_of(lanes.iter().copied(), 7).unwrap();
-        lanes.remove(0);
-        assert_ne!(lanes[i], 7);
-        assert_eq!(place_of(lanes.iter().copied(), 7), Some(1));
-        lanes.truncate(1);
-        assert_eq!(place_of(lanes.iter().copied(), 7), None);
     }
 
     #[test]
@@ -2223,23 +2210,7 @@ mod tests {
         assert_eq!(first_out(100, [(0, 90, false), (1, 99, true), (2, 95, true)].into_iter()), Some(2));
         assert_eq!(first_out(100, [(0, 90, false), (1, 95, false)].into_iter()), Some(0));
         assert_eq!(first_out(100, [(0, 100 - PARK_STALE - 1, false), (1, 95, true), (2, 60, false)].into_iter()), Some(0));
-        assert_eq!(first_out(100, std::iter::empty()), None);
-    }
-
-    #[test]
-    fn a_stale_host_copy_never_restores_a_newer_state() {
-        // Q4-24 (GPT review, v3.0.459): a host copy queued for version 1 completes only after the conversation was unparked, ran on
-        // and was parked again (version 2). The late copy is not restorable for version 2, the new copy only once it completes.
-        let old = CopyState::issued(1);
-        assert!(!old.restorable(1));
-        let new = CopyState::issued(2);
-        let old = old.completed();
-        assert!(old.restorable(1));
-        assert!(!old.restorable(2));
-        assert!(!new.restorable(2));
-        let new = new.completed();
-        assert!(new.restorable(2));
-        assert!(!new.restorable(3));
+        assert_eq!(first_out(100, std::iter::empty::<(usize, u64, bool)>()), None);
     }
 
     #[test]
@@ -2250,7 +2221,7 @@ mod tests {
         let stale = c - PARK_STALE - 1;
         assert_eq!(first_to_go(c, [(0, 99, 20_000), (1, 98, 9_000), (2, stale, 190_000)].into_iter()), Some(2));
         assert_eq!(first_to_go(c, [(0, 99, 20_000), (1, 98, 9_000), (2, 97, 190_000)].into_iter()), Some(1));
-        assert_eq!(first_to_go(c, std::iter::empty()), None);
+        assert_eq!(first_to_go(c, std::iter::empty::<(usize, u64, usize)>()), None);
     }
 
     #[test]

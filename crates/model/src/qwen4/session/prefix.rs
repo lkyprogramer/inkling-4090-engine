@@ -3,7 +3,7 @@
 //! What is known of a conversation's tokens and checkpoints between requests ([`PrefixCache`]), while others run ([`Held`]) and while it is
 //! parked ([`Chain`]).
 
-use super::{bad, Checkpoint, Event, HostCheckpoint, PinnedBuffer, Session, Stream};
+use super::{bad, Checkpoint, Event, HostCheckpoint, PinnedBuffer, RunId, Session, Stream};
 use astral_core::Result;
 
 /// Q4-18: what one session keeps between requests to skip a prompt's computed prefix: the tokens its state holds
@@ -273,7 +273,7 @@ impl PrefixCache {
 
     /// KV-2: whether the state `s` runs on can still go back to its last prompt's end (its tokens past it need not be known).
     pub fn rewindable(&self, s: &Session) -> bool {
-        !self.ck_prompt.is_empty() && self.ck.as_ref().is_some_and(|c| c.resets == s.resets && c.pos <= s.pos)
+        !self.ck_prompt.is_empty() && self.ck.as_ref().is_some_and(|c| c.run.is(s.run) && c.pos <= s.pos)
     }
 
     /// KV-2: whether the device checkpoint exists (the next one is written into it).
@@ -318,7 +318,7 @@ impl PrefixCache {
             Some(b) if b.len() == floats => b,
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
-        let mut h = HostCheckpoint { pos, tail: true, end: false, resets: 0, buf, ple_history: Vec::new() };
+        let mut h = HostCheckpoint { pos, tail: true, end: false, run: RunId::NONE, buf, ple_history: Vec::new() };
         if let (Some(c), Some(e)) = (&self.copy, &self.ready) {
             e.record(&s.stream)?;
             c.wait_event(e)?;
@@ -428,7 +428,7 @@ impl PrefixCache {
             Some(b) if b.len() == floats => b,
             _ => PinnedBuffer::zeroed(&s.ctx, floats)?,
         };
-        let mut h = HostCheckpoint { pos, tail: false, end, resets: 0, buf, ple_history: Vec::new() };
+        let mut h = HostCheckpoint { pos, tail: false, end, run: RunId::NONE, buf, ple_history: Vec::new() };
         // Q4-21 (audit F6): pending before the copies are queued, and on a failure part-way the queued ones are waited for
         // before the block is freed.
         self.pending = self.copy.is_some();
