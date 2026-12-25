@@ -1521,6 +1521,11 @@ impl Qwen4Parser {
         self.part == Part::Reasoning
     }
 
+    /// Whether `tok` is the marker that ends the reasoning.
+    pub(crate) fn closes_reasoning(&self, tok: u32) -> bool {
+        tok == self.c.think_close
+    }
+
     fn record(&mut self, delta: String) -> Option<(Part, String)> {
         match self.part {
             Part::Reasoning => self.reasoning.push_str(&delta),

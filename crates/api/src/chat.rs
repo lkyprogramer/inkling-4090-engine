@@ -407,6 +407,13 @@ impl OutputParser {
         Self { sp, part: Part::Header, decoder: TokenDecoder::default(), reasoning: String::new(), content: String::new(), tool_frames: Vec::new() }
     }
 
+    /// Whether `tok`, the next token to push, is a token of the reasoning (a marker is not).
+    pub(crate) fn in_reasoning(&self, tok: u32) -> bool {
+        let sp = &self.sp;
+        let marker = [sp.content_thinking, sp.content_text, sp.message_model, sp.end_message].contains(&tok) || sp.content_extra.contains(&tok) || Some(tok) == sp.invoke_tool_json;
+        self.part == Part::Reasoning && !marker
+    }
+
     /// Feeds one generated token; returns a text delta of the reasoning or the content.
     pub fn push(&mut self, tok: u32, tk: &tokenizers::Tokenizer) -> Option<(Part, String)> {
         let sp = &self.sp;

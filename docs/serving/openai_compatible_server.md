@@ -123,6 +123,7 @@ What differs from the Inkling 2 Mini server:
 | Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
 | `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
 | `usage.prompt_tokens_details.cached_tokens` | The prompt prefix the engine reused instead of computing it |
+| `usage.completion_tokens_details.reasoning_tokens` | Chat: how many of `completion_tokens` are reasoning, without the marker that ends it (also sent by the Inkling server) |
 | Scheduling | With `ASTRAL_SCHED=1`, `x-astral-priority: interactive \| background`, or else Codex's `x-openai-subagent`, sets a request's class: interactive requests go first, a waiting background request is promoted after a while, and a background prefill gives way at a launch boundary |
 | Concurrent requests | With `ASTRAL_Q4_KVPOOL=<MiB>` and `ASTRAL_Q4_SESSIONS=<n>`, up to `n` requests decode in turns on one pool of K/V blocks; without them, requests run one at a time |
 

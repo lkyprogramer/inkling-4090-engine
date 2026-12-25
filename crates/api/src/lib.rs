@@ -117,6 +117,14 @@ impl Parser {
         }
     }
 
+    /// Whether `t`, the next token to push, is a token of the reasoning (the marker that ends it is not).
+    fn in_reasoning(&self, t: u32) -> bool {
+        match self {
+            Self::Inkling(p) => p.in_reasoning(t),
+            Self::Qwen4(p) => p.in_reasoning() && !p.closes_reasoning(t),
+        }
+    }
+
     fn tool_calls(&self, prefix: &str) -> std::result::Result<Vec<Value>, String> {
         match self {
             Self::Inkling(p) => p.tool_calls(prefix),
@@ -966,6 +974,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let mut decoder = chat::TokenDecoder::default();
     let mut completion = String::new();
     let mut completion_tokens = 0;
+    let mut reasoning_tokens = 0usize;
     let mut finish = "length";
     let mut cached = 0usize;
     let mut sent = 0usize;
@@ -1012,6 +1021,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         let token = match ev {
             Ok(Event::Token(t)) => {
                 completion_tokens += 1;
+                if chat_req && parser.in_reasoning(t) {
+                    reasoning_tokens += 1;
+                }
                 Some(t)
             }
             Ok(Event::Done { finish: f, cached: c }) => {
@@ -1110,10 +1122,14 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         finish = "tool_calls";
     }
     // `cached_tokens` (OpenAI's field, read by clients such as pi as cache reads) is the prompt prefix the engine reused.
-    let usage = json!({
+    let mut usage = json!({
         "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens,
         "prompt_tokens_details": { "cached_tokens": cached },
     });
+    // Part of `completion_tokens`, counted as the Responses API does: without the marker that ends the reasoning.
+    if chat_req {
+        usage["completion_tokens_details"] = json!({ "reasoning_tokens": reasoning_tokens });
+    }
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
@@ -1417,6 +1433,7 @@ mod tests {
             assert_eq!(choice["message"]["content"], text);
             assert_eq!(choice["finish_reason"], finish);
             assert_eq!(events[0]["usage"]["completion_tokens"], count);
+            assert_eq!(events[0]["usage"]["completion_tokens_details"]["reasoning_tokens"], 1);
         }
     }
 
@@ -1837,6 +1854,24 @@ mod tests {
             drop(job);
             let wire = running.join().unwrap();
             assert!(wire.contains(r#""finish_reason":"length""#), "{wire}");
+        });
+    }
+
+    #[test]
+    fn chat_usage_counts_the_reasoning() {
+        let (mut app, jobs) = test_app();
+        let q = crate::qwen4chat::toy();
+        let close = q.c.think_close;
+        super::Arc::get_mut(&mut app).unwrap().proto = super::Proto::Qwen4(Box::new(q));
+        std::thread::scope(|s| {
+            let running = s.spawn(|| post(&app, "/v1/chat/completions", r#"{"messages": [{"role": "user", "content": "hi"}]}"#));
+            let job = jobs.recv().unwrap();
+            for t in [10, 10, close, 10] {
+                job.tx.send(super::Event::Token(t)).unwrap();
+            }
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            let wire = running.join().unwrap();
+            assert!(wire.contains(r#""completion_tokens":4"#) && wire.contains(r#""reasoning_tokens":2"#), "{wire}");
         });
     }
 
