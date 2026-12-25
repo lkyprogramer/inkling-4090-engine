@@ -23,7 +23,7 @@ use super::hostpark::{Extent, HostStore};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, Event, PinnedBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
-use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MultiItem, QAct};
+use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
 use astral_kernels::qwen4::Qwen4Ops;
 use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff, DRAFT_WORDS, DRAWN_WORDS, ROWS_MAX};
 use astral_kernels::KernelRegistry;
@@ -157,8 +157,6 @@ pub struct GpuDraft {
     floor: Option<f32>,
     /// L1 (v3.0.422, `ASTRAL_Q4_DRAFT_VOCAB`): the LM head rows proposals score, and their token ids ([`GpuDraft::set_vocab`]).
     vocab_sub: Option<(GemvMatrix, DeviceBuffer<i32>)>,
-    /// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`, Q8_0 draft): the int8 activations of the layers' GEMVs ([`DraftS8`]).
-    s8: Option<DraftS8>,
     /// L1 (v3.0.428, `ASTRAL_Q4_DRAFT_TAIL`, experimental): the position of the last complete proposal, whose candidate rows
     /// [`GpuDraft::propose_tail`] may reselect once.
     bank: Option<u32>,
@@ -241,16 +239,6 @@ fn drawn_from(o: &[f32], it: f32) -> Vec<(u32, f64)> {
     let all: f64 = q.iter().map(|q| q.1).sum();
     q.iter_mut().for_each(|q| q.1 /= all);
     q
-}
-
-/// L1 (v3.0.425, `ASTRAL_Q4_DRAFT_S8=1`): a proposal's layer GEMVs (aproj, wqkv, wo, mproj, wgu, wdown) on the int8 tensor cores
-/// ([`Gemv::launch_q_multi_mma`]) instead of the f32-activation shared GEMVs; the kernels before them quantise per 32 (add_rms_q8,
-/// df2_conv, swiglu_q8; quant after the attention). Only the drafts change (their int8 rounding): the verify keeps every output.
-struct DraftS8 {
-    hn: QAct,
-    cin: QAct,
-    att: QAct,
-    act: QAct,
 }
 
 fn bf16_f32(b: &[u8]) -> Vec<f32> {
@@ -422,16 +410,6 @@ impl GpuDraft {
                 chance: PinnedBuffer::zeroed(ctx, nd)?,
                 drawn: PinnedBuffer::zeroed(ctx, nd * DRAWN_WORDS)?,
             },
-            s8: match q8 && astral_core::settings::var("ASTRAL_Q4_DRAFT_S8").is_ok_and(|v| v == "1") {
-                true if [h, qw, s.inter].iter().all(|d| d % 128 == 0) => Some(DraftS8 {
-                    hn: QAct::new(ctx, h as u32, nb as u32)?,
-                    cin: QAct::new(ctx, h as u32, nb as u32)?,
-                    att: QAct::new(ctx, qw as u32, nb as u32)?,
-                    act: QAct::new(ctx, s.inter as u32, nb as u32)?,
-                }),
-                true => return Err(bad(format!("ASTRAL_Q4_DRAFT_S8: widths {h} / {qw} / {} must be multiples of 128", s.inter))),
-                false => None,
-            },
             state_bytes: 0,
             arena: None,
             target_hidden,
@@ -567,29 +545,15 @@ impl GpuDraft {
         for (l, lw) in self.layers.iter().enumerate() {
             // res = x (+ the previous layer's MLP output); hn = input_norm(res).
             let (xp, add) = if l == 0 { (self.xin.dptr(), None) } else { (self.res.dptr(), Some(&self.cbuf as &dyn Dev<f32>)) };
-            match self.s8.as_mut() {
-                // L1 (ASTRAL_Q4_DRAFT_S8=1): int8 activations from the norm and the convolution, the GEMVs on int8 tensor cores.
-                Some(q) => {
-                    self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), Some(&mut q.hn), nbu, hu, eps)?;
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.aproj, x: &q.hn, y: &mut self.dyn_a }], nbu)?;
-                    match rt {
-                        Some(r) => r.ops.conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu, &r.tab)?,
-                        None => self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu)?,
-                    }
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wqkv, x: &q.cin, y: &mut self.qkv }], nbu)?;
-                }
-                None => {
-                    if l == 0 || fuse.is_none() {
-                        self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-                    }
-                    gv(gemv, st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
-                    match rt {
-                        Some(r) => r.ops.conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
-                        None => self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu)?,
-                    }
-                    gv(gemv, st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
-                }
+            if l == 0 || fuse.is_none() {
+                self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
             }
+            gv(gemv, st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
+            match rt {
+                Some(r) => r.ops.conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
+                None => self.ops.df2_conv(st, &self.hn, &self.dyn_a, &lw.abase, 0, Some(&mut self.cin), None, nbu, hu)?,
+            }
+            gv(gemv, st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
             let qp = self.qkv.dptr();
             if let Some(r) = rt {
                 if r.ops.fuse() {
@@ -614,45 +578,24 @@ impl GpuDraft {
             } else {
                 self.q4.draft_attn(st, &self.qkv, qkvw, &self.kc[l], &self.vc[l], &mut self.att, &self.pos, nbu, heads, kvh, s.window as u32, self.ring)?;
             }
-            match self.s8.as_mut() {
-                Some(q) => {
-                    self.ops.quant(st, &self.att, qw, nbu, &mut q.att)?;
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wo, x: &q.att, y: &mut self.tmp }], nbu)?;
-                }
-                None => gv(gemv, st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?,
-            }
+            gv(gemv, st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?;
             match rt {
                 Some(r) if r.ops.fuse() => r.ops.conv_rms(st, &self.tmp, &self.dyn_a, &lw.abase, &mut self.res, &lw.post_ln, &mut self.hn, nbu, hu, &r.tab, eps)?,
                 Some(r) => r.ops.conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu, &r.tab)?,
                 None => self.ops.df2_conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu)?,
             }
             // res += attention side; hn = post_norm(res).
-            match self.s8.as_mut() {
-                Some(q) => {
-                    self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), Some(&mut q.hn), nbu, hu, eps)?;
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.mproj, x: &q.hn, y: &mut self.dyn_m }], nbu)?;
-                    match rt {
-                        Some(r) => r.ops.conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu, &r.tab)?,
-                        None => self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), Some(&mut q.cin), nbu, hu)?,
-                    }
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wgu, x: &q.cin, y: &mut self.gu }], nbu)?;
-                    self.ops.swiglu_q8(st, &self.gu, nbu, &mut q.act)?;
-                    gemv.launch_q_multi_mma(st, &mut [MultiItem { m: &lw.wdown, x: &q.act, y: &mut self.mlp }], nbu)?;
-                }
-                None => {
-                    if fuse.is_none() {
-                        self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
-                    }
-                    gv(gemv, st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
-                    match rt {
-                        Some(r) => r.ops.conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
-                        None => self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu)?,
-                    }
-                    gv(gemv, st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
-                    self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
-                    gv(gemv, st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
-                }
+            if fuse.is_none() {
+                self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
             }
+            gv(gemv, st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
+            match rt {
+                Some(r) => r.ops.conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu, &r.tab)?,
+                None => self.ops.df2_conv(st, &self.hn, &self.dyn_m, &lw.mbase, 0, Some(&mut self.cin), None, nbu, hu)?,
+            }
+            gv(gemv, st, &lw.wgu, &self.cin, hu, &mut self.gu, &ids)?;
+            self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
+            gv(gemv, st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
             match rt {
                 Some(r) if r.ops.fuse() => {
                     let (w, y) = self.layers.get(l + 1).map_or((&self.norm, &mut self.hid), |n| (&n.in_ln, &mut self.hn));
@@ -716,8 +659,8 @@ impl GpuDraft {
         };
         match astral_core::settings::var("ASTRAL_Q4_DRAFT_FUSE").as_deref() {
             Err(_) | Ok("0") => {}
-            Ok("1") if self.s8.is_none() => ops.set_fuse(true),
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_FUSE={v} (0 or 1, without ASTRAL_Q4_DRAFT_S8)"))),
+            Ok("1") => ops.set_fuse(true),
+            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_FUSE={v} (0 or 1)"))),
         }
         self.rows = Some(RowsMode { ops, lane, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
         Ok(true)
@@ -889,8 +832,7 @@ impl GpuDraft {
                 let m = GemvMatrix::upload_q6(ctx, sp.q8.n, sp.q8.k, &astral_quant::pack_q6_rows(&q, sp.q8.n as usize, sp.q8.k as usize)?, &s)?;
                 return self.set_vocab_rows(ctx, m, &ids);
             }
-            let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &qs, &sc, None)?;
-            m.b128 = sp.q8.b128;
+            let m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &qs, &sc, None)?;
             return self.set_vocab_rows(ctx, m, &ids);
         }
         let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
@@ -909,17 +851,16 @@ impl GpuDraft {
             sq.extend_from_slice(&qs[t * rq..(t + 1) * rq]);
             sa.extend_from_slice(&aux[t * ra..(t + 1) * ra]);
         }
-        let mut m = match head_scale {
+        let m = match head_scale {
             Some(s) => GemvMatrix::upload_head_tc(ctx, ids.len() as u32, lm_head.k, &sq, &sa, s)?,
             None => GemvMatrix::upload(ctx, lm_head.ty, ids.len() as u32, lm_head.k, 1, &sq, &sa, None)?,
         };
-        m.b128 = lm_head.b128;
         self.set_vocab_rows(ctx, m, &ids)
     }
 
-    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD_DRAFT=q8`): [`GpuDraft::set_vocab`] with the rows already gathered: `m` holds the LM head
+    /// [`GpuDraft::set_vocab`] with the rows already gathered: `m` holds the LM head
     /// rows of `ids` (strictly increasing token ids) in that order.
-    pub fn set_vocab_rows(&mut self, ctx: &Arc<Context>, m: GemvMatrix, ids: &[u32]) -> Result<()> {
+    fn set_vocab_rows(&mut self, ctx: &Arc<Context>, m: GemvMatrix, ids: &[u32]) -> Result<()> {
         self.bank = None;
         if ids.len() < DF2_TOPK as usize || m.n as usize != ids.len() || m.n_mats != 1 || !ids.windows(2).all(|w| w[0] < w[1]) || ids.last().is_some_and(|&t| t as usize >= self.spec.vocab) {
             return Err(bad(format!("draft vocabulary rows: {} rows for {} ids (largest {:?})", m.n, ids.len(), ids.last())));

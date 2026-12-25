@@ -464,25 +464,6 @@ extern "C" __global__ void astral_q4_idx_blocks_l(const float* __restrict__ raw,
     astral_q4_idx_blocks_b<true>(raw, bkeys, kn, pos_p, ntok, c, idim, rot, theta, eps, ring);
 }
 
-// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1, B class): astral_q4_idx_blocks storing each block key rounded to f16 (__float2half_rn),
-// half the bytes the decode / verify scores read (window 55: 26.5 MB a layer at 204,800, about 740 GB/s). The prefill scores
-// (astral_q4_idx_score_mma) already round the keys to f16 the same way, so their bits stay.
-extern "C" __global__ void astral_q4_idx_blocks16(const float* __restrict__ raw, __half* __restrict__ bkeys, const float* __restrict__ kn,
-                                                const int* __restrict__ pos_p, unsigned ntok, unsigned c, unsigned idim, unsigned rot,
-                                                float theta, float eps, unsigned ring) { PDL_WAIT();
-    __shared__ float xs[256];
-    const unsigned p0 = (unsigned)pos_p[0], i = threadIdx.x;
-    const unsigned b = p0 / c + blockIdx.x;
-    if ((u64)b * c + c > (u64)p0 + ntok) return;   // not complete yet
-    float m = 0.0f;
-    for (unsigned r = 0; r < c; ++r) m += raw[(u64)((b * c + r) % ring) * idim + i];
-    m /= (float)c;
-    const float inv = rsqrtf(block_sum(m * m) / (float)idim + eps);
-    xs[i] = m * inv * kn[i];
-    __syncthreads();
-    bkeys[(u64)b * idim + i] = __float2half_rn(rope_at(xs, i, rot, b * c, theta));
-}
-
 // scores[t][b] = sum_h relu(qi[t0 + t][h] . bkeys[b]) / sqrt(idim) for the complete blocks b < (p + 1) / c
 // of query t0 + t (p = pos[0] + t0 + t): one group of queries, scores holding the group only
 // (its byte cap is the caller's; every score is computed as without groups).
@@ -609,61 +590,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt_l(const
 // ASTRAL_Q4_IDX_FUSE=1: the same scores from the whole grid. The grid must have a block for every tile of 64 of nbmax.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_sp_l(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt) { PDL_WAIT();
     astral_q4_idx_score_rt_b<true, true>(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, rt);
-}
-
-// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1): astral_q4_idx_score_rt over f16 block keys (astral_q4_idx_blocks16), each widened to f32:
-// astral_q4_idx_score_rt's scores on the f16-rounded keys, bit for bit.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt16(const float* __restrict__ qi, const __half* __restrict__ bkeys,
-                                                                         float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                         unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                         unsigned t0, unsigned rows, unsigned rt) { PDL_WAIT();
-    extern __shared__ float qs[];
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    const unsigned r0 = blockIdx.y * rt, rn = min(rt, rows - r0);
-    const unsigned p0 = (unsigned)pos_p[0] + t0;
-    // The tile's last row sees the most blocks: a block of warps past all of them has nothing to score.
-    if (blockIdx.x * 8u * IDX_KW >= min((p0 + r0 + rn) / c, nbmax)) return;
-    const unsigned w = ih * idim;
-    for (unsigned i = threadIdx.x; i < rn * w; i += blockDim.x) qs[i] = qi[(u64)(t0 + r0) * w + i];
-    __syncthreads();
-    const unsigned b0 = (blockIdx.x * 8u + warp) * IDX_KW;
-    float k[IDX_KW][IDX_NJ];
-#pragma unroll
-    for (unsigned kk = 0; kk < IDX_KW; ++kk)
-#pragma unroll
-        for (unsigned i = 0; i < IDX_NJ; ++i) k[kk][i] = b0 + kk < nbmax ? __half2float(bkeys[(u64)(b0 + kk) * idim + lane + 32u * i]) : 0.0f;
-    // After the reduce-scatter lane l holds dot product a = l / 8 (row a / ih of the pass, head a % ih), key b0 + l % 8.
-    const unsigned rg = 4u / ih, la = lane / IDX_KW, kk = lane % IDX_KW, rr = la / ih, h = la - rr * ih, src = rr * ih * IDX_KW + kk;
-    const float scale = sqrtf((float)idim);
-    for (unsigned g0 = 0; g0 < rn; g0 += rg) {
-        // The pass's last row sees the most blocks.
-        if (b0 >= min((p0 + r0 + min(g0 + rg, rn)) / c, nbmax)) continue;
-        float v[32];
-#pragma unroll
-        for (unsigned a = 0; a < 4u; ++a) {   // a = row of the pass x ih + head: query row g0 x ih + a of the tile
-            const bool live = g0 * ih + a < rn * ih;
-            float q[IDX_NJ];
-#pragma unroll
-            for (unsigned i = 0; i < IDX_NJ; ++i) q[i] = live ? qs[(g0 * ih + a) * idim + lane + 32u * i] : 0.0f;
-#pragma unroll
-            for (unsigned j = 0; j < IDX_KW; ++j) {
-                float d = 0.0f;
-#pragma unroll
-                for (unsigned i = 0; i < IDX_NJ; ++i) d = fmaf(q[i], k[j][i], d);
-                v[a * IDX_KW + j] = d;
-            }
-        }
-        rs_level<16>(v, lane);
-        rs_level<8>(v, lane);
-        rs_level<4>(v, lane);
-        rs_level<2>(v, lane);
-        rs_level<1>(v, lane);
-        const float m = fmaxf(v[0], 0.0f);
-        float acc = 0.0f;
-        for (unsigned hh = 0; hh < ih; ++hh) acc += __shfl_sync(0xffffffffu, m, src + hh * IDX_KW);
-        const unsigned t = r0 + g0 + rr, b = b0 + kk;
-        if (h == 0u && g0 + rr < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = acc / scale;
-    }
 }
 
 // Inclusive scan of v over the block (1024 threads); also returns the block total.
@@ -1023,19 +949,19 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const flo
     topk3_row(scores + (u64)t * nbmax, nb, K, kept + (u64)tq * K, nkept + tq);
 }
 
-// L4 (opt-in ASTRAL_Q4_TOPK4=1, with TOPK3): astral_q4_idx_topk3's output (the same kept blocks in the same order, the same counts)
+// L4 (opt-in ASTRAL_Q4_TOPK5=1, with TOPK3): astral_q4_idx_topk3's output (the same kept blocks in the same order, the same counts)
 // from fewer reads of the row. topk3's first pass bins the keys' top byte, which for scores >= 0 is the exponent's top 7 bits: at
 // 204,800 nearly every score of a row falls into two or three bins, so its next passes read the whole row again before the keys
-// fit its shared memory (five reads in all). topk4 bins the top 13 bits (exponent and 4 mantissa bits) in its first read, then
+// fit its shared memory (five reads in all). topk5 bins the top 13 bits (exponent and 4 mantissa bits) in its first read, then
 // copies the keys at or above the selected bin with their indexes, in index order, into shared memory (K plus that bin's keys,
-// at most TOPK4_CAP), resolves the low 19 bits there (10 + 9) and writes the kept blocks from the copy: two reads of the row. A row
+// at most TOPK5_CAP), resolves the low 19 bits there (10 + 9) and writes the kept blocks from the copy: two reads of the row. A row
 // whose copy would not fit resolves them and writes over the row (four reads). The K-th largest key and the ties taken among the
 // keys equal to it are topk3's, and the kept blocks are written in index order: the same output. grid = group size, 1024 threads,
-// TOPK4_SMEM bytes of dynamic shared memory (one block per SM, as topk3).
-#define TOPK4_BINS 8192u
-#define TOPK4_CAP 8192u
+// TOPK5_SMEM bytes of dynamic shared memory (one block per SM, as topk3).
+#define TOPK5_BINS 8192u
+#define TOPK5_CAP 8192u
 // Inclusive scan of v over the block (1024 threads); *total = the block's sum. Ends with a barrier (wsum may be reused).
-__device__ __forceinline__ unsigned topk4_scan(unsigned v, unsigned* wsum, unsigned lane, unsigned warp, unsigned* total) {
+__device__ __forceinline__ unsigned topk5_scan(unsigned v, unsigned* wsum, unsigned lane, unsigned warp, unsigned* total) {
     unsigned x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -1059,7 +985,7 @@ __device__ __forceinline__ unsigned topk4_scan(unsigned v, unsigned* wsum, unsig
 // The bin of the remaining-th largest key counted in hist[0, nbins), as topk3 picks it (bins descending, the first where the keys
 // above it plus its own reach `remaining`, else bin 0): sel = {bin, keys in higher bins, keys in the bin}. All 1024 threads; ends
 // with a barrier.
-__device__ __forceinline__ void topk4_select(const unsigned* hist, unsigned nbins, unsigned remaining, unsigned* wsum, unsigned* sel,
+__device__ __forceinline__ void topk5_select(const unsigned* hist, unsigned nbins, unsigned remaining, unsigned* wsum, unsigned* sel,
                                              unsigned tid, unsigned lane, unsigned warp) {
     const unsigned w = (nbins + 1023u) / 1024u;
     unsigned s = 0u;
@@ -1068,7 +994,7 @@ __device__ __forceinline__ void topk4_select(const unsigned* hist, unsigned nbin
         if (r < nbins) s += hist[nbins - 1u - r];
     }
     unsigned tot;
-    const unsigned incl = topk4_scan(s, wsum, lane, warp, &tot);
+    const unsigned incl = topk5_scan(s, wsum, lane, warp, &tot);
     unsigned above = incl - s;
     const bool owner = (above < remaining && remaining <= incl) || (tot < remaining && w * tid < nbins && w * (tid + 1u) >= nbins);
     if (owner) {
@@ -1087,13 +1013,12 @@ __device__ __forceinline__ void topk4_select(const unsigned* hist, unsigned nbin
     }
     __syncthreads();
 }
-template <bool SAMPLE>
-__device__ __forceinline__ void topk4_body(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept, int* __restrict__ nkept,
+__device__ __forceinline__ void topk5_body(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept, int* __restrict__ nkept,
                                            const int* __restrict__ pos_p, unsigned c, unsigned K, unsigned t0) {
-    extern __shared__ __align__(16) unsigned topk4_sm[];
-    unsigned* hist = topk4_sm;                 // TOPK4_BINS
-    unsigned* ckey = hist + TOPK4_BINS;        // TOPK4_CAP
-    unsigned* cidx = ckey + TOPK4_CAP;         // TOPK4_CAP
+    extern __shared__ __align__(16) unsigned topk5_sm[];
+    unsigned* hist = topk5_sm;                 // TOPK5_BINS
+    unsigned* ckey = hist + TOPK5_BINS;        // TOPK5_CAP
+    unsigned* cidx = ckey + TOPK5_CAP;         // TOPK5_CAP
     __shared__ unsigned wsum[32];
     __shared__ unsigned sel[3];
     const unsigned t = blockIdx.x, tq = t0 + t;
@@ -1121,7 +1046,7 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
         const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 0xffffffffu);
         if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
     };
-    // The keys at or above bin lo (top 13 bits) and their indexes, in index order, into the copy (the first TOPK4_CAP of them):
+    // The keys at or above bin lo (top 13 bits) and their indexes, in index order, into the copy (the first TOPK5_CAP of them):
     // returns how many there are.
     auto copy_from = [&](unsigned lo) {
         unsigned n = 0u;
@@ -1133,11 +1058,11 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
             for (unsigned j = 0; j < 4u; ++j)
                 if (b0 + j < nb && (u[j] >> 19) >= lo) m |= 1u << j;
             unsigned tot;
-            unsigned at = n + topk4_scan((unsigned)__popc(m), wsum, lane, warp, &tot) - (unsigned)__popc(m);
+            unsigned at = n + topk5_scan((unsigned)__popc(m), wsum, lane, warp, &tot) - (unsigned)__popc(m);
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j)
                 if (m & (1u << j)) {
-                    if (at < TOPK4_CAP) {
+                    if (at < TOPK5_CAP) {
                         ckey[at] = u[j];
                         cidx[at] = b0 + j;
                     }
@@ -1149,11 +1074,11 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
     };
     unsigned prefix = 0u, mask = 0u, remaining = K, nc = 0u;
     bool fit = false;
-    if (SAMPLE) {
+    {
         // topk5: a lower bound from a sample (the first 8 keys of every 64): the bin of the sample's (K / 4)-th largest key. When
         // the keys at or above it number at least K and fit the copy, the K-th largest key is among them: one read of the row
-        // (the copy) instead of the histogram and the copy; else the topk4 steps below.
-        for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+        // (the copy) instead of the histogram and the copy; else the steps below.
+        for (unsigned i = tid; i < TOPK5_BINS; i += 1024u) hist[i] = 0u;
         __syncthreads();
         for (unsigned s0 = 0; s0 < nb; s0 += 65536u) {
             const unsigned b0 = s0 + 64u * tid;
@@ -1166,18 +1091,18 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
         __syncthreads();
         const unsigned ns = (nb / 64u) * 8u + min(8u, nb % 64u), rs = max(1u, K / 4u);
         if (ns >= rs) {
-            topk4_select(hist, TOPK4_BINS, rs, wsum, sel, tid, lane, warp);
+            topk5_select(hist, TOPK5_BINS, rs, wsum, sel, tid, lane, warp);
             nc = copy_from(sel[0]);
-            fit = nc >= K && nc <= TOPK4_CAP;
+            fit = nc >= K && nc <= TOPK5_CAP;
             if (fit) {   // the top 13 bits over the copy
-                for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+                for (unsigned i = tid; i < TOPK5_BINS; i += 1024u) hist[i] = 0u;
                 __syncthreads();
                 for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
                     const unsigned i = i0 + tid;
                     hadd(i < nc, i < nc ? ckey[i] >> 19 : 0u);
                 }
                 __syncthreads();
-                topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
+                topk5_select(hist, TOPK5_BINS, K, wsum, sel, tid, lane, warp);
                 prefix = sel[0] << 19;
                 mask = 0xfff80000u;
                 remaining = K - sel[1];
@@ -1188,7 +1113,7 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
     }
     if (!fit) {
         // First read: the top 13 bits.
-        for (unsigned i = tid; i < TOPK4_BINS; i += 1024u) hist[i] = 0u;
+        for (unsigned i = tid; i < TOPK5_BINS; i += 1024u) hist[i] = 0u;
         __syncthreads();
         for (unsigned base = 0; base < nb; base += 8192u) {
             unsigned u[8];
@@ -1198,12 +1123,12 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
             for (unsigned j = 0; j < 8u; ++j) hadd(base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19);
         }
         __syncthreads();
-        topk4_select(hist, TOPK4_BINS, K, wsum, sel, tid, lane, warp);
+        topk5_select(hist, TOPK5_BINS, K, wsum, sel, tid, lane, warp);
         const unsigned b1 = sel[0];
         prefix = b1 << 19;
         mask = 0xfff80000u;
         remaining = K - sel[1];
-        fit = sel[1] + sel[2] <= TOPK4_CAP;
+        fit = sel[1] + sel[2] <= TOPK5_CAP;
         if (fit) nc = copy_from(b1);   // second read
     }
     // The low 19 bits: 10, then 9.
@@ -1228,7 +1153,7 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
             }
         }
         __syncthreads();
-        topk4_select(hist, nbin, remaining, wsum, sel, tid, lane, warp);
+        topk5_select(hist, nbin, remaining, wsum, sel, tid, lane, warp);
         prefix |= sel[0] << d;
         mask |= bm << d;
         remaining -= sel[1];
@@ -1258,7 +1183,7 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
         }
         const unsigned cnt = (unsigned)__popc(gm) | ((unsigned)__popc(em) << 16);
         unsigned tot;
-        const unsigned ex = topk4_scan(cnt, wsum, lane, warp, &tot) - cnt;
+        const unsigned ex = topk5_scan(cnt, wsum, lane, warp, &tot) - cnt;
         unsigned G = gcar + (ex & 0xffffu), E = ecar + (ex >> 16);
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) {
@@ -1276,17 +1201,11 @@ __device__ __forceinline__ void topk4_body(const float* __restrict__ scores, uns
     if (tid == 0) nkept[tq] = (int)K;
 }
 
-extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk4(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
-                                                                       int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
-                                                                       unsigned K, unsigned t0) { PDL_WAIT();
-    topk4_body<false>(scores, nbmax, kept, nkept, pos_p, c, K, t0);
-}
-// L4 (opt-in ASTRAL_Q4_TOPK5=1, with TOPK3): astral_q4_idx_topk4 that first bounds the K-th largest key from a sample of the row
-// (ncu11: topk4's first read waits on __match_any_sync for every key); the same output. Grid and shared memory as topk4.
+// It first bounds the K-th largest key from a sample of the row (ncu11: the first read waits on __match_any_sync for every key).
 extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk5(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
                                                                        int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
                                                                        unsigned K, unsigned t0) { PDL_WAIT();
-    topk4_body<true>(scores, nbmax, kept, nkept, pos_p, c, K, t0);
+    topk5_body(scores, nbmax, kept, nkept, pos_p, c, K, t0);
 }
 
 // Q4-21 (opt-in ASTRAL_Q4_TOPK_SEG=1, with TOPK3; small groups: decode and verify): the kept blocks of a row in two launches
@@ -3480,332 +3399,6 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const 
         }
 }
 
-// L4 (v3.0.448, ASTRAL_Q4_IDX_K16=1): astral_q4_idx_score_mma over f16 block keys (astral_q4_idx_blocks16): the same f16 key
-// tile, so the same bits as astral_q4_idx_score_mma on the f32 keys they were rounded from.
-extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma16(const float* __restrict__ qi, const __half* __restrict__ bkeys,
-                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                          unsigned t0, unsigned rows) { PDL_WAIT();
-    __shared__ __align__(16) __half qs[64 * IDXM_LD];
-    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
-    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
-    if (r0 >= rows) return;
-    const unsigned rn = min(64u, rows - r0);
-    const unsigned p0 = (unsigned)pos_p[0] + t0;
-    // The tile's last row sees the most blocks.
-    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
-    {
-        uint2 v[16];   // 4 f16 keys values each, already rounded as astral_q4_idx_score_mma rounds its f32 keys
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            v[i] = b0 + key < nbmax ? *reinterpret_cast<const uint2*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_uint2(0u, 0u);
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            *reinterpret_cast<uint2*>(ksm + key * IDXM_LD + c4 * 4u) = v[i];
-        }
-    }
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
-    float sum[8][4];
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
-    for (unsigned h = 0; h < ih; ++h) {
-        __syncthreads();   // the previous head's queries are consumed
-        {
-            float4 v[16];
-#pragma unroll
-            for (unsigned i = 0; i < 16u; ++i) {
-                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
-                v[i] = row < rn ? *reinterpret_cast<const float4*>(qi + ((u64)(t0 + r0 + row) * ih + h) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-#pragma unroll
-            for (unsigned i = 0; i < 16u; ++i) {
-                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
-                __half2* d = reinterpret_cast<__half2*>(qs + row * IDXM_LD + c4 * 4u);
-                d[0] = __floats2half2_rn(v[i].x, v[i].y);
-                d[1] = __floats2half2_rn(v[i].z, v[i].w);
-            }
-        }
-        __syncthreads();
-        float acc[8][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-#pragma unroll
-        for (unsigned k0 = 0; k0 < 128u; k0 += 16u) {
-            const __half* qa = qs + (warp * 16u + gq) * IDXM_LD + k0 + t4 * 2u;
-            const unsigned a[4] = {*reinterpret_cast<const unsigned*>(qa), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD),
-                                   *reinterpret_cast<const unsigned*>(qa + 8u), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD + 8u)};
-#pragma unroll
-            for (unsigned n = 0; n < 8u; ++n) {
-                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
-                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
-            }
-        }
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
-    }
-    const float scale = sqrtf((float)idim);
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-        for (unsigned e = 0; e < 4u; ++e) {
-            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
-            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
-        }
-}
-
-// L4 (opt-in ASTRAL_Q4_IDX_MMA3=1, with IDX_MMA): astral_q4_idx_score_mma with each warp's query fragments loaded from global memory
-// straight into registers (each value rounded to f16 as there, in the same fragment slot), so only the block keys go through shared
-// memory: no barrier between the heads (each warp takes its 16 rows through the heads on its own) and half the shared memory per
-// block (ncu7: 2 blocks per SM, stalled on the query loads between the barriers). The same products in the same order: the same
-// bits. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
-extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma3(const float* __restrict__ qi, const float* __restrict__ bkeys,
-                                                                           float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                           unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                           unsigned t0, unsigned rows) { PDL_WAIT();
-    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
-    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
-    if (r0 >= rows) return;
-    const unsigned rn = min(64u, rows - r0);
-    const unsigned p0 = (unsigned)pos_p[0] + t0;
-    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
-    {
-        float4 v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            v[i] = b0 + key < nbmax ? *reinterpret_cast<const float4*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
-            d[0] = __floats2half2_rn(v[i].x, v[i].y);
-            d[1] = __floats2half2_rn(v[i].z, v[i].w);
-        }
-    }
-    __syncthreads();
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
-    const unsigned ra = warp * 16u + gq, rb = ra + 8u;
-    if (warp * 16u >= rn) return;   // all of this warp's rows are past the tile (their scores are not stored)
-    float sum[8][4];
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
-    auto h2u = [](float2 f) {
-        const __half2 h = __floats2half2_rn(f.x, f.y);
-        return *reinterpret_cast<const unsigned*>(&h);
-    };
-    for (unsigned h = 0; h < ih; ++h) {
-        // Fragment slots of astral_q4_idx_score_mma: a[0] row ra, columns k0 + 2 t4 (+1); a[1] row rb; a[2] / a[3] 8 columns on.
-        const float* qa = qi + ((u64)(t0 + r0 + ra) * ih + h) * 128u + 2u * t4;
-        const float* qb = qi + ((u64)(t0 + r0 + rb) * ih + h) * 128u + 2u * t4;
-        const bool va = ra < rn, vb = rb < rn;
-        float2 fa[16], fb[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            fa[i] = va ? *reinterpret_cast<const float2*>(qa + 8u * i) : make_float2(0.f, 0.f);
-            fb[i] = vb ? *reinterpret_cast<const float2*>(qb + 8u * i) : make_float2(0.f, 0.f);
-        }
-        float acc[8][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-#pragma unroll
-        for (unsigned ks = 0; ks < 8u; ++ks) {
-            const unsigned a[4] = {h2u(fa[2u * ks]), h2u(fb[2u * ks]), h2u(fa[2u * ks + 1u]), h2u(fb[2u * ks + 1u])};
-#pragma unroll
-            for (unsigned n = 0; n < 8u; ++n) {
-                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + ks * 16u + t4 * 2u;
-                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
-            }
-        }
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
-    }
-    const float scale = sqrtf((float)idim);
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-        for (unsigned e = 0; e < 4u; ++e) {
-            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
-            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
-        }
-}
-
-// Q4-21 (opt-in ASTRAL_Q4_IDX_PF=1, with IDX_MMA): astral_q4_idx_score_mma with head h + 1's queries loaded into registers while
-// head h's products run (ncu7: 2 blocks per SM, issue every 5 cycles, stalled on the query loads between the barriers). The same
-// steps per score: the same bits. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
-extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma_pf(const float* __restrict__ qi, const float* __restrict__ bkeys,
-                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                          unsigned t0, unsigned rows) { PDL_WAIT();
-    __shared__ __align__(16) __half qs[64 * IDXM_LD];
-    __shared__ __align__(16) __half ksm[64 * IDXM_LD];
-    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
-    if (r0 >= rows) return;
-    const unsigned rn = min(64u, rows - r0);
-    const unsigned p0 = (unsigned)pos_p[0] + t0;
-    // The tile's last row sees the most blocks.
-    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
-    {
-        float4 v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            v[i] = b0 + key < nbmax ? *reinterpret_cast<const float4*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
-            __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
-            d[0] = __floats2half2_rn(v[i].x, v[i].y);
-            d[1] = __floats2half2_rn(v[i].z, v[i].w);
-        }
-    }
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
-    float sum[8][4];
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
-    float4 v[16];   // head h's queries, loaded during head h - 1's products
-    auto load_q = [&](unsigned h) {
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
-            v[i] = row < rn ? *reinterpret_cast<const float4*>(qi + ((u64)(t0 + r0 + row) * ih + h) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-    };
-    load_q(0u);
-    for (unsigned h = 0; h < ih; ++h) {
-        __syncthreads();   // the previous head's queries are consumed
-        {
-#pragma unroll
-            for (unsigned i = 0; i < 16u; ++i) {
-                const unsigned idx = threadIdx.x + 128u * i, row = idx >> 5, c4 = idx & 31u;
-                __half2* d = reinterpret_cast<__half2*>(qs + row * IDXM_LD + c4 * 4u);
-                d[0] = __floats2half2_rn(v[i].x, v[i].y);
-                d[1] = __floats2half2_rn(v[i].z, v[i].w);
-            }
-        }
-        __syncthreads();
-        if (h + 1u < ih) load_q(h + 1u);
-        float acc[8][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-#pragma unroll
-        for (unsigned k0 = 0; k0 < 128u; k0 += 16u) {
-            const __half* qa = qs + (warp * 16u + gq) * IDXM_LD + k0 + t4 * 2u;
-            const unsigned a[4] = {*reinterpret_cast<const unsigned*>(qa), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD),
-                                   *reinterpret_cast<const unsigned*>(qa + 8u), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD + 8u)};
-#pragma unroll
-            for (unsigned n = 0; n < 8u; ++n) {
-                const __half* kb = ksm + (n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
-                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
-            }
-        }
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
-    }
-    const float scale = sqrtf((float)idim);
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-        for (unsigned e = 0; e < 4u; ++e) {
-            const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
-            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
-        }
-}
-
-// Q4-21 (opt-in ASTRAL_Q4_IDX_MMA2=1, with IDX_MMA): astral_q4_idx_score_mma over 128 block keys per block, 8 warps: warps w
-// and w + 4 share the 16 query rows of w % 4 and take keys 0 - 63 / 64 - 127. Each head's queries are loaded once per 128 keys
-// instead of per 64 (about 24 instead of 40 L2 bytes per score). Every score is the same sequence of steps: the same bits.
-// grid = (ceil(nbmax / 128), ceil(rows / 64)), 256 threads, IDXM2_SMEM bytes of dynamic shared memory.
-#define IDXM2_SMEM ((64u + 128u) * IDXM_LD * 2u)
-extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_mma2(const float* __restrict__ qi, const float* __restrict__ bkeys,
-                                                                           float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                           unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                           unsigned t0, unsigned rows) { PDL_WAIT();
-    extern __shared__ __align__(16) unsigned char idxm2_smem[];
-    __half* qs = reinterpret_cast<__half*>(idxm2_smem);                     // 64 x IDXM_LD
-    __half* ksm = reinterpret_cast<__half*>(idxm2_smem) + 64u * IDXM_LD;   // 128 x IDXM_LD
-    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 128u;
-    if (r0 >= rows) return;
-    const unsigned rn = min(64u, rows - r0);
-    const unsigned p0 = (unsigned)pos_p[0] + t0;
-    if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
-    {
-        float4 v[16];
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 256u * i, key = idx >> 5, c4 = idx & 31u;
-            v[i] = b0 + key < nbmax ? *reinterpret_cast<const float4*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 16u; ++i) {
-            const unsigned idx = threadIdx.x + 256u * i, key = idx >> 5, c4 = idx & 31u;
-            __half2* d = reinterpret_cast<__half2*>(ksm + key * IDXM_LD + c4 * 4u);
-            d[0] = __floats2half2_rn(v[i].x, v[i].y);
-            d[1] = __floats2half2_rn(v[i].z, v[i].w);
-        }
-    }
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, gq = lane >> 2, t4 = lane & 3u;
-    const unsigned wr = warp & 3u, kh = (warp >> 2) * 64u;
-    float sum[8][4];
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
-    for (unsigned h = 0; h < ih; ++h) {
-        __syncthreads();   // the previous head's queries are consumed
-        {
-            float4 v[8];
-#pragma unroll
-            for (unsigned i = 0; i < 8u; ++i) {
-                const unsigned idx = threadIdx.x + 256u * i, row = idx >> 5, c4 = idx & 31u;
-                v[i] = row < rn ? *reinterpret_cast<const float4*>(qi + ((u64)(t0 + r0 + row) * ih + h) * 128u + c4 * 4u) : make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-#pragma unroll
-            for (unsigned i = 0; i < 8u; ++i) {
-                const unsigned idx = threadIdx.x + 256u * i, row = idx >> 5, c4 = idx & 31u;
-                __half2* d = reinterpret_cast<__half2*>(qs + row * IDXM_LD + c4 * 4u);
-                d[0] = __floats2half2_rn(v[i].x, v[i].y);
-                d[1] = __floats2half2_rn(v[i].z, v[i].w);
-            }
-        }
-        __syncthreads();
-        float acc[8][4];
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-#pragma unroll
-        for (unsigned k0 = 0; k0 < 128u; k0 += 16u) {
-            const __half* qa = qs + (wr * 16u + gq) * IDXM_LD + k0 + t4 * 2u;
-            const unsigned a[4] = {*reinterpret_cast<const unsigned*>(qa), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD),
-                                   *reinterpret_cast<const unsigned*>(qa + 8u), *reinterpret_cast<const unsigned*>(qa + 8u * IDXM_LD + 8u)};
-#pragma unroll
-            for (unsigned n = 0; n < 8u; ++n) {
-                const __half* kb = ksm + (kh + n * 8u + gq) * IDXM_LD + k0 + t4 * 2u;
-                q4_mma16816(acc[n], a, *reinterpret_cast<const unsigned*>(kb), *reinterpret_cast<const unsigned*>(kb + 8u));
-            }
-        }
-#pragma unroll
-        for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-            for (unsigned e = 0; e < 4u; ++e) sum[n][e] += fmaxf(acc[n][e], 0.0f);
-    }
-    const float scale = sqrtf((float)idim);
-#pragma unroll
-    for (unsigned n = 0; n < 8u; ++n)
-#pragma unroll
-        for (unsigned e = 0; e < 4u; ++e) {
-            const unsigned row = wr * 16u + gq + (e >> 1) * 8u, b = b0 + kh + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
-            if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
-        }
-}
-
 // grid = (heads, T), 256 threads.
 template <bool TB>
 __device__ __forceinline__ void astral_q4_attn_sparse_merge_b(const float* __restrict__ part, float* __restrict__ out, const int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c, unsigned capacity, unsigned max_splits) {
@@ -4061,49 +3654,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const 
         acc = fmaf(sigm(dot), nv[k], acc);
     }
     if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
-}
-
-// L1 (v3.0.421, ASTRAL_Q4_HC_MIX_MT=1): astral_q4_hc_mix_s4r256 for up to 8 tokens a block, grid (H / 8, ceil(T / 8)): each
-// warp's 32 up values are loaded once for all of the block's tokens (the per-token launch re-reads them per token); per token
-// the SiLU table, the dot products, sums and the mix of astral_q4_hc_mix_s4r256, so the same bits. 8 R floats of shared memory.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256_mt(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,
-                                                                             const u16* __restrict__ up, unsigned R, float* __restrict__ in,
-                                                                             float* __restrict__ inj, unsigned S, unsigned H, unsigned T) { PDL_WAIT();
-    extern __shared__ float a[];   // [8][R]
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    const unsigned i = blockIdx.x * 8u + warp;
-    const unsigned t0 = blockIdx.y * 8u, nt = min(8u, T - t0);
-    unsigned short wv[4][8];
-    if (i < H) {
-#pragma unroll
-        for (unsigned k = 0; k < 4u; ++k) {
-            const u16* row = up + ((u64)k * H + i) * 256u;
-#pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) wv[k][j] = __ldg(row + lane + 32u * j);
-        }
-    }
-    const float inv_s = 1.0f / (float)S;
-    for (unsigned tt = 0; tt < nt; ++tt) {
-        const float* d = dz + (u64)(t0 + tt) * dz_stride;
-        for (unsigned r = threadIdx.x; r < R; r += blockDim.x) a[tt * R + r] = silu(d[r] * inv_s);
-        if (inj && blockIdx.x == 0 && threadIdx.x < S) inj[(u64)(t0 + tt) * S + threadIdx.x] = 2.0f * sigm(d[R + threadIdx.x] * inv_s);
-    }
-    __syncthreads();
-    if (i >= H) return;
-    for (unsigned tt = 0; tt < nt; ++tt) {
-        const unsigned t = t0 + tt;
-        float acc = 0.0f;
-#pragma unroll
-        for (unsigned k = 0; k < 4u; ++k) {
-            const float nv = n[((u64)t * 4u + k) * H + i];
-            float dot = 0.0f;
-#pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) dot = fmaf(bf16f(wv[k][j]), a[tt * R + lane + 32u * j], dot);
-            dot = warp_sum(dot);
-            acc = fmaf(sigm(dot), nv, acc);
-        }
-        if (lane == 0) in[(u64)t * H + i] = acc * inv_s;
-    }
 }
 
 // L4 (v3.0.444, B class, ASTRAL_Q4_HC_MIX_TC=m): astral_q4_hc_mix_s4r256 for T <= 8 tokens on tensor cores. The dot products
@@ -5099,33 +4649,21 @@ extern "C" __global__ void astral_q4_div_u32(const unsigned* __restrict__ in, un
     if (i < n) out[i] = in[i] / d;
 }
 
-// ---------------------------------------------------------------------------------------------
-// L4 (opt-in ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1, B class): prefill launches on the lazy HC path keep the four residual streams x
-// in 16 bits (BF16 or f16) instead of f32. A kernel that reads x widens each value exactly; one that updates it computes in f32 as its
-// f32 form does and stores the value rounded to nearest even (f16: saturated at +-65504, window 26 measured |x| <= 2475; NaN kept),
-// and the 1 / rms it leaves (inv) sums the squares of the stored values, so the consumers normalise the streams they read. Decode and
-// verify launches keep f32 streams (the streams do not outlive a launch). Entry points: _b (BF16) and _h (f16).
-__device__ __forceinline__ u16 bf16_rn(float f) {
-    const unsigned u = __float_as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x40u);   // NaN stays a (quiet) NaN
-    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-struct SBf16 {
-    static __device__ __forceinline__ float ld(u16 v) { return bf16f(v); }
-    static __device__ __forceinline__ u16 st(float f) { return bf16_rn(f); }
-};
+// L4 (opt-in ASTRAL_Q4_PF_F16S=1, B class): prefill launches on the lazy HC path keep the four residual streams x in f16 instead of
+// f32. A kernel that reads x widens each value exactly; one that updates it computes in f32 as its f32 form does and stores the value
+// rounded to nearest even (saturated at +-65504, window 26 measured |x| <= 2475; NaN kept), and the 1 / rms it leaves (inv) sums the
+// squares of the stored values, so the consumers normalise the streams they read. Decode and verify launches keep f32 streams (the
+// streams do not outlive a launch). Entry points: _h.
 struct SF16 {
     static __device__ __forceinline__ float ld(u16 v) { return __half2float(__ushort_as_half(v)); }
     static __device__ __forceinline__ u16 st(float f) { return __half_as_ushort(__float2half_rn(f != f ? f : fminf(fmaxf(f, -65504.0f), 65504.0f))); }
 };
 #define S16_ENTRIES(NAME, PARAMS, ARGS)                                                                       \
-    extern "C" __global__ void NAME##_b PARAMS { PDL_WAIT(); NAME##_s<SBf16> ARGS; }                         \
     extern "C" __global__ void NAME##_h PARAMS { PDL_WAIT(); NAME##_s<SF16> ARGS; }
 #define S16_ENTRIES_LB(NAME, PARAMS, ARGS)                                                                    \
-    extern "C" __global__ void __launch_bounds__(256) NAME##_b PARAMS { PDL_WAIT(); NAME##_s<SBf16> ARGS; }  \
     extern "C" __global__ void __launch_bounds__(256) NAME##_h PARAMS { PDL_WAIT(); NAME##_s<SF16> ARGS; }
 
-// astral_q4_embed_streams into 16-bit streams (BF16: a copy of the rows).
+// astral_q4_embed_streams into f16 streams.
 template <class SF>
 __device__ __forceinline__ void astral_q4_embed_streams_s(const u16* __restrict__ e, u16* __restrict__ x, unsigned hidden, unsigned streams) {
     const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5232,13 +4770,9 @@ __device__ __forceinline__ void astral_q4_hc_inject_inv_2048_s(u16* __restrict__
 S16_ENTRIES_LB(astral_q4_hc_inject_inv_2048, (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
                (x, y, inj, inv, S, eps))
 
-// L4 (ASTRAL_Q4_PF_Y16=1, with PF_F16S): the routed experts' outputs y in f16 (the IQ t128wh down GEMM's), widened exactly as read.
-__device__ __forceinline__ float yld(float v) { return v; }
-__device__ __forceinline__ float yld(__half v) { return __half2float(v); }
-
-// astral_q4_moe_combine_inject_inv_2048 on 16-bit streams (YT: y's element type). grid = T, 256 threads.
-template <class SF, class YT = float>
-__device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __restrict__ x, const YT* __restrict__ y, const float* __restrict__ w,
+// astral_q4_moe_combine_inject_inv_2048 on 16-bit streams (f32 y). grid = T, 256 threads.
+template <class SF>
+__device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w,
                                                                         unsigned k, const float* __restrict__ sy, const float* __restrict__ sg,
                                                                         unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv,
                                                                         unsigned S, float eps) {
@@ -5248,9 +4782,9 @@ __device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __r
     for (unsigned j = 0; j < 8u; ++j) o[j] = 0.0f;
     for (unsigned e = 0; e < k; ++e) {
         const float we = w[(u64)t * k + e];
-        const YT* yr = y + ((u64)t * k + e) * 2048u;
+        const float* yr = y + ((u64)t * k + e) * 2048u;
 #pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yld(yr[threadIdx.x + 256u * j]), o[j]);
+        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yr[threadIdx.x + 256u * j], o[j]);
     }
     const float gs = sigm(sg[(u64)t * sg_stride]);
     const float* sr = sy + (u64)t * 2048u;
@@ -5276,22 +4810,6 @@ __device__ __forceinline__ void astral_q4_moe_combine_inject_inv_2048_s(u16* __r
 S16_ENTRIES_LB(astral_q4_moe_combine_inject_inv_2048,
                (u16* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy, const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps),
                (x, y, w, k, sy, sg, sg_stride, inj, inv, S, eps))
-// f16 streams with f16 y (ASTRAL_Q4_PF_F16S=1 + ASTRAL_Q4_PF_Y16=1).
-extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048_hy(
-    u16* __restrict__ x, const __half* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
-    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
-    astral_q4_moe_combine_inject_inv_2048_s<SF16, __half>(x, y, w, k, sy, sg, sg_stride, inj, inv, S, eps);
-}
-
-// astral_q4_moe_combine with f16 y (ASTRAL_Q4_PF_Y16=1, where the combine is not fused into the inject).
-extern "C" __global__ void astral_q4_moe_combine_y16(const __half* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
-                                                     const float* __restrict__ sg, unsigned sg_stride, float* __restrict__ out, unsigned dim) { PDL_WAIT();
-    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= dim) return;
-    float acc = 0.0f;
-    for (unsigned j = 0; j < k; ++j) acc = fmaf(w[(u64)t * k + j], __half2float(y[((u64)t * k + j) * dim + i]), acc);
-    out[(u64)t * dim + i] = fmaf(sigm(sg[(u64)t * sg_stride]), sy[(u64)t * dim + i], acc);
-}
 
 // ---------------------------------------------------------------------------------------------
 // KV-3 (ASTRAL_Q4_LAZY): the recurrent state of a verify. The state on the device is that before the rows the last commit kept; a verify

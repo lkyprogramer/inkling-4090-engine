@@ -14,8 +14,8 @@ fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
 }
 
-/// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): whether residual-stream values of type `T` are 16-bit (BF16 or f16) rather than f32.
-fn bf16_streams<T>(what: &str) -> Result<bool> {
+/// L4 (`ASTRAL_Q4_PF_F16S`): whether residual-stream values of type `T` are f16 rather than f32.
+fn f16_streams<T>(what: &str) -> Result<bool> {
     match std::mem::size_of::<T>() {
         4 => Ok(false),
         2 => Ok(true),
@@ -54,8 +54,6 @@ pub const IDX_RT_SMEM: u32 = 48 << 10;
 /// Q4-21: [`Qwen4Ops::idx_select`]'s group multiple under `ASTRAL_Q4_IDX_G=1`: two 64-row score tiles, and one top-k block per
 /// SM of a 128-SM part (RTX 4090).
 pub const IDX_G: u32 = 128;
-/// Q4-21: dynamic shared memory of `astral_q4_idx_score_mma2`: 64 query rows and 128 block keys of 136 f16.
-const IDXM2_SMEM: u32 = (64 + 128) * 136 * 2;
 /// Q4-21 (`ASTRAL_Q4_TOPK_SEG`): scores per segment, the most candidates the merge holds (keys and indexes in shared memory),
 /// and the largest group it takes.
 pub(crate) const TOPK_SEG_S: u32 = 4096;
@@ -71,9 +69,9 @@ pub fn sample_sel_scratch(rows: usize) -> usize {
 }
 pub(crate) const TOPK_SEG_CAP: u32 = 8192;
 const TOPK_SEG_ROWS: u32 = 16;
-/// L4 (`ASTRAL_Q4_TOPK4`): dynamic shared memory of `astral_q4_idx_topk4`: 8,192 histogram bins and 8,192 candidate keys and
+/// L4 (`ASTRAL_Q4_TOPK5`): dynamic shared memory of `astral_q4_idx_topk5`: 8,192 histogram bins and 8,192 candidate keys and
 /// indexes (u32 each).
-const TOPK4_SMEM: u32 = (8192 + 2 * 8192) * 4;
+const TOPK5_SMEM: u32 = (8192 + 2 * 8192) * 4;
 
 /// Gate of the GDN output norm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,26 +120,6 @@ pub struct Qwen4Ops {
     /// Q4-21: `astral_q4_idx_score_mma` and whether launches of more than 16 tokens score through it (`ASTRAL_Q4_IDX_MMA=1`, opt-in).
     idx_score_mma: Function,
     idx_mma: bool,
-    /// Q4-21: `astral_q4_idx_score_mma2` (128 block keys per block, the same bits) and whether `idx_select` scores through it in
-    /// place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_MMA2=1`, opt-in; [`Qwen4Ops::set_idx_mma2`]).
-    idx_score_mma2: Function,
-    idx_mma2: bool,
-    /// Q4-21: `astral_q4_idx_score_mma_pf` (the next head's queries loaded during this head's products, the same bits) and whether
-    /// `idx_select` scores through it in place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_PF=1`, opt-in; [`Qwen4Ops::set_idx_pf`]).
-    idx_score_mma_pf: Function,
-    idx_pf: bool,
-    /// L4: `astral_q4_idx_score_mma3` (each warp's query fragments in registers, no barrier between the heads, the same bits) and
-    /// whether `idx_select` scores through it in place of `astral_q4_idx_score_mma` (`ASTRAL_Q4_IDX_MMA3=1`, opt-in;
-    /// [`Qwen4Ops::set_idx_mma3`]).
-    idx_score_mma3: Function,
-    idx_mma3: bool,
-    /// L4 (v3.0.448, B class): block keys stored as f16 (`ASTRAL_Q4_IDX_K16=1`, opt-in; [`Qwen4Ops::set_idx_k16`]) for indexers of
-    /// 128-value keys and 1, 2 or 4 heads: `astral_q4_idx_blocks16` writes them, `astral_q4_idx_score_rt16` / `_mma16` read them.
-    /// The block key buffer keeps its f32 length; the f16 keys take its first half.
-    idx_blocks16: Function,
-    idx_score_rt16: Function,
-    idx_score_mma16: Function,
-    idx_k16: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
     /// (`ASTRAL_Q4_TOPK2=1`, opt-in; [`Qwen4Ops::set_topk2`]).
@@ -151,12 +129,8 @@ pub struct Qwen4Ops {
     /// two passes) and whether `idx_select` uses it (`ASTRAL_Q4_TOPK3=1`, opt-in, before topk2; [`Qwen4Ops::set_topk3`]).
     idx_topk3: Function,
     topk3: bool,
-    /// L4: `astral_q4_idx_topk4` (the same output from two reads of the row when the selected 13-bit bin fits shared memory) and
-    /// whether `idx_select` uses it in place of topk3 (`ASTRAL_Q4_TOPK4=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk4`]).
-    idx_topk4: Function,
-    topk4: bool,
-    /// L4: `astral_q4_idx_topk5` (topk4 that first bounds the K-th largest key from a sample of the row; the same output) and whether
-    /// `idx_select` uses it in place of topk3 / topk4 (`ASTRAL_Q4_TOPK5=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk5`]).
+    /// L4: `astral_q4_idx_topk5` (the same output from two reads of the row when the selected 13-bit bin fits shared memory, after bounding the K-th largest key from a sample of the row) and whether
+    /// `idx_select` uses it in place of topk3 (`ASTRAL_Q4_TOPK5=1`, opt-in, with TOPK3; [`Qwen4Ops::set_topk5`]).
     idx_topk5: Function,
     topk5: bool,
     /// Q4-21 (`ASTRAL_Q4_TOPK_SEG=1`, with TOPK3): `astral_q4_idx_topk_seg` + `_merge`, the kept blocks of small groups (decode,
@@ -238,31 +212,22 @@ pub struct Qwen4Ops {
     hc_inject_inv_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): `astral_q4_moe_combine_inject_inv_2048` ([`Qwen4Ops::moe_combine_inject_inv`]).
     moe_combine_inject_inv_2048: Function,
-    /// L4 (`ASTRAL_Q4_PF_BF16S` / `ASTRAL_Q4_PF_F16S`): the forms on 16-bit residual streams of embed_streams, rms_groups_2048,
-    /// ple_gate, add, hc_inject, hc_inject_inv_2048 and moe_combine_inject_inv_2048, `[_b (BF16), _h (f16)]` (taken by the wrappers below
-    /// when the stream buffer holds u16, in the format of [`Qwen4Ops::set_stream_f16`]).
-    embed_streams_b: [Function; 2],
-    rms_groups_2048_b: [Function; 2],
-    ple_gate_b: [Function; 2],
-    add_b: [Function; 2],
-    hc_inject_b: [Function; 2],
-    hc_inject_inv_2048_b: [Function; 2],
-    moe_combine_inject_inv_2048_b: [Function; 2],
-    /// L4 (`ASTRAL_Q4_PF_Y16`): with y in f16 (u16): `astral_q4_moe_combine_inject_inv_2048_hy` (f16 streams) and
-    /// `astral_q4_moe_combine_y16`.
-    moe_combine_inject_inv_2048_hy: Function,
-    moe_combine_y16: Function,
-    stream_f16: bool,
+    /// L4 (`ASTRAL_Q4_PF_F16S`): the forms on f16 residual streams of embed_streams, rms_groups_2048, ple_gate, add, hc_inject,
+    /// hc_inject_inv_2048 and moe_combine_inject_inv_2048 (taken by the wrappers below when the stream buffer holds u16).
+    embed_streams_h: Function,
+    rms_groups_2048_h: Function,
+    ple_gate_h: Function,
+    add_h: Function,
+    hc_inject_h: Function,
+    hc_inject_inv_2048_h: Function,
+    moe_combine_inject_inv_2048_h: Function,
     /// Q4-21 (`ASTRAL_Q4_PREQ`): `astral_q4_gated_norm_q8` / `astral_q4_mul_sigmoid_q8`, quantising into the next GEMM's activations.
     gated_norm_q8: Function,
     mul_sigmoid_q8: Function,
     hc_mix_s4r256: Function,
-    /// L1 (v3.0.421, `ASTRAL_Q4_HC_MIX_MT=1`, with fast_small): `astral_q4_hc_mix_s4r256_mt`, up to 8 tokens a block (the same bits).
-    hc_mix_s4r256_mt: Function,
     /// L4 (v3.0.444, B class, `ASTRAL_Q4_HC_MIX_TC=m`): `astral_q4_hc_mix_s4r256_tc` for more than m and at most 8 tokens.
     hc_mix_s4r256_tc: Function,
     hc_mix_tc_min: u32,
-    hc_mix_mt: bool,
     router_r: [Function; 3],
     fast_small: bool,
     /// L1 (v3.0.425, `ASTRAL_Q4_ROUTER_FUSE=1`, with fast_small): `astral_q4_router_fused_r{4,8,16}`; [`Qwen4Ops::router_fused`].
@@ -340,35 +305,15 @@ impl Qwen4Ops {
             idx_score_rt: f("astral_q4_idx_score_rt")?,
             idx_score_mma: f("astral_q4_idx_score_mma")?,
             idx_mma: false,
-            idx_score_mma2: {
-                let x = f("astral_q4_idx_score_mma2")?;
-                x.set_max_dynamic_shared(IDXM2_SMEM)?;
-                x
-            },
-            idx_mma2: false,
-            idx_score_mma_pf: f("astral_q4_idx_score_mma_pf")?,
-            idx_score_mma3: f("astral_q4_idx_score_mma3")?,
-            idx_mma3: false,
-            idx_blocks16: f("astral_q4_idx_blocks16")?,
-            idx_score_rt16: f("astral_q4_idx_score_rt16")?,
-            idx_score_mma16: f("astral_q4_idx_score_mma16")?,
-            idx_k16: false,
-            idx_pf: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
             idx_topk2: f("astral_q4_idx_topk2")?,
             topk2: false,
             idx_topk3: f("astral_q4_idx_topk3")?,
             topk3: false,
-            idx_topk4: {
-                let x = f("astral_q4_idx_topk4")?;
-                x.set_max_dynamic_shared(TOPK4_SMEM)?;
-                x
-            },
-            topk4: false,
             idx_topk5: {
                 let x = f("astral_q4_idx_topk5")?;
-                x.set_max_dynamic_shared(TOPK4_SMEM)?;
+                x.set_max_dynamic_shared(TOPK5_SMEM)?;
                 x
             },
             topk5: false,
@@ -431,23 +376,18 @@ impl Qwen4Ops {
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
             moe_combine_inject_inv_2048: f("astral_q4_moe_combine_inject_inv_2048")?,
-            embed_streams_b: [f("astral_q4_embed_streams_b")?, f("astral_q4_embed_streams_h")?],
-            rms_groups_2048_b: [f("astral_q4_rms_groups_2048_b")?, f("astral_q4_rms_groups_2048_h")?],
-            ple_gate_b: [f("astral_q4_ple_gate_b")?, f("astral_q4_ple_gate_h")?],
-            add_b: [f("astral_q4_add_b")?, f("astral_q4_add_h")?],
-            hc_inject_b: [f("astral_q4_hc_inject_b")?, f("astral_q4_hc_inject_h")?],
-            hc_inject_inv_2048_b: [f("astral_q4_hc_inject_inv_2048_b")?, f("astral_q4_hc_inject_inv_2048_h")?],
-            moe_combine_inject_inv_2048_b: [f("astral_q4_moe_combine_inject_inv_2048_b")?, f("astral_q4_moe_combine_inject_inv_2048_h")?],
-            moe_combine_inject_inv_2048_hy: f("astral_q4_moe_combine_inject_inv_2048_hy")?,
-            moe_combine_y16: f("astral_q4_moe_combine_y16")?,
-            stream_f16: matches!(astral_core::settings::var("ASTRAL_Q4_PF_F16S").as_deref(), Ok("1")),
+            embed_streams_h: f("astral_q4_embed_streams_h")?,
+            rms_groups_2048_h: f("astral_q4_rms_groups_2048_h")?,
+            ple_gate_h: f("astral_q4_ple_gate_h")?,
+            add_h: f("astral_q4_add_h")?,
+            hc_inject_h: f("astral_q4_hc_inject_h")?,
+            hc_inject_inv_2048_h: f("astral_q4_hc_inject_inv_2048_h")?,
+            moe_combine_inject_inv_2048_h: f("astral_q4_moe_combine_inject_inv_2048_h")?,
             gated_norm_q8: f("astral_q4_gated_norm_q8")?,
             mul_sigmoid_q8: f("astral_q4_mul_sigmoid_q8")?,
             hc_mix_s4r256: f("astral_q4_hc_mix_s4r256")?,
-            hc_mix_s4r256_mt: f("astral_q4_hc_mix_s4r256_mt")?,
             hc_mix_s4r256_tc: f("astral_q4_hc_mix_s4r256_tc")?,
             hc_mix_tc_min: astral_core::settings::var("ASTRAL_Q4_HC_MIX_TC").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
-            hc_mix_mt: matches!(astral_core::settings::var("ASTRAL_Q4_HC_MIX_MT").as_deref(), Ok("1")),
             router_r: [f("astral_q4_router_r4")?, f("astral_q4_router_r8")?, f("astral_q4_router_r16")?],
             fast_small: false,
             router_fused: [
@@ -506,34 +446,6 @@ impl Qwen4Ops {
             Some(v) if v == "0" => q.topk2 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK2={}: want 0 or 1", v.to_string_lossy()))),
         }
-        // Q4-21 (default off): ASTRAL_Q4_IDX_MMA2=1 scores 128 block keys per block (with IDX_MMA; the same bits).
-        match astral_core::settings::var_os("ASTRAL_Q4_IDX_MMA2") {
-            None => {}
-            Some(v) if v == "1" => q.idx_mma2 = true,
-            Some(v) if v == "0" => q.idx_mma2 = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA2={}: want 0 or 1", v.to_string_lossy()))),
-        }
-        // Q4-21 (default off): ASTRAL_Q4_IDX_PF=1 prefetches the next head's queries in the tensor-core scores (the same bits).
-        match astral_core::settings::var_os("ASTRAL_Q4_IDX_PF") {
-            None => {}
-            Some(v) if v == "1" => q.idx_pf = true,
-            Some(v) if v == "0" => q.idx_pf = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_PF={}: want 0 or 1", v.to_string_lossy()))),
-        }
-        // L4 (default off): ASTRAL_Q4_IDX_MMA3=1 scores with the query fragments in registers (the same bits).
-        match astral_core::settings::var_os("ASTRAL_Q4_IDX_MMA3") {
-            None => {}
-            Some(v) if v == "1" => q.idx_mma3 = true,
-            Some(v) if v == "0" => q.idx_mma3 = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_MMA3={}: want 0 or 1", v.to_string_lossy()))),
-        }
-        // L4 (default off, B class): ASTRAL_Q4_IDX_K16=1 stores the indexer's block keys as f16 (see `idx_k16`).
-        match astral_core::settings::var_os("ASTRAL_Q4_IDX_K16") {
-            None => {}
-            Some(v) if v == "1" => q.idx_k16 = true,
-            Some(v) if v == "0" => q.idx_k16 = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_IDX_K16={}: want 0 or 1", v.to_string_lossy()))),
-        }
         // Q4-21 (default off): ASTRAL_Q4_TOPK3=1 selects the kept blocks with astral_q4_idx_topk3 (the same output).
         match astral_core::settings::var_os("ASTRAL_Q4_TOPK3") {
             None => {}
@@ -547,13 +459,6 @@ impl Qwen4Ops {
             Some(v) if v == "1" => q.topk5 = true,
             Some(v) if v == "0" => q.topk5 = false,
             Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK5={}: want 0 or 1", v.to_string_lossy()))),
-        }
-        // L4 (default off): ASTRAL_Q4_TOPK4=1 (with TOPK3) selects them with astral_q4_idx_topk4 (the same output).
-        match astral_core::settings::var_os("ASTRAL_Q4_TOPK4") {
-            None => {}
-            Some(v) if v == "1" => q.topk4 = true,
-            Some(v) if v == "0" => q.topk4 = false,
-            Some(v) => return Err(invalid(format!("ASTRAL_Q4_TOPK4={}: want 0 or 1", v.to_string_lossy()))),
         }
         // Q4-21 (default off): ASTRAL_Q4_ARGMAX_MB=1 picks the greedy choice over many blocks per row (the same choice).
         match astral_core::settings::var_os("ASTRAL_Q4_ARGMAX_MB") {
@@ -638,14 +543,8 @@ impl Qwen4Ops {
         self.topk3 = on;
     }
 
-    /// L4: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk4` (the same kept blocks and counts)
-    /// where it would take `astral_q4_idx_topk3`.
-    pub fn set_topk4(&mut self, on: bool) {
-        self.topk4 = on;
-    }
-
     /// L4: with `on` (and topk3) [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk5` (the same kept blocks and counts)
-    /// where it would take `astral_q4_idx_topk3` or topk4.
+    /// where it would take `astral_q4_idx_topk3`.
     pub fn set_topk5(&mut self, on: bool) {
         self.topk5 = on;
     }
@@ -654,34 +553,6 @@ impl Qwen4Ops {
     /// by `astral_q4_idx_topk_seg` and `_merge` (the same kept blocks and counts).
     pub fn set_topk_seg(&mut self, on: bool) {
         self.topk_seg = on;
-    }
-
-    /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`]) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma2`.
-    pub fn set_idx_mma2(&mut self, on: bool) {
-        self.idx_mma2 = on;
-    }
-
-    /// Q4-21: with `on` (and [`Qwen4Ops::set_idx_mma`], without mma2) [`Qwen4Ops::idx_select`] scores through
-    /// `astral_q4_idx_score_mma_pf`.
-    pub fn set_idx_pf(&mut self, on: bool) {
-        self.idx_pf = on;
-    }
-
-    /// L4: with `on` (and [`Qwen4Ops::set_idx_mma`], not mma2) [`Qwen4Ops::idx_select`] scores through `astral_q4_idx_score_mma3`.
-    pub fn set_idx_mma3(&mut self, on: bool) {
-        self.idx_mma3 = on;
-    }
-
-    /// L4 (v3.0.448): with `on` [`Qwen4Ops::idx_prep`] stores block keys as f16 and [`Qwen4Ops::idx_select`] reads them so, for
-    /// 128-value keys and 1, 2 or 4 heads. Set it before a session's first launch: the stored keys follow it.
-    pub fn set_idx_k16(&mut self, on: bool) {
-        self.idx_k16 = on;
-    }
-
-    /// L4 (v3.0.448): whether block keys of this indexer shape are f16 (`ASTRAL_Q4_IDX_K16`); independent of the other score
-    /// switches, so writer and readers always agree.
-    fn k16(&self, ih: u32, idim: u32) -> bool {
-        self.idx_k16 && idim == 128 && matches!(ih, 1 | 2 | 4)
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] scores launches of more than 16 tokens through `astral_q4_idx_score_mma`.
@@ -731,14 +602,14 @@ impl Qwen4Ops {
         Self::go(&self.read_ahead, stream, Self::cfg((grid, 1, 1), 128, 0), &mut p)
     }
 
-    /// `x += y` over `n` floats (L4: `x` 16-bit streams, rounded to nearest even, when it holds u16).
+    /// `x += y` over `n` floats (L4: `x` f16 streams, rounded to nearest even, when it holds u16).
     pub fn add<T: DeviceCopy>(&self, s: &Stream, x: &mut impl DevMut<T>, y: &impl Dev<f32>, n: usize) -> Result<()> {
-        let xb = bf16_streams::<T>("add")?;
+        let xb = f16_streams::<T>("add")?;
         need("add x", x.dlen(), n)?;
         need("add y", y.dlen(), n)?;
         let (mut px, mut py, mut nn) = (x.dptr(), y.dptr(), n as u64);
         let mut p = [param(&mut px), param(&mut py), param(&mut nn)];
-        Self::go(if xb { &self.add_b[usize::from(self.stream_f16)] } else { &self.add }, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.add_h } else { &self.add }, s, Self::cfg((grid1(n as u64), 1, 1), 256, 0), &mut p)
     }
 
     /// L4 (`ASTRAL_Q4_SNAP_BATCH=1`): the `n` chunks listed in `desc` (`[n][dst, src, 16-byte units]`, 16-byte aligned), one per block.
@@ -851,19 +722,19 @@ impl Qwen4Ops {
     }
 
     /// BF16 embedding rows `e` (`[t][hidden]`) repeated into `streams` streams of `x`.
-    /// L4: 16-bit streams (BF16: a copy of the rows) when `x` holds u16.
+    /// L4: f16 streams when `x` holds u16.
     pub fn embed_streams<T: DeviceCopy>(&self, s: &Stream, e: &impl Dev<u16>, x: &mut impl DevMut<T>, hidden: u32, streams: u32, ntok: u32) -> Result<()> {
-        let xb = bf16_streams::<T>("embed_streams")?;
+        let xb = f16_streams::<T>("embed_streams")?;
         need("embed rows", e.dlen(), (ntok * hidden) as usize)?;
         need("embed streams", x.dlen(), (ntok * streams * hidden) as usize)?;
         let (mut pe, mut px, mut h, mut st) = (e.dptr(), x.dptr(), hidden, streams);
         let mut p = [param(&mut pe), param(&mut px), param(&mut h), param(&mut st)];
-        Self::go(if xb { &self.embed_streams_b[usize::from(self.stream_f16)] } else { &self.embed_streams }, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.embed_streams_h } else { &self.embed_streams }, s, Self::cfg((hidden.div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
 
     /// RMSNorm of every `group` values of the first `groups * group` of each row (`x_stride`,
     /// `y_stride` apart), scaled by `w[(column) % w.len()]` (`1 + w` already applied).
-    /// L4: `x` 16-bit streams when it holds u16 (only the 2048-wide kernel of `fast_small` has that form).
+    /// L4: `x` f16 streams when it holds u16 (only the 2048-wide kernel of `fast_small` has that form).
     #[allow(clippy::too_many_arguments)]
     pub fn rms_groups<T: DeviceCopy>(
         &self,
@@ -878,9 +749,9 @@ impl Qwen4Ops {
         eps: f32,
         ntok: u32,
     ) -> Result<()> {
-        let xb = bf16_streams::<T>("rms_groups")?;
+        let xb = f16_streams::<T>("rms_groups")?;
         if xb && !(self.fast_small && group == 2048) {
-            return Err(invalid(format!("qwen4 rms_groups: 16-bit streams need the 2048-wide kernel (group {group})")));
+            return Err(invalid(format!("qwen4 rms_groups: f16 streams need the 2048-wide kernel (group {group})")));
         }
         let width = (group * groups) as usize;
         if ntok == 0 || group == 0 || groups == 0 || x_stride < width || y_stride < width || w.dlen() == 0 || !width.is_multiple_of(w.dlen()) {
@@ -892,7 +763,7 @@ impl Qwen4Ops {
         let (mut px, mut xs, mut pw, mut wp, mut py, mut ys, mut g, mut e) = (x.dptr(), x_stride as u32, w.dptr(), w.dlen() as u32, y.dptr(), y_stride as u32, group, eps);
         let mut p = [param(&mut px), param(&mut xs), param(&mut pw), param(&mut wp), param(&mut py), param(&mut ys), param(&mut g), param(&mut e)];
         let f = if xb {
-            &self.rms_groups_2048_b[usize::from(self.stream_f16)]
+            &self.rms_groups_2048_h
         } else if self.fast_small && group == 2048 {
             &self.rms_groups_2048
         } else {
@@ -946,10 +817,6 @@ impl Qwen4Ops {
         if self.hc_tile && ntok > HC_TILE_MIN_T && lowrank <= HC_TILE_MAX_R && hidden.is_multiple_of(16) {
             let cfg = Self::cfg((hidden / 16, ntok.div_ceil(HC_TT), 1), 256, 4 * HC_TT * lowrank);
             return Self::go(&self.hc_mix_tiled, s, cfg, &mut p);
-        }
-        if self.fast_small && self.hc_mix_mt && streams == 4 && lowrank == 256 && ntok > 1 {
-            // L1: up to 8 tokens a block, each warp's up values loaded once (the same bits as the per-token launch).
-            return Self::go(&self.hc_mix_s4r256_mt, s, Self::cfg((hidden / 8, ntok.div_ceil(8), 1), 256, 4 * lowrank * 8), &mut p);
         }
         let f = if self.fast_small && streams == 4 && lowrank == 256 { &self.hc_mix_s4r256 } else { &self.hc_mix };
         Self::go(f, s, Self::cfg((hidden / 8, ntok, 1), 256, 4 * lowrank), &mut p[..9])
@@ -1067,22 +934,21 @@ impl Qwen4Ops {
         need("inject y", y.dlen(), nt * hidden as usize)?;
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         need("inject inv", inv.dlen(), nt * streams as usize)?;
-        let xb = bf16_streams::<T>("hc_inject_inv")?;
+        let xb = f16_streams::<T>("hc_inject_inv")?;
         let (mut px, mut py, mut pj, mut pi, mut st, mut e) = (x.dptr(), y.dptr(), inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
-        Self::go(if xb { &self.hc_inject_inv_2048_b[usize::from(self.stream_f16)] } else { &self.hc_inject_inv_2048 }, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
+        Self::go(if xb { &self.hc_inject_inv_2048_h } else { &self.hc_inject_inv_2048 }, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
         Ok(true)
     }
 
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): [`Qwen4Ops::moe_combine`] into a row that is never stored, then [`Qwen4Ops::hc_inject_inv`] of it,
     /// in one kernel (one block per token): the same bits. Returns false, launching nothing, where `hc_inject_inv` would.
-    /// L4: `y` f16 when it holds u16 (`ASTRAL_Q4_PF_Y16`, with f16 streams only).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine_inject_inv<T: DeviceCopy, Y: DeviceCopy>(
+    pub fn moe_combine_inject_inv<T: DeviceCopy>(
         &self,
         s: &Stream,
         x: &mut impl DevMut<T>,
-        y: &impl Dev<Y>,
+        y: &impl Dev<f32>,
         w: &impl Dev<f32>,
         k: u32,
         sy: &impl Dev<f32>,
@@ -1112,20 +978,10 @@ impl Qwen4Ops {
         let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
         let (mut pj, mut pi, mut st, mut e) = (inj.dptr(), inv.dptr(), streams, eps);
         let mut p = [param(&mut px), param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut pj), param(&mut pi), param(&mut st), param(&mut e)];
-        let f = match (bf16_streams::<T>("moe_combine_inject_inv")?, bf16_streams::<Y>("moe_combine_inject_inv y")?) {
-            (true, true) if self.stream_f16 => &self.moe_combine_inject_inv_2048_hy,
-            (_, true) => return Err(invalid("qwen4 moe_combine_inject_inv: f16 y needs f16 streams".into())),
-            (true, false) => &self.moe_combine_inject_inv_2048_b[usize::from(self.stream_f16)],
-            (false, false) => &self.moe_combine_inject_inv_2048,
-        };
+        let xb = f16_streams::<T>("moe_combine_inject_inv")?;
+        let f = if xb { &self.moe_combine_inject_inv_2048_h } else { &self.moe_combine_inject_inv_2048 };
         Self::go(f, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
         Ok(true)
-    }
-
-    /// L1 (v3.0.421): with `on` (and fast_small) [`Qwen4Ops::hc_mix`] of 2 or more tokens at 4 streams, rank 256 runs
-    /// `astral_q4_hc_mix_s4r256_mt` (`ASTRAL_Q4_HC_MIX_MT=1`): the same bits.
-    pub fn set_hc_mix_mt(&mut self, on: bool) {
-        self.hc_mix_mt = on;
     }
 
     /// L4 (v3.0.444, `ASTRAL_Q4_HC_MIX_TC`): [`Qwen4Ops::hc_mix`] of more than `m` and at most 8 tokens through
@@ -1144,32 +1000,22 @@ impl Qwen4Ops {
         self.fast_small = on;
     }
 
-    /// The [`Qwen4Ops::set_fast_small`] setting (L4: the 16-bit-stream kernels exist only in its 2048-wide forms).
+    /// The [`Qwen4Ops::set_fast_small`] setting (L4: the f16-stream kernels exist only in its 2048-wide forms).
     pub fn fast_small(&self) -> bool {
         self.fast_small
-    }
-
-    /// L4: whether u16 residual streams hold f16 (`ASTRAL_Q4_PF_F16S=1`) rather than BF16 values.
-    pub fn set_stream_f16(&mut self, on: bool) {
-        self.stream_f16 = on;
-    }
-
-    /// The [`Qwen4Ops::set_stream_f16`] setting.
-    pub fn stream_f16(&self) -> bool {
-        self.stream_f16
     }
 
     /// `x[t][k][i] += y[t][i] * inj[t][k]`.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_inject<T: DeviceCopy>(&self, s: &Stream, x: &mut impl DevMut<T>, y: &impl Dev<f32>, inj: &impl Dev<f32>, streams: u32, hidden: u32, ntok: u32) -> Result<()> {
-        let xb = bf16_streams::<T>("hc_inject")?;
+        let xb = f16_streams::<T>("hc_inject")?;
         let nt = ntok as usize;
         need("inject x", x.dlen(), nt * (streams * hidden) as usize)?;
         need("inject y", y.dlen(), nt * hidden as usize)?;
         need("inject scales", inj.dlen(), nt * streams as usize)?;
         let (mut px, mut py, mut pj, mut st, mut h) = (x.dptr(), y.dptr(), inj.dptr(), streams, hidden);
         let mut p = [param(&mut px), param(&mut py), param(&mut pj), param(&mut st), param(&mut h)];
-        Self::go(if xb { &self.hc_inject_b[usize::from(self.stream_f16)] } else { &self.hc_inject }, s, Self::cfg(((streams * hidden).div_ceil(256), ntok, 1), 256, 0), &mut p)
+        Self::go(if xb { &self.hc_inject_h } else { &self.hc_inject }, s, Self::cfg(((streams * hidden).div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
 
     /// FP8 E4M3 bytes to f32 times `scale` (`n` values).
@@ -1216,7 +1062,7 @@ impl Qwen4Ops {
         let (mut pk, mut px, mut pv, mut pnk, mut pnq, mut pnc, mut pg, mut pl, mut st, mut h, mut e) =
             (key.dptr(), x.dptr(), value.dptr(), nk.dptr(), nq.dptr(), nc.dptr(), gated.dptr(), line.dptr(), streams, hidden, eps);
         let mut p = [param(&mut pk), param(&mut px), param(&mut pv), param(&mut pnk), param(&mut pnq), param(&mut pnc), param(&mut pg), param(&mut pl), param(&mut st), param(&mut h), param(&mut e)];
-        let f = if bf16_streams::<T>("ple_gate")? { &self.ple_gate_b[usize::from(self.stream_f16)] } else { &self.ple_gate };
+        let f = if f16_streams::<T>("ple_gate")? { &self.ple_gate_h } else { &self.ple_gate };
         Self::go(f, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)
     }
 
@@ -1404,9 +1250,7 @@ impl Qwen4Ops {
         Self::go(&self.idx_store, s, Self::cfg((ih + 1, ntok, 1), idim, 0), &mut p)?;
         let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e, mut rg) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps, ring);
         let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e), param(&mut rg)];
-        // L4 (ASTRAL_Q4_IDX_K16): the f16 block keys (the same keys rounded, in the buffer's first half).
-        let blocks = if self.k16(ih, idim) { &self.idx_blocks16 } else { &self.idx_blocks };
-        Self::go(blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
+        Self::go(&self.idx_blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
     }
 
     /// Block scores and the kept blocks of every query (`kept`: `[t][k]`, ascending; `nkept`:
@@ -1445,10 +1289,7 @@ impl Qwen4Ops {
         let rows = if self.idx_g && rows > IDX_G { rows - rows % IDX_G } else { rows };
         // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
         let row_bytes = 4 * ih * idim;
-        // L4 (ASTRAL_Q4_IDX_K16): f16 keys are read only by astral_q4_idx_score_rt16 and (IDX_MMA) _mma16, whatever IDX_ROWS / MMA2 /
-        // MMA3 / PF say.
-        let k16 = self.k16(ih, idim);
-        let rt = if (self.idx_rows || k16) && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
+        let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
@@ -1456,26 +1297,12 @@ impl Qwen4Ops {
             if self.idx_mma && idim == 128 && ntok > 16 {
                 let mut gr = g;
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr)];
-                if k16 {
-                    Self::go(&self.idx_score_mma16, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
-                } else if self.idx_mma2 {
-                    Self::go(&self.idx_score_mma2, s, Self::cfg((nbmax.div_ceil(128), g.div_ceil(64), 1), 256, IDXM2_SMEM), &mut p)?;
-                } else {
-                    let k = if self.idx_mma3 {
-                        &self.idx_score_mma3
-                    } else if self.idx_pf {
-                        &self.idx_score_mma_pf
-                    } else {
-                        &self.idx_score_mma
-                    };
-                    Self::go(k, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
-                }
+                Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
             } else if rt > 0 {
                 let (mut gr, mut rr) = (g, rt);
                 let mut p =
                     [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
-                let f = if k16 { &self.idx_score_rt16 } else { &self.idx_score_rt };
-                Self::go(f, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
+                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
             } else {
                 let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
                 Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;
@@ -1510,9 +1337,7 @@ impl Qwen4Ops {
                 continue;
             }
             let (sel, smem) = if self.topk3 && self.topk5 {
-                (&self.idx_topk5, TOPK4_SMEM)
-            } else if self.topk3 && self.topk4 {
-                (&self.idx_topk4, TOPK4_SMEM)
+                (&self.idx_topk5, TOPK5_SMEM)
             } else if self.topk3 {
                 (&self.idx_topk3, 0)
             } else if self.topk2 {
@@ -1964,12 +1789,12 @@ impl Qwen4Ops {
         Self::go(&self.swiglu, s, Self::cfg((n.div_ceil(256), rows, 1), 256, 0), &mut p)
     }
 
-    /// `out[t] = sum_j w[t][j] y[t k + j] + sigmoid(sg[t * sg_stride]) sy[t]` (L4: `y` f16 when it holds u16, `ASTRAL_Q4_PF_Y16`).
+    /// `out[t] = sum_j w[t][j] y[t k + j] + sigmoid(sg[t * sg_stride]) sy[t]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_combine<Y: DeviceCopy>(
+    pub fn moe_combine(
         &self,
         s: &Stream,
-        y: &impl Dev<Y>,
+        y: &impl Dev<f32>,
         w: &impl Dev<f32>,
         k: u32,
         sy: &impl Dev<f32>,
@@ -1990,8 +1815,7 @@ impl Qwen4Ops {
         need("combine out", out.dlen(), nt * dim as usize)?;
         let (mut py, mut pw, mut kk, mut ps, mut pg, mut gs, mut po, mut d) = (y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32, out.dptr(), dim);
         let mut p = [param(&mut py), param(&mut pw), param(&mut kk), param(&mut ps), param(&mut pg), param(&mut gs), param(&mut po), param(&mut d)];
-        let f = if bf16_streams::<Y>("moe_combine y")? { &self.moe_combine_y16 } else { &self.moe_combine };
-        Self::go(f, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
+        Self::go(&self.moe_combine, s, Self::cfg((dim.div_ceil(256), ntok, 1), 256, 0), &mut p)
     }
     /// Q4-13: copies `width` values of each of `ntok` rows, `src` rows `src_stride` apart to `dst` rows
     /// `dst_stride` apart (a column block of a wider row).

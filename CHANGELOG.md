@@ -43,6 +43,10 @@ Changes in this fork on top of upstream `49a0a2b`.
 - GitHub issue and pull request templates; host-only CI (format, tests, script syntax).
 - Coverage diagnostics: `astral dump-verify-logits` (DSpark verify-pass rows, teacher-forced), a `decode` kind in `dump-final-logits` (prefill, then decode steps) and `ASTRAL_DUMP_PREFILL=1` for `dump-logits` (the serving path in llama.cpp's KL-divergence format).
 
+### Removed
+
+- 28 opt-in kernel variants that measured no gain or were superseded, with their settings: `ASTRAL_GDN_C8`, `ASTRAL_GDN_R16`, `ASTRAL_GDN_TWOPASS`, `ASTRAL_GEMV_ILP`, `ASTRAL_GEMV_LONG_U`, `ASTRAL_GEMV_NARROW`, and of Qwen4 `ASTRAL_Q4_` + `AHEAD_VHC`, `DRAFT_S8`, `GEMV_ST`, `HC_MIX_MT`, `HC_MMA_MIN`, `HEAD_DRAFT`, `IDX_K16`, `IDX_MMA2`, `IDX_MMA3`, `IDX_PF`, `IQ_DQ3X`, `IQ_T256`, `MMA_STAGE`, `NOREP1`, `PF_BF16S`, `PF_PIN`, `PF_Y16`, `Q6MMA_WIDE`, `S8_G`, `S8_KS`, `S8_LWS`, `TOPK4`; also `ASTRAL_Q4_DENSE=q8b`. None was on by default or in the production preset. `serve-qwen4` now refuses these names, as it does every name nothing reads.
+
 ### Changed
 
 - `spec-generate` reports acceptance as accepted / verified drafts (it divided by rounds × k, which undercounts with the adaptive policy).

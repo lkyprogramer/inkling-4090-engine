@@ -76,7 +76,7 @@ use super::weights::PREFIX;
 use astral_core::{AstralError, Result};
 use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, PagedRange, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
-use astral_kernels::qwen::{gdn_scratch, GdnShape, QwenOps};
+use astral_kernels::qwen::{GdnShape, QwenOps};
 use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
 use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnPrep, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
@@ -108,8 +108,6 @@ struct Load<'a> {
     bytes: usize,
     /// Q4-17a: [`Load::dense`] converts to Q8_0 (`ASTRAL_Q4_DENSE=q8`), except the groups in `dense_keep`.
     dense_q8: bool,
-    /// Q4-21 (`ASTRAL_Q4_DENSE=q8b`, P1): with `dense_q8`, one Q8_0 scale per 128 values of k ([`bf16_rows_q8_0_b128`]).
-    dense_b128: bool,
     dense_keep: Vec<String>,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW=g1,g2`, B class): with `dense_q8`, these groups' Q8_0 values are limited to
     /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`bf16_rows_q8_0_max`]).
@@ -180,39 +178,6 @@ pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u
         out[..2].copy_from_slice(&dh.to_le_bytes());
         for (byte, &v) in out[2..].iter_mut().zip(&g) {
             *byte = ((v * id).round().clamp(-m, m) as i8) as u8;
-        }
-    }
-    Ok(())
-}
-
-/// Q4-21 (`ASTRAL_Q4_DENSE=q8b`): [`bf16_rows_q8_0`] with one scale per 128 values (`k % 128 == 0`): `d = amax / 127` over the
-/// 128, values rounded to nearest as in `astral_quant::quantize_q8_0_into`, and `d` (as f16) stored in all four of their blocks.
-pub(crate) fn bf16_rows_q8_0_b128(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result<()> {
-    if k == 0 || !k.is_multiple_of(128) || !b.len().is_multiple_of(2 * k) {
-        return Err(bad(format!("Q8_0 b128 rows: {} bytes are not BF16 rows of {k} values (a multiple of 128)", b.len())));
-    }
-    let start = blocks.len();
-    blocks.resize(start + b.len() / (2 * k) * (k / 32 * 34), 0u8);
-    let mut g = [0f32; 128];
-    for (gi, (out, src)) in blocks[start..].as_chunks_mut::<{ 4 * 34 }>().0.iter_mut().zip(b.as_chunks::<{ 2 * 128 }>().0).enumerate() {
-        for (v, c) in g.iter_mut().zip(src.as_chunks::<2>().0) {
-            *v = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
-        }
-        let mut amax = 0f32;
-        for &v in &g {
-            if !v.is_finite() {
-                return Err(bad(format!("Q8_0 b128: non-finite input in group {gi}")));
-            }
-            amax = amax.max(v.abs());
-        }
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        let dh = astral_quant::f32_to_f16(d);
-        for (blk, vs) in out.as_chunks_mut::<34>().0.iter_mut().zip(g.as_chunks::<32>().0) {
-            blk[..2].copy_from_slice(&dh.to_le_bytes());
-            for (byte, &v) in blk[2..].iter_mut().zip(vs) {
-                *byte = ((v * id).round() as i8) as u8;
-            }
         }
     }
     Ok(())
@@ -384,16 +349,10 @@ impl Load<'_> {
         let gather = |set: &[u32]| -> Vec<u8> { set.iter().flat_map(|&t| b[t as usize * k * 2..(t as usize + 1) * k * 2].iter().copied()).collect() };
         let (ba, bb) = (gather(&ids), gather(&rest));
         drop(b);
-        let b128 = self.dense_b128 && k.is_multiple_of(128);
         let mut blocks = Vec::new();
-        if b128 {
-            bf16_rows_q8_0_b128(&ba, k, &mut blocks)?;
-        } else {
-            bf16_rows_q8_0(&ba, k, &mut blocks)?;
-        }
+        bf16_rows_q8_0(&ba, k, &mut blocks)?;
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let mut q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
-        q8.b128 = b128;
+        let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let p = astral_quant::quantize_bf16_nvfp4(&bb, rest.len(), k, threads)?;
         let nv = GemvMatrix::upload_head_tc(self.ctx, rest.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
@@ -413,15 +372,10 @@ impl Load<'_> {
             }
             k = *cols;
             n += rows;
-            if self.dense_b128 && k.is_multiple_of(128) {
-                bf16_rows_q8_0_b128(&b, k as usize, &mut blocks)?;
-            } else {
-                bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
-            }
+            bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
         }
         let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let mut m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
-        m.b128 = self.dense_b128 && k.is_multiple_of(128);
+        let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
         self.bytes += m.bytes();
         Ok(m)
     }
@@ -846,36 +800,6 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// L1 (v3.0.428, `ASTRAL_Q4_HEAD_DRAFT=q8`): the LM head rows `ids` in Q8_0, quantised from the checkpoint's BF16 rows as
-    /// [`Load::q8`] quantises the Q8_0 head's (each row on its own, so the same bits as those rows of that head).
-    fn head_rows_q8(&self, ctx: &Arc<Context>, ids: &[u32]) -> Result<GemvMatrix> {
-        let t = self.set.tensor("lm_head.weight").ok_or_else(|| bad("missing tensor lm_head.weight".into()))?;
-        let [rows, cols] = t.shape.as_slice() else { return Err(bad(format!("lm_head.weight: shape {:?}", t.shape))) };
-        let (n, k) = (*rows as usize, *cols as usize);
-        if t.dtype != "BF16" || !k.is_multiple_of(32) || ids.iter().any(|&i| i as usize >= n) {
-            return Err(bad(format!("lm_head.weight: {} {:?} for {} rows", t.dtype, t.shape, ids.len())));
-        }
-        let b = self.set.read("lm_head.weight", 4 << 30)?;
-        if b.len() != n * k * 2 {
-            return Err(bad(format!("lm_head.weight: {} bytes", b.len())));
-        }
-        let mut sub = Vec::with_capacity(ids.len() * k * 2);
-        for &i in ids {
-            sub.extend_from_slice(&b[i as usize * k * 2..(i as usize + 1) * k * 2]);
-        }
-        let b128 = self.dense.starts_with("q8b") && k.is_multiple_of(128);
-        let mut blocks = Vec::new();
-        if b128 {
-            bf16_rows_q8_0_b128(&sub, k, &mut blocks)?;
-        } else {
-            bf16_rows_q8_0(&sub, k, &mut blocks)?;
-        }
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
-        m.b128 = b128;
-        Ok(m)
-    }
-
     /// Loads the release checkpoint in `dir`; `progress(layer)` after each layer.
     pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
         let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
@@ -886,12 +810,10 @@ impl Weights {
             return Err(bad(format!("unsupported shapes: QSA head {} GDN {}x{} conv {} indexer kv heads {}", s.qsa.head_dim, s.gdn.key_dim, s.gdn.value_dim, s.gdn.conv_kernel, s.qsa.index_kv_heads)));
         }
         // Q4-17a (default bf16): ASTRAL_Q4_DENSE=q8 loads the dense trunk matrices in Q8_0 (see Weights::dense).
-        // Q4-21 (P1): ASTRAL_Q4_DENSE=q8b is q8 with one scale per 128 values of k (see bf16_rows_q8_0_b128).
-        let (dense_q8, dense_b128) = match astral_core::settings::var("ASTRAL_Q4_DENSE").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
-            Ok("q8") => (true, false),
-            Ok("q8b") => (true, true),
-            v => return Err(bad(format!("ASTRAL_Q4_DENSE={v:?}: want bf16, q8 or q8b"))),
+        let dense_q8 = match astral_core::settings::var("ASTRAL_Q4_DENSE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
+            Ok("q8") => true,
+            v => return Err(bad(format!("ASTRAL_Q4_DENSE={v:?}: want bf16 or q8"))),
         };
         // ASTRAL_Q4_DENSE_KEEP=g1,g2 (with q8): those groups stay BF16.
         const GROUPS: [&str; 5] = ["lm_head", "gdn", "qsa", "shared", "ple"];
@@ -914,7 +836,7 @@ impl Weights {
         if let Some(g) = dense_low.iter().find(|g| !GROUPS.contains(&g.as_str()) || dense_keep.contains(*g)) {
             return Err(bad(format!("ASTRAL_Q4_DENSE_LOW: group {g:?} unknown or kept BF16 (want {GROUPS:?})")));
         }
-        if !dense_low.is_empty() && (!dense_q8 || dense_b128) {
+        if !dense_low.is_empty() && !dense_q8 {
             return Err(bad("ASTRAL_Q4_DENSE_LOW needs ASTRAL_Q4_DENSE=q8".into()));
         }
         let dense_low_max = match astral_core::settings::var("ASTRAL_Q4_DENSE_LOW_MAX").as_deref() {
@@ -935,7 +857,7 @@ impl Weights {
         let dense = if !dense_q8 {
             "bf16".to_string()
         } else if dense_keep.is_empty() {
-            if dense_b128 { "q8b" } else { "q8" }.to_string()
+            "q8".to_string()
         } else {
             format!("q8 keep {}", dense_keep.join(","))
         };
@@ -964,22 +886,8 @@ impl Weights {
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
         let overlay = astral_core::settings::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
-        let mut l = Load {
-            set: &set,
-            ctx,
-            bytes: 0,
-            dense_q8,
-            dense_b128,
-            dense_keep,
-            dense_low,
-            dense_low_max,
-            dense_q6,
-            q6_max: 0,
-            experts_gguf,
-            hc_q8,
-            overlay: overlay.as_ref(),
-            overlaid: Default::default(),
-        };
+        let mut l =
+            Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, dense_low, dense_low_max, dense_q6, q6_max: 0, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
@@ -1257,9 +1165,6 @@ struct Scratch {
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
     hc_mma: bool,
-    /// L4 (`ASTRAL_Q4_HC_MMA_MIN=m`, 1..=16, default 16; B class below 17): the mix takes the tensor-core path above for launches of
-    /// more than `m` tokens, so verifies of `m + 1` to 16 tokens too (their rows then differ from a one-token launch in the last bits).
-    hc_min: u32,
     /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
     hc_fuse: bool,
     /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): an inject also normalises the streams for the next step (a layer's MLP step, or the next
@@ -1278,9 +1183,6 @@ struct Scratch {
     /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
     /// and one f32 round trip fewer.
     preq: bool,
-    /// Q4-21 (`ASTRAL_Q4_NOREP1=1`): a one-token launch outside P1 / sorted MoE reads `inp` for every slot (x_stride 0) instead
-    /// of rep_rows' copies: the same inputs, one launch fewer.
-    norep1: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`, with SWQ8, IQ_RAW and IQ_W8): the IQ gate_up kernel applies SwiGLU and quantises in its epilogue.
     iq_swq: bool,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
@@ -1301,15 +1203,10 @@ struct Scratch {
     p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
-    /// L4 (`ASTRAL_Q4_PF_BF16S=1` or `ASTRAL_Q4_PF_F16S=1`, B class): 16-bit residual streams (BF16, or f16 under PF_F16S, the format the
-    /// kernel ops read from the same variables) for prefill launches on the lazy HC path; `xbf` says the current launch keeps its
+    /// L4 (`ASTRAL_Q4_PF_F16S=1`, B class): f16 residual streams for prefill launches on the lazy HC path; `xbf` says the current launch keeps its
     /// streams here instead of in `x` (set by launch_kernels).
     xb: Option<DeviceBuffer<u16>>,
     xbf: bool,
-    /// L4 (`ASTRAL_Q4_PF_Y16=1`, with PF_F16S; B class): in those launches the routed experts' down GEMM stores `y` in f16 (in `y`'s
-    /// memory) where it takes the IQ t128w kernel; `y16_now` says the current MoE did (set by the MoE, taken by its combine).
-    y16: bool,
-    y16_now: bool,
     n: DeviceBuffer<f32>,
     dz: DeviceBuffer<f32>,
     inp: DeviceBuffer<f32>,
@@ -1321,7 +1218,6 @@ struct Scratch {
     beta: DeviceBuffer<f32>,
     g: DeviceBuffer<f32>,
     core: DeviceBuffer<f32>,
-    gdn_scratch: DeviceBuffer<f32>,
     gn: DeviceBuffer<f32>,
     qkvi: DeviceBuffer<f32>,
     q: DeviceBuffer<f32>,
@@ -1422,8 +1318,7 @@ impl Par {
 /// Q4-17R: the L2 weight read-ahead of decode and verify launches (`ASTRAL_Q4_AHEAD=<blocks>` for one-token
 /// launches, off by default; `ASTRAL_Q4_AHEAD_V=<blocks>` for verify launches of 2 to 8 tokens, default the same;
 /// `ASTRAL_Q4_AHEAD_MB`, default 64, caps the bytes one launch reads; L1 v3.0.426: `ASTRAL_Q4_AHEAD_VMAX=<t>`, default 8, limits
-/// the verify read-ahead to launches of at most t tokens: it helps at 2 tokens and costs from 4; `ASTRAL_Q4_AHEAD_VHC=<blocks>`,
-/// default 0, reads only the HC matrices (dz and up) ahead for the wider verify launches). At a visit's start a
+/// the verify read-ahead to launches of at most t tokens: it helps at 2 tokens and costs from 4). At a visit's start a
 /// side lane reads the rest of the visit's dense weights (the mixer's output projection, the MoE
 /// gated residual, the router and the shared expert), then the next visit's first (its gated residual
 /// and the mixer's input projections), while the kernels before them leave bandwidth unused. Reads
@@ -1439,7 +1334,6 @@ struct Ahead {
     grid: u32,
     grid_v: u32,
     vmax: usize,
-    grid_hc: u32,
     budget: usize,
     /// Q4-19b: also read the HC mixers' BF16 up matrices (`ASTRAL_Q4_AHEAD_UP=1`).
     up: bool,
@@ -1459,10 +1353,6 @@ impl Ahead {
             Err(_) => 8,
             Ok(v) => v.parse::<usize>().ok().filter(|t| (1..=16).contains(t)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VMAX={v} (1 to 16 tokens)")))?,
         };
-        let grid_hc = match astral_core::settings::var("ASTRAL_Q4_AHEAD_VHC").as_deref() {
-            Err(_) => 0,
-            Ok(v) => v.parse::<u32>().ok().filter(|g| *g <= 1024).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_VHC={v} (0 to 1024 blocks)")))?,
-        };
         let mb = match astral_core::settings::var("ASTRAL_Q4_AHEAD_MB").as_deref() {
             Err(_) => 64,
             Ok(v) => v.parse::<usize>().ok().filter(|m| (1..=1024).contains(m)).ok_or_else(|| bad(format!("ASTRAL_Q4_AHEAD_MB={v} (1 to 1024)")))?,
@@ -1478,7 +1368,6 @@ impl Ahead {
             grid,
             grid_v,
             vmax,
-            grid_hc,
             budget: mb << 20,
             up: match astral_core::settings::var("ASTRAL_Q4_AHEAD_UP").as_deref() {
                 Err(_) | Ok("0") => false,
@@ -1491,12 +1380,12 @@ impl Ahead {
     /// Queues the read of `tail` (the rest of this visit's layer) then `head` (the next visit's) on a lane
     /// forked from `stream`, up to the byte budget.
     fn launch(&mut self, q4: &Qwen4Ops, stream: &Stream, t: usize, tail: &Layer, head: Option<&Layer>) -> Result<()> {
-        let (grid, hc_only) = if t == 1 {
-            (self.grid, false)
+        let grid = if t == 1 {
+            self.grid
         } else if t <= self.vmax {
-            (self.grid_v, false)
+            self.grid_v
         } else {
-            (self.grid_hc, true)
+            0
         };
         if grid == 0 {
             return Ok(());
@@ -1506,37 +1395,28 @@ impl Ahead {
             p.extend(AheadSpan::of(&m.qs));
             p.extend(AheadSpan::of(&m.aux));
         };
-        if hc_only {
-            mat(&tail.mlp_hc.dz, &mut parts);
+        match &tail.mixer {
+            Mixer::Gdn { out, .. } => mat(out, &mut parts),
+            Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
+        }
+        mat(&tail.mlp_hc.dz, &mut parts);
+        if self.up {
             parts.extend(AheadSpan::of(&tail.mlp_hc.up));
-            if let Some(n) = head {
-                mat(&n.attn_hc.dz, &mut parts);
+        }
+        mat(&tail.moe.router, &mut parts);
+        mat(&tail.moe.shared_gu, &mut parts);
+        mat(&tail.moe.shared_down, &mut parts);
+        if let Some(n) = head {
+            mat(&n.attn_hc.dz, &mut parts);
+            if self.up {
                 parts.extend(AheadSpan::of(&n.attn_hc.up));
             }
-        } else {
-            match &tail.mixer {
-                Mixer::Gdn { out, .. } => mat(out, &mut parts),
-                Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
-            }
-            mat(&tail.mlp_hc.dz, &mut parts);
-            if self.up {
-                parts.extend(AheadSpan::of(&tail.mlp_hc.up));
-            }
-            mat(&tail.moe.router, &mut parts);
-            mat(&tail.moe.shared_gu, &mut parts);
-            mat(&tail.moe.shared_down, &mut parts);
-            if let Some(n) = head {
-                mat(&n.attn_hc.dz, &mut parts);
-                if self.up {
-                    parts.extend(AheadSpan::of(&n.attn_hc.up));
+            match &n.mixer {
+                Mixer::Gdn { wqkvz, wab, .. } => {
+                    mat(wqkvz, &mut parts);
+                    mat(wab, &mut parts);
                 }
-                match &n.mixer {
-                    Mixer::Gdn { wqkvz, wab, .. } => {
-                        mat(wqkvz, &mut parts);
-                        mat(wab, &mut parts);
-                    }
-                    Mixer::Qsa { wqkvi, .. } => mat(wqkvi, &mut parts),
-                }
+                Mixer::Qsa { wqkvi, .. } => mat(wqkvi, &mut parts),
             }
         }
         let mut s = AheadSpans::default();
@@ -1627,8 +1507,6 @@ struct Staged {
     hist_out: Vec<i64>,
     emb: Vec<u16>,
     ple: Option<Vec<u8>>,
-    /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`): `emb` and `ple` were already copied to the device (queued after the previous launch).
-    preloaded: bool,
 }
 
 /// Where [`hc_step`] puts the attention input it mixes.
@@ -2785,8 +2663,6 @@ pub struct Session {
     dfeed_skip: bool,
     /// Q4-21: rows at the start of the launch the draft is not fed (DFEED_TAIL: only the window + block rows before a stop).
     dfeed_first: usize,
-    /// Q4-21 (`ASTRAL_Q4_PF_PIN=1`, with PF_OVERLAP): page-locked copies of the staged embedding and PLE rows (`tmax` rows each).
-    pf_pin: Option<(PinnedBuffer<u16>, PinnedBuffer<u8>)>,
     /// Reusable page-locked host staging buffers for stream-ordered async uploads and greedy readback.
     pin: SessionPin,
     s: Scratch,
@@ -3008,17 +2884,7 @@ impl Session {
         }
         let ple_g = (z(t * e)?, z(t * h)?, z(t * sh)?);
         next_group(&mut group_end)?;
-        let gdn_g = (
-            z(t * (qkvw + vh * dv))?,
-            z(t * 2 * vh)?,
-            z(t * qkvw)?,
-            z(t * vh)?,
-            z(t * vh)?,
-            z(t * vh * dv)?,
-            // M4-A2: only the opt-in two-pass delta rule (ASTRAL_GDN_TWOPASS) uses this scratch.
-            z(if astral_core::settings::var_os("ASTRAL_GDN_TWOPASS").is_some() { gdn_scratch(t as u32, vh as u32) } else { 0 })?,
-            z(t * vh * dv)?,
-        );
+        let gdn_g = (z(t * (qkvw + vh * dv))?, z(t * 2 * vh)?, z(t * qkvw)?, z(t * vh)?, z(t * vh)?, z(t * vh * dv)?, z(t * vh * dv)?);
         next_group(&mut group_end)?;
         let qsa_g = (
             z(t * qrow)?,
@@ -3044,20 +2910,12 @@ impl Session {
             hca: z(if hc_mma { t * r } else { 0 })?,
             hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
             hc_mma,
-            hc_min: match astral_core::settings::var("ASTRAL_Q4_HC_MMA_MIN").ok().as_deref() {
-                None => 16,
-                Some(v) => match v.parse::<u32>() {
-                    Ok(m) if (1..=16).contains(&m) => m,
-                    _ => return Err(bad(format!("ASTRAL_Q4_HC_MMA_MIN={v} (1 to 16)"))),
-                },
-            },
             hc_fuse,
             hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
             n_ready: false,
             hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
             preq: flag("ASTRAL_Q4_PREQ")?,
             rec_direct: flag("ASTRAL_Q4_REC_DIRECT")?,
-            norep1: flag("ASTRAL_Q4_NOREP1")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
             qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
@@ -3071,13 +2929,8 @@ impl Session {
             p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
-            xb: if flag("ASTRAL_Q4_PF_BF16S")? || flag("ASTRAL_Q4_PF_F16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
+            xb: if flag("ASTRAL_Q4_PF_F16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
             xbf: false,
-            y16: match (flag("ASTRAL_Q4_PF_Y16")?, flag("ASTRAL_Q4_PF_F16S")?) {
-                (true, false) => return Err(bad("ASTRAL_Q4_PF_Y16=1 needs ASTRAL_Q4_PF_F16S=1".to_string())),
-                (y, _) => y,
-            },
-            y16_now: false,
             n: z(t * sh)?,
             dz: z(t * (r + st))?,
             inp: z(t * h)?,
@@ -3089,8 +2942,7 @@ impl Session {
             beta: gdn_g.3,
             g: gdn_g.4,
             core: gdn_g.5,
-            gdn_scratch: gdn_g.6,
-            gn: gdn_g.7,
+            gn: gdn_g.6,
             qkvi: qsa_g.0,
             q: qsa_g.1,
             gate: qsa_g.2,
@@ -3139,10 +2991,6 @@ impl Session {
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
         let pf_overlap = astral_core::settings::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
-        let pf_pin = match pf_overlap && astral_core::settings::var_os("ASTRAL_Q4_PF_PIN").is_some_and(|v| v == "1") {
-            true => Some((PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?, PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?)),
-            false => None,
-        };
         let pin = SessionPin {
             emb: PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?,
             ple: PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?,
@@ -3184,7 +3032,6 @@ impl Session {
             dfeed_tail: astral_core::settings::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
             dfeed_skip: false,
             dfeed_first: 0,
-            pf_pin,
             pin,
             s: sc,
             capacity,
@@ -3981,9 +3828,8 @@ impl Session {
         if let Some(s) = self.snap.as_mut() {
             std::mem::swap(&mut s.batch, &mut sl.snap_batch);
         }
-        // Rows built ahead are used only for the same tokens after the same history; those already on the device (PF_PIN) sit in
-        // the launch buffers every state shares, which the next launch overwrites.
-        let ahead = self.staged.take().filter(|s| !s.preloaded);
+        // Rows built ahead are used only for the same tokens after the same history.
+        let ahead = self.staged.take();
         self.staged = std::mem::replace(&mut sl.staged, ahead);
         self.pending.clear();
         Ok(())
@@ -4576,7 +4422,7 @@ impl Session {
             gi += 1;
             ops.qw.conv_silu(stream, q, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
             let (a, b) = (ab.view(0, ab.len())?, ab.view(vh, ab.len() - vh)?);
-            ops.qw.gdn(stream, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+            ops.qw.gdn(stream, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt)?;
         }
         if *fault != TxnFault::SkipPleHistory
             && let Some(p) = w.layers.iter().find_map(|l| l.ple.as_ref())
@@ -4614,26 +4460,8 @@ impl Session {
         let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
         let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, own_ring, &|t| self.embed_row(t))?;
         // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
-        // L1 (v3.0.428, default same): ASTRAL_Q4_HEAD_DRAFT=q8 with the NVFP4 head (ASTRAL_Q4_HEAD=nvfp4) gives the draft its
-        // vocabulary rows in Q8_0, quantised from the checkpoint's BF16 rows as the Q8_0 head's rows are (only the drafts change).
-        let head_draft_q8 = match astral_core::settings::var("ASTRAL_Q4_HEAD_DRAFT").as_deref() {
-            Err(_) | Ok("" | "same") => false,
-            Ok("q8") => true,
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD_DRAFT={v} (same or q8)"))),
-        };
-        if head_draft_q8 && astral_core::settings::var_os("ASTRAL_Q4_DRAFT_VOCAB").is_none() {
-            return Err(bad("ASTRAL_Q4_HEAD_DRAFT=q8 needs ASTRAL_Q4_DRAFT_VOCAB".into()));
-        }
         if let Some(ids) = draft_vocab_ids()? {
-            if head_draft_q8 && self.w.lm_head.tc_head {
-                let mut ids = ids;
-                ids.sort_unstable();
-                ids.dedup();
-                let m = self.w.head_rows_q8(&self.ctx, &ids)?;
-                d.set_vocab_rows(&self.ctx, m, &ids)?;
-            } else {
-                d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
-            }
+            d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
             eprintln!("qwen4 draft: proposing from {} of {} LM head rows", d.vocab_rows().unwrap_or(0), self.w.lm_head.n);
         }
         if self.s.lmax < d.spec.block {
@@ -4706,7 +4534,6 @@ impl Session {
             ctx: &self.ctx,
             bytes: 0,
             dense_q8: false,
-            dense_b128: false,
             dense_keep: Vec::new(),
             dense_low: Vec::new(),
             dense_low_max: 31,
@@ -5228,8 +5055,6 @@ impl Session {
             *pos += tokens.len() as u32;
             (*history, *unmade) = (hist, Unmade::default());
         }
-        // Rows a prefill copied ahead are overwritten here.
-        self.staged = self.staged.take().filter(|s| !s.preloaded);
         self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
         self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
         if !ple.is_empty() {
@@ -5464,17 +5289,13 @@ impl Session {
             Some(s) if s.tokens == tokens && s.hist_in == self.ple_history => s,
             _ => self.prepare(tokens, &self.ple_history)?,
         };
-        // Q4-21 (ASTRAL_Q4_PF_PIN=1): rows staged for these tokens were copied after the previous launch, on its stream (nothing
-        // writes emb or ple_rows but this function and that copy, and a launch that took the staged rows for other tokens drops them).
-        if !st.preloaded {
-            let el = st.emb.len();
-            self.pin.emb.as_mut_slice()[..el].copy_from_slice(&st.emb);
-            self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, el, &self.stream)?;
-            if let Some(b) = &st.ple {
-                let pl = b.len();
-                self.pin.ple.as_mut_slice()[..pl].copy_from_slice(b);
-                self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, pl, &self.stream)?;
-            }
+        let el = st.emb.len();
+        self.pin.emb.as_mut_slice()[..el].copy_from_slice(&st.emb);
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, el, &self.stream)?;
+        if let Some(b) = &st.ple {
+            let pl = b.len();
+            self.pin.ple.as_mut_slice()[..pl].copy_from_slice(b);
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, pl, &self.stream)?;
         }
         self.ple_history = st.hist_out;
         let rp = row_positions(self.pos, tokens.len());
@@ -5603,7 +5424,7 @@ impl Session {
         HOST_ROWS[0].fetch_add(1, Ordering::Relaxed);
         HOST_ROWS[1].fetch_add(ns, Ordering::Relaxed);
         HOST_ROWS[2].fetch_max(ns, Ordering::Relaxed);
-        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple, preloaded: false })
+        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple })
     }
 
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
@@ -5657,20 +5478,6 @@ impl Session {
         // its own upload to report).
         if let Some(next) = self.prefetch.take() {
             self.staged = self.prepare(&next, &self.ple_history).ok();
-            // Q4-21 (ASTRAL_Q4_PF_PIN=1): and queued for the device behind this launch's kernels, from page-locked memory (written
-            // only here, after the previous launch's synchronize, so no queued copy still reads it).
-            if let (Some(st), Some((pe, pp))) = (self.staged.as_mut(), self.pf_pin.as_mut()) {
-                let pl = st.ple.as_ref().map_or(0, |b| b.len());
-                if st.emb.len() <= pe.len() && pl <= pp.len() {
-                    pe.as_mut_slice()[..st.emb.len()].copy_from_slice(&st.emb);
-                    self.s.emb.copy_prefix_from_pinned_async(pe, st.emb.len(), &self.stream)?;
-                    if let Some(b) = &st.ple {
-                        pp.as_mut_slice()[..pl].copy_from_slice(b);
-                        self.s.ple_rows.copy_prefix_from_pinned_async(pp, pl, &self.stream)?;
-                    }
-                    st.preloaded = true;
-                }
-            }
         }
         Ok(())
     }
@@ -5763,7 +5570,7 @@ impl Session {
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let nt = t as u32;
         let shw = (h * stn) as usize;
-        // L4 (ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1): a prefill launch on the lazy HC path keeps its streams in 16 bits; nothing may
+        // L4 (ASTRAL_Q4_PF_F16S=1): a prefill launch on the lazy HC path keeps its streams in 16 bits; nothing may
         // read them on the host or past the layers (no loop, teacher, dump, trace or MTP), and every kernel on that path has a 16-bit form.
         s.xbf = s.xb.is_some()
             && t > 16
@@ -6426,7 +6233,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     let lazy = std::mem::take(&mut s.n_lazy) && ready;
     let want = std::mem::take(&mut s.mixq_want);
     (s.mixq_fill, s.mixq_qx) = (None, false);
-    // L4 (ASTRAL_Q4_PF_BF16S=1 / ASTRAL_Q4_PF_F16S=1): the launch's 16-bit streams, where it keeps them.
+    // L4 (ASTRAL_Q4_PF_F16S=1): the launch's 16-bit streams, where it keeps them.
     let xbf = s.xbf;
     if !ready {
         match s.xb.as_ref().filter(|_| xbf) {
@@ -6442,8 +6249,8 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     } else {
         mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     }
-    if nt > s.hc_min && s.hc_mma {
-        // Q4-21 (P1): the dot products of the mix on tensor cores (L4: from hc_min + 1 tokens).
+    if nt > 16 && s.hc_mma {
+        // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
         if s.hc_fuse && stn == 4 {
@@ -6514,24 +6321,16 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
     if let Some((k, off, sgw)) = s.comb_defer.take() {
         let sg = s.sgu.view(off, s.sgu.len() - off)?;
         let eps = sp.rms_eps as f32;
-        // L4 (ASTRAL_Q4_PF_Y16=1): the MoE stored y in f16.
-        let y16 = std::mem::take(&mut s.y16_now);
         let fused = lazy_ok
-            && match (s.xb.as_mut().filter(|_| xbf), y16) {
-                (Some(xb), true) => ops.q4.moe_combine_inject_inv(st, xb, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
-                (Some(xb), false) => ops.q4.moe_combine_inject_inv(st, xb, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
-                (None, true) => return Err(bad("qwen4 hc_step: f16 y (ASTRAL_Q4_PF_Y16) without 16-bit streams".to_string())),
-                (None, false) => ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+            && match s.xb.as_mut().filter(|_| xbf) {
+                Some(xb) => ops.q4.moe_combine_inject_inv(st, xb, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
+                None => ops.q4.moe_combine_inject_inv(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &mut s.hinv, stn, h, eps, nt)?,
             };
         if fused {
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
         }
-        if y16 {
-            ops.q4.moe_combine(st, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
-        } else {
-            ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
-        }
+        ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
     }
     if let Some(nx) = nx {
         let eps = sp.rms_eps as f32;
@@ -6545,7 +6344,7 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
             return Ok(());
         }
         if xbf {
-            return Err(bad("qwen4 hc_step: 16-bit streams (ASTRAL_Q4_PF_BF16S / PF_F16S) off the lazy inject".to_string()));
+            return Err(bad("qwen4 hc_step: 16-bit streams (ASTRAL_Q4_PF_F16S) off the lazy inject".to_string()));
         }
         if ops.q4.hc_inject_rms(st, &mut s.x, &s.o, &s.inj, &nx.norm, &mut s.n, stn, h, sp.rms_eps as f32, nt)? {
             (s.n_ready, s.n_lazy) = (true, false);
@@ -6679,7 +6478,7 @@ fn layer_forward(
                 }
                 _ => {
                     ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
-                    ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+                    ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt)?;
                 }
             }
             let z = qkvz.view(qkvw, qkvz.len() - qkvw)?;
@@ -6823,12 +6622,11 @@ fn layer_forward(
         let p1 = t > 8 && ops.gemv.p1_prefill().1 && (nv || ops.gemv.iq_mma());
         let sorted = t > 8 && ops.gemv.moe_sort();
         let norep = p1 && s.p1.as_ref().is_some_and(|q| q.norep);
-        let one = s.norep1 && !p1 && !sorted && t == 1;
         // L1 (ASTRAL_Q4_IQ_DQ=1, B class): at most 8 tokens, IQ3_XXS / IQ3_S experts take int8 activations (dp4a): gate_up reads
         // quantize(inp) (slot s: token s / k, no rep_rows), down reads SwiGLU's int8 output; other types keep the exact path.
         let dq = s.iq_dq.is_some() && !p1 && !sorted && t <= 8;
         let (dq_g, dq_d) = (dq && ops.gemv.iq_dq(&l.moe.gate_up), dq && ops.gemv.iq_dq(&l.moe.down));
-        if !norep && !one && !dq_g {
+        if !norep && !dq_g {
             ops.q4.rep_rows(st, &s.inp, &mut s.xr, h, k, nt)?;
         }
         if p1 {
@@ -6842,7 +6640,6 @@ fn layer_forward(
             if tg == MMA || td == MMA {
                 ni = ops.gemv.moe_mma_items(st, &s.sort_order, &s.sort_start, tk as u32, ex, &mut q.items, &mut q.idx)?;
             }
-            // Q4-21 (ASTRAL_Q4_IQ_T256): or 256 slots; the two matrices then take the same size (both IQ int8 kernels).
             if tg > MMA && td > MMA && tg != td {
                 return Err(bad(format!("MoE work items of {tg} and {td} slots in one layer")));
             }
@@ -6876,11 +6673,7 @@ fn layer_forward(
                 ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
                 ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
             }
-            // L4 (ASTRAL_Q4_PF_Y16=1): y in f16 where the launch keeps 16-bit streams and the down GEMM takes the t128w kernel.
-            s.y16_now = s.y16 && s.xbf && ops.gemv.launch_mma_y16(st, &l.moe.down, &q.qa, tk as u32, &mut s.y.view_as_mut::<u16>()?, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
-            if !s.y16_now {
-                ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
-            }
+            ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
         } else {
             if sorted {
                 ops.gemv.sort_slots(st, &ids, ex, &mut s.sort_order, &mut s.sort_start)?;
@@ -6893,8 +6686,6 @@ fn layer_forward(
                 ops.gemv.launch_ids_dq(st, &l.moe.gate_up, qx, k, &mut s.gu, &ids)?;
             } else if t > 1 {
                 ops.gemv.launch_ids_grouped(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
-            } else if one {
-                ops.gemv.launch_ids(st, &l.moe.gate_up, &s.inp, 0, &mut s.gu, &ids)?;
             } else {
                 ops.gemv.launch_ids(st, &l.moe.gate_up, &s.xr, h, &mut s.gu, &ids)?;
             }
@@ -6936,9 +6727,6 @@ fn layer_forward(
             return Ok(());
         }
         let sg = s.sgu.view(2 * si as usize, s.sgu.len() - 2 * si as usize)?;
-        if std::mem::take(&mut s.y16_now) {
-            return ops.q4.moe_combine(st, &s.y.view_as::<u16>()?, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt);
-        }
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)
     })
 }
@@ -6975,25 +6763,6 @@ mod tests {
         let p = row_positions(1000, 1024);
         assert_eq!(p.len(), 8);
         assert_eq!(p[7], 1000 + 7 * SPARSE_ROWS as i32);
-    }
-
-    #[test]
-    fn bf16_rows_q8_0_b128_shares_one_scale_per_128() {
-        let row: Vec<f32> = (0..256).map(|i| ((i * 37) % 101) as f32 * 0.125 - 6.0).collect();
-        let raw = bf16(&row);
-        let mut got = Vec::new();
-        super::bf16_rows_q8_0_b128(&raw, 256, &mut got).unwrap();
-        assert_eq!(got.len(), 8 * 34);
-        for g in 0..2 {
-            let d0 = &got[g * 136..g * 136 + 2];
-            for b in 1..4 {
-                assert_eq!(&got[g * 136 + b * 34..g * 136 + b * 34 + 2], d0);
-            }
-            let amax = row[g * 128..g * 128 + 128].iter().fold(0f32, |a, v| a.max(v.abs()));
-            assert!(got[g * 136 + 2..g * 136 + 136].chunks(34).flat_map(|c| c.iter().take(32)).any(|&q| q as i8 == 127 || q as i8 == -127));
-            assert!(amax > 0.0);
-        }
-        assert!(super::bf16_rows_q8_0_b128(&raw, 64, &mut got).is_err());
     }
 
     #[test]

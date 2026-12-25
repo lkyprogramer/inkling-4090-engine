@@ -38,7 +38,7 @@ fn exact(kernel: &'static str, case: String, pass: bool, info: Option<String>) -
 /// A group of cases, named after its function.
 type Group = (&'static str, fn(&Arc<Context>, &mut Vec<CaseResult>) -> Result<()>);
 
-const GROUPS: [Group; 65] = [
+const GROUPS: [Group; 58] = [
     ("rmsnorm", rmsnorm_cases),
     ("backend", backend_cases),
     ("arena", arena_cases),
@@ -50,20 +50,17 @@ const GROUPS: [Group; 65] = [
     ("mxfp4_mma", mxfp4_mma_cases),
     ("gemv", gemv_cases),
     ("gemv_launch", gemv_launch_cases),
-    ("gemv_st", gemv_st_cases),
     ("gemv_shared", gemv_shared_cases),
     ("items1", items1_cases),
     ("split_k", split_k_cases),
     ("q8_mma4", q8_mma4_cases),
     ("q8_s8_l", q8_s8_l_cases),
-    ("q8_s8_b128", q8_s8_b128_cases),
     ("bf16_m", bf16_m_cases),
-    ("gdn_c8", gdn_c8_cases),
+    ("gdn_r8", gdn_r8_cases),
     ("hc_mix2", hc_mix2_cases),
     ("hc_lazy", hc_lazy_cases),
     ("preq", preq_cases),
     ("iq_swq", iq_swq_cases),
-    ("iq_t256", iq_t256_cases),
     ("comb_inj", comb_inj_cases),
     ("router_fused", router_fused_cases),
     ("head_tc", head_tc_cases),
@@ -72,8 +69,7 @@ const GROUPS: [Group; 65] = [
     ("bf16_mma", bf16_mma_cases),
     ("qx_share", qx_share_cases),
     ("mix_q", mix_q_cases),
-    ("pf_bf16s", pf_bf16s_cases),
-    ("pinned", pinned_cases),
+    ("pf_f16s", pf_f16s_cases),
     ("ctrl_rms_q8", ctrl_rms_q8_cases),
     ("f16acc", f16acc_cases),
     ("sample", sample_cases),
@@ -88,15 +84,12 @@ const GROUPS: [Group; 65] = [
     ("q4_iq_mma", q4_iq_mma_cases),
     ("q4_iq_s8", q4_iq_s8_cases),
     ("q4_iq_lb", q4_iq_lb_cases),
-    ("q4_hc_mix_mt", q4_hc_mix_mt_cases),
     ("q4_hc_mix_tc", q4_hc_mix_tc_cases),
     ("q4_draft_attn2", q4_draft_attn2_cases),
     ("q4_hc_tile", q4_hc_tile_cases),
     ("q4_idx_rows", q4_idx_rows_cases),
-    ("q4_idx_k16", q4_idx_k16_cases),
     ("q4_topk2", q4_topk2_cases),
     ("q4_idx_g", q4_idx_g_cases),
-    ("q4_idx_mma2", q4_idx_mma2_cases),
     ("q4_sparse_group", q4_sparse_group_cases),
     ("q4_kv8", q4_kv8_cases),
     ("q4_rows_idx_fuse", q4_rows_idx_fuse_cases),
@@ -384,39 +377,6 @@ fn q4_kv8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// L1 (v3.0.421) ASTRAL_Q4_HC_MIX_MT: `astral_q4_hc_mix_s4r256_mt` (up to 8 tokens a block) against the per-token
-/// `astral_q4_hc_mix_s4r256` at 2, 3, 5, 7 and 8 tokens (more take the tiled kernel) on Qwen4's shape (4 streams of 2048, rank 256, dz rows 260): the
-/// sub-layer inputs and the inject scales bit for bit.
-fn q4_hc_mix_mt_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_kernels::qwen4::Qwen4Ops;
-    let reg = KernelRegistry::load(ctx)?;
-    let mut q4 = Qwen4Ops::new(&reg)?;
-    q4.set_fast_small(true);
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x1A21);
-    let (s, h, r, ds) = (4usize, 2048usize, 256usize, 260usize);
-    let up: Vec<u16> = rng.vec_f32(s * h * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-    let du = DeviceBuffer::from_slice(ctx, &up)?;
-    for t in [2usize, 3, 5, 7, 8] {
-        let n = DeviceBuffer::from_slice(ctx, &rng.vec_f32(t * s * h, 1.0))?;
-        let dz = DeviceBuffer::from_slice(ctx, &rng.vec_f32(t * ds, 2.0))?;
-        let mut res = Vec::new();
-        for mt in [false, true] {
-            q4.set_hc_mix_mt(mt);
-            let (mut inp, mut inj) = (DeviceBuffer::<f32>::zeroed(ctx, t * h)?, DeviceBuffer::<f32>::zeroed(ctx, t * s)?);
-            q4.hc_mix(&stream, &n, &dz, ds, &du, r as u32, &mut inp, Some(&mut inj), s as u32, h as u32, t as u32)?;
-            stream.synchronize()?;
-            res.push((inp.to_vec()?, inj.to_vec()?));
-        }
-        q4.set_hc_mix_mt(false);
-        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        let nz = res[1].0.iter().filter(|v| **v != 0.0).count() > res[1].0.len() / 2;
-        let same = nz && bits(&res[0].0, &res[1].0) && bits(&res[0].1, &res[1].1);
-        out.push(exact("astral_q4_hc_mix_s4r256_mt", format!("{t} tokens: inputs and inject scales bit for bit s4r256"), same, None));
-    }
-    Ok(())
-}
-
 /// L4 (v3.0.444, B class) ASTRAL_Q4_HC_MIX_TC: `astral_q4_hc_mix_s4r256_tc` against the per-token `astral_q4_hc_mix_s4r256` at
 /// 1, 2, 3, 5, 7 and 8 tokens (prefixes of the same 8) on Qwen4's shape: the inject scales bit for bit, the sub-layer inputs within
 /// a relative rms error of 3e-3 (f16 SiLU table), and each token's inputs the same bits at every width.
@@ -603,8 +563,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             q4.set_topk2(v == 2);
             q4.set_topk3(v >= 3);
             q4.set_topk_seg(v == 4);
-            q4.set_topk4(v == 5);
-            q4.set_topk5(v == 6);
+            q4.set_topk5(v == 5);
             let mut sc = DeviceBuffer::<f32>::zeroed(ctx, srows as usize * nu)?;
             // v 4 (TOPK_SEG): rows past the tokens hold the segments' kept indexes, as the session's kept buffer of tmax rows.
             let rows = if v == 4 { tu + 512 } else { tu };
@@ -615,7 +574,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             Ok((kept.to_vec_range(0, tu * k as usize)?, nk.to_vec()?))
         };
         let a = run(0)?;
-        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3"), (4, "astral_q4_idx_topk_seg"), (5, "astral_q4_idx_topk4"), (6, "astral_q4_idx_topk5")] {
+        for (v, name) in [(2u8, "astral_q4_idx_topk2"), (3, "astral_q4_idx_topk3"), (4, "astral_q4_idx_topk_seg"), (5, "astral_q4_idx_topk5")] {
             let b = run(v)?;
             let full = b.1.iter().filter(|n| **n == k as i32).count();
             let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, {distinct} distinct keys: vs astral_q4_idx_topk, equal");
@@ -625,9 +584,8 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     q4.set_topk2(false);
     q4.set_topk3(false);
     q4.set_topk_seg(false);
-    q4.set_topk4(false);
     q4.set_topk5(false);
-    // L4: topk4 against topk3 on the deployed tensor-core scores of 128 queries (one IDX_G group) late in a 204,800 context, and
+    // L4: topk5 against topk3 on the deployed tensor-core scores of 128 queries (one IDX_G group) late in a 204,800 context, and
     // the time of idx_select with each (the scores are the same work).
     q4.set_idx_mma(true);
     q4.set_idx_g(true);
@@ -642,9 +600,7 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
         let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
         let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
         let mut res = Vec::new();
-        for (on, m3, t5) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
-            q4.set_topk4(on);
-            q4.set_idx_mma3(m3);
+        for t5 in [false, true] {
             q4.set_topk5(t5);
             q4.idx_select(&stream, &qi, &bk, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
             let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
@@ -656,18 +612,10 @@ fn q4_topk2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             stream.synchronize()?;
             res.push((kept.to_vec()?, nk.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 50.0));
         }
-        let same = res[0].0 == res[1].0 && res[0].1 == res[1].1 && res[1].1.iter().all(|n| *n == k as i32);
+        let same5 = res[1].0 == res[0].0 && res[1].1 == res[0].1 && res[0].1.iter().all(|n| *n == k as i32);
         let case = format!("K {k} nbmax {nbmax}, {t} queries at {pos} (tensor-core scores): vs astral_q4_idx_topk3, equal");
-        out.push(exact("astral_q4_idx_topk4", case, same, Some(format!("idx_select {:.1} us vs {:.1} us (topk3)", res[1].2, res[0].2))));
-        let same3 = res[2].0 == res[1].0 && res[2].1 == res[1].1;
-        let case = format!("K {k} nbmax {nbmax}, {t} queries at {pos}, with topk4: kept blocks vs astral_q4_idx_score_mma, equal");
-        out.push(exact("astral_q4_idx_score_mma3", case, same3, Some(format!("idx_select {:.1} us vs {:.1} us (score_mma)", res[2].2, res[1].2))));
-        let same5 = res[3].0 == res[0].0 && res[3].1 == res[0].1;
-        let case = format!("K {k} nbmax {nbmax}, {t} queries at {pos} (tensor-core scores): vs astral_q4_idx_topk3, equal");
-        out.push(exact("astral_q4_idx_topk5", case, same5, Some(format!("idx_select {:.1} us vs {:.1} us (topk4)", res[3].2, res[1].2))));
+        out.push(exact("astral_q4_idx_topk5", case, same5, Some(format!("idx_select {:.1} us vs {:.1} us (topk3)", res[1].2, res[0].2))));
     }
-    q4.set_idx_mma3(false);
-    q4.set_topk4(false);
     q4.set_topk5(false);
     q4.set_topk3(false);
     q4.set_idx_g(false);
@@ -1085,52 +1033,6 @@ fn q4_idx_g_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// Q4-21: `Qwen4Ops::idx_select` through `astral_q4_idx_score_mma2` and `astral_q4_idx_score_mma_pf` against `astral_q4_idx_score_mma`,
-/// bit for bit (the whole
-/// score buffer after the last group, sentinel-filled, and the kept blocks and counts): a block-key count that is not a multiple of
-/// 128 (517), partial 64-row tiles, several groups (t0 > 0), and 51,200 blocks at K 512.
-fn q4_idx_mma2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    let reg = KernelRegistry::load(ctx)?;
-    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x1D2);
-    q4.set_idx_mma(true);
-    q4.set_topk2(true);
-    // (K, nbmax, tokens, position, score rows)
-    let cases: [(u32, u32, u32, i32, u32); 4] = [(64, 517, 200, 1500, 200), (64, 517, 200, 1500, 70), (512, 6000, 70, 23000, 70), (512, 51200, 40, 204000, 40)];
-    let (ih, d, c) = (4u32, 128u32, 4u32);
-    for (k, nbmax, t, pos, srows) in cases {
-        let (tu, nu, du) = (t as usize, nbmax as usize, d as usize);
-        let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * ih as usize * du, 1.0))?;
-        let bk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nu * du, 1.0))?;
-        let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
-        let mut run = |v: u8| -> Result<(Vec<u32>, Vec<i32>, Vec<i32>)> {
-            q4.set_idx_mma2(v == 2);
-            q4.set_idx_pf(v == 3);
-            q4.set_idx_mma3(v == 4);
-            let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; srows as usize * nu])?;
-            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
-            let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
-            q4.idx_select(&stream, &qi, &bk, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
-            stream.synchronize()?;
-            Ok((sc.to_vec()?.iter().map(|x| x.to_bits()).collect(), kept.to_vec()?, nk.to_vec()?))
-        };
-        let a = run(0)?;
-        for (v, name) in [(2u8, "astral_q4_idx_score_mma2"), (3, "astral_q4_idx_score_mma_pf"), (4, "astral_q4_idx_score_mma3")] {
-            let b = run(v)?;
-            let same = a.0.iter().zip(&b.0).filter(|(x, y)| x == y).count();
-            let case = format!("K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}: scores, kept blocks and counts vs astral_q4_idx_score_mma");
-            out.push(exact(name, case, a == b && b.2.iter().all(|n| *n > 0), Some(format!("{same} of {} scores equal", a.0.len()))));
-        }
-    }
-    q4.set_idx_mma2(false);
-    q4.set_idx_pf(false);
-    q4.set_idx_mma3(false);
-    q4.set_topk2(false);
-    q4.set_idx_mma(false);
-    Ok(())
-}
-
 /// M4-B: `Qwen4Ops::idx_select` through `astral_q4_idx_score_rt` against `astral_q4_idx_score`, bit for bit (the score
 /// buffer after the last group, every query's kept blocks and count): Qwen4's indexer shape (4 heads of 128, c 4) at a
 /// launch of one partial row tile, several tiles with a partial one, a score buffer of fewer rows than the launch
@@ -1177,98 +1079,6 @@ fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
         out.push(exact("astral_q4_idx_score_rt", case, same && scored > 0, Some(format!("{scored} scores written"))));
     }
     q4.set_idx_rows(true);
-    Ok(())
-}
-
-/// L4 (v3.0.448): `ASTRAL_Q4_IDX_K16`. (1) `Qwen4Ops::idx_prep` with f16 block keys writes `f32_to_f16` of the f32 run's keys
-/// (astral_q4_idx_blocks16 against astral_q4_idx_blocks); (2) `idx_select` on f16 keys (astral_q4_idx_score_rt16, and _mma16
-/// under IDX_MMA) against the f32 kernels on the same keys widened back to f32, bit for bit (scores, kept blocks, counts).
-fn q4_idx_k16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    let reg = KernelRegistry::load(ctx)?;
-    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x4C);
-    let pack = |h: &[u16]| -> Vec<f32> { h.chunks(2).map(|p| f32::from_bits(u32::from(p[0]) | (u32::from(p[1]) << 16))).collect() };
-    let unpack = |v: &[f32]| -> Vec<u16> {
-        v.iter()
-            .flat_map(|x| {
-                let b = x.to_bits();
-                [(b & 0xffff) as u16, (b >> 16) as u16]
-            })
-            .collect()
-    };
-    // (1) block keys: 4 heads of 128, c 4, rotary 64, capacity 256, 37 tokens at 10 and 5 at 47 (a block finished across launches).
-    {
-        let (ih, d, c, cap) = (4u32, 128u32, 4u32, 256u32);
-        let w = ((ih + 1) * d) as usize;
-        let qn = DeviceBuffer::from_slice(ctx, &rng.vec_f32(d as usize, 1.0))?;
-        let kn = DeviceBuffer::from_slice(ctx, &rng.vec_f32(d as usize, 1.0))?;
-        let launches = [(10i32, 37u32), (47, 5)];
-        let qks: Vec<Vec<f32>> = launches.iter().map(|&(_, t)| rng.vec_f32(t as usize * w, 1.0)).collect();
-        let mut run = |k16: bool| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-            q4.set_idx_k16(k16);
-            let mut raw = DeviceBuffer::<f32>::zeroed(ctx, (cap * d) as usize)?;
-            let mut bk = DeviceBuffer::<f32>::zeroed(ctx, (cap / c * d) as usize)?;
-            let mut qis = Vec::new();
-            for (&(pos, t), qk) in launches.iter().zip(&qks) {
-                let qkb = DeviceBuffer::from_slice(ctx, qk)?;
-                let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
-                let mut qi = DeviceBuffer::<f32>::zeroed(ctx, (t * ih * d) as usize)?;
-                q4.idx_prep(&stream, &qkb, w, 0, &qn, &kn, &mut qi, &mut raw, &mut bk, &posb, ih, d, c, 64, 10000.0, 1e-6, cap, t)?;
-                stream.synchronize()?;
-                qis.extend(qi.to_vec()?);
-            }
-            Ok((qis, raw.to_vec()?, bk.to_vec()?))
-        };
-        let (a, b) = (run(false)?, run(true)?);
-        let h = unpack(&b.2);
-        let nz = a.2.iter().filter(|v| **v != 0.0).count();
-        let same = a.0 == b.0 && a.1 == b.1 && a.2.iter().zip(&h).all(|(x, y)| astral_quant::f32_to_f16(*x) == *y);
-        out.push(exact(
-            "astral_q4_idx_blocks16",
-            "4 heads of 128, c 4: 37 tokens at 10 then 5 at 47: f16 keys = f32_to_f16 of the f32 keys".to_string(),
-            same && nz > 0,
-            Some(format!("{nz} key values written")),
-        ));
-    }
-    // (2) scores on f16 keys. (heads, dim, c, K, nbmax, tokens, position, score rows, IDX_MMA)
-    type K16Case = (u32, u32, u32, u32, u32, u32, i32, u32, bool);
-    let cases: [K16Case; 7] = [
-        (4, 128, 4, 16, 300, 9, 1100, 9, true),
-        (4, 128, 4, 512, 600, 1, 2390, 1, true),
-        (4, 128, 4, 64, 517, 200, 1500, 200, true),
-        (4, 128, 4, 64, 517, 200, 1500, 200, false),
-        (4, 128, 4, 16, 300, 70, 1000, 24, true),
-        (2, 128, 4, 8, 133, 50, 300, 17, false),
-        (1, 128, 4, 16, 140, 50, 700, 50, true),
-    ];
-    for (ih, d, c, k, nbmax, t, pos, srows, mma) in cases {
-        let (tu, iu, du, nu) = (t as usize, ih as usize, d as usize, nbmax as usize);
-        let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tu * iu * du, 1.0))?;
-        let h: Vec<u16> = rng.vec_f32(nu * du, 1.0).iter().map(|&x| astral_quant::f32_to_f16(x)).collect();
-        let bk32 = DeviceBuffer::from_slice(ctx, &h.iter().map(|&u| astral_quant::f16_to_f32(u)).collect::<Vec<f32>>())?;
-        let mut hp = h.clone();
-        hp.resize(2 * nu * du, 0);
-        let bk16 = DeviceBuffer::from_slice(ctx, &pack(&hp))?;
-        let posb = DeviceBuffer::from_slice(ctx, &[pos])?;
-        q4.set_idx_mma(mma);
-        let mut run = |k16: bool| -> Result<(Vec<f32>, Vec<i32>, Vec<i32>)> {
-            q4.set_idx_k16(k16);
-            let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; srows as usize * nu])?;
-            let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu * k as usize])?;
-            let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; tu])?;
-            q4.idx_select(&stream, &qi, if k16 { &bk16 } else { &bk32 }, &mut sc, &mut kept, &mut nk, &posb, ih, d, c, k, nbmax, t)?;
-            stream.synchronize()?;
-            Ok((sc.to_vec()?, kept.to_vec()?, nk.to_vec()?))
-        };
-        let (a, b) = (run(false)?, run(true)?);
-        let same = a.0.iter().zip(&b.0).all(|(x, y)| x.to_bits() == y.to_bits()) && a.1 == b.1 && a.2 == b.2;
-        let scored = b.0.iter().filter(|v| **v != -7.0).count();
-        let case = format!("heads {ih} dim {d} c {c} K {k} nbmax {nbmax} tokens {t} at {pos}, score rows {srows}, IDX_MMA {mma}: f16 keys vs the f32 kernels on them, bit for bit");
-        out.push(exact("astral_q4_idx_score_rt16", case, same && scored > 0, Some(format!("{scored} scores written"))));
-    }
-    q4.set_idx_k16(false);
-    q4.set_idx_mma(false);
     Ok(())
 }
 
@@ -1774,24 +1584,19 @@ fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> 
     Ok(())
 }
 
-/// Q4-21 ASTRAL_GDN_C8: `astral_qw_gdn_chunk8` (8-token sub-chunks) against `astral_qw_gdn_recur8` (one token at a time) on
-/// Qwen4's GDN shape: outputs and the final state, from a nonzero state, with token counts that leave partial stages and sub-chunks.
-fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+/// Q4-21 ASTRAL_GDN_R8V / R8U: `astral_qw_gdn_recur8v` and `_recur8u{2,4,5}` bit for bit `astral_qw_gdn_recur8` on Qwen4's GDN shape:
+/// outputs and the final state, from a nonzero state, with token counts that leave partial stages.
+fn gdn_r8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen::{GdnShape, QwenOps};
     let reg = KernelRegistry::load(ctx)?;
-    // recur8 (the reference here), chunk8, recur16, recur8v, recur8u2, recur8u4, recur8u5 (the last four bit for bit recur8)
-    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
-    ops[0].set_gdn_long(false, false, true)?;
-    ops[1].set_gdn_long(true, false, false)?;
-    ops[2].set_gdn_long(false, true, false)?;
-    ops[3].set_gdn_long(false, false, true)?;
-    ops[3].set_gdn_r8v(true);
-    for (o, u) in ops[4..].iter_mut().zip([2u8, 4, 5]) {
-        o.set_gdn_long(false, false, true)?;
-        o.set_gdn_r8v(true);
+    // recur8 (the reference), recur8v, recur8u2, recur8u4, recur8u5
+    let mut ops = [QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?, QwenOps::new(&reg)?];
+    for (o, (v, u)) in ops.iter_mut().zip([(false, 0u8), (true, 0), (true, 2), (true, 4), (true, 5)]) {
+        o.set_gdn_r8(true);
+        o.set_gdn_r8v(v);
         o.set_gdn_r8u(u);
     }
-    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_chunk8", "astral_qw_gdn_recur16", "astral_qw_gdn_recur8v", "astral_qw_gdn_recur8u2", "astral_qw_gdn_recur8u4", "astral_qw_gdn_recur8u5"];
+    let names = ["astral_qw_gdn_recur8", "astral_qw_gdn_recur8v", "astral_qw_gdn_recur8u2", "astral_qw_gdn_recur8u4", "astral_qw_gdn_recur8u5"];
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x6DC8);
     let sh = GdnShape { k_heads: 16, v_heads: 32, head_dim: 128 };
@@ -1811,39 +1616,27 @@ fn gdn_c8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             let mut st = DeviceBuffer::from_slice(ctx, &st0)?;
             let (mut be, mut g) = (DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?, DeviceBuffer::<f32>::zeroed(ctx, nt * vh)?);
             let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * vh * d)?;
-            o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32, None)?;
+            o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32)?;
             stream.synchronize()?;
             res.push((y.to_vec()?, st.to_vec()?));
             // Timing (prep + recurrence, in place again: the values no longer matter).
             let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
             e0.record(&stream)?;
             for _ in 0..10 {
-                o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32, None)?;
+                o.gdn(&stream, sh, &mut q, &db, &da, vh, &dn, &ddt, &mut be, &mut g, &mut st, &mut y, nt as u32)?;
             }
             e1.record(&stream)?;
             stream.synchronize()?;
             times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
         }
         let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        for i in 3..7 {
+        for i in 1..5 {
             out.push(exact(
                 names[i],
                 format!("GDN 16/32 heads, {nt} tokens: outputs and final state bit for bit astral_qw_gdn_recur8"),
                 bits(&res[i].0, &res[0].0) && bits(&res[i].1, &res[0].1),
                 Some(format!("prep + recurrence {:.1} us vs recur8 {:.1} us", times[i], times[0])),
             ));
-        }
-        for i in 1..3 {
-            let (eo, es) = (compare(&res[i].0, &res[0].0), compare(&res[i].1, &res[0].1));
-            let error = if eo.max_scaled >= es.max_scaled { eo } else { es };
-            out.push(CaseResult {
-                kernel: names[i],
-                case: format!("GDN 16/32 heads, {nt} tokens: outputs and final state vs astral_qw_gdn_recur8"),
-                pass: error.max_scaled <= 2e-4,
-                error,
-                tolerance: 2e-4,
-                info: Some(format!("outputs max_abs {:.3e}, state max_abs {:.3e}; prep + recurrence {:.1} us vs recur8 {:.1} us", eo.max_abs, es.max_abs, times[i], times[0])),
-            });
         }
     }
     Ok(())
@@ -2039,28 +1832,6 @@ fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// Q4-21 ASTRAL_Q4_QX_SHARE: `Gemv::launch_tf32` of a dense Q8_0 matrix (the int8 path quantises x itself) bit for bit
-/// `Gemv::quantize` into activations with an f16 copy (the routed experts' `qx`) then `Gemv::launch_q8_s8_l` on them.
-/// Q4-21 ASTRAL_Q4_PF_PIN: an asynchronous copy from page-locked memory leaves the same bytes as the synchronous pageable copy,
-/// and only the prefix (the rest of the buffer untouched).
-fn pinned_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_gpu::PinnedBuffer;
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x919);
-    let (cap, n) = (1usize << 22, 3_000_001usize);
-    let src: Vec<u8> = rng.vec_f32(n, 1.0).iter().map(|v| v.to_bits() as u8).collect();
-    let mut pin = PinnedBuffer::<u8>::zeroed(ctx, cap)?;
-    pin.as_mut_slice()[..n].copy_from_slice(&src);
-    let (mut a, mut b) = (DeviceBuffer::from_slice(ctx, &vec![7u8; cap])?, DeviceBuffer::from_slice(ctx, &vec![7u8; cap])?);
-    a.copy_prefix_from_slice(&src)?;
-    b.copy_prefix_from_pinned_async(&pin, n, &stream)?;
-    stream.synchronize()?;
-    let (a, b) = (a.to_vec()?, b.to_vec()?);
-    let ok = a == b && b[..n] == src[..] && b[n..].iter().all(|&v| v == 7) && pin.len() == cap;
-    out.push(exact("pinned_h2d_async", format!("{n} of {cap} bytes: the pinned async prefix copy equals the pageable one"), ok, None));
-    Ok(())
-}
-
 /// Q4-21 ASTRAL_Q4_MIX_Q: `hc_mix_mma{,_norm}_into` bit for bit the mix then `quantize` (mix output, int8 values, scales and f16
 /// copy), and the int8 GEMM on its workspace fill (`s8_fill` + `launch_s8_filled`) bit for bit `launch_tf32` on the mix output.
 fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -2157,119 +1928,15 @@ fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// L4 ASTRAL_Q4_PF_BF16S: the BF16-stream kernels against their f32 forms. Readers (rms_groups_2048, ple_gate, the dz GEMM through
-/// _mnb / _mwb / _mwrb, the lazy mixes _nb / _2nb / _nqb / _2nqb / _64nqb) on BF16 streams bit for bit the f32 kernels on the same
+/// L4 ASTRAL_Q4_PF_F16S (saturated at +-65504): the f16-stream kernels against their f32 forms. Readers (rms_groups_2048, ple_gate, the dz GEMM through
+/// _mnh / _mwh / _mwrh, the lazy mixes _nh / _2nh / _nqh / _2nqh / _64nqh) on f16 streams bit for bit the f32 kernels on the same
 /// values widened; writers (embed_streams, add, hc_inject, hc_inject_inv_2048, moe_combine_inject_inv_2048) store the f32 kernels'
 /// results rounded to nearest even, and the inject 1 / rms within 4e-6 of the f64 value over the stored streams.
-fn pf_bf16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    pf_s16_cases(ctx, out, false)?;
-    pf_s16_cases(ctx, out, true)?;
-    pf_y16_cases(ctx, out)
-}
-
-/// L4 (`ASTRAL_Q4_PF_Y16`): the t128w down GEMM storing y in f16 (`astral_gemm_*_s8_t128wh`) stores the f32 kernel's values rounded
-/// to nearest even (saturated), on the six IQ types at Qwen4's down shape (2048 x 512), 6,000 slots over 16 experts, with timing; and
-/// the combines reading f16 y (`astral_q4_moe_combine_inject_inv_2048_hy` on f16 streams, `astral_q4_moe_combine_y16`) bit for bit
-/// their f32-y forms on the widened values.
-fn pf_y16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_kernels::ops::QAct;
-    use astral_kernels::qwen4::Qwen4Ops;
-    let reg = KernelRegistry::load(ctx)?;
-    let mut g = Gemv::new(&reg)?;
-    g.set_iq_s8(true);
-    g.set_iq_t128(true);
-    g.set_iq_raw(true);
-    g.set_iq_w8(true);
-    g.set_iq_lb(true);
-    g.set_iq_t256(false);
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x7916);
-    let (mats, slots, n, k) = (16usize, 6000usize, 2048usize, 512usize);
-    // Rounded to nearest even, saturated (clamp keeps NaN).
-    let h16 = |f: f32| astral_quant::f32_to_f16(f.clamp(-65504.0, 65504.0));
-    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
-        let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
-        let raw = random_ggml(&mut rng, ty, mats, n, k);
-        let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], None)?;
-        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
-        let dids = DeviceBuffer::from_slice(ctx, &ids)?;
-        let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
-        let mut qx = QAct::with_f16(ctx, k as u32, slots as u32)?;
-        g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
-        g.quantize(&stream, &dx, k as u32, slots as u32, &mut qx)?;
-        let tok = g.iq_s8_tok(&m);
-        let max_items = mats + slots.div_ceil(tok as usize);
-        let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
-        let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
-        let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
-        let mut yh = DeviceBuffer::<u16>::zeroed(ctx, slots * n)?;
-        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
-        ev[0].record(&stream)?;
-        for _ in 0..10 {
-            g.launch_mma(&stream, &m, &qx, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
-        }
-        ev[1].record(&stream)?;
-        let mut ran = true;
-        for _ in 0..10 {
-            ran &= g.launch_mma_y16(&stream, &m, &qx, slots as u32, &mut yh, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
-        }
-        ev[2].record(&stream)?;
-        stream.synchronize()?;
-        let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
-        let (y, yh) = (y.to_vec()?, yh.to_vec()?);
-        let nz = y.iter().filter(|v| **v != 0.0).count() > y.len() / 2;
-        let bad = y.iter().zip(&yh).filter(|(a, b)| h16(**a) != **b).count();
-        out.push(exact(
-            "astral_gemm_iq_s8_t128wh",
-            format!("{ty:?} down {n} x {k}, {slots} slots over {mats} experts: f16 y the t128w kernel's f32 values rounded to nearest even"),
-            ran && nz && bad == 0,
-            Some(format!("{bad} differ; {:.1} us vs {:.1} us (f32 y)", us(1)?, us(0)?)),
-        ));
-    }
-    // The combines on f16 y.
-    let mut q4 = Qwen4Ops::new(&reg)?;
-    q4.set_fast_small(true);
-    q4.set_stream_f16(true);
-    let (s, h, kk, sgw, eps) = (4usize, 2048usize, 8usize, 3usize, 1e-6f32);
-    for &nt in &[37usize, 1000] {
-        let yv: Vec<u16> = rng.vec_f32(nt * kk * h, 4.0).iter().map(|v| h16(*v)).collect();
-        let yw: Vec<f32> = yv.iter().map(|v| astral_quant::f16_to_f32(*v)).collect();
-        let (dyh, dyw) = (DeviceBuffer::from_slice(ctx, &yv)?, DeviceBuffer::from_slice(ctx, &yw)?);
-        let dw = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * kk, 0.5))?;
-        let dsy = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * h, 1.0))?;
-        let dsg = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * sgw, 1.0))?;
-        let dinj = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s, 0.5))?;
-        let xs: Vec<u16> = rng.vec_f32(nt * s * h, 1.0).iter().map(|v| h16(*v)).collect();
-        let (mut xa, mut xb) = (DeviceBuffer::from_slice(ctx, &xs)?, DeviceBuffer::from_slice(ctx, &xs)?);
-        let (mut ia, mut ib) = (DeviceBuffer::<f32>::zeroed(ctx, nt * s)?, DeviceBuffer::<f32>::zeroed(ctx, nt * s)?);
-        let fa = q4.moe_combine_inject_inv(&stream, &mut xa, &dyw, &dw, kk as u32, &dsy, &dsg, sgw, &dinj, &mut ia, s as u32, h as u32, eps, nt as u32)?;
-        let fb = q4.moe_combine_inject_inv(&stream, &mut xb, &dyh, &dw, kk as u32, &dsy, &dsg, sgw, &dinj, &mut ib, s as u32, h as u32, eps, nt as u32)?;
-        let (mut oa, mut ob) = (DeviceBuffer::<f32>::zeroed(ctx, nt * h)?, DeviceBuffer::<f32>::zeroed(ctx, nt * h)?);
-        q4.moe_combine(&stream, &dyw, &dw, kk as u32, &dsy, &dsg, sgw, &mut oa, h as u32, nt as u32)?;
-        q4.moe_combine(&stream, &dyh, &dw, kk as u32, &dsy, &dsg, sgw, &mut ob, h as u32, nt as u32)?;
-        stream.synchronize()?;
-        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        let (oa, ob) = (oa.to_vec()?, ob.to_vec()?);
-        let inj = fa && fb && xa.to_vec()? == xb.to_vec()? && bits(&ia.to_vec()?, &ib.to_vec()?);
-        let comb = bits(&oa, &ob) && ob.iter().filter(|v| **v != 0.0).count() > ob.len() / 2;
-        out.push(exact(
-            "astral_q4_moe_combine_inject_inv_2048_hy",
-            format!("{nt} tokens, top-{kk} + shared, f16 streams: combine_inject_inv and moe_combine on f16 y bit for bit on the widened values"),
-            inj && comb,
-            Some(format!("combine_inject_inv {inj}, moe_combine {comb}")),
-        ));
-    }
-    Ok(())
-}
-
-/// L4: the 16-bit residual-stream kernels, BF16 (`ASTRAL_Q4_PF_BF16S`) or f16 (`ASTRAL_Q4_PF_F16S`, saturated at +-65504).
-fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Result<()> {
+fn pf_f16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen4::Qwen4Ops;
     let reg = KernelRegistry::load(ctx)?;
     let mut q4 = Qwen4Ops::new(&reg)?;
     q4.set_fast_small(true);
-    q4.set_stream_f16(f16);
-    let fmt = if f16 { "f16" } else { "BF16" };
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0xB16F);
     let (s, h, r, nd, k) = (4usize, 2048usize, 256usize, 320usize, 8usize);
@@ -2283,14 +1950,8 @@ fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Res
         ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16
     };
     // The stream format's rounding and widening.
-    let rn = |f: f32| -> u16 {
-        if f16 {
-            astral_quant::f32_to_f16(f.clamp(-65504.0, 65504.0))
-        } else {
-            rnb(f)
-        }
-    };
-    let wide = |b: &[u16]| b.iter().map(|v| if f16 { astral_quant::f16_to_f32(*v) } else { f32::from_bits(u32::from(*v) << 16) }).collect::<Vec<f32>>();
+    let rn = |f: f32| astral_quant::f32_to_f16(f.clamp(-65504.0, 65504.0));
+    let wide = |b: &[u16]| b.iter().map(|v| astral_quant::f16_to_f32(*v)).collect::<Vec<f32>>();
     let raw: Vec<u8> = rng.vec_f32(nd * c, 0.05).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
     let dzm = GemvMatrix::upload(ctx, GemvType::Bf16, nd as u32, c as u32, 1, &raw, &[], None)?;
     let up: Vec<u16> = rng.vec_f32(c * r, 0.25).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
@@ -2319,7 +1980,6 @@ fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Res
         q4.ple_gate(&stream, &key, &dxb, &val, &nk, &nq, &nc, &mut gb, &mut lb, s as u32, h as u32, eps, nt as u32)?;
         let mut g = Gemv::new(&reg)?;
         g.set_bf16_l(true, true);
-        g.set_stream_f16(f16);
         let mut dz_ok = Vec::new();
         for mw in [0u8, 1, 2] {
             g.set_bf16_mw(mw);
@@ -2354,8 +2014,8 @@ fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Res
         let (na, nb, ga, gb, la, lb) = (na.to_vec()?, nb.to_vec()?, ga.to_vec()?, gb.to_vec()?, la.to_vec()?, lb.to_vec()?);
         let readers = bits(&na, &nb) && bits(&ga, &gb) && bits(&la, &lb) && nb.iter().filter(|v| **v != 0.0).count() > nb.len() / 2;
         out.push(exact(
-            if f16 { "astral_q4_rms_groups_2048_h" } else { "astral_q4_rms_groups_2048_b" },
-            format!("{nt} rows: rms_groups, ple_gate, dz GEMM (mn / mw / mwr) and lazy mixes (mix1 / mix2 / mix64, plain and into) on {fmt} streams bit for bit the f32 kernels on the widened values"),
+            "astral_q4_rms_groups_2048_h",
+            format!("{nt} rows: rms_groups, ple_gate, dz GEMM (mn / mw / mwr) and lazy mixes (mix1 / mix2 / mix64, plain and into) on f16 streams bit for bit the f32 kernels on the widened values"),
             readers && dz_ok.iter().all(|v| *v) && mix_ok.iter().all(|v| *v),
             Some(format!("rms+ple {readers}, dz {dz_ok:?}, mix {mix_ok:?}")),
         ));
@@ -2384,7 +2044,7 @@ fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Res
         let lb2 = q4.moe_combine_inject_inv(&stream, &mut cb, &dyk, &dwk, k as u32, &dsy, &dsg, sgw, &dinj, &mut icb, s as u32, h as u32, eps, nt as u32)?;
         stream.synchronize()?;
         let rounded = |a: &[f32], b: &[u16]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rn(*x) == *y);
-        // The BF16 embedding rows in the stream format (BF16: copied).
+        // The BF16 embedding rows in the stream format.
         let emb = eb.to_vec()? == (0..nt * c).map(|i| rn(f32::from_bits(u32::from(e[(i / c) * h + i % h]) << 16))).collect::<Vec<u16>>();
         let add = rounded(&aa.to_vec()?, &ab.to_vec()?);
         let inj = rounded(&ha.to_vec()?, &hb.to_vec()?);
@@ -2393,8 +2053,8 @@ fn pf_s16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>, f16: bool) -> Res
         let cb = cb.to_vec()?;
         let inv2 = la2 && lb2 && rounded(&ca.to_vec()?, &cb) && close(&icb.to_vec()?, &rms_ref(&wide(&cb), nt));
         out.push(exact(
-            if f16 { "astral_q4_hc_inject_inv_2048_h" } else { "astral_q4_hc_inject_inv_2048_b" },
-            format!("{nt} rows: embed_streams, add, hc_inject, hc_inject_inv and moe_combine_inject_inv on {fmt} streams store the f32 results rounded to nearest even, 1 / rms of the stored streams"),
+            "astral_q4_hc_inject_inv_2048_h",
+            format!("{nt} rows: embed_streams, add, hc_inject, hc_inject_inv and moe_combine_inject_inv on f16 streams store the f32 results rounded to nearest even, 1 / rms of the stored streams"),
             emb && add && inj && inv1 && inv2,
             Some(format!("embed {emb}, add {add}, inject {inj}, inject_inv {inv1}, combine_inject_inv {inv2}")),
         ));
@@ -2692,26 +2352,6 @@ fn bf16_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
     }
-    // L4 (v3.0.446): the staged form against astral_gemv_bf16_mma, bit for bit.
-    let mut g = g;
-    let mut st_diff = 0usize;
-    for (n, k) in [(260usize, 8192usize), (40, 4096)] {
-        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
-        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
-        for t in [1usize, 2, 3, 5, 8] {
-            let mut ys = Vec::new();
-            for stage in [false, true] {
-                g.set_mma_stage(stage);
-                let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, t * n)?;
-                g.launch_bf16_mma(&stream, &m, &dx, k as u32, &mut y1, t as u32)?;
-                stream.synchronize()?;
-                ys.push(y1.to_vec()?);
-            }
-            st_diff += bits(&ys[0], &ys[1]);
-        }
-    }
-    g.set_mma_stage(false);
-    out.push(exact("astral_gemv_bf16_mma_st", "bf16 n260 k8192 and n40 k4096, 1 to 8 tokens: the staged form bit for bit".to_string(), st_diff == 0, Some(format!("values differing {st_diff}"))));
     out.push(exact(
         "astral_gemv_bf16_mma",
         "bf16 n260 k8192 and n40 k4096, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits".to_string(),
@@ -2765,15 +2405,14 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             }
         }
     }
-    // L4 (v3.0.442 / v3.0.443, B class): astral_gemv_q6_mma (8 warps; 16 / 32 under ASTRAL_Q4_Q6MMA_WIDE) against launch_ids at 1 to 8 tokens (relative rms error, f16 activations) and
+    // L4 (v3.0.442 / v3.0.443, B class): astral_gemv_q6_mma against launch_ids at 1 to 8 tokens (relative rms error, f16 activations) and
     // launch invariance (each token's row the same bits at every width), on the matrix and on its first 1025 rows (a partial
     // block of 16 rows).
     {
         let kb2 = k / 32 * 2;
         let m6t = GemvMatrix::upload_q6(ctx, 1025, k as u32, &astral_quant::pack_q6_rows(&qs[..1025 * k], 1025, k)?, &sc[..1025 * kb2])?;
         let (mut worst, mut var) = (0f64, 0usize);
-        for (wide, mm6, nn) in [(false, &m6, n), (false, &m6t, 1025usize), (true, &m6, n), (true, &m6t, 1025usize)] {
-            g.set_q6_mma_wide(wide);
+        for (mm6, nn) in [(&m6, n), (&m6t, 1025usize)] {
             let mut first: Option<Vec<f32>> = None;
             for t in [8usize, 1, 2, 3, 5] {
                 let z = DeviceBuffer::<i32>::zeroed(ctx, t)?;
@@ -2790,35 +2429,12 @@ fn q6_dense_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
                 }
             }
         }
-        // L4 (v3.0.446): the staged form against the 8-warp form, bit for bit.
-        let mut st_diff = 0usize;
-        for (mm6, nn) in [(&m6, n), (&m6t, 1025usize)] {
-            for t in [1usize, 2, 3, 5, 8] {
-                let mut ys = Vec::new();
-                for stage in [false, true] {
-                    g.set_mma_stage(stage);
-                    let mut y1 = DeviceBuffer::<f32>::zeroed(ctx, t * nn)?;
-                    g.launch_q6_mma(&stream, mm6, &dx, k as u32, &mut y1, t as u32)?;
-                    stream.synchronize()?;
-                    ys.push(y1.to_vec()?);
-                }
-                st_diff += bits(&ys[0], &ys[1]);
-            }
-        }
-        g.set_mma_stage(false);
-        out.push(exact(
-            "astral_gemv_q6_mma_st",
-            format!("six-bit n{n} and n1025 k{k}, 1 to 8 tokens: the staged form against astral_gemv_q6_mma bit for bit"),
-            st_diff == 0,
-            Some(format!("values differing {st_diff}")),
-        ));
         out.push(exact(
             "astral_gemv_q6_mma",
-            format!("six-bit n{n} and n1025 k{k}, 8 warps and ASTRAL_Q4_Q6MMA_WIDE (16 / 32), 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),
+            format!("six-bit n{n} and n1025 k{k}, 1 to 8 tokens: relative rms error vs launch_ids < 2e-3, every width the same bits"),
             worst < 2e-3 && var == 0,
             Some(format!("worst relative rms error {worst:.3e}, values differing across widths {var}")),
         ));
-        g.set_q6_mma_wide(false);
     }
     // L4 (v3.0.478): the pipelined form (ASTRAL_Q4_Q6MMA_PIPE) against the 8-warp form bit for bit, at k 512 / 2048 / 4096 (2, 8 and
     // 16 chunks: fewer chunks than stages at 512), on 2048 rows and 1025 (a partial block of 16 rows), 1 to 8 tokens.
@@ -2996,85 +2612,6 @@ fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     Ok(())
 }
 
-/// Q4-21 ASTRAL_Q4_IQ_T256: the IQ int8 kernels over items of up to 256 tokens on 16 warps (`astral_gemm_*_s8_t256w` / `_t256s`) bit
-/// for bit the 128-token, 8-warp ones (t128w / t128s), on the six IQ types at Qwen4's expert shapes (gate_up 2 x 512 x 2048, also
-/// with the SwiGLU epilogue, and down 2048 x 512), 6,000 slots over 16 experts, with timing.
-fn iq_t256_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_kernels::ops::QAct;
-    let reg = KernelRegistry::load(ctx)?;
-    let mut g = Gemv::new(&reg)?;
-    g.set_iq_s8(true);
-    g.set_iq_t128(true);
-    g.set_iq_raw(true);
-    g.set_iq_w8(true);
-    g.set_iq_lb(true);
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x7256);
-    let (mats, slots) = (16usize, 6000usize);
-    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
-        for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
-            let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
-            let raw = random_ggml(&mut rng, ty, mats, n, k);
-            let m = GemvMatrix::upload(ctx, ty, n as u32, k as u32, mats as u32, &raw, &[], None)?;
-            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
-            let dids = DeviceBuffer::from_slice(ctx, &ids)?;
-            let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, mats + 1)?);
-            let mut qx = QAct::with_f16(ctx, k as u32, slots as u32)?;
-            g.sort_slots(&stream, &dids, mats as u32, &mut order, &mut start)?;
-            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qx)?;
-            // Per item size: (tokens, y, us, fused, SwiGLU int8 + scales, us).
-            let mut res = Vec::new();
-            for wide in [false, true] {
-                g.set_iq_t256(wide);
-                let tok = g.iq_s8_tok(&m);
-                let max_items = mats + slots.div_ceil(tok as usize);
-                let (mut items, mut idx) = (DeviceBuffer::<u32>::zeroed(ctx, 3 * max_items)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
-                let ni = g.moe_mma_items_tok(&stream, &order, &start, slots as u32, mats as u32, &mut items, &mut idx, tok)?;
-                let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
-                let mut qa = QAct::with_f16(ctx, (n / 2) as u32, slots as u32)?;
-                let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
-                ev[0].record(&stream)?;
-                for _ in 0..10 {
-                    g.launch_mma(&stream, &m, &qx, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
-                }
-                ev[1].record(&stream)?;
-                let mut fused = n == 1024;
-                if fused {
-                    for _ in 0..10 {
-                        fused &= g.launch_mma_swq(&stream, &m, &qx, slots as u32, &mut qa, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
-                    }
-                }
-                ev[2].record(&stream)?;
-                stream.synchronize()?;
-                let us = |a: usize| -> Result<f64> { Ok(f64::from(ev[a].elapsed_ms(&ev[a + 1])?) * 100.0) };
-                res.push((tok, y.to_vec()?, us(0)?, fused, qa.to_host()?, us(1)?));
-            }
-            g.set_iq_t256(false);
-            let (a, b) = (&res[0], &res[1]);
-            let nz = b.1.iter().filter(|v| **v != 0.0).count() > b.1.len() / 2;
-            out.push(exact(
-                "astral_gemm_iq_s8_t256w",
-                format!("{ty:?} n{n} k{k}, {slots} slots over {mats} experts: items of {} bit for bit items of {}", b.0, a.0),
-                b.0 == 256 && a.0 == 128 && nz && bits(&a.1, &b.1),
-                Some(format!("{:.1} us vs {:.1} us", b.2, a.2)),
-            ));
-            if n == 1024 {
-                let nq = slots * n / 2;
-                let ((aq, ad), (bq, bd)) = (&a.4, &b.4);
-                let same = a.3 && b.3 && aq[..nq] == bq[..nq] && bits(&ad[..nq / 32], &bd[..nq / 32]);
-                out.push(exact(
-                    "astral_gemm_iq_s8_t256s",
-                    format!("{ty:?} gate_up 2 x 512 x {k}, {slots} slots: SwiGLU-quantised epilogue at 256 tokens bit for bit 128"),
-                    same,
-                    Some(format!("fused {} / {}; {:.1} us vs {:.1} us", b.3, a.3, b.5, a.5)),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Q4-21 ASTRAL_Q4_BF16_M: `astral_gemm_bf16_f16_m` (64 x 64 tiles) bit for bit against `astral_gemm_bf16_f16_l` (128 x 128) through
 /// [`Gemv::launch_tf32`], on small grids (where _m is taken) with partial tiles in both dimensions.
 fn bf16_m_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -3140,7 +2677,7 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             same == a.len() && nz > a.len() / 2,
             Some(format!("{same} of {} equal, {nz} nonzero", a.len())),
         ));
-        // Q4-21: 2 and 4 Q8_0 blocks per pipeline stage, bit for bit the one-block kernel; GPU time of 10 launches each.
+        // GPU time of 10 launches each.
         let time = |g: &Gemv, y: &mut DeviceBuffer<f32>| -> Result<f64> {
             let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
             e0.record(&stream)?;
@@ -3152,22 +2689,6 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             Ok(f64::from(e0.elapsed_ms(&e1)?) * 100.0)
         };
         let t1 = time(&g, &mut y1)?;
-        for ks in [2u32, 4] {
-            g.set_s8_ks(ks)?;
-            let mut y2 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
-            g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y2)?;
-            stream.synchronize()?;
-            let c = y2.to_vec()?;
-            let same2 = c.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
-            let tk = time(&g, &mut y2)?;
-            out.push(exact(
-                if ks == 2 { "astral_gemm_q8_0_s8_k2" } else { "astral_gemm_q8_0_s8_k4" },
-                format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_q8_0_s8_l"),
-                same2 == b.len(),
-                Some(format!("{same2} of {} equal; {tk:.1} us vs {t1:.1} us", b.len())),
-            ));
-        }
-        g.set_s8_ks(1)?;
         // Q4-21 ASTRAL_Q4_S8_SC: the scales of eight stages per read, bit for bit astral_gemm_q8_0_s8_l.
         g.set_s8_sc(true);
         let mut y3 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
@@ -3183,11 +2704,10 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             same3 == b.len(),
             Some(format!("{same3} of {} equal; {tc:.1} us vs {t1:.1} us", b.len())),
         ));
-        // Q4-21 ASTRAL_Q4_S8_LW (64- / 128-byte row runs per stage) and S8_LWS (3 / 4 pipeline stages), K % 256: bit for bit
+        // Q4-21 ASTRAL_Q4_S8_LW (64- / 128-byte row runs per stage), K % 256: bit for bit
         // astral_gemm_q8_0_s8_l.
-        for (lw, lws) in [(1u8, 0u8), (2, 0), (4, 0), (1, 3), (1, 4), (6, 0)].into_iter().filter(|_| k % 256 == 0) {
+        for lw in [1u8, 2, 4, 6].into_iter().filter(|_| k % 256 == 0) {
             g.set_s8_lw(lw);
-            g.set_s8_lws(lws);
             let mut y4 = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
             g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y4)?;
             stream.synchronize()?;
@@ -3195,15 +2715,12 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             let same4 = c4.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
             let tw = time(&g, &mut y4)?;
             g.set_s8_lw(0);
-            g.set_s8_lws(0);
             out.push(exact(
-                match (lw, lws) {
-                    (1, 0) => "astral_gemm_q8_0_s8_lw",
-                    (2, _) => "astral_gemm_q8_0_s8_lw2",
-                    (4, _) => "astral_gemm_q8_0_s8_lw4",
-                    (6, _) => "astral_gemm_q8_0_s8_lwn",
-                    (_, 3) => "astral_gemm_q8_0_s8_lws3",
-                    _ => "astral_gemm_q8_0_s8_lws4",
+                match lw {
+                    1 => "astral_gemm_q8_0_s8_lw",
+                    2 => "astral_gemm_q8_0_s8_lw2",
+                    4 => "astral_gemm_q8_0_s8_lw4",
+                    _ => "astral_gemm_q8_0_s8_lwn",
                 },
                 format!("Q8_0 n{n} k{k} t{nt} scale {scaled}: bit-identical to astral_gemm_q8_0_s8_l"),
                 same4 == b.len(),
@@ -3211,127 +2728,6 @@ fn q8_s8_l_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
             ));
         }
     }
-    Ok(())
-}
-
-/// Q4-21 ASTRAL_Q4_DENSE=q8b: `Gemv::quantize_b128` against a host reference (one scale per 128 values, round to nearest even),
-/// and `Gemv::launch_q8_s8_l` on a b128 matrix (`astral_gemm_q8_0_s8_g4` / `_g2`) against an f64 reference from the same int8
-/// values and scales (P1: int32 sums of 4 / 2 blocks); GPU times against `astral_gemm_q8_0_s8_l` on the same planes.
-fn q8_s8_b128_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_kernels::ops::QAct;
-    let reg = KernelRegistry::load(ctx)?;
-    let mut g = Gemv::new(&reg)?;
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0xB128);
-    for &(n, k, nt) in &[(1088usize, 2048usize, 305usize), (4096, 2048, 2048)] {
-        let mut raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, k);
-        // one scale per 128 values: every block takes its group's first scale
-        for row in raw.chunks_exact_mut(k / 32 * 34) {
-            for grp in row.as_chunks_mut::<{ 4 * 34 }>().0 {
-                let d = [grp[0], grp[1]];
-                for b in 1..4 {
-                    grp[b * 34..b * 34 + 2].copy_from_slice(&d);
-                }
-            }
-        }
-        let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
-        let mut m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &aux, None)?;
-        let x = rng.vec_f32(nt * k, 1.0);
-        let dx = DeviceBuffer::from_slice(ctx, &x)?;
-        let mut qa = QAct::new(ctx, k as u32, nt as u32)?;
-        g.quantize_b128(&stream, &dx, k as u32, nt as u32, &mut qa)?;
-        stream.synchronize()?;
-        let (xq, xd) = qa.to_host()?;
-        let mut qbad = 0usize;
-        for t in 0..nt {
-            for grp in 0..k / 128 {
-                let v = &x[t * k + grp * 128..t * k + grp * 128 + 128];
-                let a = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-                let d = a * (1.0 / 127.0);
-                for b in 0..4 {
-                    if xd[t * (k / 32) + grp * 4 + b].to_bits() != d.to_bits() {
-                        qbad += 1;
-                    }
-                }
-                for (i, &f) in v.iter().enumerate() {
-                    let q = if a == 0.0 { 0 } else { (f / d).round_ties_even() as i32 };
-                    if i32::from(xq[t * k + grp * 128 + i]) != q {
-                        qbad += 1;
-                    }
-                }
-            }
-        }
-        out.push(exact("astral_quantize_x_q8_b128", format!("k{k} t{nt}: values and scales vs host"), qbad == 0, Some(format!("{qbad} mismatches"))));
-        // f64 reference for the first 64 tokens
-        let rows_ref = nt.min(64);
-        let per = k / 32;
-        let mut want = vec![0f32; rows_ref * n];
-        for t in 0..rows_ref {
-            for c in 0..n {
-                let blk = &raw[c * per * 34..(c + 1) * per * 34];
-                let mut s = 0f64;
-                for b in 0..per {
-                    let dw = f64::from(astral_quant::f16_to_f32(u16::from_le_bytes([blk[b * 34], blk[b * 34 + 1]])));
-                    let mut dot = 0i64;
-                    for i in 0..32 {
-                        dot += i64::from(blk[b * 34 + 2 + i] as i8) * i64::from(xq[t * k + b * 32 + i]);
-                    }
-                    s += dot as f64 * dw * f64::from(xd[t * per + b]);
-                }
-                want[t * n + c] = s as f32;
-            }
-        }
-        let mut times = Vec::new();
-        for kg in [4u32, 2, 0] {
-            m.b128 = kg != 0;
-            if kg != 0 {
-                g.set_s8_g(kg)?;
-            }
-            let mut y = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
-            g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y)?;
-            stream.synchronize()?;
-            let got = y.to_vec()?;
-            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
-            e0.record(&stream)?;
-            for _ in 0..10 {
-                g.launch_q8_s8_l(&stream, &m, &qa, nt as u32, &mut y)?;
-            }
-            e1.record(&stream)?;
-            stream.synchronize()?;
-            times.push(f64::from(e0.elapsed_ms(&e1)?) * 100.0);
-            if kg != 0 {
-                let error = compare(&got[..rows_ref * n], &want);
-                out.push(CaseResult {
-                    kernel: if kg == 4 { "astral_gemm_q8_0_s8_g4" } else { "astral_gemm_q8_0_s8_g2" },
-                    case: format!("b128 Q8_0 n{n} k{k} t{nt}: first {rows_ref} tokens vs f64 reference"),
-                    pass: error.max_scaled <= 3e-5,
-                    error,
-                    tolerance: 3e-5,
-                    info: None,
-                });
-            }
-        }
-        if let Some(last) = out.last_mut() {
-            last.info = Some(format!("GPU us: g4 {:.1}, g2 {:.1}, s8_l {:.1}", times[0], times[1], times[2]));
-        }
-    }
-    g.set_s8_g(4)?;
-    // Diagnostic (always passes): mma.sync throughput alone, 256 blocks of 8 warps x 8 chains x 4096 steps.
-    let mut o = DeviceBuffer::<f32>::zeroed(ctx, 256 * 256)?;
-    let mut tm = Vec::new();
-    for mode in 0..4u32 {
-        g.bench_mma(&stream, mode, 64, 256, &mut o)?;
-        stream.synchronize()?;
-        let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
-        e0.record(&stream)?;
-        g.bench_mma(&stream, mode, 4096, 256, &mut o)?;
-        e1.record(&stream)?;
-        stream.synchronize()?;
-        let ms = f64::from(e0.elapsed_ms(&e1)?);
-        let macs = if mode == 1 || mode == 2 { 16.0 * 8.0 * 16.0 } else { 16.0 * 8.0 * 32.0 } * 256.0 * 8.0 * 8.0 * 4096.0;
-        tm.push(format!("{} {:.1} TMAC/s", ["s8 k32", "f16 f32-sum", "f16 f16-sum", "e4m3 f32-sum"][mode as usize], macs / ms / 1e9));
-    }
-    out.push(exact("astral_bench_mma", "mma.sync throughput (diagnostic)".into(), true, Some(tm.join(", "))));
     Ok(())
 }
 
@@ -4585,8 +3981,6 @@ fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let mut gd3 = Gemv::new(&reg)?;
     gd3.set_iq_dq(true);
     gd3.set_iq_dq3(true);
-    // L4 (v3.0.441, A class): astral_gemv_iq3_xxs_dq3{a,b,c} likewise.
-    gd3.set_iq_dq3x(true);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
@@ -4692,45 +4086,6 @@ fn gemv_launch_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()
     let nonzero = inv.0.iter().filter(|v| **v != 0.0).count();
     let info = Some(format!("{nonzero} of {} outputs nonzero; default kernel choice: {} differ", nt * n, differ(&def)));
     out.push(exact("astral_gemv_bf16 (launch-invariant)", format!("n{n} k{k}: {nt} tokens in one launch vs one per launch, bit for bit"), differ(&inv) == 0 && nonzero > nt * n / 2, info));
-    Ok(())
-}
-
-/// Q4-21 ASTRAL_Q4_GEMV_ST: `astral_gemv_bf16_st` (rows staged whole in shared memory) bit for bit the warp-per-row BF16 GEMV
-/// (launch-invariant, as decode runs it), odd and even row counts, one and three slots; GPU time of 100 warm launches each.
-fn gemv_st_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    let reg = KernelRegistry::load(ctx)?;
-    let stream = Stream::new(ctx)?;
-    let mut rng = Rng::new(0x57A6);
-    for &(n, k, slots) in &[(260usize, 8192usize, 1usize), (257, 8192, 1), (2048, 2048, 1), (64, 2048, 3), (8, 2048, 1)] {
-        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, n, k);
-        let m = GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &raw, &[], None)?;
-        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * k, 1.0))?;
-        let zeros = DeviceBuffer::from_slice(ctx, &vec![0i32; slots])?;
-        let run = |st: bool| -> Result<(Vec<f32>, f64)> {
-            let mut g = Gemv::new(&reg)?;
-            g.set_launch_invariant(true);
-            g.set_bf16_st(st);
-            let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
-            g.launch_ids(&stream, &m, &dx, k as u32, &mut y, &zeros)?;
-            let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
-            e0.record(&stream)?;
-            for _ in 0..100 {
-                g.launch_ids(&stream, &m, &dx, k as u32, &mut y, &zeros)?;
-            }
-            e1.record(&stream)?;
-            stream.synchronize()?;
-            Ok((y.to_vec()?, f64::from(e0.elapsed_ms(&e1)?) * 10.0))
-        };
-        let ((a, ta), (b, tb)) = (run(false)?, run(true)?);
-        let same = a.iter().zip(&b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
-        let nz = b.iter().filter(|v| **v != 0.0).count();
-        out.push(exact(
-            "astral_gemv_bf16_st",
-            format!("BF16 n{n} k{k} x{slots}: rows staged in shared memory, bit for bit the warp-per-row kernel"),
-            same == a.len() && nz > a.len() / 2,
-            Some(format!("{same} of {} equal; {tb:.2} us vs {ta:.2} us", a.len())),
-        ));
-    }
     Ok(())
 }
 

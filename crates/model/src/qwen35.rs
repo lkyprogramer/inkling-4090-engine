@@ -368,7 +368,6 @@ struct Scratch {
     beta: DeviceBuffer<f32>,
     g: DeviceBuffer<f32>,
     core: DeviceBuffer<f32>,
-    gdn_scratch: DeviceBuffer<f32>,
     qa_core: QAct,
     qkv: DeviceBuffer<f32>,
     q: DeviceBuffer<f32>,
@@ -476,7 +475,6 @@ impl Session {
             beta: z(t * vh)?,
             g: z(t * vh)?,
             core: z(t * vh * gd)?,
-            gdn_scratch: z(astral_kernels::qwen::gdn_scratch(t as u32, vh as u32))?,
             qa_core: QAct::with_f16(ctx, (vh * gd) as u32, t as u32)?,
             qkv: z(t * (2 * attn_w + 2 * kvw))?,
             q: z(t * attn_w)?,
@@ -645,7 +643,7 @@ fn forward(ex: &Exec, w: &Weights, states: &mut [LayerState], s: &mut Scratch, c
                 }
                 ex.qw.conv_silu(st, &s.qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
                 let (a, b) = (s.ab.view(0, s.ab.len())?, s.ab.view(vh, s.ab.len() - vh)?);
-                ex.qw.gdn(st, c.gdn, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt, Some(&mut s.gdn_scratch))?;
+                ex.qw.gdn(st, c.gdn, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt)?;
                 let z = s.qkvz.view(qkvw, s.qkvz.len() - qkvw)?;
                 ex.qw.gated_norm_q8(st, &s.core, &z, row, norm, &mut s.qa_core, c.gdn.v_heads, c.gdn.head_dim, c.eps, nt)?;
                 ex.mm(out, &s.qa_core, &mut s.o, ntok, &s.dense, &s.dense128)?;
