@@ -6,6 +6,7 @@
 
 pub mod arch;
 pub mod error;
+pub mod private;
 pub mod settings;
 
-pub use error::{AstralError, Result};
+pub use error::{printable, printable_error, AstralError, Result};

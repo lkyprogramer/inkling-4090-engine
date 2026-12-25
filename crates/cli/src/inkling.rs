@@ -633,6 +633,10 @@ pub(super) fn read_manifest(manifest: &str) -> Result<(Vec<ManifestJob>, usize)>
         let (Some(name), Some(lens), Some(ids)) = (f.next(), f.next(), f.next()) else {
             return Err(bad(format!("{manifest}: expected name<TAB>lengths<TAB>ids, got {line:?}")));
         };
+        // The commands make file names of it.
+        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+            return Err(bad(format!("{manifest}: sequence name {name:?}: letters, digits, '_', '-' and '.' only, and no '.' first")));
+        }
         let ids = ids.split_whitespace().map(|t| t.parse::<u32>().map_err(|_| bad(format!("{name}: bad token id {t:?}")))).collect::<Result<Vec<_>>>()?;
         let mut lens = lens.split(',').map(|t| t.trim().parse::<usize>().map_err(|_| bad(format!("{name}: bad length {t:?}")))).collect::<Result<Vec<_>>>()?;
         lens.sort_unstable();

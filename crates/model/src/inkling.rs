@@ -1162,7 +1162,7 @@ impl Session {
         sp.entries = (t.len() / 3) as u32;
         sp.max_ch = kvw.max(d) as u32;
         if let Some(p) = astral_core::settings::var_os("ASTRAL_SPEC_LOG") {
-            let f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
+            let f = astral_core::private::append(std::path::Path::new(&p)).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
             sp.log = Some(std::io::BufWriter::new(f));
         }
         eprintln!("dspark draft: {:.2} GB, k = {k}", sp.w.bytes as f64 / 1e9);

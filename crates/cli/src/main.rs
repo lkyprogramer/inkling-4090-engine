@@ -34,7 +34,7 @@
 
 mod help;
 
-use astral_core::{settings, Result};
+use astral_core::{printable, settings, Result};
 use help::CommandId;
 use std::process::ExitCode;
 
@@ -305,7 +305,9 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(CliError::Runtime(e)) => {
-            eprintln!("error: {e}");
+            // An error may quote a file: its lines stay, what steers a terminal does not.
+            let text = e.to_string();
+            eprintln!("error: {}", text.split('\n').map(printable).collect::<Vec<_>>().join("\n"));
             ExitCode::from(1)
         }
     }
@@ -347,10 +349,11 @@ fn cmd_selftest() -> Result<bool> {
 
 fn cmd_gguf_info(path: &str, list_tensors: bool) -> Result<bool> {
     let g = astral_loader::open_model(path)?;
-    let arch = g.architecture().unwrap_or("?").to_string();
+    let raw_arch = g.architecture().unwrap_or("?");
+    let arch = printable(raw_arch);
     println!("file        {}", g.path.display());
     println!("gguf        v{}  alignment {}  data offset {}  file {} bytes", g.version, g.alignment, g.data_offset, g.file_len);
-    println!("arch        {arch}   name {}", g.get("general.name").map(|v| v.summary()).unwrap_or_default());
+    println!("arch        {arch}   name {}", g.get("general.name").map(|v| printable(&v.summary())).unwrap_or_default());
     println!("tensors     {}   metadata keys {}", g.tensors.len(), g.metadata.len());
     let (gap, data) = g.coverage();
     println!("coverage    {} of {} data bytes are alignment padding", gap, data);
@@ -360,13 +363,13 @@ fn cmd_gguf_info(path: &str, list_tensors: bool) -> Result<bool> {
     }
     println!("{arch}.* keys:");
     for (k, v) in &g.metadata {
-        if k.starts_with(&format!("{arch}.")) {
-            println!("  {k} = {}", v.summary());
+        if k.starts_with(&format!("{raw_arch}.")) {
+            println!("  {} = {}", printable(k), printable(&v.summary()));
         }
     }
     if list_tensors {
         for t in &g.tensors {
-            println!("  {:<48} {:<7} {:?}", t.name, t.ty.name(), t.dims);
+            println!("  {:<48} {:<7} {:?}", printable(&t.name), t.ty.name(), t.dims);
         }
     }
     Ok(true)

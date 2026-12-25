@@ -158,7 +158,7 @@ pub struct Gguf {
 }
 
 fn bad(msg: impl Into<String>) -> AstralError {
-    AstralError::Invalid(format!("gguf: {}", msg.into()))
+    AstralError::Invalid(format!("gguf: {}", astral_core::printable_error(&msg.into())))
 }
 
 struct Reader<R: Read> {

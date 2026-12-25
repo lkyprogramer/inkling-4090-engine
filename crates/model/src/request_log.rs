@@ -3,19 +3,37 @@
 //! Opt-in JSONL observations from the serving worker. Timings are host intervals.
 
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// The file ends at this size without a setting (`ASTRAL_REQUEST_LOG_MIB`).
+const MAX_MIB: u64 = 1024;
+
+struct Out {
+    file: BufWriter<File>,
+    /// Bytes that still fit.
+    left: u64,
+}
+
 #[derive(Clone)]
-pub struct RequestLog(Arc<Mutex<Option<BufWriter<File>>>>);
+pub struct RequestLog(Arc<Mutex<Option<Out>>>);
 
 impl RequestLog {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self(Arc::new(Mutex::new(Some(BufWriter::new(file))))))
+        let mib = match astral_core::settings::var("ASTRAL_REQUEST_LOG_MIB") {
+            Ok(v) => v.parse().ok().filter(|&n: &u64| n > 0).ok_or_else(|| io::Error::other(format!("ASTRAL_REQUEST_LOG_MIB={v}: a positive integer")))?,
+            Err(_) => MAX_MIB,
+        };
+        Self::with_max(path, mib.saturating_mul(1 << 20))
+    }
+
+    fn with_max(path: &Path, max: u64) -> io::Result<Self> {
+        let file = astral_core::private::append(path)?;
+        let left = max.saturating_sub(file.metadata()?.len());
+        Ok(Self(Arc::new(Mutex::new(Some(Out { file: BufWriter::new(file), left })))))
     }
 
     pub fn request(&self, boot: u64, id: &str) -> RequestTrace {
@@ -47,8 +65,14 @@ impl RequestTrace {
                 "elapsed_us": micros(self.started),
                 "data": data,
             });
-            let result = serde_json::to_writer(&mut *out, &row).and_then(|()| out.write_all(b"\n").and_then(|()| out.flush()).map_err(serde_json::Error::io));
-            if let Err(e) = result {
+            let line = format!("{row}\n");
+            let Some(left) = out.left.checked_sub(line.len() as u64) else {
+                eprintln!("ASTRAL_REQUEST_LOG: the file is full (ASTRAL_REQUEST_LOG_MIB): nothing more is recorded; rotate it and restart");
+                *writer = None;
+                return;
+            };
+            out.left = left;
+            if let Err(e) = out.file.write_all(line.as_bytes()).and_then(|()| out.file.flush()) {
                 eprintln!("ASTRAL_REQUEST_LOG: disabling after write failure: {e}");
                 *writer = None;
             }
@@ -76,6 +100,20 @@ impl RequestTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_log_ends_at_a_whole_line() {
+        let path = std::env::temp_dir().join(format!("astral-full-log-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        for _ in 0..2 {
+            let t = RequestLog::with_max(&path, 1000).unwrap().request(1, "a");
+            (0..50).for_each(|i| t.record("x", json!({ "i": i })));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.len() <= 1000 && text.len() > 800, "{}", text.len());
+        assert!(text.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+    }
 
     #[test]
     fn synchronized_reject_records_evaluated_committed_and_returned_separately() {
