@@ -1510,6 +1510,7 @@ impl Session {
         self.forget_kept();
         if let Some(d) = self.draft.as_mut() {
             d.drop_bank();
+            d.clear_ring(&self.stream)?;
         }
         // KV-1: the K / V blocks go back to the pool; those mapped later read as zeros.
         self.trim_rows(0)?;

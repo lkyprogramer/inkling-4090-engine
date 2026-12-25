@@ -1032,6 +1032,12 @@ impl GpuDraft {
         self.kc.iter().chain(&self.vc).map(DeviceBuffer::bytes).sum()
     }
 
+    /// Zeroes the context ring: a prefill may leave out the rows before its first checkpoint, which would then keep those of the
+    /// conversation before.
+    pub fn clear_ring(&mut self, st: &Stream) -> Result<()> {
+        self.kc.iter_mut().chain(&mut self.vc).try_for_each(|b| b.zero_async(st))
+    }
+
     /// Q4-18: the context ring back from a [`GpuDraft::save_ring`] copy.
     pub fn load_ring(&mut self, st: &Stream, src: &[DeviceBuffer<f32>]) -> Result<()> {
         if src.len() != self.kc.len() + self.vc.len() {
