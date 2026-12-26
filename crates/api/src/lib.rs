@@ -938,6 +938,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         }
     };
     let top_k = match top_k(sbody) {
+        Ok(k) if k > 0 && sampling.is_some() && matches!(app.proto, Proto::Inkling(_)) => {
+            return ApiErr::bad("top_k", "Inkling does not support top_k sampling".to_string()).respond(stream, cors);
+        }
         Ok(k) => k,
         Err(e) => return ApiErr::bad("top_k", e).respond(stream, cors),
     };
@@ -1887,6 +1890,23 @@ mod tests {
         let (mut app, _jobs) = test_app();
         super::Arc::get_mut(&mut app).unwrap().limits.client_requests = super::limits::Tally::new(0);
         assert!(post(&app, "/v1/completions", "{}").starts_with("HTTP/1.1 429 Too Many Requests"));
+    }
+
+    #[test]
+    fn inkling_refuses_active_top_k_and_preserves_greedy_and_disabled_values() {
+        let (app, jobs) = test_app();
+        let wire = post(&app, "/v1/completions", r#"{"prompt":[1],"temperature":1,"top_k":1}"#);
+        assert!(wire.starts_with("HTTP/1.1 400") && wire.contains("top_k"), "{wire}");
+        for (temp, k) in [(1, json!(0)), (1, json!(-1)), (1, json!(null)), (0, json!(1))] {
+            let body = json!({"prompt":[1], "temperature":temp, "top_k":k}).to_string();
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| post(&app, "/v1/completions", &body));
+                let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+                assert_eq!(job.sampling.is_some(), temp > 0);
+                job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+                assert!(request.join().unwrap().starts_with("HTTP/1.1 200"));
+            });
+        }
     }
 
     #[test]

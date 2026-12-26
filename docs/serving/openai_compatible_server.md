@@ -46,7 +46,7 @@ astral serve <model> [options]
 | `max_tokens` / `max_completion_tokens` | both | Defaults: chat, the rest of the context; completions, 16. Exceeding the remaining context returns `400` with `context_length_exceeded` unless `ASTRAL_CLAMP_MAX_TOKENS=1` is set, which clamps the value to the remaining room (enabled in [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh)) |
 | `temperature` | both | Number in `[0, 2]` (default `0`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-3` fall back to greedy decoding |
 | `top_p` | both | Number in `[0, 1]` (default `1`); outside this range or non-numeric returns HTTP `400`. Values `< 1e-6` fall back to greedy decoding |
-| `top_k` | both | Positive integer applied before `top_p` when sampling (`0`, `-1`, or absent/null disables it); invalid values return HTTP `400` |
+| `top_k` | both | Qwen4 applies a positive integer before `top_p` when sampling. Inkling returns HTTP `400` for positive `top_k` when sampling. Greedy decoding ignores valid `top_k`. Use `0`, `-1`, null or omission to disable it on either model. Invalid values return HTTP `400` |
 | `seed` | both | Integer seed for reproducible sampling; non-integers return HTTP `400` |
 | `stream` | both | Boolean (`true`/`false`); Server-Sent Events, as the OpenAI API |
 | `stream_options.include_usage` | both | Boolean; emits a final chunk with token usage |
