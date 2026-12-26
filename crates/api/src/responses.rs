@@ -26,13 +26,13 @@ use crate::engine::{Event, Job};
 use crate::error::{opt_bool, validate_model, validate_tool_choice, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
-use crate::{halted, tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
+use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -608,7 +608,7 @@ struct Output<'a> {
     items: Vec<Value>,
     reasoning: TextItem,
     message: TextItem,
-    stream: &'a mut TcpStream,
+    stream: http::EventStream<'a>,
 }
 
 impl Output<'_> {
@@ -633,7 +633,7 @@ impl Output<'_> {
         }
         self.seq += 1;
         self.last = Instant::now();
-        if http::sse_event(self.stream, kind, &Value::Object(ev).to_string()).is_err() {
+        if self.stream.event(kind, &Value::Object(ev).to_string()).is_err() {
             self.gone = true;
         }
     }
@@ -842,11 +842,12 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     if streaming {
         http::sse_start_with_cors(stream, cors)?;
     }
+    let stream = http::EventStream::new(stream, streaming, app.limits.time, &halt)?;
     let mut out = Output { n: tag.clone(), streaming, seq: 0, last: Instant::now(), gone: false, base, items: Vec::new(), reasoning: TextItem::default(), message: TextItem::default(), stream };
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    run(app, &mut out, &req, (rx, halt), parser, prompt.len(), &tag, cors)
+    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors)
 }
 
 /// The usage object.
@@ -858,21 +859,16 @@ fn usage(prompt: usize, cached: usize, output: usize, reasoning: usize) -> Value
     })
 }
 
-fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiver<Event>, Arc<AtomicBool>), mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
-    let think_close = match &app.proto {
-        Proto::Qwen4(q) => q.c.think_close,
-        Proto::Inkling(_) => unreachable!("Responses serves Qwen4 only"),
-    };
+fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
     let mut pending = http::PendingResponse::new(out.streaming, cors);
     let (mut generated, mut reasoning_tokens, mut cached) = (0usize, 0usize, 0usize);
     let mut finish = "length";
     let mut error: Option<String> = None;
     let mut checked = Instant::now();
-    let mut first: Option<Instant> = None;
     loop {
-        let ev = rx.recv_timeout(CLIENT_CHECK.min(app.keepalive));
+        let ev = out.stream.clock.receive(&rx, out.stream.halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
-            if out.gone || pending.client_disconnected(out.stream) {
+            if out.gone || out.stream.disconnected(&mut pending) {
                 return Ok(());
             }
             checked = Instant::now();
@@ -922,14 +918,6 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiv
         if token.is_none() {
             break;
         }
-        // ASTRAL_MAX_REQUEST_SECONDS: ended as if its output budget were used up.
-        if app.limits.time.is_some_and(|t| first.get_or_insert_with(Instant::now).elapsed() >= t) {
-            finish = "length";
-            halt.store(true, Ordering::Relaxed);
-            let Some(c) = halted(&rx, || pending.client_disconnected(out.stream)) else { return Ok(()) };
-            cached = c.min(prompt);
-            break;
-        }
     }
     let use_ = usage(prompt, cached, generated, reasoning_tokens);
     let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &str, message: String| -> io::Result<()> {
@@ -940,7 +928,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiv
             out.emit("response.failed", json!({ "response": o }));
             return Ok(());
         }
-        pending.respond_json(out.stream, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))
+        pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))
     };
     if let Some(e) = error {
         return fail(out, &pending, "server_error", e);
@@ -956,7 +944,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiv
             out.emit("response.incomplete", json!({ "response": o }));
             return Ok(());
         }
-        return pending.respond_json(out.stream, 200, &o);
+        return pending.respond_json(out.stream.raw, 200, &o);
     }
     let calls = match parser.tool_calls(tag) {
         Ok(c) => c,
@@ -985,7 +973,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiv
         out.emit("response.completed", json!({ "response": o }));
         return Ok(());
     }
-    pending.respond_json(out.stream, 200, &o)
+    pending.respond_json(out.stream.raw, 200, &o)
 }
 
 #[cfg(test)]
@@ -1367,6 +1355,23 @@ mod tests {
                 } else {
                     assert_eq!(seeds.len(), 4);
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn silent_responses_finish_incomplete_without_worker_acknowledgement() {
+        for stream in [false, true] {
+            let (mut a, jobs) = app(None);
+            a.limits.time = Some(Duration::from_millis(50));
+            let body = json!({"model":"qwen4","input":"go","stream":stream}).to_string();
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| crate::tests::post(&a, "/v1/responses", &body));
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+                job.tx.send(Event::Token(10)).unwrap();
+                let wire = request.join().unwrap();
+                assert!(job.halt.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(wire.contains(r#""status":"incomplete""#), "{wire}");
             });
         }
     }

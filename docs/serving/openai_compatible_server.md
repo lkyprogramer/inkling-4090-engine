@@ -163,3 +163,7 @@ python3 bench/serving/check_request_log.py /path/to/requests.jsonl chatcmpl-7
 ```
 
 `ASTRAL_PREFILL_LOG` keeps its stderr fields for lab runs. `ASTRAL_SPEC_LOG` is the explicit numerical diagnostic for speculative rounds. A write or flush failure in that log returns a speculative decode error. With `ASTRAL_SPEC_LOG_PROPOSALS` enabled, it also reads the proposal tokens and next position from the device. Request timings locate work and cancellation boundaries. Profiling graph instantiation or kernel duration requires separate CUDA evidence.
+
+### Output time limit
+
+`ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.

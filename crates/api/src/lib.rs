@@ -802,12 +802,59 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// After a stop string ([`Job::halt`] set): waits for the engine to end the request, whose tokens still on their way are not part
-/// of the answer. The prompt tokens it reused (0 when it failed); None when the client is `gone` meanwhile.
-fn halted(rx: &mpsc::Receiver<Event>, mut gone: impl FnMut() -> bool) -> Option<usize> {
-    let mut checked = Instant::now();
+/// Start the output limit at the first received token, excluding queueing and prefill.
+#[derive(Default, Clone, Copy)]
+struct OutputClock {
+    first: Option<Instant>,
+    limit: Option<Duration>,
+}
+
+impl OutputClock {
+    fn remaining(&self, poll: Duration) -> Duration {
+        match (self.first, self.limit) {
+            (Some(start), Some(limit)) => poll.min(limit.saturating_sub(start.elapsed())),
+            _ => poll,
+        }
+    }
+
+    fn receive(&mut self, rx: &mpsc::Receiver<Event>, halt: &AtomicBool, poll: Duration) -> std::result::Result<Event, mpsc::RecvTimeoutError> {
+        let event = rx.recv_timeout(self.remaining(poll));
+        if matches!(event, Ok(Event::Token(_))) {
+            self.first.get_or_insert_with(Instant::now);
+        }
+        if !self.expired() {
+            return event;
+        }
+        // A late Done may supply cache accounting, never a new finish reason.
+        // Give a silent worker one bounded chance to acknowledge the halt.
+        halt.store(true, Ordering::Relaxed);
+        let cached = match event {
+            Ok(Event::Done { cached, .. }) => cached,
+            Ok(Event::Token(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                let ack = Self { first: Some(Instant::now()), limit: Some(Duration::from_millis(100)) };
+                halted(rx, &ack, || false).unwrap_or_default()
+            }
+            _ => 0,
+        };
+        Ok(Event::Done { finish: "length", cached })
+    }
+
+    fn expired(&self) -> bool {
+        self.remaining(CLIENT_CHECK).is_zero()
+    }
+}
+
+/// Allow up to one second for stop-string cache accounting, within the output limit.
+/// A silent worker contributes zero cached tokens. A disconnected client ends the handler.
+fn halted(rx: &mpsc::Receiver<Event>, clock: &OutputClock, mut gone: impl FnMut() -> bool) -> Option<usize> {
+    let start = Instant::now();
+    let mut checked = start;
     loop {
-        match rx.recv_timeout(CLIENT_CHECK) {
+        let wait = clock.remaining(CLIENT_CHECK.min(Duration::from_secs(1).saturating_sub(start.elapsed())));
+        if wait.is_zero() {
+            return Some(0);
+        }
+        match rx.recv_timeout(wait) {
             Ok(Event::Done { cached, .. }) => return Some(cached),
             Ok(Event::Error(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Some(0),
             Ok(Event::Token(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -991,9 +1038,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut last_sent = Instant::now();
-    let mut first: Option<Instant> = None;
+    let mut live = http::EventStream::new(stream, streaming, app.limits.time, &halt)?;
     let mut error: Option<String> = None;
-    let send_delta = |stream: &mut TcpStream, last_sent: &mut Instant, part: Part, text: &str| {
+    let send_delta = |live: &mut http::EventStream, last_sent: &mut Instant, part: Part, text: &str| {
         if !streaming || text.is_empty() {
             return Ok(());
         }
@@ -1003,16 +1050,16 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         } else {
             json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": Value::Null })
         };
-        let res = http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string());
+        let res = live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string());
         if res.is_ok() {
             *last_sent = Instant::now();
         }
         res
     };
     loop {
-        let ev = rx.recv_timeout(CLIENT_CHECK.min(app.keepalive));
+        let ev = live.clock.receive(&rx, &halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
-            if pending.client_disconnected(stream) {
+            if live.disconnected(&mut pending) {
                 return Ok(());
             }
             checked = Instant::now();
@@ -1020,9 +1067,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         if streaming && last_sent.elapsed() >= app.keepalive {
             let res = if chat_req {
                 let keepalive = json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }] });
-                http::sse_send(stream, &keepalive.to_string())
+                live.data(&keepalive.to_string())
             } else {
-                http::sse_comment(stream, "keepalive")
+                live.keepalive()
             };
             if res.is_err() {
                 return Ok(());
@@ -1077,7 +1124,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 // pending suffix and this delta, and keep any new partial match for later.
                 let (size, stopped) = shown(&full[sent..], &stops);
                 let end = sent + size;
-                if send_delta(stream, &mut last_sent, part, &full[sent..end]).is_err() {
+                if send_delta(&mut live, &mut last_sent, part, &full[sent..end]).is_err() {
                     return Ok(()); // client gone: dropping rx cancels the request
                 }
                 sent = end;
@@ -1085,33 +1132,26 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                     full.truncate(end);
                     finish = "stop";
                     halt.store(true, Ordering::Relaxed);
-                    let Some(c) = halted(&rx, || pending.client_disconnected(stream)) else { return Ok(()) };
+                    let clock = live.clock;
+                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(()) };
                     cached = c.min(prompt.len());
                     break;
                 }
-            } else if send_delta(stream, &mut last_sent, part, &delta).is_err() {
+            } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
                 return Ok(());
             }
         }
         if token.is_none() {
             break;
         }
-        // ASTRAL_MAX_REQUEST_SECONDS: ended as if its output budget were used up.
-        if app.limits.time.is_some_and(|t| first.get_or_insert_with(Instant::now).elapsed() >= t) {
-            finish = "length";
-            halt.store(true, Ordering::Relaxed);
-            let Some(c) = halted(&rx, || pending.client_disconnected(stream)) else { return Ok(()) };
-            cached = c.min(prompt.len());
-            break;
-        }
     }
     if let Some(e) = error {
         let err = ApiErr::new(500, "server_error", None, e);
         if streaming {
-            let _ = http::sse_send(stream, &err.body().to_string());
-            return http::sse_send(stream, "[DONE]");
+            let _ = live.data(&err.body().to_string());
+            return live.data("[DONE]");
         }
-        return err.respond_pending(&pending, stream);
+        return err.respond_pending(&pending, live.raw);
     }
     let tool_calls = if chat_req && finish == "stop" {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
@@ -1119,10 +1159,10 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
             Err(message) => {
                 let error = ApiErr::new(500, "invalid_tool_call", None, message).body();
                 if streaming {
-                    http::sse_send(stream, &error.to_string())?;
-                    return http::sse_send(stream, "[DONE]");
+                    live.data(&error.to_string())?;
+                    return live.data("[DONE]");
                 }
-                return pending.respond_json(stream, 500, &error);
+                return pending.respond_json(live.raw, 500, &error);
             }
         }
     } else {
@@ -1144,7 +1184,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
-        send_delta(stream, &mut last_sent, Part::Content, &full[sent..])?;
+        send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..])?;
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
@@ -1163,11 +1203,11 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         } else {
             json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish }] })
         };
-        http::sse_send(stream, &last.to_string())?;
+        live.data(&last.to_string())?;
         if include_usage {
-            http::sse_send(stream, &json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [], "usage": usage }).to_string())?;
+            live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [], "usage": usage }).to_string())?;
         }
-        return http::sse_send(stream, "[DONE]");
+        return live.data("[DONE]");
     }
     let resp = if chat_req {
         let mut msg = json!({ "role": "assistant", "content": parser.content() });
@@ -1181,7 +1221,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     } else {
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": completion, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
-    pending.respond_json(stream, 200, &resp)
+    pending.respond_json(live.raw, 200, &resp)
 }
 
 #[cfg(test)]
@@ -1847,6 +1887,34 @@ mod tests {
         let (mut app, _jobs) = test_app();
         super::Arc::get_mut(&mut app).unwrap().limits.client_requests = super::limits::Tally::new(0);
         assert!(post(&app, "/v1/completions", "{}").starts_with("HTTP/1.1 429 Too Many Requests"));
+    }
+
+    #[test]
+    fn late_done_cannot_override_the_deadline_or_block_stop_cleanup() {
+        let (tx, rx) = super::mpsc::channel();
+        let clock = super::OutputClock { first: Some(super::Instant::now()), limit: Some(super::Duration::ZERO) };
+        tx.send(super::Event::Done { finish: "stop", cached: 7 }).unwrap();
+        assert!(clock.expired());
+        assert_eq!(super::halted(&rx, &clock, || false), Some(0));
+        let halt = super::AtomicBool::new(false);
+        let mut clock = clock;
+        assert!(matches!(clock.receive(&rx, &halt, super::CLIENT_CHECK), Ok(super::Event::Done { finish: "length", cached: 7 })));
+        assert!(halt.load(super::Ordering::Relaxed));
+        assert!(!super::OutputClock::default().expired());
+    }
+
+    #[test]
+    fn silent_completion_returns_length_even_without_worker_acknowledgement() {
+        let (mut app, jobs) = test_app();
+        super::Arc::get_mut(&mut app).unwrap().limits.time = Some(super::Duration::from_millis(50));
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| post(&app, "/v1/completions", r#"{"prompt":[1]}"#));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Token(1)).unwrap();
+            let wire = request.join().unwrap();
+            assert!(job.halt.load(super::Ordering::Relaxed));
+            assert!(wire.contains(r#""finish_reason":"length""#), "{wire}");
+        });
     }
 
     #[test]

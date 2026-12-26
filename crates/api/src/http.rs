@@ -198,34 +198,112 @@ pub(crate) fn client_key(v: impl std::hash::Hash) -> u64 {
     std::hash::BuildHasher::hash_one(KEYS.get_or_init(Default::default), v)
 }
 
-/// Writes all of `bytes` within the stream's write timeout, which alone would bound each of the writes a slow reader splits it into.
+/// The server owns blocking streams. A blocking write can make steady partial progress
+/// inside a single syscall for longer than SO_SNDTIMEO, so never begin one on a deadline.
 fn send(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
-    let start = Instant::now();
-    let mut rest = bytes;
-    let mut limit = None;
-    let res = loop {
-        match stream.write(rest) {
-            Ok(n) if n == rest.len() => break Ok(()),
-            Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => rest = &rest[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
-        }
-        if limit.is_none() {
-            limit = Some(stream.write_timeout()?);
-        }
-        if let Some(Some(t)) = limit {
-            let left = t.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                break Err(io::ErrorKind::TimedOut.into());
-            }
-            stream.set_write_timeout(Some(left))?;
-        }
+    send_parts(stream, &[bytes])
+}
+
+fn send_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
+    let Some(limit) = stream.write_timeout()? else {
+        return parts.iter().try_for_each(|part| stream.write_all(part));
     };
-    if let Some(t) = limit {
-        stream.set_write_timeout(t)?;
+    let start = Instant::now();
+    stream.set_nonblocking(true)?;
+    let result = write_parts(stream, parts, start, limit, || {});
+    stream.set_nonblocking(false)?;
+    result
+}
+
+fn write_parts(stream: &mut TcpStream, parts: &[&[u8]], start: Instant, limit: Duration, mut stalled: impl FnMut()) -> io::Result<()> {
+    parts.iter().try_for_each(|part| {
+        let mut rest = *part;
+        while !rest.is_empty() {
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match stream.write(rest) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    rest = &rest[n..];
+                    if !rest.is_empty() {
+                        stalled();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Only back off when the socket actually filled, never between SSE frames.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    stalled();
+                    std::thread::sleep(left.min(Duration::from_millis(1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Own the socket mode for the whole SSE reply. Polling and writes share the same
+/// nonblocking socket, so a small frame takes one write and no socket option changes.
+pub(crate) struct EventStream<'a> {
+    pub(crate) raw: &'a mut TcpStream,
+    streaming: bool,
+    timeout: Duration,
+    pub(crate) clock: crate::OutputClock,
+    pub(crate) halt: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<'a> EventStream<'a> {
+    pub(crate) fn new(raw: &'a mut TcpStream, streaming: bool, limit: Option<Duration>, halt: &'a std::sync::atomic::AtomicBool) -> io::Result<Self> {
+        let timeout = raw.write_timeout()?.unwrap_or(crate::WRITE_TIME);
+        if streaming {
+            raw.set_nonblocking(true)?;
+        }
+        Ok(Self { raw, streaming, timeout, clock: crate::OutputClock { first: None, limit }, halt })
     }
-    res
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        debug_assert!(self.streaming);
+        write_event(self.raw, data, self.timeout, &self.clock, self.halt)
+    }
+
+    pub(crate) fn data(&mut self, data: &str) -> io::Result<()> {
+        self.write(format!("data: {data}\n\n").as_bytes())
+    }
+
+    pub(crate) fn event(&mut self, event: &str, data: &str) -> io::Result<()> {
+        self.write(format!("event: {event}\ndata: {data}\n\n").as_bytes())
+    }
+
+    pub(crate) fn keepalive(&mut self) -> io::Result<()> {
+        self.write(b": keepalive\n\n")
+    }
+
+    pub(crate) fn disconnected(&mut self, pending: &mut PendingResponse) -> bool {
+        if !self.streaming {
+            return pending.client_disconnected(self.raw);
+        }
+        pending.check(self.raw, true, |stream, probe| write_event(stream, probe, self.timeout, &self.clock, self.halt))
+    }
+}
+
+fn write_event(stream: &mut TcpStream, bytes: &[u8], timeout: Duration, clock: &crate::OutputClock, halt: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+    // A stalled client must not extend GPU generation. Keep the separate socket
+    // deadline so a recovering reader can still receive the finish event.
+    write_parts(stream, &[bytes], Instant::now(), timeout, || {
+        if clock.expired() {
+            halt.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+}
+
+impl Drop for EventStream<'_> {
+    fn drop(&mut self) {
+        if self.streaming {
+            let _ = self.raw.set_nonblocking(false);
+        }
+    }
 }
 
 const STATUS_PREFIX: &str = "HTTP/1.1 ";
@@ -247,14 +325,18 @@ impl PendingResponse {
         Self { streaming, saw_eof: false, extra: 0, cors_origin: cors_origin.map(str::to_string) }
     }
 
-    pub(crate) fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
+    fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
+        self.check(stream, false, send)
+    }
+
+    fn check(&mut self, stream: &mut TcpStream, nonblocking: bool, probe_write: impl FnOnce(&mut TcpStream, &[u8]) -> io::Result<()>) -> bool {
         if !matches!(stream.take_error(), Ok(None)) {
             return true;
         }
         if self.saw_eof {
             return false;
         }
-        if stream.set_nonblocking(true).is_err() {
+        if !nonblocking && stream.set_nonblocking(true).is_err() {
             return true;
         }
         // Bytes after the request are dropped: left unread, they would hide the end of the stream.
@@ -265,7 +347,7 @@ impl PendingResponse {
                 r => break r,
             }
         };
-        if stream.set_nonblocking(false).is_err() {
+        if !nonblocking && stream.set_nonblocking(false).is_err() {
             return true;
         }
         match result {
@@ -274,7 +356,7 @@ impl PendingResponse {
                 // response bytes lets TCP report a reset if the peer has abandoned the socket.
                 self.saw_eof = true;
                 let probe = if self.streaming { b":\n\n".as_slice() } else { STATUS_PREFIX.as_bytes() };
-                send(stream, probe).is_err()
+                probe_write(stream, probe).is_err()
             }
             Ok(_) => true,
             Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
@@ -331,8 +413,7 @@ pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
     let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n", reason(status), body.len());
-    send(stream, head.as_bytes())?;
-    send(stream, body)
+    send_parts(stream, &[head.as_bytes(), body])
 }
 
 pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) -> io::Result<()> {
@@ -609,6 +690,35 @@ mod tests {
         assert!(gone(&mut server, &mut pending));
     }
 
+    fn still_blocking(server: &TcpStream) {
+        server.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let start = Instant::now();
+        let e = server.peek(&mut [0u8; 1]).unwrap_err();
+        assert!(matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+        assert!(start.elapsed() >= Duration::from_millis(10));
+        server.set_read_timeout(None).unwrap();
+    }
+
+    #[test]
+    fn timed_sse_and_stalled_writes_restore_the_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+        let timeout = server.write_timeout().unwrap();
+        sse_send(&mut server, "ok").unwrap();
+        let mut frame = [0; 10];
+        client.read_exact(&mut frame).unwrap();
+        assert_eq!(&frame, b"data: ok\n\n");
+        still_blocking(&server);
+        let body = vec![0; 32 << 20];
+        let start = Instant::now();
+        assert_eq!(send(&mut server, &body).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(server.write_timeout().unwrap(), timeout);
+        still_blocking(&server);
+    }
+
     #[test]
     fn a_slow_reader_has_one_deadline_for_the_whole_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -629,6 +739,31 @@ mod tests {
         assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_millis(300)));
         drop(server);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn backpressure_signals_the_output_limit_before_the_socket_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        server.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut live = EventStream::new(&mut server, true, Some(Duration::from_millis(40)), &halt).unwrap();
+                live.clock.first = Some(Instant::now());
+                live.write(&vec![b'x'; 32 << 20])
+            });
+            let until = Instant::now() + Duration::from_secs(1);
+            while !halt.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(Instant::now() < until, "generation continued while the socket was full");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!worker.is_finished());
+            drop(_client);
+            assert!(worker.join().unwrap().is_err());
+        });
+        assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_secs(2)));
     }
 
     #[test]
@@ -660,9 +795,20 @@ mod tests {
         assert!(block_start.elapsed() >= Duration::from_millis(10), "socket was left non-blocking");
         server.set_read_timeout(None).unwrap();
 
+        // FIN need not be visible on the first poll, even on loopback.
+        let wait_for_fin = |pending: &mut PendingResponse, server: &mut TcpStream| {
+            let end = Instant::now() + Duration::from_secs(2);
+            while !pending.saw_eof {
+                assert!(!pending.client_disconnected(server));
+                assert!(Instant::now() < end, "did not see half-close");
+                if !pending.saw_eof {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
         // Half-close (streaming): probe writes `:\n\n`, returns false, and stays in blocking mode.
         client.shutdown(Shutdown::Write).unwrap();
-        assert!(!pending.client_disconnected(&mut server));
+        wait_for_fin(&mut pending, &mut server);
         let mut probe = [0u8; 3];
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         client.read_exact(&mut probe).unwrap();
@@ -674,7 +820,7 @@ mod tests {
         let (mut client, mut server) = pair();
         let mut pending = PendingResponse::new(false, None);
         client.shutdown(Shutdown::Write).unwrap();
-        assert!(!pending.client_disconnected(&mut server));
+        wait_for_fin(&mut pending, &mut server);
         let mut prefix = [0u8; STATUS_PREFIX.len()];
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         client.read_exact(&mut prefix).unwrap();
