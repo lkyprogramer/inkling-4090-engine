@@ -361,6 +361,11 @@ impl JobReceiver {
     /// Q4-25: a job that gave way goes back to the queue (ahead of the others, its queued time kept).
     pub(super) fn requeue(&self, mut job: Job) {
         job.yields += 1;
+        self.put_back(job);
+    }
+
+    /// A capacity estimate proved optimistic. The job has not run or yielded.
+    pub(super) fn put_back(&self, job: Job) {
         let mut p = self.0.pending.lock().unwrap();
         if !p.closed {
             p.jobs.push_front(job);

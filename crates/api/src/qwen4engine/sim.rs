@@ -27,6 +27,8 @@ mod residency;
 #[path = "../../../model/src/qwen4/session/prefix.rs"]
 mod prefix;
 
+mod room_tests;
+
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(m)
 }
@@ -700,6 +702,10 @@ impl Prefill {
 struct JobReceiver(RefCell<VecDeque<Job>>);
 
 impl JobReceiver {
+    fn put_back(&self, job: Job) {
+        self.0.borrow_mut().push_front(job);
+    }
+
     fn try_recv(&self, fits: impl Fn(&Job) -> bool) -> Option<Job> {
         let mut q = self.0.borrow_mut();
         let i = q.iter().position(fits)?;
