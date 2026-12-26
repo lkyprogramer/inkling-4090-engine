@@ -290,6 +290,12 @@ impl HostParked {
         self.ck.parts.iter().chain(self.kv.iter().flatten()).chain(&self.bkeys).chain(self.chain.iter().flat_map(|c| &c.parts))
     }
 
+    /// Retain the destinations of a failed transfer without exposing a restorable state.
+    /// They may be returned to the store only after the stream has drained.
+    pub fn into_extents(self) -> Vec<Extent> {
+        self.parts().map(|p| p.e).collect()
+    }
+
     /// Its extents back to `hs` (once every copy into or out of them has completed).
     pub fn release(self, hs: &mut HostStore) {
         for p in self.parts() {
@@ -487,12 +493,20 @@ impl ToHost<'_> {
         Ok(Some(HostParked { ck: hck, kv, bkeys, chain }))
     }
 
-    /// Waits for the copies queued and gives every extent back.
-    fn undo(self) {
-        let _ = self.st.synchronize();
+    /// Only a synchronous submission may have queued pieces before failing.
+    /// A failed drain leaves the extents allocated until its caller can retry.
+    fn undo(self, pending: &mut Vec<Extent>) -> Result<()> {
+        if self.later.is_none()
+            && !self.got.is_empty()
+            && let Err(e) = self.st.synchronize()
+        {
+            pending.extend(self.got.into_iter().map(|p| p.e));
+            return Err(e);
+        }
         for p in self.got {
             self.hs.free(p.e);
         }
+        Ok(())
     }
 }
 
@@ -836,7 +850,7 @@ impl Session {
         match t.state(&p.ck, &layers, &self.w.spec.qsa, chain) {
             Ok(Some(h)) => Ok(Some(h)),
             r => {
-                t.undo();
+                t.undo(&mut Vec::new())?;
                 r
             }
         }
@@ -862,7 +876,7 @@ impl Session {
         match (r, w) {
             (Ok(Some(h)), Ok(())) => Ok(Some(h)),
             (r, w) => {
-                t.undo();
+                t.undo(&mut Vec::new())?;
                 w?;
                 r
             }
@@ -1341,7 +1355,20 @@ impl Session {
     /// [`Session::park_to_host`] does for a copied state; the caller waits on `copy` before it reads the copy or releases `sl`.
     /// None when `hs` has no room (nothing is held then).
     pub fn slot_to_host(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, grow: bool) -> Result<Option<HostParked>> {
-        Ok(self.slot_out(sl, chain, hs, copy, grow, None)?.map(|(h, _)| h))
+        let t = ToHost { hs, st: copy, got: Vec::new(), grow, later: None };
+        Ok(self.slot_out(sl, chain, t, &mut Vec::new())?.map(|(h, _)| h))
+    }
+
+    /// Copy a running request and wait. On a failed wait (including the rollback of a
+    /// partial submission) keep the slot, checkpoint and returned extents until the stream drains.
+    pub fn park_running(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, pending: &mut Vec<Extent>) -> Result<Option<HostParked>> {
+        let t = ToHost { hs, st: copy, got: Vec::new(), grow: true, later: None };
+        let Some((h, _)) = self.slot_out(sl, chain, t, pending)? else { return Ok(None) };
+        if let Err(e) = copy.synchronize() {
+            pending.extend(h.into_extents());
+            return Err(e);
+        }
+        Ok(Some(h))
     }
 
     /// KV-2: [`Session::slot_to_host`] as a [`HostMove`] on `copy`, nothing queued yet; no host chunk is taken for it. None also when the
@@ -1351,19 +1378,12 @@ impl Session {
             return Ok(None);
         }
         let done = Event::new_untimed(&self.ctx)?;
-        Ok(self.slot_out(sl, chain, hs, copy, false, Some(VecDeque::new()))?.map(|(h, list)| (h, HostMove { list: list.unwrap_or_default(), to_host: true, done, queued: false })))
+        let t = ToHost { hs, st: copy, got: Vec::new(), grow: false, later: Some(VecDeque::new()) };
+        Ok(self.slot_out(sl, chain, t, &mut Vec::new())?.map(|(h, list)| (h, HostMove { list: list.unwrap_or_default(), to_host: true, done, queued: false })))
     }
 
     #[allow(clippy::type_complexity)]
-    fn slot_out(
-        &self,
-        sl: &StateSlot,
-        chain: Option<&Checkpoint>,
-        hs: &mut HostStore,
-        copy: &Stream,
-        grow: bool,
-        later: Option<VecDeque<Piece>>,
-    ) -> Result<Option<(HostParked, Option<VecDeque<Piece>>)>> {
+    fn slot_out(&self, sl: &StateSlot, chain: Option<&Checkpoint>, mut t: ToHost<'_>, pending: &mut Vec<Extent>) -> Result<Option<(HostParked, Option<VecDeque<Piece>>)>> {
         if sl.lacks() {
             return Err(bad("a copy of a state that still lacks updates".into()));
         }
@@ -1375,9 +1395,8 @@ impl Session {
         // The copies start after the work queued so far on the session's stream (which wrote `sl` and `chain`).
         let ready = Event::new_untimed(&self.ctx)?;
         ready.record(&self.stream)?;
-        copy.wait_event(&ready)?;
+        t.st.wait_event(&ready)?;
         let q = &self.w.spec.qsa;
-        let mut t = ToHost { hs, st: copy, got: Vec::new(), grow, later };
         let r = match t.slot_ck(sl, q) {
             Ok(Some(h)) => t.rows(h, &layers, q, chain),
             Ok(None) => Ok(None),
@@ -1386,7 +1405,7 @@ impl Session {
         match r {
             Ok(Some(h)) => Ok(Some((h, t.later))),
             r => {
-                t.undo();
+                t.undo(pending)?;
                 r.map(|_| None)
             }
         }

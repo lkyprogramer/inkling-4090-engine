@@ -376,6 +376,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 bg: false,
                 copies: Vec::new(),
                 out: None,
+                quarantined: Vec::new(),
             })
         }
     };

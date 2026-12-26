@@ -10,6 +10,7 @@ use super::{
 };
 use crate::engine::prefix_marks;
 use astral_core::{AstralError, Result};
+use astral_model::qwen4::hostpark::Extent;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,11 +50,15 @@ pub(super) struct Park {
     /// being written between the turns.
     pub(super) copies: Vec<(Key<Lane>, HostParked)>,
     pub(super) out: Option<Leaving>,
+    // Both ends of a running slot copy whose stream failed to drain.
+    pub(super) quarantined: Vec<(Box<Kept>, Vec<Extent>)>,
 }
 
 /// KV-2: a state on its way to the host.
 pub(super) struct Leaving {
     pub(super) what: Goes,
+    // A stop can fail after clearing pending pieces. This copy must never be published.
+    stopping: bool,
     pub(super) h: HostParked,
     pub(super) mv: HostMove,
 }
@@ -347,6 +352,10 @@ impl Park {
     /// KV-2: up to `budget` more bytes of the state on its way to the host (`usize::MAX`: all of it, returning when done). A lane's
     /// finished copy goes to [`Park::copies`]; true when a running request's did (it stays in [`Park::out`]).
     pub(super) fn pump_out(&mut self, budget: usize) -> Result<bool> {
+        if self.out.as_ref().is_some_and(|o| o.stopping) {
+            self.stop_out()?;
+            return Ok(false);
+        }
         let (Some(o), Some(ht)) = (self.out.as_mut(), self.host.as_mut()) else { return Ok(false) };
         let done = if budget == usize::MAX { o.mv.flush(&mut ht.hs, &ht.copy).map(|()| true) } else { o.mv.pump(&mut ht.hs, &ht.copy, budget) };
         match (done, o.what) {
@@ -367,10 +376,13 @@ impl Park {
 
     /// KV-2: gives up the copy being written.
     pub(super) fn stop_out(&mut self) -> Result<()> {
-        if let (Some(mut o), Some(ht)) = (self.out.take(), self.host.as_mut()) {
-            // On an error its host memory is kept: a copy may still write it.
+        if let (Some(o), Some(ht)) = (self.out.as_mut(), self.host.as_mut()) {
+            // Do not lose the only reference to the destination if the stream cannot drain.
+            o.stopping = true;
             o.mv.stop(&ht.copy)?;
-            o.h.release(&mut ht.hs);
+            if let Some(o) = self.out.take() {
+                o.h.release(&mut ht.hs);
+            }
         }
         Ok(())
     }
@@ -639,8 +651,16 @@ impl Drop for Park {
     /// Host copies may still run into chunks the drop frees.
     fn drop(&mut self) {
         if let Some(h) = &self.host {
-            let _ = h.copy.synchronize();
+            let drained = h.copy.synchronize().is_ok();
             let _ = h.back.synchronize();
+            if !drained && (!self.quarantined.is_empty() || self.out.is_some()) {
+                if let Some(Goes::Lane(k)) = self.out.as_ref().map(|o| o.what) {
+                    std::mem::forget(self.lanes.take(k));
+                }
+                // At shutdown there will be no further opportunity to prove the copy finished.
+                std::mem::forget(std::mem::take(&mut self.quarantined));
+                std::mem::forget(self.host.take());
+            }
         }
     }
 }
@@ -929,6 +949,8 @@ pub(super) enum Place {
     Aside(Box<Kept>),
     /// On the device, on its way to the host ([`Park::out`]): no turns.
     Leaving(Box<Kept>),
+    /// Both ends of its failed copy are quarantined. End the request on the next turn.
+    CopyFailed,
     /// On the host, until the block pool has room for it again.
     Host(Box<(HostParked, Held)>),
     /// On its way from the host: no turns yet.
@@ -996,9 +1018,19 @@ pub(super) fn end_turns(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>
     let gone = match std::mem::replace(&mut a.place, Place::Here) {
         Place::Here | Place::Aside(_) => None,
         Place::Host(p) => Some((None, p.1, Some(p.0))),
+        Place::CopyFailed => {
+            drop_turn(b, a, result);
+            return;
+        }
         Place::Leaving(k) => {
-            if let Some(Err(e)) = b.park.as_mut().map(Park::stop_out) {
+            if let Some(park) = b.park.as_mut()
+                && let Err(e) = park.stop_out()
+                && let Some(o) = park.out.take()
+            {
                 eprintln!("astral: {e}");
+                park.quarantined.push((k, o.h.into_extents()));
+                drop_turn(b, a, result);
+                return;
             }
             Some((Some(k.slot), k.held, None))
         }
@@ -1058,13 +1090,23 @@ pub(super) fn came_from(park: Option<&mut Park>, from: From) -> Option<HostParke
 pub(super) fn enter(b: &mut Backend, run: &mut [Active], mut slot: StateSlot, mut held: Held) -> Result<()> {
     let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
     if let Some(a) = run.iter_mut().find(|a| matches!(a.place, Place::Here)) {
-        b.s.exchange_state(&mut slot)?;
+        if let Err(e) = b.s.exchange_state(&mut slot) {
+            let _ = pc.chain_of(held);
+            return Err(e);
+        }
         pc.exchange(&mut held);
         a.place = Place::Aside(Box::new(Kept { slot, held }));
         return Ok(());
     }
     let keep = pc.parkable(&b.s).is_some() || pc.rewindable(&b.s);
-    let old = b.s.swap_state(slot)?;
+    let old = match b.s.swap_state(slot) {
+        Ok(old) => old,
+        Err(e) => {
+            // The incoming Held may own a checkpoint still being read on the mark stream.
+            let _ = pc.chain_of(held);
+            return Err(e);
+        }
+    };
     pc.exchange(&mut held);
     let chain = pc.chain_of(held)?;
     if keep {
@@ -1110,24 +1152,71 @@ pub(super) fn set_aside(b: &mut Backend, run: &mut [Active], id: u64) -> Result<
     b.s.settle_slots(&mut [&mut k.slot])?;
     let h = loop {
         let Some(ht) = park.host.as_mut() else { return Ok(false) };
-        if let Some(h) = b.s.slot_to_host(&k.slot, k.held.checkpoint(), &mut ht.hs, &ht.copy, true)? {
-            ht.copy.synchronize()?;
-            break h;
+        let mut pending = Vec::new();
+        match b.s.park_running(&k.slot, k.held.checkpoint(), &mut ht.hs, &ht.copy, &mut pending) {
+            Ok(Some(h)) => break h,
+            Ok(None) => {}
+            Err(e) => {
+                if !pending.is_empty() {
+                    quarantine(park, a, pending);
+                }
+                return Err(e);
+            }
         }
         if !park.drop_hosted() {
             return Ok(false);
         }
     };
-    if let Place::Aside(k) = std::mem::replace(&mut a.place, Place::Here) {
-        // The marks are of a run that ends here; the checkpoint is in the host copy.
-        let mut chain = pc.chain_of(k.held)?;
-        drop(chain.take_checkpoint());
-        a.place = Place::Host(Box::new((h, Held::of(chain))));
-        b.s.release_state(k.slot)?;
+    // Only the slot copy is complete. A mark from any conversation may still be pending.
+    if let Err(e) = pc.release_marks(&mut k.held) {
+        h.release(&mut park.host.as_mut().ok_or_else(no_pool)?.hs);
+        return Err(e);
     }
+    let slot = on_host(a, h);
+    b.s.release_state(slot)?;
     a.since = Some(Instant::now());
     a.st.suspends.0 += 1;
     Ok(true)
+}
+
+/// A failed slot wait cannot turn the source back into a runnable slot.
+fn quarantine(park: &mut Park, a: &mut Active, h: Vec<Extent>) {
+    let (Place::Aside(k) | Place::Leaving(k)) = std::mem::replace(&mut a.place, Place::CopyFailed) else {
+        unreachable!("only a device state can leave for the host");
+    };
+    park.quarantined.push((k, h));
+}
+
+fn reap_failed_copies(b: &mut Backend) {
+    let (Some(park), Some(pc)) = (&mut b.park, &mut b.pc) else { return };
+    if park.quarantined.is_empty() {
+        return;
+    }
+    let Some(ht) = &mut park.host else { return };
+    if ht.copy.synchronize().is_err() {
+        return;
+    }
+    for (k, extents) in park.quarantined.drain(..) {
+        for e in extents {
+            ht.hs.free(e);
+        }
+        if let Err(e) = pc.chain_of(k.held) {
+            eprintln!("astral: {e}");
+        }
+        if let Err(e) = b.s.release_state(k.slot) {
+            eprintln!("astral: {e}");
+        }
+    }
+}
+
+/// Commit a completed copy after both waits succeeded. No fallible work while ownership changes.
+fn on_host(a: &mut Active, h: HostParked) -> StateSlot {
+    let (Place::Aside(mut k) | Place::Leaving(mut k)) = std::mem::replace(&mut a.place, Place::Here) else {
+        unreachable!("only a device slot can leave for the host");
+    };
+    k.held.put_checkpoint(None);
+    a.place = Place::Host(Box::new((h, k.held)));
+    k.slot
 }
 
 /// KV-2: the parked conversation that leaves the device last, after running background requests: the interactive one used last, while
@@ -1226,7 +1315,7 @@ pub(super) fn room(b: &Backend, run: &[Active], class: Class, copied: bool, own:
         Place::Here => rows + if b.pc.as_ref().is_some_and(PrefixCache::has_checkpoint) { 0 } else { ck },
         Place::Aside(k) => rows + if k.held.checkpoint().is_some() { 0 } else { ck },
         Place::Coming(c) => rows + if c.ck.is_some() { 0 } else { ck },
-        Place::Host(_) | Place::Leaving(_) => 0,
+        Place::Host(_) | Place::Leaving(_) | Place::CopyFailed => 0,
     };
     let growth: usize = run.iter().map(takes).sum();
     (b.s.pool_bytes().0 + lanes + run.iter().map(aside).sum::<usize>()).saturating_sub(growth)
@@ -1511,18 +1600,32 @@ pub(super) fn open_turn(b: &mut Backend, run: &mut [Active], a: &mut Active) -> 
 /// KV-2: up to `budget` more bytes of the state on its way to the host; a running request's waits there once it is complete.
 pub(super) fn go_out(b: &mut Backend, run: &mut [Active], budget: usize) -> Result<()> {
     let (Some(pc), Some(park)) = (b.pc.as_mut(), b.park.as_mut()) else { return Err(no_pool()) };
-    let r = park.pump_out(budget);
-    if let Ok(true) = r
+    let mut r = park.pump_out(budget);
+    if r.is_err()
+        && let Some(Goes::Run(id)) = park.out.as_ref().map(|o| o.what)
+        && let Some(a) = run.iter_mut().find(|a| a.id == id)
         && let Some(o) = park.out.take()
-        && let Some(a) = run.iter_mut().find(|a| o.what == Goes::Run(a.id))
-        && let Place::Leaving(k) = std::mem::replace(&mut a.place, Place::Here)
     {
-        let mut chain = pc.chain_of(k.held)?;
-        drop(chain.take_checkpoint());
-        a.place = Place::Host(Box::new((o.h, Held::of(chain))));
-        b.s.release_copied(k.slot)?;
-        a.since = Some(Instant::now());
-        a.st.suspends.0 += 1;
+        // Even stop_out failed. The copy can still access both buffers.
+        quarantine(park, a, o.h.into_extents());
+    }
+    if let Ok(true) = r {
+        let out = park.out.as_ref().ok_or_else(no_pool)?;
+        let a = run.iter_mut().find(|a| out.what == Goes::Run(a.id)).ok_or_else(no_pool)?;
+        let Place::Leaving(k) = &mut a.place else { return Err(no_pool()) };
+        // The completed slot copy is safe to return even if the separate mark stream failed.
+        // Let the original slot run again instead of retrying a broken stream on every turn.
+        let ready = pc.release_marks(&mut k.held);
+        let o = park.out.take().ok_or_else(no_pool)?;
+        if let Err(e) = ready {
+            o.h.release(&mut park.host.as_mut().ok_or_else(no_pool)?.hs);
+            r = Err(e);
+        } else {
+            let slot = on_host(a, o.h);
+            b.s.release_copied(slot)?;
+            a.since = Some(Instant::now());
+            a.st.suspends.0 += 1;
+        }
     }
     if b.park.as_ref().is_some_and(|p| p.out.is_none()) {
         // One whose copy was given up runs on.
@@ -1543,6 +1646,10 @@ pub(super) fn move_along(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active
     if let Err(e) = go_out(b, run, budget) {
         eprintln!("astral: a copy to the host between the turns failed ({e})");
     }
+    while let Some(id) = run.iter().find(|a| matches!(a.place, Place::CopyFailed)).map(|a| a.id) {
+        end_turns(b, rx, run, id, Err(AstralError::Invalid("slot copy to host failed".into())));
+    }
+    reap_failed_copies(b);
     loop {
         let next = run.iter_mut().filter(|a| matches!(a.place, Place::Coming(_))).min_by_key(|a| (a.job.class, a.id));
         let (Some(a), Some(ht)) = (next, b.park.as_mut().and_then(|p| p.host.as_mut())) else { return };
@@ -1600,7 +1707,7 @@ pub(super) fn write_ahead(b: &mut Backend, run: &[Active]) -> Result<()> {
     };
     let Tier::Slot(sl) = &lane.state else { return Ok(()) };
     match b.s.slot_to_host_later(sl, lane.chain.checkpoint(), &mut ht.hs, &ht.copy)? {
-        Some((h, mv)) => park.out = Some(Leaving { what: Goes::Lane(k), h, mv }),
+        Some((h, mv)) => park.out = Some(Leaving { stopping: false, what: Goes::Lane(k), h, mv }),
         None => {
             // Host memory for it is taken on another thread; when none can be, the copy is made when the room is needed.
             ht.hs.grow_ahead(lane.bytes(), true);
@@ -1620,7 +1727,7 @@ pub(super) fn leave(b: &mut Backend, run: &mut [Active], id: u64) -> Result<bool
         ht.hs.grow_ahead(k.slot.bytes(), true);
         return Ok(false);
     };
-    park.out = Some(Leaving { what: Goes::Run(id), h, mv });
+    park.out = Some(Leaving { stopping: false, what: Goes::Run(id), h, mv });
     if let Place::Aside(k) = std::mem::replace(&mut a.place, Place::Here) {
         a.place = Place::Leaving(k);
     }
@@ -1712,6 +1819,11 @@ pub(super) fn begin(b: &mut Backend, a: &mut Active) -> Result<()> {
     let start = match b.pc.as_mut() {
         Some(pc) => {
             if let Some(park) = b.park.as_mut() {
+                // The idle loop may already have tried to stop this lane copy.
+                // A failed stop must prevent reactivation until the stream is idle.
+                if park.out.is_some() {
+                    park.stop_out()?;
+                }
                 let t = Instant::now();
                 st.park = switch(&mut b.s, pc, park, &job.prompt, job.salt)?;
                 st.park_ms = t.elapsed().as_secs_f64() * 1e3;

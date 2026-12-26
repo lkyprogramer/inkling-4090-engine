@@ -27,6 +27,7 @@ mod residency;
 #[path = "../../../model/src/qwen4/session/prefix.rs"]
 mod prefix;
 
+mod park_tests;
 mod room_tests;
 
 fn bad(m: String) -> AstralError {
@@ -46,13 +47,31 @@ const GARBAGE: u32 = u32::MAX;
 
 struct Context;
 
-struct Stream;
+#[derive(Default)]
+struct Stream {
+    mark: bool,
+    out: bool,
+}
+
+thread_local! {
+    static PARTIAL_COPY: Cell<bool> = const { Cell::new(false) };
+    static SLOT_WAIT_ERROR: Cell<bool> = const { Cell::new(false) };
+    static SWAP_ERROR: Cell<bool> = const { Cell::new(false) };
+    static MARK_WAIT_FAILURES: Cell<u32> = const { Cell::new(0) };
+}
 
 impl Stream {
     fn new(_: &Arc<Context>) -> Result<Self> {
-        Ok(Stream)
+        Ok(Stream { mark: true, out: false })
     }
     fn synchronize(&self) -> Result<()> {
+        if self.out && SLOT_WAIT_ERROR.get() {
+            return Err(bad("slot stream wait failed on purpose".into()));
+        }
+        if self.mark && MARK_WAIT_FAILURES.get() > 0 {
+            MARK_WAIT_FAILURES.set(MARK_WAIT_FAILURES.get() - 1);
+            return Err(bad("mark stream wait failed on purpose".into()));
+        }
         Ok(())
     }
     fn wait_event(&self, _: &Event) -> Result<()> {
@@ -236,6 +255,9 @@ impl HostParked {
     fn has_chain_checkpoint(&self) -> bool {
         self.own_chain().is_some()
     }
+    fn into_extents(self) -> Vec<Extent> {
+        self.parts
+    }
     fn release(self, hs: &mut HostStore) {
         for e in self.parts {
             hs.free(e);
@@ -299,9 +321,9 @@ impl HostMove {
         while !self.pump(hs, st, usize::MAX)? {}
         Ok(())
     }
-    fn stop(&mut self, _: &Stream) -> Result<()> {
+    fn stop(&mut self, st: &Stream) -> Result<()> {
         self.left = 0;
-        Ok(())
+        st.synchronize()
     }
 }
 
@@ -361,7 +383,7 @@ impl Session {
             runs: Runs::default(),
             capacity: CAPACITY,
             ctx: Arc::new(Context),
-            stream: Stream,
+            stream: Stream::default(),
             free,
             total: blocks,
             alive: Rc::new(()),
@@ -517,6 +539,9 @@ impl Session {
         Ok(self.make())
     }
     fn swap_state(&mut self, sl: StateSlot) -> Result<StateSlot> {
+        if SWAP_ERROR.replace(false) {
+            return Err(bad("state swap failed on purpose".into()));
+        }
         if self.poisoned {
             self.cur_mut().lacks = None;
         }
@@ -568,6 +593,23 @@ impl Session {
 
     fn slot_to_host(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, _: &Stream, grow: bool) -> Result<Option<HostParked>> {
         self.out(sl, chain, hs, grow)
+    }
+    fn park_running(&self, sl: &StateSlot, chain: Option<&Checkpoint>, hs: &mut HostStore, copy: &Stream, pending: &mut Vec<Extent>) -> Result<Option<HostParked>> {
+        if PARTIAL_COPY.replace(false) {
+            let e = hs.alloc(true).unwrap();
+            if let Err(err) = copy.synchronize() {
+                pending.push(e);
+                return Err(err);
+            }
+            hs.free(e);
+            return Ok(None);
+        }
+        let Some(h) = self.out(sl, chain, hs, true)? else { return Ok(None) };
+        if let Err(err) = copy.synchronize() {
+            *pending = h.into_extents();
+            return Err(err);
+        }
+        Ok(Some(h))
     }
     fn park_host_direct(&mut self, chain: Option<&Checkpoint>, hs: &mut HostStore) -> Result<Option<HostParked>> {
         self.usable()?;
@@ -802,8 +844,8 @@ impl World {
         pc.reserve(&mut s, 3 + rng.below(6)).unwrap();
         let host = HostTier {
             hs: HostStore { arena: Arena::new((1 + rng.below(8)) * CHUNK, CHUNK.next_multiple_of(ALIGN)), growing: false },
-            copy: Stream,
-            back: Stream,
+            copy: Stream { mark: false, out: true },
+            back: Stream::default(),
             ctx: s.ctx.clone(),
             idle: Duration::from_secs(if rng.below(3) == 0 { 0 } else { 600 }),
             ttl: Duration::from_secs(7200),
@@ -827,6 +869,7 @@ impl World {
             bg: false,
             copies: Vec::new(),
             out: None,
+            quarantined: Vec::new(),
         };
         let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1 };
         let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), ended: Vec::new(), how: Vec::new() };
@@ -1005,7 +1048,7 @@ impl World {
         }
         for a in &self.run {
             match &a.place {
-                Place::Here => {}
+                Place::Here | Place::CopyFailed => {}
                 Place::Aside(k) | Place::Leaving(k) => {
                     states += 1;
                     k.slot.check();
@@ -1028,6 +1071,11 @@ impl World {
             }
         }
         p.out.iter().for_each(|o| host(&o.h));
+        for (k, extents) in &p.quarantined {
+            states += 1;
+            k.slot.check();
+            held += extents.len() * BLOCK;
+        }
         let pins: usize = p.pool.values().map(|e| e.pins).sum();
         let coming = self.run.iter().filter(|a| matches!(&a.place, Place::Coming(c) if matches!(c.from, residency::From::Shared(_)))).count();
         assert_eq!(pins, coming, "shared prefixes pinned for nobody, or not pinned");

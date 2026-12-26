@@ -49,6 +49,11 @@ pub struct PrefixCache {
     /// may still run ([`PrefixCache::settle`]).
     copy: Option<Stream>,
     pending: bool,
+    // A failed wait invalidates marks even when their conversation is exchanged out.
+    // No block can be reused until a later wait confirms the copy stream is idle.
+    epoch: u64,
+    marks_epoch: u64,
+    retired: Vec<Held>,
     /// Recorded on the session's stream after a mark's device checkpoint; the copy stream waits for it (no host wait).
     ready: Option<Event>,
     /// KV-2: no block is allocated beyond the reserved ones: a mark that finds none free is left out ([`PrefixCache::with_cap`]).
@@ -59,6 +64,7 @@ pub struct PrefixCache {
 /// through the cache ([`PrefixCache::chain_of`]), which waits for the copies its marks may still be in.
 #[derive(Default)]
 pub struct Held {
+    marks_epoch: u64,
     pub(super) salt: u64,
     pub(super) hist: Option<Vec<u32>>,
     pub(super) ck_prompt: Vec<u32>,
@@ -69,7 +75,7 @@ pub struct Held {
 
 impl Held {
     pub fn of(c: Chain) -> Self {
-        Held { salt: c.salt, hist: c.hist, ck_prompt: c.ck_prompt, ck: c.ck, kv: c.kv, marks: Vec::new() }
+        Held { marks_epoch: 0, salt: c.salt, hist: c.hist, ck_prompt: c.ck_prompt, ck: c.ck, kv: c.kv, marks: Vec::new() }
     }
 
     /// The prompt-end checkpoint, when it holds one.
@@ -158,7 +164,12 @@ pub const END_MARKS: usize = 2;
 impl Drop for PrefixCache {
     /// A mark's host copy may still run into a block the drop frees.
     fn drop(&mut self) {
-        let _ = self.settle();
+        if self.settle().is_err() {
+            // The driver still cannot confirm completion. Neither end may be freed.
+            std::mem::forget(self.ck.take());
+            std::mem::forget(std::mem::take(&mut self.marks));
+            std::mem::forget(std::mem::take(&mut self.retired));
+        }
     }
 }
 
@@ -230,7 +241,7 @@ impl PrefixCache {
             return 0;
         }
         let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let mark = self.marks.iter().map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
+        let mark = self.marks.iter().filter(|_| self.marks_epoch == self.epoch).map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
         let chain = Chain { salt, hist: self.hist.clone(), ck_prompt: self.ck_prompt.clone(), ck: None, kv: Vec::new() };
         chain.hit(prompt, salt, self.ck.is_some()).max(mark)
     }
@@ -270,13 +281,23 @@ impl PrefixCache {
         std::mem::swap(&mut self.ck, &mut h.ck);
         std::mem::swap(&mut self.kv, &mut h.kv);
         std::mem::swap(&mut self.marks, &mut h.marks);
+        std::mem::swap(&mut self.marks_epoch, &mut h.marks_epoch);
     }
 
-    /// KV-2: `h` as a parked conversation's chain, its marks' blocks back.
-    pub fn chain_of(&mut self, h: Held) -> Result<Chain> {
-        let w = self.settle();
-        self.pool.extend(h.marks.into_iter().map(|m| m.buf));
-        w?;
+    /// Before moving a running conversation to the host, give back its marks.
+    /// A failed wait leaves the checkpoint and all marks with their original owner.
+    pub fn release_marks(&mut self, h: &mut Held) -> Result<()> {
+        self.settle()?;
+        self.pool.extend(h.marks.drain(..).map(|m| m.buf));
+        Ok(())
+    }
+
+    /// KV-2: a finished conversation's chain. Keep both ends of an unconfirmed copy alive.
+    pub fn chain_of(&mut self, mut h: Held) -> Result<Chain> {
+        if let Err(e) = self.release_marks(&mut h) {
+            self.retired.push(h);
+            return Err(e);
+        }
         Ok(Chain { salt: h.salt, hist: h.hist, ck_prompt: h.ck_prompt, ck: h.ck, kv: h.kv })
     }
 
@@ -341,10 +362,15 @@ impl PrefixCache {
         }
         self.pending = true;
         let r = s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("tail mark: no checkpoint".into()))?, &mut h, self.copy.as_ref());
-        if r.is_err() {
-            let _ = self.settle();
+        if let Err(e) = r {
+            // Even a partially queued copy owns its destination until the stream drains.
+            if self.settle().is_err() {
+                self.marks.push(h);
+            } else {
+                self.pool.push(h.buf);
+            }
+            return Err(e);
         }
-        r?;
         self.marks.push(h);
         Ok(())
     }
@@ -449,10 +475,15 @@ impl PrefixCache {
         // before the block is freed.
         self.pending = self.copy.is_some();
         let r = s.checkpoint_to_host(self.ck.as_ref().ok_or_else(|| bad("mark: no checkpoint".into()))?, &mut h, self.copy.as_ref());
-        if r.is_err() {
-            let _ = self.settle();
+        if let Err(e) = r {
+            // Even a partially queued copy owns its destination until the stream drains.
+            if self.settle().is_err() {
+                self.marks.push(h);
+            } else {
+                self.pool.push(h.buf);
+            }
+            return Err(e);
         }
-        r?;
         self.marks.push(h);
         self.kv = held.to_vec();
         let ends: Vec<u32> = self.marks.iter().filter(|m| m.end).map(|m| m.pos).collect();
@@ -481,10 +512,21 @@ impl PrefixCache {
 
     /// Q4-21: waits for the last mark's host copy (it reads the device checkpoint and writes its block).
     fn settle(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.pending)
-            && let Some(c) = &self.copy
-        {
-            c.synchronize()?;
+        if self.pending {
+            if let Some(c) = &self.copy
+                && let Err(e) = c.synchronize()
+            {
+                self.epoch = self.epoch.wrapping_add(1);
+                return Err(e);
+            }
+            self.pending = false;
+            for h in self.retired.drain(..) {
+                self.pool.extend(h.marks.into_iter().map(|m| m.buf));
+            }
+        }
+        if self.marks_epoch != self.epoch {
+            self.drop_marks(|_| false);
+            self.marks_epoch = self.epoch;
         }
         Ok(())
     }
