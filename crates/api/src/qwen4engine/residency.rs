@@ -566,7 +566,11 @@ impl Park {
         if self.pool_max == 0 || self.pool.values().any(|e| e.salt == salt && e.tokens == prefix) {
             return Ok(false);
         }
-        while self.pool.len() >= self.pool_max && self.drop_shared() {}
+        while self.pool.len() >= self.pool_max {
+            if !self.drop_shared() {
+                return Ok(false);
+            }
+        }
         loop {
             let Some(ht) = self.host.as_mut() else { return Ok(false) };
             if let Some(h) = s.park_host_direct(None, &mut ht.hs)? {

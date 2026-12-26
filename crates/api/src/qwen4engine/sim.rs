@@ -1076,6 +1076,7 @@ impl World {
             k.slot.check();
             held += extents.len() * BLOCK;
         }
+        assert!(p.pool.len() <= p.pool_max, "shared prefix pool over capacity");
         let pins: usize = p.pool.values().map(|e| e.pins).sum();
         let coming = self.run.iter().filter(|a| matches!(&a.place, Place::Coming(c) if matches!(c.from, residency::From::Shared(_)))).count();
         assert_eq!(pins, coming, "shared prefixes pinned for nobody, or not pinned");
@@ -1161,4 +1162,28 @@ fn failures_anywhere_leave_the_other_conversations_whole() {
     }
     eprintln!("{all:?}");
     assert!(all.faults > 100);
+}
+
+#[test]
+fn pinned_prefix_keeps_its_only_slot_and_host_budget() {
+    let mut w = World::new(5, 0);
+    let p = w.b.park.as_mut().unwrap();
+    p.pool_max = 1;
+    let s = &mut w.b.s;
+    s.reset().unwrap();
+    assert!(s.reserve_rows(2).unwrap());
+    s.launch(&[1]).unwrap();
+    assert!(p.store(s, &[1], 0).unwrap());
+    let key = p.prefixes(0).next().unwrap().0;
+    let used = p.host.as_ref().unwrap().hs.used();
+    assert_eq!(p.pin(key), Some(1));
+    s.launch(&[2]).unwrap();
+    assert!(!p.store(s, &[1, 2], 0).unwrap());
+    assert_eq!(p.pool.len(), 1);
+    assert_eq!(p.host.as_ref().unwrap().hs.used(), used);
+    p.unpin(key);
+    assert!(p.store(s, &[1, 2], 0).unwrap());
+    assert_eq!(p.pool.len(), 1);
+    assert_eq!(p.prefixes(0).next().unwrap().1, &[1, 2]);
+    assert_eq!(p.host.as_ref().unwrap().hs.used(), used);
 }
