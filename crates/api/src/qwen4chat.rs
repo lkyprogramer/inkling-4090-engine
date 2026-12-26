@@ -1456,6 +1456,11 @@ fn borders(text: &str, into: &mut Borders) {
     }
 }
 
+/// Shared by the parser, usage counters, speculative judge and worker budget.
+pub(crate) fn ends_reasoning(token: u32, close: u32, tool_open: u32) -> bool {
+    token == close || token == tool_open
+}
+
 impl Qwen4Parser {
     /// With the messages the answer is to: a call in which a parameter begins just as it does in a user's text or a tool's result is
     /// not taken as the model's own: a file it copies into a value may hold such lines. A text that quotes a whole call does not count,
@@ -1474,8 +1479,8 @@ impl Qwen4Parser {
     /// Feeds one generated token; returns a text delta of the reasoning or the content.
     pub fn push(&mut self, tok: u32, tk: &Tokenizer) -> Option<(Part, String)> {
         let c = self.c;
-        let next = if tok == c.think_close && self.part == Part::Reasoning {
-            Some(Part::Content)
+        let next = if self.part == Part::Reasoning && self.closes_reasoning(tok) {
+            Some(if tok == c.tool_open { Part::ToolCall } else { Part::Content })
         } else if tok == c.tool_open && self.part != Part::ToolCall {
             Some(Part::ToolCall)
         } else if tok == c.tool_close && self.part == Part::ToolCall {
@@ -1523,7 +1528,7 @@ impl Qwen4Parser {
 
     /// Whether `tok` is the marker that ends the reasoning.
     pub(crate) fn closes_reasoning(&self, tok: u32) -> bool {
-        tok == self.c.think_close
+        ends_reasoning(tok, self.c.think_close, self.c.tool_open)
     }
 
     fn record(&mut self, delta: String) -> Option<(Part, String)> {

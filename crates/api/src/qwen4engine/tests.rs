@@ -205,7 +205,7 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
     let run = |budget: usize, acc: &[u32], next: u32| {
         let (tx, rx) = mpsc::channel();
         let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1], 0);
-        let think = Some(crate::engine::ThinkBudget { budget, close: 77, end: vec![76, 77, 78] });
+        let think = Some(crate::engine::ThinkBudget { budget, close: 77, tool_open: 80, end: vec![76, 77, 78] });
         let job = Job {
             prompt: vec![1],
             salt: 0,
@@ -235,6 +235,8 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
     assert_eq!(run(2, &[1, 2, 3], 4), (1, Some("budget"), vec![1, 2], Some(0), 2));
     assert_eq!(run(4, &[1, 2, 3], 4), (3, Some("budget"), vec![1, 2, 3, 4], Some(0), 4));
     assert_eq!(run(9, &[1, 2, 3], 4), (3, None, vec![1, 2, 3, 4], Some(5), 4));
+    assert_eq!(run(1, &[80, 2], 3), (2, None, vec![80, 2, 3], None, 0));
+    assert_eq!(run(2, &[1], 80), (1, None, vec![1, 80], None, 1));
     assert_eq!(run(2, &[1, 77, 3], 4), (3, None, vec![1, 77, 3, 4], None, 1));
 }
 

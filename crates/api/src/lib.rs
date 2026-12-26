@@ -635,7 +635,7 @@ fn think_budget(q: &Qwen4Chat, body: &Value, prompt: &[u32]) -> std::result::Res
         }
     }
     match asked.or_else(default_think_budget) {
-        Some(budget) if prompt.last() == Some(&q.c.think_open) => Ok(Some(engine::ThinkBudget { budget, close: q.c.think_close, end: q.budget_end()? })),
+        Some(budget) if prompt.last() == Some(&q.c.think_open) => Ok(Some(engine::ThinkBudget { budget, close: q.c.think_close, tool_open: q.c.tool_open, end: q.budget_end()? })),
         _ => Ok(None),
     }
 }
@@ -1855,6 +1855,16 @@ mod tests {
             let wire = running.join().unwrap();
             assert!(wire.contains(r#""finish_reason":"length""#), "{wire}");
         });
+    }
+
+    #[test]
+    fn chat_counts_neither_tool_open_nor_arguments_as_reasoning() {
+        let q = crate::qwen4chat::toy();
+        let mut parser = super::Parser::Qwen4(q.parser(crate::qwen4chat::Options::from_body(&json!({})).unwrap(), None));
+        assert!(parser.in_reasoning(10));
+        assert!(!parser.in_reasoning(q.c.tool_open));
+        let _ = parser.push(q.c.tool_open, &q.tok);
+        assert!(!parser.in_reasoning(10));
     }
 
     #[test]

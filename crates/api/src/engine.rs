@@ -155,11 +155,12 @@ pub(crate) fn yields_to(cur: &Waiting, left: usize, yields: u32, w: &[Waiting]) 
 }
 
 /// v3.0.465: a request's thinking budget: at most `budget` tokens of the model while the reasoning its prompt opened is not closed
-/// by `close`; then `end` (the closing text, `close` in it) is sent and computed in the model's place, and the answer follows.
+/// by `close` or `tool_open`; then `end` (the closing text, `close` in it) is sent and computed in the model's place, and the answer follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinkBudget {
     pub budget: usize,
     pub close: u32,
+    pub tool_open: u32,
     pub end: Vec<u32>,
 }
 

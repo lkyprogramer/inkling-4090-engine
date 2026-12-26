@@ -741,7 +741,7 @@ fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     st.emitted += 1;
     st.tokens.push(t);
     let spent = match (st.think_left, &job.think) {
-        (Some(_), Some(b)) if t == b.close => {
+        (Some(_), Some(b)) if crate::qwen4chat::ends_reasoning(t, b.close, b.tool_open) => {
             st.think_left = None;
             false
         }

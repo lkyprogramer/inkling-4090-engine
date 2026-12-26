@@ -884,7 +884,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, (rx, halt): (mpsc::Receiv
         let token = match ev {
             Ok(Event::Token(t)) => {
                 generated += 1;
-                if parser.in_reasoning() && t != think_close {
+                if parser.in_reasoning() && !parser.closes_reasoning(t) {
                     reasoning_tokens += 1;
                 }
                 Some(t)
@@ -1324,6 +1324,20 @@ mod tests {
         assert!(status.ends_with("200 OK"), "{status}");
         let plain: Value = serde_json::from_str(&plain).unwrap();
         assert_eq!((&plain["output"], &plain["usage"], &plain["status"]), (&done["output"], &done["usage"], &done["status"]));
+    }
+
+    #[test]
+    fn direct_tool_calls_spend_no_reasoning_tokens() {
+        for stream in [false, true] {
+            let c = toy().c;
+            let generated = [vec![c.tool_open], text("\n<function=f>\n</function>\n"), vec![c.tool_close]].concat();
+            let body = json!({"model":"qwen4","input":"go","reasoning":{"effort":"high"},"tools":[{"type":"function","name":"f"}],"stream":stream});
+            let (a, jobs) = app(None);
+            let (_, wire, _) = exchange(a, jobs, &post(&body), generated, "stop");
+            let obj: Value = if stream { events(&wire).last().unwrap()["response"].clone() } else { serde_json::from_str(&wire).unwrap() };
+            assert_eq!(obj["status"], "completed", "{wire}");
+            assert_eq!(obj["usage"]["output_tokens_details"]["reasoning_tokens"], 0);
+        }
     }
 
     #[test]
