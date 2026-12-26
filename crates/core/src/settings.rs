@@ -602,6 +602,12 @@ fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
     // One session, and no lead, are what there is without the variable.
     let asks = |n: &str| on(n) && !(n == "ASTRAL_Q4_SESSIONS" && get(n).is_some_and(|v| v == "1"));
     bad.extend(NEEDS.iter().filter(|(n, needed)| asks(n) && !asks(needed)).map(|(n, needed)| format!("{n} does nothing without {needed}")));
+    if get("ASTRAL_Q4_HEAD").is_some_and(|v| v == "hybrid") && get("ASTRAL_Q4_DRAFT_VOCAB").is_none_or(|v| v.is_empty()) {
+        bad.push("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB".into());
+    }
+    if on("ASTRAL_Q4_HC_Q8") && on("ASTRAL_Q4_PF_F16S") {
+        bad.push("ASTRAL_Q4_HC_Q8=1 requires ASTRAL_Q4_PF_F16S=0".into());
+    }
     if let Some(p) = p {
         bad.extend(p.given.iter().filter(|n| !on(n)).map(|n| format!("{n}: preset {p} takes it from the environment")));
     }
@@ -681,10 +687,11 @@ mod tests {
         for p in PRESETS {
             assert!(p.values.is_sorted_by(|a, b| a.0 < b.0), "{p}");
             let mut all = p.values.to_vec();
+            all.push(("ASTRAL_Q4_DRAFT_VOCAB", "Cargo.toml"));
             all.extend(p.given.iter().map(|&n| (n, "/")));
             assert_eq!(problems(&env(&all), None), Vec::<String>::new(), "{p}");
-            assert_eq!(problems(&env(&p.given.iter().map(|&n| (n, "/")).collect::<Vec<_>>()), Some(p)), Vec::<String>::new(), "{p}");
-            assert_eq!(problems(&[], Some(p)).len(), p.given.len());
+            assert_eq!(problems(&env(&all[p.values.len()..]), Some(p)), Vec::<String>::new(), "{p}");
+            assert_eq!(problems(&[], Some(p)).len(), p.given.len() + 1);
         }
     }
 
@@ -711,6 +718,23 @@ mod tests {
         assert_eq!(pick(None, "ASTRAL_Q4_HC_Q8", p), None);
         assert_eq!(s(pick(Some("".into()), "ASTRAL_Q4_SESSIONS", None)).as_deref(), Some(""), "without a preset as the process has it");
         assert!(preset("qwen4-rtx4090@99").is_err() && preset("h100").is_err());
+    }
+
+    #[test]
+    fn head_and_stream_dependencies_follow_overrides() {
+        let p = Some(preset("qwen4-rtx4090@1").unwrap());
+        let mut vars = env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_OVERLAY", "/")]);
+        assert!(problems(&vars, p).iter().any(|e| e.contains("DRAFT_VOCAB")));
+        for head in ["dense", "nvfp4"] {
+            vars.push(("ASTRAL_Q4_HEAD".into(), head.into()));
+            assert!(problems(&vars, p).is_empty());
+            vars.pop();
+        }
+        vars.push(("ASTRAL_Q4_DRAFT_VOCAB".into(), "Cargo.toml".into()));
+        vars.push(("ASTRAL_Q4_HC_Q8".into(), "1".into()));
+        assert!(problems(&vars, p).iter().any(|e| e.contains("PF_F16S")));
+        vars.push(("ASTRAL_Q4_PF_F16S".into(), "0".into()));
+        assert!(problems(&vars, p).is_empty());
     }
 
     #[test]

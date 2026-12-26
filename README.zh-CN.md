@@ -111,8 +111,10 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 以锁定生产预设启动 **Qwen4-35B-A3B**（`--ctx 206848 --tmax 4096`、VMM K/V 块池、多级会话驻留、DFlash2、Chat + Responses 双接口）：
 
+[按语料词频生成混合输出头必需的草稿词表](docs/getting_started/quickstart.zh-CN.md)。
+
 ```bash
-MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+MODELS=/path/to/models DRAFT_VOCAB=/path/to/ids.txt ./examples/qwen4_rtx4090_serve.sh
 ```
 
 或从原生 safetensors 目录 / GGUF 文件启动 **Inkling 2 Mini**：

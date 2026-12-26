@@ -111,8 +111,10 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 Serve **Qwen4-35B-A3B** with the production preset (`--ctx 206848 --tmax 4096`, VMM K/V pool, multi-tier parking, DFlash2, Chat + Responses APIs):
 
+[Build the required hybrid-head draft vocabulary from corpus frequencies](docs/getting_started/quickstart.md).
+
 ```bash
-MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+MODELS=/path/to/models DRAFT_VOCAB=/path/to/ids.txt ./examples/qwen4_rtx4090_serve.sh
 ```
 
 Or serve **Inkling 2 Mini** from a native safetensors directory or GGUF checkpoint:

@@ -29,8 +29,8 @@ impl Session {
         let scope = if self.w.arena.is_some() { Some(self.ctx.bump_scope(self.ctx.mem_info()?.1)?) } else { None };
         let mut d = GpuDraft::open(&self.ctx, &self.reg, dir, h, self.w.lm_head.n, self.s.tmax, own_ring, &|t| self.embed_row(t))?;
         // L1 (v3.0.422, default off): ASTRAL_Q4_DRAFT_VOCAB=<file of token ids> proposes from those LM head rows only.
-        if let Some(ids) = draft_vocab_ids()? {
-            d.set_vocab(&self.ctx, &self.w.lm_head, &ids)?;
+        if let Some(ids) = self.w.draft_ids.as_deref() {
+            d.set_vocab(&self.ctx, &self.w.lm_head, ids)?;
             eprintln!("qwen4 draft: proposing from {} of {} LM head rows", d.vocab_rows().unwrap_or(0), self.w.lm_head.n);
         }
         if self.s.lmax < d.spec.block {

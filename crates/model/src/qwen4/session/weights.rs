@@ -94,10 +94,68 @@ pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u
 }
 
 /// L1 (v3.0.422 / v3.0.428): the token ids of `ASTRAL_Q4_DRAFT_VOCAB` (a file of whitespace-separated ids), if set.
-pub(super) fn draft_vocab_ids() -> Result<Option<Vec<u32>>> {
+fn draft_vocab_ids() -> Result<Option<Vec<u32>>> {
     let Some(p) = astral_core::settings::var_os("ASTRAL_Q4_DRAFT_VOCAB") else { return Ok(None) };
     let txt = std::fs::read_to_string(&p).map_err(|e| bad(format!("ASTRAL_Q4_DRAFT_VOCAB {}: {e}", p.to_string_lossy())))?;
-    txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>().map(Some)
+    parse_vocab(&txt).map(Some)
+}
+
+/// Check the selected draft rows against both model headers before starting the GPU engine.
+pub fn preflight_head(dir: &Path, draft: Option<&Path>) -> Result<()> {
+    let head = head_kind()?;
+    let ids = draft_vocab_ids()?;
+    let vocab = Qwen4Spec::from_file(dir.join("config.json"))?.vocab as usize;
+    let low = astral_core::settings::var("ASTRAL_Q4_DENSE_LOW").unwrap_or_default();
+    let packed = astral_core::settings::var("ASTRAL_Q4_DENSE_Q6").as_deref() == Ok("1") && low.split(',').any(|g| g == "lm_head");
+    check_head_vocab(head, packed, ids.as_deref(), vocab, draft.is_some())?;
+    if let Some(path) = draft {
+        let config = std::fs::read(path.join("config.json"))?;
+        let value = serde_json::from_slice(&config).map_err(|e| bad(format!("draft config.json: {e}")))?;
+        let spec = crate::qwen4::draft_ref::DraftSpec::from_value(&value)?;
+        crate::qwen4::draft::validate_vocab(spec.vocab, vocab)?;
+        if let Some(&id) = ids.as_ref().and_then(|ids| ids.last())
+            && id as usize >= spec.vocab
+        {
+            return Err(bad(format!("ASTRAL_Q4_DRAFT_VOCAB: largest id {id} outside draft vocabulary {}", spec.vocab)));
+        }
+    }
+    Ok(())
+}
+
+fn parse_vocab(txt: &str) -> Result<Vec<u32>> {
+    let mut ids = txt.split_ascii_whitespace().map(|w| w.parse::<u32>().map_err(|_| bad(format!("ASTRAL_Q4_DRAFT_VOCAB: token id {w}")))).collect::<Result<Vec<u32>>>()?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn head_kind() -> Result<HeadKind> {
+    match astral_core::settings::var("ASTRAL_Q4_HEAD").as_deref() {
+        Err(_) | Ok("" | "dense") => Ok(HeadKind::Dense),
+        Ok("nvfp4") => Ok(HeadKind::Nvfp4),
+        Ok("hybrid") => Ok(HeadKind::Hybrid),
+        Ok(v) => Err(bad(format!("ASTRAL_Q4_HEAD={v} (dense, nvfp4 or hybrid)"))),
+    }
+}
+
+fn check_head_vocab(head: HeadKind, packed_head: bool, ids: Option<&[u32]>, vocab: usize, with_draft: bool) -> Result<()> {
+    if !with_draft && head != HeadKind::Hybrid {
+        return Ok(());
+    }
+    let Some(ids) = ids else {
+        if head == HeadKind::Hybrid {
+            return Err(bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB".into()));
+        }
+        return Ok(());
+    };
+    if head == HeadKind::Dense && packed_head {
+        return Err(bad("ASTRAL_Q4_DRAFT_VOCAB cannot gather a Q6 lm_head: remove lm_head from ASTRAL_Q4_DENSE_LOW".into()));
+    }
+    if ids.is_empty() || (with_draft && ids.len() < astral_kernels::dspark::DF2_TOPK as usize) || ids.last().is_some_and(|&id| id as usize >= vocab) || (head == HeadKind::Hybrid && ids.len() >= vocab)
+    {
+        return Err(bad(format!("ASTRAL_Q4_DRAFT_VOCAB: {} distinct ids (largest {:?}) for {vocab} tokens", ids.len(), ids.last())));
+    }
+    Ok(())
 }
 
 /// L1 (v3.0.427 / v3.0.428, `ASTRAL_Q4_HEAD`): the LM head's format.
@@ -692,6 +750,7 @@ pub struct Weights {
     pub(super) layers: Vec<Layer>,
     pub(super) final_hc: Hc,
     pub(super) lm_head: GemvMatrix,
+    pub(super) draft_ids: Option<Vec<u32>>,
     /// Device bytes of the weights.
     pub bytes: usize,
     /// Q4-17a: the dense trunk matrices' format, "bf16" (as released) or "q8" (`ASTRAL_Q4_DENSE=q8`): GDN
@@ -781,6 +840,12 @@ impl Weights {
             Ok("1") => true,
             v => return Err(bad(format!("ASTRAL_Q4_ARENA={v:?}: want 0 or 1"))),
         };
+        let head = head_kind()?;
+        let ids = draft_vocab_ids()?;
+        check_head_vocab(head, false, ids.as_deref(), s.vocab as usize, false)?;
+        if astral_core::settings::var("ASTRAL_Q4_HC_Q8").as_deref() == Ok("1") && astral_core::settings::var("ASTRAL_Q4_PF_F16S").as_deref() == Ok("1") {
+            return Err(bad("ASTRAL_Q4_HC_Q8=1 requires ASTRAL_Q4_PF_F16S=0".into()));
+        }
         let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
         // Q4-17Q H-S (default unset): ASTRAL_Q4_EXPERTS_GGUF=<file> loads the routed experts of every trunk layer from
         // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0); the MTP block's
@@ -912,18 +977,12 @@ impl Weights {
         // (gemv.cu astral_gemv_nvfp4_tc: half the bytes of the Q8_0 head, the same bits for any number of tokens a launch).
         // L1 (v3.0.428, B class): ASTRAL_Q4_HEAD=hybrid keeps the ASTRAL_Q4_DRAFT_VOCAB rows as the Q8_0 head's and runs the others
         // in NVFP4 on tensor cores (HX35: the all-NVFP4 head moved the target's top token often enough to cost 3-4% of the drafts).
-        let head = match astral_core::settings::var("ASTRAL_Q4_HEAD").as_deref() {
-            Err(_) | Ok("" | "dense") => HeadKind::Dense,
-            Ok("nvfp4") => HeadKind::Nvfp4,
-            Ok("hybrid") => HeadKind::Hybrid,
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_HEAD={v} (dense, nvfp4 or hybrid)"))),
-        };
         let lm_head = match head {
             HeadKind::Dense => l.dense("lm_head", &["lm_head.weight".to_string()])?,
             HeadKind::Nvfp4 => l.head_nvfp4("lm_head.weight")?,
             HeadKind::Hybrid => {
-                let ids = draft_vocab_ids()?.ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (its rows stay Q8_0)".into()))?;
-                l.head_hybrid("lm_head.weight", &ids)?
+                let ids = ids.as_deref().ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (its rows stay Q8_0)".into()))?;
+                l.head_hybrid("lm_head.weight", ids)?
             }
         };
         let bytes = l.bytes;
@@ -948,6 +1007,32 @@ impl Weights {
             None => "nvfp4".to_string(),
             Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
         };
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, bytes, dense, arena, experts, q6_max: l.q6_max })
+        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    #[test]
+    fn validate_draft_rows_before_loading() {
+        let ids = (0..16).collect::<Vec<u32>>();
+        assert!(parse_vocab("1 invalid").is_err());
+        assert!(crate::qwen4::draft::validate_vocab(248321, 248320).is_err());
+        assert!(crate::qwen4::draft::validate_vocab(248320, 248320).is_ok());
+        assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&[0]), 17, false).is_ok());
+        assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&[]), 17, false).is_err());
+        assert!(check_head_vocab(HeadKind::Dense, true, Some(&[0]), 17, false).is_ok());
+        assert_eq!(parse_vocab("2 1 2").unwrap(), [1, 2]);
+        assert!(check_head_vocab(HeadKind::Hybrid, false, None, 17, true).is_err());
+        assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&ids), 16, true).is_err());
+        assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids[..15]), 17, true).is_err());
+        assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids), 15, true).is_err());
+        assert!(check_head_vocab(HeadKind::Dense, true, Some(&ids), 17, true).is_err());
+        assert!(check_head_vocab(HeadKind::Dense, true, None, 17, true).is_ok());
+        for head in [HeadKind::Hybrid, HeadKind::Nvfp4, HeadKind::Dense] {
+            assert!(check_head_vocab(head, false, Some(&ids), 17, true).is_ok());
+        }
     }
 }

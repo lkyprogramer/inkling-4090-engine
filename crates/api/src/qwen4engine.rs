@@ -125,6 +125,7 @@ impl Backend {
 
 /// Loads the model on a new engine thread and returns once it is ready to serve.
 pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
+    astral_model::qwen4::session::preflight_head(&cfg.dir, cfg.draft.as_deref())?;
     Engine::start_with(
         cfg.queue,
         move || {

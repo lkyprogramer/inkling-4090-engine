@@ -19,8 +19,11 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 For the measured production RTX 4090 configuration (`--preset qwen4-rtx4090@1`: `206,848`-token context, `5,120 MiB` CUDA VMM block pool across `4` active sessions, 6-bit dense & DFlash2 draft, `IQ3_S` routed experts, `FP8` K/V, zero-snapshot `Lazy` merged verify, `30,720 MiB` pinned host tier, and `/v1/responses`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
 
+Encode representative multilingual text with the model tokenizer into tokens.txt (whitespace-separated decimal IDs). Select the most frequent IDs as follows, with at least 16 distinct valid IDs.
+
 ```bash
-MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+tr -s '[:space:]' '\n' < tokens.txt | awk 'NF' | sort -n | uniq -c | sort -k1,1nr -k2,2n | awk 'NR <= 65536 {print $2}' > ids.txt
+MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 
 The script expects `$MODELS` to contain `qwen4-nvfp4/`, `qwen4-dflash2/`, `qwen4-gsq-rco/`, and `swift-attn/` (see the header comments in [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh), the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md), and the [RTX 4090 architecture report](../design/rtx4090-architecture-and-systems-report.md)). Any trailing flags (such as `--host`, `--port`, or `--name`) are forwarded to `astral serve-qwen4`.
@@ -29,6 +32,7 @@ Or invoke the locked preset directly:
 
 ```bash
 ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
+ASTRAL_Q4_DRAFT_VOCAB="$PWD/ids.txt" \
 ASTRAL_Q4_OVERLAY=/path/to/swift-attn \
 ./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 \
   --draft /path/to/qwen4-dflash2 \

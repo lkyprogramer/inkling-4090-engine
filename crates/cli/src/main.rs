@@ -215,6 +215,9 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             if let Some(which) = rest.first() {
                 let p = settings::preset(which)?;
                 p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
+                if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
+                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid");
+                }
                 p.given.iter().for_each(|n| println!("# {n}: from the environment"));
             } else {
                 settings::SETTINGS.iter().for_each(|(n, kind)| println!("{n} {kind:?}"));

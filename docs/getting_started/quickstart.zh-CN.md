@@ -19,8 +19,11 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 若要运行经实测验证的生产级 RTX 4090 配置（`--preset qwen4-rtx4090@1`：`206,848` 上下文、`5,120 MiB` CUDA VMM 虚拟内存块池支撑 `4` 个活跃会话、6-bit 稠密层与 DFlash2 草稿、`IQ3_S` 路由专家、`FP8` K/V、零快照 `Lazy` 跨会话合并 Verify、`30,720 MiB` 主机锁页驻留池及 `/v1/responses` 接口），直接使用 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh)：
 
+用模型分词器将代表性多语种语料编码为以空白分隔的十进制 token ID，保存为 tokens.txt。以下命令按频次生成草稿词表，至少需要 16 个有效且不同的 ID。
+
 ```bash
-MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+tr -s '[:space:]' '\n' < tokens.txt | awk 'NF' | sort -n | uniq -c | sort -k1,1nr -k2,2n | awk 'NR <= 65536 {print $2}' > ids.txt
+MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 
 脚本默认从 `$MODELS` 目录下读取 `qwen4-nvfp4/`、`qwen4-dflash2/`、`qwen4-gsq-rco/` 与 `swift-attn/`（模型来源与目录约定见 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh) 头部注释、[RTX 4090 基准评测](../benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)与[底层架构报告](../design/rtx4090-architecture-and-systems-report.zh-CN.md)）。脚本后的附加命令行参数（如 `--host`、`--port`、`--name`）会原样透传给 `astral serve-qwen4`。
@@ -29,6 +32,7 @@ MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
 
 ```bash
 ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
+ASTRAL_Q4_DRAFT_VOCAB="$PWD/ids.txt" \
 ASTRAL_Q4_OVERLAY=/path/to/swift-attn \
 ./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 \
   --draft /path/to/qwen4-dflash2 \

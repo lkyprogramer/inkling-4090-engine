@@ -261,9 +261,7 @@ impl GpuDraft {
         if hd != HEAD_DIM as usize || s.conv_kernel != 2 || s.conv_group != 16 || s.top_k != DF2_TOPK as usize || !h.is_multiple_of(32) || s.block < 2 {
             return Err(bad(format!("unsupported shape: head_dim {hd}, conv {} x group {}, top-k {}, hidden {h}, block {}", s.conv_kernel, s.conv_group, s.top_k, s.block)));
         }
-        if s.vocab as u64 > u64::from(lm_rows) || s.vocab.div_ceil(DF2_PARTS as usize) > 4096 {
-            return Err(bad(format!("vocabulary {} for a LM head of {lm_rows} rows", s.vocab)));
-        }
+        validate_vocab(s.vocab, lm_rows as usize)?;
         // Q4-17d (default bf16): ASTRAL_Q4_DRAFT=q8 loads the draft's matrices in Q8_0, each row quantised from its
         // BF16 values as the trunk's dense Q8_0 (super::session::bf16_rows_q8_0). Norms, convolution bases and the
         // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
@@ -808,6 +806,9 @@ impl GpuDraft {
     /// dropped; a copy of those rows) and map their candidates back to token ids. Only the drafts change (the verify keeps
     /// the output). Drops a captured proposal graph.
     pub fn set_vocab(&mut self, ctx: &Arc<Context>, lm_head: &GemvMatrix, ids: &[u32]) -> Result<()> {
+        if lm_head.q6 {
+            return Err(bad("draft vocabulary cannot gather packed Q6 LM head rows".into()));
+        }
         let mut ids = ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
@@ -1085,4 +1086,12 @@ mod tests {
         }
         assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
     }
+}
+
+/// The draft selector reads the target head and allocates at most 4096 rows per partition.
+pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
+    if vocab > lm_rows || vocab.div_ceil(DF2_PARTS as usize) > 4096 {
+        return Err(bad(format!("vocabulary {vocab} for a LM head of {lm_rows} rows")));
+    }
+    Ok(())
 }

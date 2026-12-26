@@ -11,7 +11,7 @@ The defaults are the fastest measured configuration. The variables below exist f
 `astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` runs the settings production uses on an RTX 4090; `astral settings qwen4-rtx4090` prints them. `qwen4-rtx4090@1` names one version: its values never change, and a build that does not have it refuses to start. The preset also sets `--ctx` and `--tmax` when they are not given.
 
 - A variable set in the environment goes before the preset's value; set to nothing (`NAME=`), it takes the value away.
-- Paths are the machine's: `ASTRAL_Q4_EXPERTS_GGUF` and `ASTRAL_Q4_OVERLAY` must be set, `ASTRAL_Q4_DRAFT_VOCAB`, `ASTRAL_REQUEST_LOG` and `ASTRAL_CODEX_CATALOG` may be.
+- Paths are the machine's: `ASTRAL_Q4_EXPERTS_GGUF` and `ASTRAL_Q4_OVERLAY` must be set. The hybrid head requires `ASTRAL_Q4_DRAFT_VOCAB`. `ASTRAL_REQUEST_LOG` and `ASTRAL_CODEX_CATALOG` may be.
 - `CUDA_MODULE_LOADING=EAGER` is read by the CUDA driver and stays in the environment.
 
 With or without a preset, `serve-qwen4` checks the settings before it loads anything and stops with a list of everything wrong: a name nothing reads (with the nearest one that exists), a value out of range, a variable that does nothing without another one, a file that is not there. The start of its log says which preset runs and what the environment changes.
