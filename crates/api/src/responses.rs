@@ -750,7 +750,8 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
         return http::respond_error_with_cors(stream, 404, "not found", cors);
     };
-    let mut req = match Request::parse(&body.json, &app.model, || crate::now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+    let n = app.reserve_id();
+    let mut req = match Request::parse(&body.json, &app.model, || app.default_seed(n)) {
         Ok(r) => r,
         Err(e) => return e.respond(stream, cors),
     };
@@ -792,7 +793,6 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let halt = Arc::new(AtomicBool::new(false));
-    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let tag = format!("{:x}_{n}", app.boot);
     let id = format!("resp_{tag}");
     let trace = app.engine.request_trace(app.boot, &id);
@@ -999,8 +999,12 @@ mod tests {
     use std::time::Duration;
 
     fn app(catalog: Option<&str>) -> (App, JobReceiver) {
+        app_with_capacity(catalog, 1)
+    }
+
+    fn app_with_capacity(catalog: Option<&str>, capacity: usize) -> (App, JobReceiver) {
         let q = toy();
-        let (engine, jobs) = Engine::test_engine();
+        let (engine, jobs) = Engine::test_engine_with_capacity(capacity);
         let responses = Some(Responses { max_output: 256, catalog: catalog.map(|c| c.as_bytes().to_vec()) });
         (
             App {
@@ -1324,6 +1328,47 @@ mod tests {
         assert!(status.ends_with("200 OK"), "{status}");
         let plain: Value = serde_json::from_str(&plain).unwrap();
         assert_eq!((&plain["output"], &plain["usage"], &plain["status"]), (&done["output"], &done["usage"], &done["status"]));
+    }
+
+    #[test]
+    fn concurrent_chat_and_responses_reserve_their_seeds_before_queueing() {
+        for explicit in [false, true] {
+            let (a, jobs) = app_with_capacity(None, 4);
+            assert_ne!(a.default_seed(1), a.default_seed((1 << 24) + 1));
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for i in 0..4 {
+                    let (app, gate) = (&a, &barrier);
+                    scope.spawn(move || {
+                        let mut body = json!({"model":"qwen4", "temperature":1});
+                        let path = if i % 2 == 0 {
+                            body["messages"] = json!([{"role":"user","content":"go"}]);
+                            "/v1/chat/completions"
+                        } else {
+                            body["input"] = json!("go");
+                            "/v1/responses"
+                        };
+                        if explicit {
+                            body["seed"] = json!(42);
+                        }
+                        gate.wait();
+                        let wire = crate::tests::post(app, path, &body.to_string());
+                        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+                    });
+                }
+                let mut seeds = std::collections::HashSet::new();
+                for _ in 0..4 {
+                    let job = jobs.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                    seeds.insert(job.sampling.unwrap().2);
+                    job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+                }
+                if explicit {
+                    assert_eq!(seeds, std::collections::HashSet::from([42]));
+                } else {
+                    assert_eq!(seeds.len(), 4);
+                }
+            });
+        }
     }
 
     #[test]

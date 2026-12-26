@@ -420,7 +420,12 @@ impl Drop for Engine {
 impl Engine {
     #[cfg(test)]
     pub(super) fn test_engine() -> (Arc<Self>, JobReceiver) {
-        let (tx, rx) = JobQueue::bounded(1);
+        Self::test_engine_with_capacity(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_engine_with_capacity(capacity: usize) -> (Arc<Self>, JobReceiver) {
+        let (tx, rx) = JobQueue::bounded(capacity);
         (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0, request_log: None }), rx)
     }
 

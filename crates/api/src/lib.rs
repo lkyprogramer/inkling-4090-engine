@@ -782,7 +782,18 @@ fn budget(body: &Value) -> std::result::Result<Option<usize>, String> {
 /// How often a running request checks that its client is still connected.
 const CLIENT_CHECK: Duration = Duration::from_millis(250);
 
-/// Cancels the job when the request ends for any reason, so a queued job does not start a prefill for nobody.
+impl App {
+    // A permutation of the whole reserved number, with a different origin after a restart.
+    fn default_seed(&self, n: u64) -> u64 {
+        self.boot ^ n.rotate_left(40)
+    }
+
+    fn reserve_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Cancel queued work when the client handler exits.
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -865,7 +876,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         (None, 0)
     };
     let sbody = filled_body.as_ref().unwrap_or(body);
-    let sampling = match sampling(sbody, || now() ^ (app.next_id.load(Ordering::Relaxed) << 40)) {
+    let n = app.reserve_id();
+    let sampling = match sampling(sbody, || app.default_seed(n)) {
         Ok(s) => s,
         Err(e) => {
             let param = if e.starts_with("top_p") {
@@ -916,7 +928,6 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let halt = Arc::new(AtomicBool::new(false));
-    let n = app.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("{}-{n}", if chat_req { "chatcmpl" } else { "cmpl" });
     let trace = app.engine.request_trace(app.boot, &id);
     // Q4-21 (P-E): the time the template and the tokenizer took, before the job is queued.
@@ -1799,7 +1810,7 @@ mod tests {
     }
 
     /// The answer to one POST of `body` to `path`, handled on this thread.
-    fn post(app: &super::App, path: &str, body: &str) -> String {
+    pub(crate) fn post(app: &super::App, path: &str, body: &str) -> String {
         use std::io::{Read, Write};
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
