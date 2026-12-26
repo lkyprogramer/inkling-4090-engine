@@ -39,6 +39,8 @@ impl Session {
     /// fixed order. A row with more than [`SAMPLE_CAP`] of them: with `top_k` > 0 its span is narrowed (bisection, at most
     /// [`SAMPLE_TRIES`] launches) until it holds between top_k and SAMPLE_CAP, which contain its top_k exactly (every logit at or
     /// above the k-th largest); otherwise, or when no span fits, None (read the row with [`Session::logits_row`]).
+    /// An empty candidate list denotes an invalid target, distinct from a full readback.
+    /// The caller checks it only if sampling reaches that row in a speculative or mixed batch.
     pub fn cand_rows(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<(f32, Option<Vec<(u32, f32)>>)>> {
         if self.s.sample_sel {
             return self.cand_rows_sel(rows, span, top_k);

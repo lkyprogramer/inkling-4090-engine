@@ -194,7 +194,7 @@ impl Decode {
                 let acc = drafts.iter().zip(&choice).take_while(|(d, c)| d == c).count();
                 (acc, choice[acc])
             }
-            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0 }, scratch)?,
+            Some(sp) => judge_rows(s, st, sp, k.gpu_sample, &Round { step: &step, dist: &dist, c0, limit: target_limit(job, st, &drafts) }, scratch)?,
         };
         self.t = next;
         let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);

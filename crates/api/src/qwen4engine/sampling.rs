@@ -9,6 +9,7 @@ pub(super) struct Round<'a> {
     pub(super) step: &'a [u32],
     pub(super) dist: &'a [Vec<(u32, f64)>],
     pub(super) c0: u64,
+    pub(super) limit: usize,
 }
 
 /// Q4-21: a sampled speculative round's verify of `step` (the anchor, then the drafts) from position `c0`: how many drafts are accepted
@@ -18,46 +19,52 @@ pub(super) fn judge_rows(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bo
         s.expect_cands(sp.span(), sp.top_k as usize);
     }
     let rows = s.verify_rows(r.step)?;
-    let found = if gpu { Some(s.cand_rows(rows, sp.span(), sp.top_k as usize)?) } else { None };
-    judge_found(s, st, sp, found.as_deref(), 0, r, scratch)
+    let result = (|| {
+        let found = if gpu { Some(s.cand_rows(rows, sp.span(), sp.top_k as usize)?) } else { None };
+        judge_found(s, st, sp, found.as_deref(), 0, r, scratch)?.ok_or_else(invalid_target)
+    })();
+    if result.is_err() {
+        s.rollback()?;
+    }
+    result
+}
+
+pub(super) fn invalid_target() -> AstralError {
+    AstralError::Invalid("sampling: invalid target distribution".into())
 }
 
 /// [`judge_rows`] on the last verify's rows from `at` on, whose candidates are `found` (within the request's span or a wider one).
-pub(super) fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, r: &Round<'_>, scratch: &mut SampleScratch) -> Result<(usize, u32)> {
-    let Round { step, dist, c0 } = *r;
-    let (span, top_k, drafts) = (sp.span(), sp.top_k as usize, &step[1..]);
+pub(super) fn judge_found(s: &Session, st: &mut Stats, sp: &Sampling, found: Option<&[Cands]>, at: usize, r: &Round<'_>, scratch: &mut SampleScratch) -> Result<Option<(usize, u32)>> {
+    judge_targets(st, sp, found, |i| s.logits_row(at + i), r, scratch)
+}
+
+pub(super) fn judge_targets(
+    st: &mut Stats,
+    sp: &Sampling,
+    found: Option<&[Cands]>,
+    read: impl Fn(usize) -> Result<Vec<f32>>,
+    r: &Round<'_>,
+    scratch: &mut SampleScratch,
+) -> Result<Option<(usize, u32)>> {
+    let Round { step, dist, c0, .. } = *r;
+    let drafts = step.get(1..).ok_or_else(|| AstralError::Invalid("sampling: missing anchor".into()))?;
     let mut acc = 0;
     for i in 0..step.len() {
-        let m = match found {
-            Some(f) => match &f[i] {
-                (m, Some(c)) => {
-                    let lo = *m - span;
-                    scratch.cands.clear();
-                    scratch.cands.extend(c.iter().copied().filter(|p| p.1 >= lo));
-                    *m
-                }
-                (_, None) => {
-                    st.sample_full_rows += 1;
-                    let logits = s.logits_row(at + i)?;
-                    host_cands_into(&logits, span, top_k, &mut scratch.cands)
-                }
-            },
-            None => {
-                let logits = s.logits_row(at + i)?;
-                host_cands_into(&logits, span, top_k, &mut scratch.cands)
-            }
-        };
-        let mass = sp.dist_into(m, &mut scratch.cands, &mut scratch.weights);
+        if i == r.limit {
+            // emit_round stops at the accepted terminal draft before examining next.
+            return Ok(Some((acc, drafts[i - 1])));
+        }
+        let Some(mass) = sp.row_mass(found.map(|f| &f[i]), || read(i), st, scratch)? else { return Ok(None) };
         let pos = c0 + i as u64 + 1;
         match drafts.get(i) {
             Some(&d) => match dist.get(i).map_or_else(|| judge(&scratch.weights, mass, d, sp.seed, pos), |q| judge_drawn(&scratch.weights, mass, d, q, sp.seed, pos)) {
                 None => acc += 1,
-                Some(x) => return Ok((acc, x)),
+                Some(x) => return Ok(Some((acc, x))),
             },
-            None => return Ok((acc, pick(&scratch.weights, unit(sp.seed, pos) * mass))),
+            None => return Ok(Some((acc, pick(&scratch.weights, unit(sp.seed, pos) * mass)))),
         }
     }
-    Ok((acc, 0))
+    Err(AstralError::Invalid("sampling: missing target row".into()))
 }
 
 /// A uniform draw in [0, 1) from the seed and the position (SplitMix64).
@@ -71,23 +78,8 @@ pub(super) fn unit(seed: u64, pos: u64) -> f64 {
 
 /// Draws one token at `s.committed()` from row 0 of the last launch's logits (candidates on the GPU when `gpu` is active).
 pub(super) fn draw_row0(s: &mut Session, st: &mut Stats, sp: &Sampling, gpu: bool, scratch: &mut SampleScratch) -> Result<u32> {
-    let span = sp.span();
-    let top_k = sp.top_k as usize;
-    let mass = if gpu {
-        match s.cand_rows(1, span, top_k)?.pop() {
-            Some((m, Some(mut c))) => sp.dist_into(m, &mut c, &mut scratch.weights),
-            _ => {
-                st.sample_full_rows += 1;
-                let logits = s.logits_row(0)?;
-                let m = host_cands_into(&logits, span, top_k, &mut scratch.cands);
-                sp.dist_into(m, &mut scratch.cands, &mut scratch.weights)
-            }
-        }
-    } else {
-        let logits = s.logits_row(0)?;
-        let m = host_cands_into(&logits, span, top_k, &mut scratch.cands);
-        sp.dist_into(m, &mut scratch.cands, &mut scratch.weights)
-    };
+    let found = if gpu { Some(s.cand_rows(1, sp.span(), sp.top_k as usize)?) } else { None };
+    let mass = sp.row_mass(found.as_ref().map(|rows| &rows[0]), || s.logits_row(0), st, scratch)?.ok_or_else(invalid_target)?;
     Ok(pick(&scratch.weights, unit(sp.seed, s.committed()) * mass))
 }
 
@@ -129,9 +121,32 @@ impl Sampling {
         d
     }
 
+    /// Only validate rows reached by the draw. Later speculative rows can be discarded after rejection.
+    pub(super) fn row_mass(&self, found: Option<&Cands>, read: impl FnOnce() -> Result<Vec<f32>>, st: &mut Stats, scratch: &mut SampleScratch) -> Result<Option<f64>> {
+        let max = match found {
+            Some((max, Some(c))) => {
+                let lo = *max - self.span();
+                scratch.cands.clear();
+                scratch.cands.extend(c.iter().copied().filter(|p| p.1 >= lo));
+                *max
+            }
+            fallback => {
+                if fallback.is_some() {
+                    st.sample_full_rows += 1;
+                }
+                host_cands_into(&read()?, self.span(), self.top_k as usize, &mut scratch.cands)
+            }
+        };
+        Ok(self.dist_into(max, &mut scratch.cands, &mut scratch.weights))
+    }
+
     /// The distribution a row's candidates `(max, [(id, logit)])` give: by logit (ties by id), the first top_k, then the smallest
     /// prefix whose weight reaches top_p of theirs; writes `(id, weight)` into `w` and returns the weights' sum.
-    pub(super) fn dist_into(&self, max: f32, c: &mut Vec<(u32, f32)>, w: &mut Vec<(u32, f64)>) -> f64 {
+    pub(super) fn dist_into(&self, max: f32, c: &mut Vec<(u32, f32)>, w: &mut Vec<(u32, f64)>) -> Option<f64> {
+        w.clear();
+        if !max.is_finite() || c.is_empty() {
+            return None;
+        }
         let by = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         let k = self.top_k as usize;
         if k > 0 && k < c.len() {
@@ -141,9 +156,12 @@ impl Sampling {
         }
         c.sort_unstable_by(by);
         let inv = 1.0 / f64::from(self.temp);
-        w.clear();
         w.extend(c.iter().map(|&(i, x)| (i, ((f64::from(x) - f64::from(max)) * inv).exp())));
         let total: f64 = w.iter().map(|p| p.1).sum();
+        if !total.is_finite() || total <= 0.0 {
+            w.clear();
+            return None;
+        }
         if self.top_p < 1.0 {
             let goal = f64::from(self.top_p) * total;
             let mut acc = 0.0;
@@ -154,14 +172,14 @@ impl Sampling {
                 w.truncate(k + 1);
             }
         }
-        w.iter().map(|p| p.1).sum()
+        Some(w.iter().map(|p| p.1).sum())
     }
 
     /// Convenience wrapper over [`Sampling::dist_into`] returning an owned weights vector.
     #[cfg(test)]
     pub(super) fn dist(&self, (max, mut c): (f32, Vec<(u32, f32)>)) -> (Vec<(u32, f64)>, f64) {
         let mut w = Vec::with_capacity(c.len());
-        let mass = self.dist_into(max, &mut c, &mut w);
+        let mass = self.dist_into(max, &mut c, &mut w).expect("valid test row");
         (w, mass)
     }
 }
@@ -308,4 +326,24 @@ pub(super) fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)],
     let rest: Vec<(u32, f64)> = w.iter().map(|&(i, p)| (i, p / mass - of(q, i))).filter(|p| p.1 > 0.0).collect();
     let rm: f64 = rest.iter().map(|p| p.1).sum();
     Some(if rest.is_empty() { pick(w, unit(seed, pos) * mass) } else { pick(&rest, unit(seed, pos) * rm) })
+}
+
+/// A terminal accepted draft has no observable successor. Mirror emit's budget transitions without sending tokens.
+pub(super) fn target_limit(job: &Job, st: &Stats, drafts: &[u32]) -> usize {
+    let mut left = st.think_left;
+    for (i, &token) in drafts.iter().enumerate() {
+        if job.stop_ids.contains(&token) || st.emitted + i + 1 >= job.max_tokens || job.halt.load(Ordering::Relaxed) || job.cancel.load(Ordering::Relaxed) {
+            return i + 1;
+        }
+        if let (Some(n), Some(b)) = (left, &job.think) {
+            if crate::qwen4chat::ends_reasoning(token, b.close, b.tool_open) {
+                left = None;
+            } else if n <= 1 {
+                return i + 1;
+            } else {
+                left = Some(n - 1);
+            }
+        }
+    }
+    drafts.len() + 1
 }

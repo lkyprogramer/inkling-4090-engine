@@ -3,8 +3,8 @@
 
 use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
 use super::{
-    block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, log_round, pick, round_log_json, share_rows, spaced, unit, Class, Lookup, Prefill, PrefillRun, PrefixCache, SampleScratch,
-    Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
+    block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
+    PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
 };
 use crate::engine::{self, Event, Job};
 use std::cell::Cell;
@@ -226,8 +226,12 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
             think,
         };
         let mut st = Stats { think_left: Some(budget), ..Stats::default() };
+        let limit = target_limit(&job, &st, acc);
         let mut fin = None;
         let kept = emit_round(&job, &mut st, acc, next, &mut fin);
+        if fin == Some("budget") && kept < acc.len() {
+            assert_eq!(limit, kept + 1);
+        }
         drop(job);
         let sent: Vec<u32> = rx.iter().filter_map(|e| if let Event::Token(t) = e { Some(t) } else { None }).collect();
         (kept, fin, sent, st.think_left, st.think_tokens)
@@ -597,7 +601,13 @@ fn host_partial_selection_and_zero_alloc_judge_match_full_sort() {
                 let sp = Sampling { temp, top_p, top_k, seed: 42 + ri as u64 };
                 let (rw, rmass) = ref_dist(row, &sp);
                 let m = host_cands_into(row, sp.span(), sp.top_k as usize, &mut scratch.cands);
-                let mass = sp.dist_into(m, &mut scratch.cands, &mut scratch.weights);
+                let result = sp.dist_into(m, &mut scratch.cands, &mut scratch.weights);
+                if rw.is_empty() {
+                    assert!(result.is_none());
+                    assert!(scratch.weights.is_empty());
+                    continue;
+                }
+                let mass = result.unwrap();
                 assert_eq!(scratch.weights, rw, "row {ri} top_k={top_k} temp={temp} top_p={top_p}");
                 assert_eq!(mass.to_bits(), rmass.to_bits(), "row {ri} top_k={top_k} temp={temp} top_p={top_p}");
                 for pos in 0..16u64 {
@@ -609,5 +619,40 @@ fn host_partial_selection_and_zero_alloc_judge_match_full_sort() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn sampling_rejects_invalid_target_rows_before_drawing_or_accepting() {
+    let sp = Sampling { temp: 1.0, top_p: 1.0, top_k: 1, seed: 42 };
+    let mut st = Stats::default();
+    let mut scratch = SampleScratch::default();
+    let invalid = || Ok(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    let empty = (f32::NEG_INFINITY, Some(vec![]));
+    let single = (1.0, Some(vec![(7, 1.0)]));
+    let fallback = (1.0, None);
+    for source in [None, Some(&fallback), Some(&empty)] {
+        assert!(sp.row_mass(source, invalid, &mut st, &mut scratch).unwrap().is_none());
+        assert!(scratch.weights.is_empty());
+    }
+    assert_eq!(st.sample_full_rows, 1);
+    for dist in [vec![], vec![vec![(7, 1.0)]]] {
+        let round = Round { step: &[1, 7], dist: &dist, c0: 0, limit: 2 };
+        for rows in [[empty.clone(), single.clone()], [single.clone(), empty.clone()], [single.clone(), fallback.clone()]] {
+            assert!(judge_targets(&mut st, &sp, Some(&rows), |_| invalid(), &round, &mut scratch).unwrap().is_none());
+        }
+        let terminal = Round { limit: 1, ..round };
+        let tail = [single.clone(), empty.clone()];
+        assert_eq!(judge_targets(&mut st, &sp, Some(&tail), |_| panic!("unexpected readback"), &terminal, &mut scratch).unwrap(), Some((1, 7)));
+        let failed = |_| Err(super::AstralError::Invalid("readback failed".into()));
+        assert!(judge_targets(&mut st, &sp, None, failed, &round, &mut scratch).is_err());
+        let rows = [single.clone(), single.clone()];
+        assert_eq!(judge_targets(&mut st, &sp, Some(&rows), |_| panic!("unexpected readback"), &round, &mut scratch).unwrap(), Some((1, 7)));
+        let rejected = Round { step: &[1, 3], dist: &[], c0: 0, limit: 2 };
+        let rows = [single.clone(), empty.clone()];
+        assert_eq!(judge_targets(&mut st, &sp, Some(&rows), |_| panic!("unexpected readback"), &rejected, &mut scratch).unwrap(), Some((0, 7)));
+    }
+    for x in [f32::NAN, f32::INFINITY, -1000.0] {
+        assert!(sp.dist_into(0.0, &mut vec![(7, x)], &mut scratch.weights).is_none());
     }
 }

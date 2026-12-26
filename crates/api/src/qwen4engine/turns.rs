@@ -263,6 +263,8 @@ fn company(b: &Backend, run: &[Active], id: u64) -> Company {
 
 /// KV-3: one request in a merged round.
 pub(super) struct Part {
+    // Closing a budget can reorder or remove active requests. Only the ID survives activation.
+    id: u64,
     /// Its index among the running ones, and its state (None: the session's own).
     pub(super) i: usize,
     pub(super) kept: Option<Box<Kept>>,
@@ -273,6 +275,7 @@ pub(super) struct Part {
     pub(super) dist: Vec<Vec<(u32, f64)>>,
     pub(super) looked: bool,
     pub(super) acc: usize,
+    invalid_target: bool,
     pub(super) left: usize,
     pub(super) propose: Duration,
 }
@@ -334,7 +337,7 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
             Phase::Decode(d) if member => vec![d.t],
             _ => Vec::new(),
         };
-        parts.push(Part { i, kept, c0, step, chance: Vec::new(), dist: Vec::new(), looked: false, acc: 0, left: 0, propose: Duration::ZERO });
+        parts.push(Part { id: a.id, i, kept, c0, step, chance: Vec::new(), dist: Vec::new(), looked: false, acc: 0, invalid_target: false, left: 0, propose: Duration::ZERO });
     }
     let r = left.and_then(|()| merged_round(b, run, &mut parts));
     let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -362,28 +365,73 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
     if let Some(x) = b.turns.as_mut() {
         x.last = Some(Instant::now());
     }
-    let mut over: Vec<(u64, Result<&'static str>)> = Vec::new();
-    match r {
-        Ok(()) => {
-            for id in parts.iter().filter(|p| !p.step.is_empty()).map(|p| run[p.i].id).collect::<Vec<_>>() {
-                match close_after(b, run, id) {
-                    Ok(None) => {}
-                    Ok(Some(f)) => over.push((id, Ok(f))),
-                    Err(e) => over.push((id, Err(e))),
-                }
-            }
-        }
+    let over = match r {
+        Ok(()) => close_members(&parts, |id| close_after(b, run, id)),
         // Every state in it is undefined: the session's own first, so that the others can take the session over to end.
         Err(e) => {
-            let mut of: Vec<(bool, u64)> = parts.iter().map(|p| (!matches!(run[p.i].place, Place::Here), run[p.i].id)).collect();
+            let mut of: Vec<(bool, u64)> = parts.iter().map(|p| (!matches!(run[p.i].place, Place::Here), p.id)).collect();
             of.sort_unstable();
-            over.extend(of.into_iter().map(|(_, id)| (id, Err(AstralError::Invalid(format!("a round of several requests failed: {e}"))))));
+            of.into_iter().map(|(_, id)| (id, Err(AstralError::Invalid(format!("a round of several requests failed: {e}"))))).collect()
         }
-    }
+    };
     for (id, f) in over {
         end_turns(b, rx, run, id, f);
     }
     ms
+}
+
+fn close_members(parts: &[Part], mut close: impl FnMut(u64) -> Result<Option<&'static str>>) -> Vec<(u64, Result<&'static str>)> {
+    parts
+        .iter()
+        .filter(|p| !p.step.is_empty())
+        .filter_map(|p| {
+            let finish = if p.invalid_target { Err(invalid_target()) } else { close(p.id) };
+            finish.transpose().map(|result| (p.id, result))
+        })
+        .collect()
+}
+
+#[test]
+fn budget_activation_cannot_redirect_a_peers_finish_or_error() {
+    for invalid in [false, true] {
+        let parts: Vec<_> = [11, 22, 33]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| Part {
+                i,
+                id,
+                kept: None,
+                c0: 0,
+                step: if i == 2 { vec![] } else { vec![1] },
+                chance: vec![],
+                dist: vec![],
+                looked: false,
+                acc: 0,
+                invalid_target: invalid && i == 1,
+                left: 0,
+                propose: Duration::ZERO,
+            })
+            .collect();
+        let mut run = vec![11, 22, 33];
+        let over = close_members(&parts, |id| {
+            if id == 11 {
+                assert_eq!(run.remove(0), 11);
+                run.push(id);
+                Ok(None)
+            } else {
+                assert!(!invalid);
+                assert_eq!(id, 22);
+                Ok(Some("length"))
+            }
+        });
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].0, 22);
+        if invalid {
+            assert!(over[0].1.is_err());
+        } else {
+            assert_eq!(*over[0].1.as_ref().unwrap(), "length");
+        }
+    }
 }
 
 /// KV-3: after a merged round: the closing text of a request whose thinking budget it spent ([`force_close`]); the finish of one that is over.
@@ -525,7 +573,16 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
                 let acc = ds.iter().zip(c).take_while(|(d, c)| d == c).count();
                 (acc, c[acc])
             }
-            Some(sp) => judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &Round { step: &p.step, dist: &p.dist, c0: p.c0 }, &mut b.sample_scratch)?,
+            Some(sp) => {
+                let round = Round { step: &p.step, dist: &p.dist, c0: p.c0, limit: target_limit(job, st, ds) };
+                let Some(pair) = judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &round, &mut b.sample_scratch)? else {
+                    let mut share = Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step };
+                    s.commit_share(j, &mut share, 0)?;
+                    p.invalid_target = true;
+                    continue;
+                };
+                pair
+            }
         };
         d.t = next;
         let kept = emit_round(job, st, &ds[..acc], next, &mut d.fin);
