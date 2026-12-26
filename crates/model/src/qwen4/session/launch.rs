@@ -799,9 +799,7 @@ impl Session {
             ple = Some(bytes);
         }
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        HOST_ROWS[0].fetch_add(1, Ordering::Relaxed);
-        HOST_ROWS[1].fetch_add(ns, Ordering::Relaxed);
-        HOST_ROWS[2].fetch_max(ns, Ordering::Relaxed);
+        record_host_rows(ns);
         Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple })
     }
 

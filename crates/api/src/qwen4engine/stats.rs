@@ -62,6 +62,9 @@ pub(super) struct Stats {
     /// and how long (ms) it waited on the host for room.
     pub(super) sessions: usize,
     pub(super) own_ms: (f64, f64),
+    /// Full merged time experienced by this member, and its row-weighted share of that time.
+    pub(super) merged_ms: f64,
+    pub(super) merged_part_ms: f64,
     pub(super) turns: usize,
     pub(super) suspends: (usize, f64),
     /// KV-2: decode rounds and their milliseconds while a state was on its way to or from the host, and otherwise; and the longest time

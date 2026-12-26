@@ -164,6 +164,12 @@ python3 bench/serving/check_request_log.py /path/to/requests.jsonl chatcmpl-7
 
 `ASTRAL_PREFILL_LOG` keeps its stderr fields for lab runs. `ASTRAL_SPEC_LOG` is the explicit numerical diagnostic for speculative rounds. A write or flush failure in that log returns a speculative decode error. With `ASTRAL_SPEC_LOG_PROPOSALS` enabled, it also reads the proposal tokens and next position from the device. Request timings locate work and cancellation boundaries. Profiling graph instantiation or kernel duration requires separate CUDA evidence.
 
+### Qwen4 timing and activity
+
+The worker's `host_rows` array gives the number of host table reads, their total milliseconds and their maximum milliseconds for this request. In single-session scheduling a yielded prefill records its segment in `request_yield`, and `request_end` covers the final segment. Sum counts and totals across those events and take the largest maximum. Warm-up work is excluded. The process-wide `io_read_bytes` delta may include concurrent requests (`io_read_scope=process_window`). `first_ms` starts when the worker starts the request and ends at the first token send. Client time to first token also includes admission, queueing and transport.
+
+For concurrent sessions, `own_ms[1]` includes each full merged decode round experienced by that member. `merged_ms` isolates these full durations and is repeated for every participating member. Only `merged_part_ms` apportions each round by member rows. Sum the shares across all members of the same complete rounds to recover worker elapsed time. None of these fields measures CUDA kernel time.
+
 ### Output time limit
 
 `ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.

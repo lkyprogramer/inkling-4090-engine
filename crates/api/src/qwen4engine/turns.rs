@@ -356,6 +356,8 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
         let st = &mut a.st;
         (st.turns, st.sessions) = (st.turns + 1, st.sessions.max(n));
         st.own_ms.1 += ms;
+        st.merged_ms += ms;
+        st.merged_part_ms += part;
         let m = &mut st.moving[usize::from(!moving)];
         *m = (m.0 + 1, m.1 + ms);
         if let Some(x) = b.turns.as_mut() {
@@ -448,7 +450,8 @@ fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option
         settle_aside(b, run)?;
         let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
         if let Phase::Decode(d) = &mut a.ph {
-            (d.t, d.fin) = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch)?;
+            let closed = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch);
+            (d.t, d.fin) = account_reads(&mut a.st, closed)?;
         }
     }
     let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
@@ -554,8 +557,12 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
     }
     let tv = Instant::now();
     let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
-    let rows = s.verify_shares(&mut shares)?;
+    let verified = s.verify_shares(&mut shares);
     drop(shares);
+    for (index, p) in parts.iter().enumerate() {
+        add_host_rows(&mut run[p.i].st.host_rows, s.share_host_rows(index));
+    }
+    let rows = verified?;
     let found = if gpu && !asked.is_empty() { Some(s.cand_rows(rows, span, top_k)?) } else { None };
     let choice = if order.iter().any(|&j| sps(&run[parts[j].i]).is_none()) { s.choices(rows)? } else { Vec::new() };
     let mut r0 = 0;

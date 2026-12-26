@@ -87,7 +87,6 @@ use astral_quant::{modelopt_nvfp4_to_planes, modelopt_nvfp4_to_planes_into};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod cands;
@@ -662,14 +661,42 @@ fn raw_tail_scatter_ops(pos: u32, compress: usize, index_head_dim: usize, ring_r
     })
 }
 
-/// Q4-24 diagnostics: the host table reads of [`Session::prepare`] (embedding and PLE rows, from the weight files through the
-/// page cache) since the last [`take_host_rows`]: calls, total and longest nanoseconds (process-wide: one engine per process).
-static HOST_ROWS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+// The worker performs prepare synchronously, joining its readers before recording the elapsed time.
+thread_local! {
+    static HOST_ROWS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
 
-/// Q4-24: the host table reads since the last call (calls, total ms, longest ms), counted from zero again.
+fn record_host_rows(ns: u64) {
+    HOST_ROWS.with(|rows| {
+        let [n, total, longest] = rows.get();
+        rows.set([n + 1, total.saturating_add(ns), longest.max(ns)]);
+    });
+}
+
+/// Calls, total ms and longest ms on this worker since its previous drain.
 pub fn take_host_rows() -> (u64, f64, f64) {
-    let [n, ns, max] = HOST_ROWS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let [n, ns, max] = HOST_ROWS.with(|rows| rows.take());
     (n, ns as f64 / 1e6, max as f64 / 1e6)
+}
+
+#[test]
+fn host_read_windows_are_worker_local() {
+    record_host_rows(2_000_000);
+    let b = std::thread::spawn(|| {
+        record_host_rows(5_000_000);
+        take_host_rows()
+    });
+    record_host_rows(3_000_000);
+    assert_eq!(b.join().unwrap(), (1, 5.0, 5.0));
+    assert_eq!(take_host_rows(), (2, 5.0, 3.0));
+    assert_eq!(take_host_rows(), (0, 0.0, 0.0));
+}
+
+impl Session {
+    /// Reads in the last merged verify, in input share order (including empty shares).
+    pub fn share_host_rows(&self, index: usize) -> (u64, f64, f64) {
+        self.share_reads.get(index).copied().unwrap_or_default()
+    }
 }
 
 /// The host tables' files mapped (`ASTRAL_Q4_ROW_MAP=1`): a decode round's few rows are copied without system calls.
@@ -735,6 +762,7 @@ pub struct Session {
     pf_overlap: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
+    share_reads: [(u64, f64, f64); SEGS_MAX],
     /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill feeds the DFlash2 draft only the window + block rows before each stop (a mark
     /// or its end): a proposal there or later reads no older row ([`Self::prefill_chunks`]).
     dfeed_tail: bool,
@@ -1107,6 +1135,7 @@ impl Session {
             pf_overlap,
             prefetch: None,
             staged: None,
+            share_reads: [(0, 0.0, 0.0); SEGS_MAX],
             dfeed_tail: astral_core::settings::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
             dfeed_skip: false,
             dfeed_first: 0,

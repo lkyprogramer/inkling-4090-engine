@@ -381,6 +381,7 @@ impl Session {
     /// digits from the one it has alone: some kernels are chosen by the number of rows. Every state that lacks updates of the last verify
     /// must be among the shares or settled before. After a failure the states of all shares are undefined ([`Session::reset`] each).
     pub fn verify_shares(&mut self, shares: &mut [Share<'_>]) -> Result<usize> {
+        self.share_reads.fill((0, 0.0, 0.0));
         self.usable()?;
         let rows: usize = shares.iter().map(|s| s.tokens.len()).sum();
         if !self.merges() || rows == 0 || rows > self.s.lmax || shares.len() > SEGS_MAX || shares.iter().filter(|s| s.slot.is_none()).count() > 1 {
@@ -410,11 +411,12 @@ impl Session {
         // The inputs of all rows; each conversation's PLE history moves with its own tokens.
         let (mut emb, mut ple, mut parts, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut r0 = 0;
-        for s in shares.iter() {
+        for (index, s) in shares.iter().enumerate() {
             let before = s.slot.as_ref().map_or(&self.ple_history, |l| &l.ple_history);
             let t = s.tokens.len();
             if t > 0 {
                 let st = self.prepare(s.tokens, before)?;
+                self.share_reads[index] = take_host_rows();
                 emb.extend_from_slice(&st.emb);
                 ple.extend_from_slice(st.ple.as_deref().unwrap_or_default());
                 after.push(st.hist_out);

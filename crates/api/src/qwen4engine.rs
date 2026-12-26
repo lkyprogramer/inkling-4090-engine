@@ -130,6 +130,8 @@ pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
         cfg.queue,
         move || {
             let b = load(&cfg)?;
+            // Warm-up prefills belong to the worker, before its first request.
+            let _ = astral_model::qwen4::session::take_host_rows();
             let (capacity, draft, k) = (b.s.capacity, b.s.draft().is_some(), b.block - 1);
             Ok((b, capacity, draft, k))
         },
@@ -551,8 +553,6 @@ impl Active {
             mode: if job.sampling.is_some() { "plain-sampled" } else { "" },
             ..Stats::default()
         };
-        // Q4-24 diagnostics: the host table reads and the bytes the process read from storage during the request.
-        astral_model::qwen4::session::take_host_rows();
         let ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &job, 0));
         Active { job, st, ph, io0: io_read_bytes(), began: false, id: 0, place: Place::Here, vt: 0.0, since: None, opened: true }
     }
@@ -587,6 +587,8 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
             v["think_forced"] = json!(st.think_forced);
         }
         if b.turns.is_some() {
+            v["merged_ms"] = json!(st.merged_ms);
+            v["merged_part_ms"] = json!(st.merged_part_ms);
             v["sessions"] = json!(st.sessions);
             v["own_ms"] = json!([st.own_ms.0, st.own_ms.1]);
             v["turns"] = json!(st.turns);
@@ -602,6 +604,8 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
             v["max_tokens"] = json!(job.max_tokens);
             v["round_log"] = st.round_log.as_deref().map_or(serde_json::Value::Null, round_log_json);
         }
+        v["io_read_scope"] = json!("process_window");
+        v["first_ms_scope"] = json!("worker_start_to_first_send");
         trace.record("request_end", v);
     }
 }
@@ -609,6 +613,23 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
 /// One launch of `a`'s prefill or one round of its decode, on the session's state (its own); Some(finish) when it is over. Before a
 /// prefill launch `gate` is asked with the prompt tokens left: true ends the request there ("cancelled").
 fn advance(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
+    let result = advance_inner(b, a, gate);
+    account_reads(&mut a.st, result)
+}
+
+// Drain before propagating an error, including a failed forced closing prefill after a merged verify.
+fn account_reads<T>(st: &mut Stats, result: Result<T>) -> Result<T> {
+    add_host_rows(&mut st.host_rows, astral_model::qwen4::session::take_host_rows());
+    result
+}
+
+fn add_host_rows(total: &mut (u64, f64, f64), read: (u64, f64, f64)) {
+    total.0 += read.0;
+    total.1 += read.1;
+    total.2 = total.2.max(read.2);
+}
+
+fn advance_inner(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> bool) -> Result<Option<&'static str>> {
     let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, draft_temp: b.draft_temp, lookup: b.lookup };
     let (job, st) = (&a.job, &mut a.st);
     let fin = match &mut a.ph {
@@ -643,7 +664,6 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
         }
         st.marks = pc.marks();
     }
-    st.host_rows = astral_model::qwen4::session::take_host_rows();
     st.pool_n = b.park.as_ref().map_or(0, |p| p.pool.len());
     st.io_read = a.io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
     trace_end(b, job, result.as_ref().ok().copied().unwrap_or("error"), st, if a.began { b.s.committed() } else { 0 });
@@ -699,7 +719,7 @@ fn run_job(b: &mut Backend, job: Job, rx: &JobReceiver) {
             trace.record(
                 "request_yield",
                 json!({
-                    "held": held, "prompt_tokens": job.prompt.len(), "yields": job.yields + 1, "class": job.class.name(),
+                    "host_rows": st.host_rows, "held": held, "prompt_tokens": job.prompt.len(), "yields": job.yields + 1, "class": job.class.name(),
                     "ms": st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3), "park": st.park, "park_ms": st.park_ms, "reuse": st.reuse, "reused_tokens": st.reused,
                 }),
             );
@@ -804,3 +824,14 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn interleaved_reads_stay_with_the_request_that_launched_them() {
+    let mut a = (0, 0.0, 0.0);
+    let mut b = (0, 0.0, 0.0);
+    add_host_rows(&mut a, (1, 2.0, 2.0));
+    add_host_rows(&mut b, (1, 5.0, 5.0));
+    add_host_rows(&mut a, (1, 3.0, 3.0));
+    assert_eq!(b, (1, 5.0, 5.0));
+    assert_eq!(a, (2, 5.0, 3.0));
+}
