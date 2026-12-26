@@ -91,8 +91,10 @@ pub struct GemvMatrix {
     /// `astral_quant::nvfp4_frag_layout`, for the prefill GEMM [`Gemv::launch_mma5`].
     pub frag: Option<(DeviceBuffer<u8>, DeviceBuffer<u8>)>,
     /// NVFP4 layout holding MXFP4 data: the native E8M0 scales (K/32 per row). When set, decode
-    /// reads `qs` with these instead of `aux` (exact to the checkpoint, ~5.6% fewer bytes).
+    /// reads `mx_values` (or shared `qs`) with these instead of `aux` (exact to the checkpoint, ~5.6% fewer bytes).
     pub mx_scale: Option<DeviceBuffer<u8>>,
+    /// Original MX values only when the NV conversion changed a block. Otherwise both layouts share qs.
+    pub mx_values: Option<DeviceBuffer<u8>>,
     /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): an NVFP4 matrix whose `qs` / `aux` hold the tensor-core tiles of
     /// [`astral_quant::nvfp4_head_tiles`]; [`Gemv::launch`] and [`Gemv::launch_ids`] run gemv.cu `astral_gemv_nvfp4_tc`.
     pub tc_head: bool,
@@ -153,6 +155,7 @@ impl GemvMatrix {
             mat_scale: mat_scale.map(|m| DeviceBuffer::from_slice(ctx, m)).transpose()?,
             frag: None,
             mx_scale: None,
+            mx_values: None,
             q6: false,
             tc_head: false,
             split: None,
@@ -176,6 +179,7 @@ impl GemvMatrix {
             mat_scale: None,
             frag: None,
             mx_scale: None,
+            mx_values: None,
             tc_head: false,
             split: None,
             q6: true,
@@ -199,6 +203,7 @@ impl GemvMatrix {
             mat_scale: Some(DeviceBuffer::from_slice(ctx, &[mat_scale])?),
             frag: None,
             mx_scale: None,
+            mx_values: None,
             q6: false,
             tc_head: true,
             split: None,
@@ -237,6 +242,7 @@ impl GemvMatrix {
             mat_scale: None,
             frag: None,
             mx_scale: None,
+            mx_values: None,
             q6: false,
             tc_head: false,
             split: Some(Box::new(split)),
@@ -255,7 +261,8 @@ impl GemvMatrix {
 
     pub fn bytes(&self) -> usize {
         let split = self.split.as_ref().map_or(0, |s| s.q8.bytes() + s.nv.bytes() + s.map.bytes() + s.ya.bytes() + s.yb.bytes());
-        self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes()) + split
+        let mx_values = self.mx_values.as_ref().map_or(0, |b| b.bytes());
+        mx_values + self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes()) + split
     }
 
     /// Adds the prefill fragment layout of an NVFP4 matrix from its host planes (`qs`, `aux` as

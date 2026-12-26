@@ -9,7 +9,7 @@
 //! delta rule, gated RMSNorm). Dense SwiGLU MLP. Qwen3.5 RMSNorm weights are zero-centred
 //! (`1 + w`), except the gated norm's.
 //!
-//! MXFP4 weights are converted at load time, losslessly (see
+//! MXFP4 weights are converted at load time (see
 //! [`astral_quant::mxfp4_ct_to_nvfp4`]), to the NVFP4 sub-block layout with a per-matrix
 //! power-of-two scale, so the tuned NVFP4 kernels serve them: int8 dp4a GEMV for decode, f16
 //! tensor-core GEMM for prefill. The tied-off embedding and LM head stay BF16.
@@ -154,7 +154,7 @@ impl Loader<'_> {
 
     /// One linear layer, or several with the same input stacked by rows into one matrix (one
     /// launch). MXFP4 (`.weight_packed` + `.weight_scale`) becomes the NVFP4 layout with one
-    /// shared exponent window; BF16 stays BF16.
+    /// shared exponent window. Only the LM head and linear attention A/B use BF16 here.
     fn mat(&mut self, bases: &[&str]) -> Result<GemvMatrix> {
         let first = bases[0];
         if self.st.tensor(&format!("{first}.weight_packed")).is_some() {
@@ -162,6 +162,7 @@ impl Loader<'_> {
             for base in bases {
                 let pk = self.t(&format!("{base}.weight_packed"))?.clone();
                 let sc = self.t(&format!("{base}.weight_scale"))?.clone();
+                mx_layout(base, &pk.dtype, &pk.shape, &sc.dtype, &sc.shape)?;
                 let [rows, k2] = pk.shape.as_slice() else { return Err(bad(format!("{base}: packed shape {:?}", pk.shape))) };
                 if k != 0 && k != 2 * *k2 as usize {
                     return Err(bad(format!("{base}: k differs from the stack")));
@@ -173,11 +174,15 @@ impl Loader<'_> {
             }
             let c = convert_parallel(&packed, &scales, n, k)?;
             self.reencoded += c.reencoded_blocks;
-            // Decode reads the checkpoint's own MXFP4 (reordered values + E8M0 scales: exact);
-            // the NVFP4 conversion feeds the prefill fragment layout.
-            let qs_mx = if c.reencoded_blocks == 0 { c.qs.clone() } else { astral_quant::mxfp4_ct_reorder(&packed, n, k)? };
-            let mut m = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, n as u32, k as u32, 1, &qs_mx, &c.aux, Some(&[c.mat_scale]))?;
-            m.mx_scale = Some(DeviceBuffer::from_slice(self.ctx, &scales)?);
+            // Ordinary and fragment prefill both consume converted NV values. Native decode
+            // needs a separate copy only if conversion rounded some of the original MX codes.
+            let mut m = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, n as u32, k as u32, 1, &c.qs, &c.aux, Some(&[c.mat_scale]))?;
+            if astral_core::settings::var_os("ASTRAL_MX_VIA_NVFP4").is_none() {
+                if let Some(values) = native_values(&packed, n, k, &c)? {
+                    m.mx_values = Some(DeviceBuffer::from_slice(self.ctx, &values)?);
+                }
+                m.mx_scale = Some(DeviceBuffer::from_slice(self.ctx, &scales)?);
+            }
             // Prefill fragment layout (doubles the weight memory of this matrix).
             if n.is_multiple_of(128) && astral_core::settings::var_os("ASTRAL_NO_FRAG").is_none() {
                 m.add_frag(self.ctx, &c.qs, &c.aux)?;
@@ -226,6 +231,9 @@ impl Loader<'_> {
 fn convert_parallel(packed: &[u8], scales: &[u8], n: usize, k: usize) -> Result<astral_quant::Mxfp4AsNvfp4> {
     // The per-matrix offset needs the global maximum first; converting row slices with a shared
     // maximum gives the same bytes as one call.
+    if n == 0 || k == 0 || !k.is_multiple_of(64) || n.checked_mul(k / 2) != Some(packed.len()) || n.checked_mul(k / 32) != Some(scales.len()) {
+        return Err(bad(format!("invalid MXFP4 stack {n} x {k}: {} packed and {} scale bytes", packed.len(), scales.len())));
+    }
     let threads = std::thread::available_parallelism().map_or(8, |v| v.get()).min(32);
     let rows = n.div_ceil(threads).max(1);
     let emax = *scales.iter().max().unwrap_or(&127);
@@ -259,10 +267,67 @@ fn convert_parallel(packed: &[u8], scales: &[u8], n: usize, k: usize) -> Result<
     Ok(out)
 }
 
+fn native_values(packed: &[u8], n: usize, k: usize, converted: &astral_quant::Mxfp4AsNvfp4) -> Result<Option<Vec<u8>>> {
+    if converted.reencoded_blocks == 0 {
+        return Ok(None);
+    }
+    astral_quant::mxfp4_ct_reorder(packed, n, k).map(Some)
+}
+
+fn mx_layout(base: &str, packed: &str, shape: &[u64], scale: &str, scales: &[u64]) -> Result<()> {
+    let [rows, half] = shape else { return Err(bad(format!("{base}: packed shape {shape:?}"))) };
+    // Compressed tensors store raw pairs and biased exponents as bytes, irrespective of signedness.
+    if !matches!(packed, "U8" | "I8") || !matches!(scale, "U8" | "I8") || *rows == 0 || *half == 0 || !half.is_multiple_of(32) || scales != [*rows, *half / 16] {
+        return Err(bad(format!("{base}: MXFP4 expected byte pairs [N,K/2] and E8M0 bytes [N,K/32], K multiple of 64, got {packed} {shape:?} and {scale} {scales:?}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_and_converted_values_diverge_only_when_reencoded() {
+        let packed = [0x77; 32];
+        let nv = convert_parallel(&packed, &[127, 109], 1, 64).unwrap();
+        assert_eq!(nv.reencoded_blocks, 1);
+        let mx = native_values(&packed, 1, 64, &nv).unwrap().unwrap();
+        assert_eq!(mx, [0x77; 32]);
+        assert_eq!(astral_quant::e2m1_value(mx[16] & 15), 6.0);
+        assert_eq!(astral_quant::e2m1_value(nv.qs[16] & 15), 3.0);
+        assert_eq!(nv.qs.iter().filter(|&&v| v == 0x55).count(), 16);
+        let exact = convert_parallel(&packed, &[127, 110], 1, 64).unwrap();
+        assert!(native_values(&packed, 1, 64, &exact).unwrap().is_none());
+    }
+
+    #[test]
+    fn reject_misaligned_projection_planes_before_stacking() {
+        for (base, width) in [("gate_proj", 1), ("up_proj", 3)] {
+            assert!(mx_layout(base, "U8", &[128, 32], "U8", &[128, width]).is_err());
+        }
+        assert!(mx_layout("q_proj", "U8", &[128, 32], "BF16", &[128, 2]).is_err());
+        assert!(mx_layout("q_proj", "BF16", &[128, 32], "U8", &[128, 2]).is_err());
+        assert!(mx_layout("q_proj", "U8", &[128, 16], "U8", &[128, 1]).is_err());
+        assert!(mx_layout("q_proj", "U8", &[128, 32], "U8", &[128, 2]).is_ok());
+    }
+}
+
 impl Weights {
     pub fn load(ctx: &Arc<Context>, dir: &Path) -> Result<Self> {
         let cfg = Config::from_dir(dir)?;
         let st = Safetensors::open(dir.join("model.safetensors"))?;
+        // Check the projection contract from the header before allocating embeddings or reading weights.
+        for (i, &full) in cfg.full_attn.iter().enumerate() {
+            let mixer: &[&str] =
+                if full { &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"] } else { &["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj"] };
+            for name in mixer.iter().chain(&["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]) {
+                let base = format!("{P}layers.{i}.{name}");
+                let packed = st.tensor(&format!("{base}.weight_packed")).ok_or_else(|| bad(format!("{base}: requires MXFP4 weight_packed, BF16 main projections unsupported")))?;
+                let scale = st.tensor(&format!("{base}.weight_scale")).ok_or_else(|| bad(format!("{base}: missing MXFP4 weight_scale")))?;
+                mx_layout(&base, &packed.dtype, &packed.shape, &scale.dtype, &scale.shape)?;
+            }
+        }
         let mut l = Loader { st: &st, ctx, bytes: 0, reencoded: 0 };
         let et = l.t(&format!("{P}embed_tokens.weight"))?.clone();
         if et.dtype != "BF16" || et.shape != [cfg.vocab as u64, cfg.dim as u64] {

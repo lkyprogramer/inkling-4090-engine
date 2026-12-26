@@ -934,11 +934,11 @@ impl Gemv {
         let (rq, ra) = m.ty.row_bytes(m.k);
         // Native MXFP4 scales (exact, fewer bytes) when the matrix carries them.
         let mx = m.mx_scale.as_ref().filter(|_| astral_core::settings::var_os("ASTRAL_MX_VIA_NVFP4").is_none());
-        let (aux_ptr, ra) = match mx {
-            Some(e) => (e.device_ptr(), m.k as usize / 32),
-            None => (m.aux.device_ptr(), ra),
+        let (values, aux_ptr, ra) = match mx {
+            Some(e) => (m.mx_values.as_ref().unwrap_or(&m.qs), e.device_ptr(), m.k as usize / 32),
+            None => (&m.qs, m.aux.device_ptr(), ra),
         };
-        let (mut pq, mut pa, mut px, mut pd, mut py) = (m.qs.device_ptr(), aux_ptr, x.q.device_ptr(), x.d.device_ptr(), y.dptr());
+        let (mut pq, mut pa, mut px, mut pd, mut py) = (values.device_ptr(), aux_ptr, x.q.device_ptr(), x.d.device_ptr(), y.dptr());
         let (mut n, mut k) = (m.n, m.k);
         let (mut mq, mut ma) = ((rq * m.n as usize) as u64, (ra * m.n as usize) as u64);
         let mut shared = (x.slots == 1) as u32;

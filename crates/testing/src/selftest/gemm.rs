@@ -679,8 +679,66 @@ fn random_mxfp4(rng: &mut Rng, n_blocks: usize) -> Vec<u8> {
     v
 }
 
+/// Exercise Qwen3.5's two weight planes independently. Only the low-exponent
+/// blocks contribute, so a large exact block cannot hide a wrong nibble.
+fn mx_reencoded_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::ops::{MmaWork, QAct};
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let (n, k, nt) = (128usize, 1024usize, 128usize);
+    let packed = vec![0x33; n * k / 2];
+    let scales: Vec<u8> = [127, 109].into_iter().cycle().take(n * k / 32).collect();
+    let nv = astral_quant::mxfp4_ct_to_nvfp4(&packed, &scales, n, k)?;
+    let mx = astral_quant::mxfp4_ct_reorder(&packed, n, k)?;
+    let mut m = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, 1, &nv.qs, &nv.aux, Some(&[nv.mat_scale]))?;
+    m.add_frag(ctx, &nv.qs, &nv.aux)?;
+    m.mx_scale = Some(DeviceBuffer::from_slice(ctx, &scales)?);
+    let before = m.bytes();
+    m.mx_values = Some(DeviceBuffer::from_slice(ctx, &mx)?);
+    let extra = m.bytes() - before;
+    let native = 1.5 * 2f32.powi(-18) * (k / 2) as f32;
+    let converted = astral_quant::e2m1_value(nv.qs[16] & 15) * astral_quant::e4m3fn_value(nv.aux[2]) * nv.mat_scale * (k / 2) as f32;
+    out.push(exact(
+        "mx_reencoded",
+        "planes".into(),
+        extra == n * k / 2 && nv.reencoded_blocks == n * k / 64 && native != converted && converted > 0.0,
+        Some(format!("extra device bytes {extra}, native {native}, converted {converted}")),
+    ));
+    let x: Vec<f32> = (0..nt * k).map(|i| if i % 64 < 32 { 0.0 } else { 1.0 }).collect();
+    let dx = DeviceBuffer::from_slice(ctx, &x)?;
+    let rows: Vec<_> = (0..nt as u32).map(|r| (r, r)).collect();
+    for (path, chunk) in [("decode", 1), ("ordinary", 64), ("frag", 128)] {
+        let t = if chunk == 1 { 1 } else { nt as u32 };
+        let mut qa = QAct::with_f16(ctx, k as u32, t)?;
+        g.quantize(&stream, &dx, k as u32, t, &mut qa)?;
+        let mut y = DeviceBuffer::<f32>::zeroed(ctx, t as usize * n)?;
+        if t == 1 {
+            g.launch_q(&stream, &m, &qa, &mut y, None)?;
+        } else {
+            let mut w = MmaWork::default();
+            w.push_chunked(0, &rows, chunk);
+            let items = DeviceBuffer::from_slice(ctx, &w.items)?;
+            let idx = DeviceBuffer::from_slice(ctx, &w.xidx)?;
+            if chunk == 64 {
+                g.launch_mma(&stream, &m, &qa, t, &mut y, t, &items, w.n_items(), &idx, &idx, t)?;
+            } else {
+                g.launch_mma5(&stream, &m, &qa, t, &mut y, t, &items, w.n_items(), &idx, &idx, t)?;
+            }
+            stream.synchronize()?;
+        }
+        stream.synchronize()?;
+        let want = if t == 1 && astral_core::settings::var_os("ASTRAL_MX_VIA_NVFP4").is_none() { native } else { converted };
+        let got = y.to_vec()?;
+        let pass = got.iter().all(|v| (*v - want).abs() <= want * 1e-4);
+        out.push(exact("mx_reencoded", path.into(), pass, Some(format!("first {}, expected {want}", got[0]))));
+    }
+    Ok(())
+}
+
 /// MXFP4 GEMV vs the f64 reference, then effective weight bandwidth on a matrix larger than L2.
 pub(super) fn mxfp4_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    mx_reencoded_cases(ctx, out)?;
     let reg = KernelRegistry::load(ctx)?;
     let gemv = GemvMxfp4F32::new(&reg)?;
     let stream = Stream::new(ctx)?;
