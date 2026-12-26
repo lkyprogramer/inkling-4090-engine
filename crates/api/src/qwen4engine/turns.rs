@@ -57,6 +57,17 @@ impl Turns {
         first.into_iter().chain(of(false).map(|(i, _)| i)).min_by(|&a, &b| t[a].vt.total_cmp(&t[b].vt))
     }
 
+    /// In a mixed verify both classes ran regardless of who won the turn. Advance both
+    /// clocks equally, preserving the debt from turns that actually offered a choice.
+    fn charge_batch(&mut self, mixed: bool, class: Class, part: f64) -> f64 {
+        if !mixed {
+            return self.charge(class, false, part);
+        }
+        self.vt[0] += part;
+        self.vt[1] += part;
+        part
+    }
+
     /// Counts `ms` of one of `class`; returns what its own time grows by.
     pub(super) fn charge(&mut self, class: Class, prefill: bool, ms: f64) -> f64 {
         match class {
@@ -201,6 +212,12 @@ pub(super) enum Company {
     These(Vec<u64>),
 }
 
+/// A mixed round may freeze the class gap only if both classes' next decoders run.
+/// Otherwise the omitted head (plain, in its lead, or near capacity) needs a solo turn.
+fn covers_heads(winner: u64, other: Option<u64>, members: &[u64]) -> bool {
+    members.contains(&winner) && other.is_none_or(|id| members.contains(&id))
+}
+
 /// KV-3 (`ASTRAL_Q4_MERGE`): the requests whose rounds go into one verify with `id`'s: every one that decodes in speculative rounds, but
 /// at most [`Turns::side`] background ones beside an interactive one (those that used the least time). While a prefill waits for turns only
 /// those of `id`'s class: the interactive ones then keep their share of the time to themselves.
@@ -227,12 +244,17 @@ fn company(b: &Backend, run: &[Active], id: u64) -> Company {
     if with.len() < 2 {
         return Company::Alone;
     }
+    let members: Vec<_> = with.iter().map(|a| a.id).collect();
+    let other = if with.iter().any(|a| a.job.class != me.job.class) { run.iter().filter(|a| runs(a) && a.job.class != me.job.class).min_by(|a, b| a.vt.total_cmp(&b.vt)).map(|a| a.id) } else { None };
+    if !covers_heads(id, other, &members) {
+        return Company::Alone;
+    }
     // Rows are mapped in a round of its own ([`take_turn`]): at once when few are left, now and then while copies can still make room.
     let short = |a: &&&Active| at(a).is_some_and(|(p, r)| r < (p + ROWS_ROUND).min(cap) || (r < (p + ROWS_AHEAD / 2).min(cap) && a.st.rounds.is_multiple_of(64)));
     if let Some(a) = with.iter().find(short) {
         return Company::First(a.id);
     }
-    Company::These(with.iter().map(|a| a.id).collect())
+    Company::These(members)
 }
 
 /// KV-3: one request in a merged round.
@@ -313,6 +335,8 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
     let r = left.and_then(|()| merged_round(b, run, &mut parts));
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let rows: usize = parts.iter().map(|p| p.step.len()).sum();
+    let mut classes = parts.iter().filter(|p| !p.step.is_empty()).map(|p| run[p.i].job.class);
+    let mixed = classes.next().is_some_and(|first| classes.any(|c| c != first));
     for p in parts.iter_mut() {
         let a = &mut run[p.i];
         if let Some(k) = p.kept.take() {
@@ -328,7 +352,7 @@ fn merged_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, ids: &[
         let m = &mut st.moving[usize::from(!moving)];
         *m = (m.0 + 1, m.1 + ms);
         if let Some(x) = b.turns.as_mut() {
-            a.vt += x.charge(a.job.class, false, part);
+            a.vt += x.charge_batch(mixed, a.job.class, part);
         }
     }
     if let Some(x) = b.turns.as_mut() {
@@ -519,4 +543,72 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
         log_round(st, p.c0, ds.to_vec(), acc, kept, p.looked, tv.checked_sub(p.propose), Some(tv));
     }
     Ok(())
+}
+
+#[test]
+fn mixed_rounds_leave_no_debt_when_a_prefill_splits_the_batch() {
+    use super::Class::{Background, Interactive};
+    for rows in [4, 5, 7, 1] {
+        let mut x = Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2 };
+        let mut t = [Turn { class: Interactive, vt: 0.0, prefill: None }, Turn { class: Background, vt: 0.0, prefill: None }];
+        for _ in 0..1000 {
+            assert!(x.next(&t).is_some());
+            t[0].vt += x.charge_batch(true, Interactive, rows as f64);
+            t[1].vt += x.charge_batch(true, Background, (8 - rows) as f64);
+        }
+        assert_eq!(t[0].vt + t[1].vt, 8000.0);
+        t[1].prefill = Some((4096, Duration::ZERO));
+        let mut served = [0usize; 2];
+        for n in 0..1000 {
+            let i = x.next(&t).unwrap();
+            if n == 1 {
+                assert_eq!(served[0], 1);
+                assert_eq!(i, 1);
+            }
+            served[i] += 1;
+            t[i].vt += x.charge(t[i].class, i == 1, 8.0);
+        }
+        assert!(served[0].abs_diff(650) <= 1);
+        assert_eq!(x.next(&t[..1]), Some(0));
+        assert!(x.vt[1] >= x.vt[0]);
+    }
+}
+
+#[test]
+fn mixed_pair_cannot_starve_a_third_unmergeable_decoder() {
+    use super::Class::{Background, Interactive};
+    for classes in [[Interactive, Background, Background], [Background, Interactive, Interactive]] {
+        let mut x = Turns { max: 3, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
+        let mut t = classes.map(|class| Turn { class, vt: 0.0, prefill: None });
+        let mut missed = [0; 3];
+        let mut batches = 0;
+        for _ in 0..1000 {
+            let i = x.next(&t).unwrap();
+            let other = (0..3).filter(|&j| classes[j] != classes[i]).min_by(|&a, &b| t[a].vt.total_cmp(&t[b].vt));
+            let mixed = covers_heads(i as u64, other.map(|j| j as u64), &[0, 1]);
+            batches += usize::from(mixed);
+            for j in 0..3 {
+                if mixed && j < 2 {
+                    t[j].vt += x.charge_batch(true, classes[j], 4.0);
+                } else if !mixed && j == i {
+                    t[j].vt += x.charge(classes[j], false, 8.0);
+                } else {
+                    missed[j] += 1;
+                    assert!(missed[j] <= 8, "request {j} starved");
+                    continue;
+                }
+                missed[j] = 0;
+            }
+        }
+        assert!(batches > 0);
+    }
+}
+
+#[test]
+fn two_interactive_slots_cannot_displace_the_background_winner() {
+    let mut x = Turns { max: 3, share: 0.65, vt: [8.0, 0.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
+    let t = [Class::Interactive, Class::Interactive, Class::Background].map(|class| Turn { class, vt: 0.0, prefill: None });
+    let winner = x.next(&t).unwrap();
+    assert_eq!(winner, 2);
+    assert!(!covers_heads(winner as u64, None, &[0, 1]));
 }
