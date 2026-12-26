@@ -335,6 +335,14 @@ fn echo_tools(tools: Option<&Value>) -> Value {
 
 /// Responses tools to chat tools: functions, and the function members of namespaces.
 fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
+    fn check_strict(tool: &Map<String, Value>, param: &str) -> Result<(), ApiErr> {
+        match tool.get("strict") {
+            None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+            Some(Value::Bool(true)) => Err(ApiErr::unsupported(&format!("{param}.strict"), "strict tool schemas are not supported")),
+            Some(_) => Err(ApiErr::bad(&format!("{param}.strict"), "strict must be a boolean or null")),
+        }
+    }
+
     let mut names = Names::default();
     let mut out = Vec::new();
     let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok((out, names)) };
@@ -355,6 +363,7 @@ fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
         let name = |o: &Map<String, Value>, p: &str| o.get("name").and_then(Value::as_str).map(str::to_string).ok_or_else(|| ApiErr::bad(p, "a tool needs a name"));
         match o.get("type").and_then(Value::as_str) {
             Some("function") => {
+                check_strict(o, &param)?;
                 spend(size(o), &param)?;
                 let n = name(o, &param)?;
                 let m = names.add(None, &n, &param)?;
@@ -371,6 +380,7 @@ fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
                     if mo.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "function") {
                         return Err(ApiErr::unsupported(&mp, format!("namespace member type {} is not supported (function only)", mo["type"])));
                     }
+                    check_strict(mo, &mp)?;
                     spend(size(mo) + prefix.map_or(0, str::len), &mp)?;
                     let n = name(mo, &mp)?;
                     let m = names.add(Some(&ns), &n, &mp)?;
@@ -1189,6 +1199,38 @@ mod tests {
         assert!(parse(json!([member(&ok)])).is_ok());
         assert_eq!(parse(space(&long, "", 1)).err().unwrap().param.as_deref(), Some("tools[0].tools[0]"));
         assert_eq!(parse(json!([member(&long)])).err().unwrap().param.as_deref(), Some("tools[0]"));
+    }
+
+    #[test]
+    fn strict_tools_fail_before_generation_on_both_transports() {
+        for stream in [false, true] {
+            for strict in [json!(true), json!(1), json!("false")] {
+                let f = json!({"type":"function","name":"f","strict":strict,"parameters":{"type":"object","required":["x"],"properties":{"x":{"type":"string"}},"additionalProperties":false}});
+                let plain = json!({"type":"function","name":"plain"});
+                for (tools, param) in [(json!([plain, f]), "tools[1].strict"), (json!([{"type":"namespace","name":"ns","tools":[plain, f]}]), "tools[0].tools[1].strict")] {
+                    let body = json!({"model":"qwen4","input":"hi","stream":stream,"tools":tools});
+                    let (a, jobs) = app(None);
+                    let (status, wire, job) = exchange(a, jobs, &post(&body), vec![], "stop");
+                    assert!(status.contains(" 400 ") && job.is_none(), "{status} {wire}");
+                    let error = &serde_json::from_str::<Value>(&wire).unwrap()["error"];
+                    assert_eq!(error["param"], param);
+                    assert_eq!(error["code"], if strict == true { "unsupported_value" } else { "invalid_value" });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn false_and_null_preserve_the_same_tools_as_omission() {
+        let f = json!({"type":"function","name":"f"});
+        let mut tools = json!([f, {"type":"namespace","name":"ns","tools":[f]}]);
+        let (expected, _) = convert_tools(Some(&tools)).unwrap();
+        for v in [json!(false), Value::Null] {
+            tools[0]["strict"] = v.clone();
+            tools[1]["tools"][0]["strict"] = v.clone();
+            assert_eq!(convert_tools(Some(&tools)).unwrap().0, expected);
+            assert_eq!(echo_tools(Some(&tools)), tools);
+        }
     }
 
     #[test]

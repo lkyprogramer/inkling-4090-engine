@@ -67,6 +67,8 @@ Sampling is active for both Inkling 2 Mini (`astral serve`) and Qwen4-35B-A3B (`
 
 ## Responses
 
+**Compatibility change for `POST /v1/responses`.** Earlier builds accepted and echoed `strict: true` without enforcing the schema. Both streaming and non-streaming requests now return HTTP 400 before generation for any such function, including namespace members. The error identifies the field (for example `tools[1].strict` or `tools[0].tools[1].strict`). Omitting `strict` or passing `false` or `null` preserves best-effort calls. Validate their arguments before execution. Other values receive HTTP 400.
+
 Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Non-streaming responses always include `usage`; streaming responses emit a final `usage` chunk only when `stream_options.include_usage` is `true`.
 
 ### SSE keepalives
