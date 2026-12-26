@@ -1,0 +1,67 @@
+# 环境变量与版本化预设（Environment Variables & Presets）
+
+> **语言 / Language:** [English](environment_variables.md) · **简体中文**
+
+引擎默认配置即对应当前硬件上实测最优的通用路径；下方环境变量用于编译期目标架构指定、生产预设加载、精细性能调优与线上诊断。
+
+运行 `astral settings` 可列出所有受支持的环境变量及其合法取值范围。
+
+## 版本化预设（Presets）
+
+`astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` 一键启用单张 RTX 4090 生产环境的完整配置集；运行 `astral settings qwen4-rtx4090` 可打印全部键值。带版本号的 `qwen4-rtx4090@1` 锁定该版共 `114` 项参数永不改变——若未来构建移除了该版本会直接拒绝启动，杜绝静默漂移。在命令行未显式传入 `--ctx` 与 `--tmax` 时，预设也会自动将其设为 `206,848` 与 `4,096`。
+
+- **覆盖与取消：** 进程环境变量优先级高于预设值；将某变量设为空串（`NAME=`）即可显式取消预设中的对应项。
+- **本机文件路径由环境变量提供：** 启动预设时必须设置 `ASTRAL_Q4_EXPERTS_GGUF` 与 `ASTRAL_Q4_OVERLAY`；`ASTRAL_Q4_DRAFT_VOCAB`、`ASTRAL_REQUEST_LOG` 与 `ASTRAL_CODEX_CATALOG` 按需可选。
+- `CUDA_MODULE_LOADING=EAGER` 由 NVIDIA CUDA 驱动直接读取，保留在外部环境中设置。
+
+无论是否使用预设，`serve-qwen4` 在加载任何权重文件之前都会一次性静态检查全部环境变量，并汇总输出所有错误后中止启动：不存在的变量名（附带最近似拼写提示）、超出范围的数值、缺少前置依赖开关的孤立变量、以及不存在的文件路径。启动日志首行会记录当前生效的预设版本及被外部环境变量覆盖的差集。
+
+### `qwen4-rtx4090@1` 锁定的 `114` 项配置子系统拆解（`--ctx 206848 --tmax 4096`）
+
+运行 `astral settings qwen4-rtx4090@1` 查看完整字典序键值清单。按底层子系统归纳如下（各项架构设计依据与实测收益见[《RTX 4090 底层架构、内核与系统技术报告》](../design/rtx4090-architecture-and-systems-report.zh-CN.md)）：
+
+| 子系统 | 预设核心开关（省略 `ASTRAL_Q4_` / `ASTRAL_` 前缀） | 设计目的与实测效果 |
+|---|---|---|
+| **权重与 K/V 精度格式** | `DENSE=q8`、`DENSE_LOW=gdn,qsa,shared,ple`、`DENSE_Q6=1`、`HEAD=hybrid`、`KV=fp8`、`DRAFT=q6`、`ARENA=1` | 配合 `ASTRAL_Q4_EXPERTS_GGUF`（`IQ3_S`）与 `ASTRAL_Q4_OVERLAY`（`Swift`），将 `206,848` 上下文 + `tmax 4096` 工作区 + 草稿模型装入 `24,564 MiB` 显存 |
+| **冷启动预填充内核** | `P1_PREFILL=all`、`DENSE_S8=1`、`IQ_S8=1`、`HC_MMA=1`、`PF_F16S=1`、`GDN_R8U=5`、`MOE_NOREP=1`、`PLE_WARM=1`、`PF_OVERLAP=1` | `204.8K` HTTP 冷启动 TTFT `16.19 s`（`12.6K tok/s`），`32K` `2.50 s`（`13.1K tok/s`） |
+| **Decode 与 Verify 内核** | `GRAPH=2`、`PAR=1`、`AHEAD=16`、`AHEAD_V=16`、`AHEAD_VMAX=3`、`IQ_DQ3=1`、`DENSE_TC_MIN=2`、`HC_MIX_TC=2`、`Q6MMA_PIPE=1`、`IDX_FUSE=1`、`GDN_FUSE=1`、`ATTN_FUSE=1` | 按活跃行宽（`T = 1`、`2..3`、`4..8`）特化 `sm_89` 内核分派、双流并行、4 级 `cp.async` 流水与细粒度 Verify 融合 |
+| **投机解码与 GPU 采样** | `LAZY=1`、`LAZY_DRAFT=1`、`DRAFT_FLOOR=0.35`、`DRAFT_TEMP=0.7`、`DRAFT_ATTN_TC=1`、`DRAFT_FUSE=1`、`DRAFT_PAR=1`、`LOOKUP=8`、`SPEC_SAMPLE=1`、`GPU_SAMPLE=1`、`SAMPLE_SEL=1` | 零快照 `Lazy` 递推提交、`0.70 ms` 6-bit 草稿提案、提示词 n-gram 查找，以及单次同步 GPU `top_k` 候选筛选 |
+| **VMM 块池、前缀复用与调度** | `KVPOOL=5120`、`SESSIONS=4`、`MERGE=8`、`PARK=3400`、`HOST_PARK=30720`、`DROP_LOAD_CACHE=1`、`REUSE=1`、`REUSE_CK=8192`、`REUSE_END=256`、`REUSE_END_IN=1`、`PREFIX_POOL=12`、`PREFIX_FIRST=1`、`TOK_CACHE=1`、`SCHED=1` | `2 MiB` VMM 零拷贝会话切换（`0.6–0.9 ms`）、`4` 会话合并 Verify、`256 MiB` 惰性主机锁页池、四锚点 GDN 检查点（常规续写/编辑 `53–108 ms`）与发射边界预填充抢占 |
+| **服务端默认行为** | `CLAMP_MAX_TOKENS=1`、`DEFAULT_SAMPLING=1`、`THINKING_BUDGET=16384`、`RESPONSES=1` | 官方默认采样参数（`1.0 / 0.95 / 20`）、思考 token 预算硬上限与闭合标签注入，以及 Codex `/v1/responses` 接口 |
+
+## 构建期变量（Build）
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `ASTRAL_CUDA_ARCHS` | `80` | 逗号分隔的 CUDA 内核编译目标架构，例如 RTX 4090（`sm_89`）填 `89`，Ampere/Hopper 填 `80,90a` |
+
+## 运行时通用变量（Runtime）
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `ASTRAL_CLAMP_MAX_TOKENS` | 关闭 | 设为 `1` 时，若请求的 `max_tokens` / `max_completion_tokens` 超出剩余上下文空间，自动钳位至剩余空间而非返回 HTTP `400`（`qwen4-rtx4090` 预设中默认开启） |
+| `ASTRAL_MAX_BODY_MIB` | `8` | 单个请求体最大字节数（MiB）；超出返回 HTTP `413` |
+| `ASTRAL_BODIES_MIB` | `64` | 全局同时处于读取或解析中的请求体总内存上限（MiB）；配额不足时在读取请求体前直接返回 `503` |
+| `ASTRAL_TOKENIZERS` | CPU 核心数的一半 | 最大并发模板渲染与分词线程数；超出者在队列最多等待 30 秒，超时返回 `503` |
+| `ASTRAL_MAX_OUTPUT_TOKENS` | 无上限 | 服务端强制限制的单次请求最大输出 token 数（达到后返回 `finish_reason: "length"`） |
+| `ASTRAL_MAX_REQUEST_SECONDS` | 无上限 | 从请求产出首 token 到结束的最长允许秒数（达到后返回 `finish_reason: "length"`） |
+| `ASTRAL_IGNORE_EOS` | 允许 | 设为 `0` 时拒绝携带 `ignore_eos: true` 的请求 |
+| `ASTRAL_CLIENT_REQUESTS` | 无上限 | 单客户端允许同时排队或运行的最大请求数（优先按 `Authorization` 头识别客户端，否则按源 IP；超出返回 `429`；若前置网关共用同一密钥转发所有请求请勿开启） |
+| `ASTRAL_CLIENT_READS` | 无上限 | 单源 IP 允许同时处于请求体上传阶段的连接数 |
+| `ASTRAL_ALLOWED_HOSTS` | 无 | 除字面 IP、`localhost` 与 `--host` 之外，允许出现在 `Host` 请求头中的逗号分隔域名白名单（等价于 `--allowed-host`，防浏览器 DNS 重绑定；设为 `*` 放行任意主机名） |
+| `ASTRAL_CACHE_PER_CLIENT` | 关闭 | 设为 `1` 时，每个请求仅复用同一客户端（按 `Authorization` 或源 IP 区分）产生的前缀缓存 |
+| `ASTRAL_REQUEST_LOG_MIB` | `1024` | 请求事件日志文件体积上限（MiB，文件权限强制为 `0600`） |
+| `ASTRAL_PDL` | 开启（计算能力 ≥ 9.0） | 设为 `0` 禁用 Hopper Programmatic Dependent Launch |
+| `ASTRAL_NO_GRAPH` | 关闭 | 逐内核即时发射解码步，不使用 CUDA Graph |
+| `ASTRAL_ATT_SPLITS` | `32` | 图捕获多 token 路径中的最大注意力分片数 |
+| `ASTRAL_DECODE_DP4A` | 关闭 | Inkling 单步解码投影改用 `dp4a` 替代 Tensor-Core GEMV（在 RTX 4090 上快约 10%，但与 prefill 的 KL 偏差超出留出集门控；详见 `decode_q8_mma`） |
+| `ASTRAL_SMALL_DP4A` | 关闭（`sm_89` 默认开启） | Inkling `2–8` token 批次（DSpark Verify 与草稿）使用 `dp4a` 替代 Tensor-Core GEMV；`ASTRAL_SMALL_TC=1` 可强制切回 Tensor Core |
+| `ASTRAL_LM_HEAD_Q8` | 关闭 | Qwen3.8-27B：加载时将 BF16 LM Head 量化为 `Q8_0` |
+
+## 投机解码变量（Inkling）
+
+详见[投机解码调优参数表](../features/speculative_decoding.zh-CN.md#inkling-调优开关)：`ASTRAL_SPEC_FIXED`、`ASTRAL_SPEC_KMIN`、`ASTRAL_SPEC_POLICY`、`ASTRAL_SPEC_GROW`、`ASTRAL_SPEC_SHRINK`、`ASTRAL_SPEC_LOG`、`ASTRAL_DRAFT_HEAD_FP4`、`ASTRAL_DRAFT_KV_F32`、`ASTRAL_DRAFT_KV_FULL`。
+
+## 融合内核对照开关（Inkling）
+
+用于实验对比的融合拆分开关：`ASTRAL_SIDE_BF16`、`ASTRAL_NO_FUSE_MIX`、`ASTRAL_NO_FUSE_ROUTER`、`ASTRAL_NO_BATCH_CTRL`，各开关对延迟的实测影响记录于[上游工程日志](../design/engineering-log.md)。

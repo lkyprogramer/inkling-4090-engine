@@ -1,5 +1,7 @@
 # Quickstart
 
+> **Language / 语言:** **English** · [简体中文](quickstart.zh-CN.md)
+
 This guide covers building for an RTX 4090 (`sm_89`) and serving both **Qwen4-35B-A3B** (`astral serve-qwen4` and `examples/qwen4_rtx4090_serve.sh`) and **Inkling 2 Mini** (`astral serve`).
 
 ## Qwen4-35B-A3B on RTX 4090

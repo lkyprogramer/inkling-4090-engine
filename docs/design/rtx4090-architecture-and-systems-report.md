@@ -1,5 +1,7 @@
 # Single-Card 200K-Context MoE Inference on RTX 4090 (`sm_89`): Architecture, Kernels, and Systems Report
 
+> **Language / 语言:** **English** · [简体中文](rtx4090-architecture-and-systems-report.zh-CN.md)
+
 Technical architecture and engineering report for `inkling-4090-engine` (`main`, production preset `qwen4-rtx4090@1`). All measurements were collected on one **GeForce RTX 4090** (`24,564 MiB` GDDR6X, compute capability `8.9`, `128` SMs, `72 MB` L2) attached via **PCIe Gen3 x16** (`~8.1 GB/s` pinned host-to-device) to a 16-core Xeon Silver 4216 host with **`62.46 GiB` physical RAM and no swap**, driver `610.57.04`, CUDA toolkit `12.8`. Per-experiment receipts and historical ablations are archived in the companion [lab ledger](https://github.com/lkyprogramer/CodexGame/tree/4090-report/ledger) and [full experimental synthesis](https://github.com/lkyprogramer/CodexGame/blob/4090-report/projects/research/RTX4090-Inference-Technical-Report-20261225/README.md) (Chinese).
 
 ---

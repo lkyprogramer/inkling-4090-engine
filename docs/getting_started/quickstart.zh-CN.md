@@ -1,0 +1,115 @@
+# 快速上手（Quickstart）
+
+> **语言 / Language:** [English](quickstart.md) · **简体中文**
+
+本指南介绍如何面向单张 RTX 4090（`sm_89`）编译引擎，并启动 **Qwen4-35B-A3B**（`astral serve-qwen4` 与 `examples/qwen4_rtx4090_serve.sh`）或 **Inkling 2 Mini**（`astral serve`）推理服务。
+
+## 在 RTX 4090 上服务 Qwen4-35B-A3B
+
+### 1. 面向 RTX 4090（`sm_89`）构建并自检
+
+指定 Ada Lovelace（`sm_89`）编译 `astral`，并在本机 GPU 上对照 CPU 参考实现运行内核自检：
+
+```bash
+ASTRAL_CUDA_ARCHS=89 cargo build --release
+./target/release/astral selftest
+```
+
+### 2. 启动服务端
+
+若要运行经实测验证的生产级 RTX 4090 配置（`--preset qwen4-rtx4090@1`：`206,848` 上下文、`5,120 MiB` CUDA VMM 虚拟内存块池支撑 `4` 个活跃会话、6-bit 稠密层与 DFlash2 草稿、`IQ3_S` 路由专家、`FP8` K/V、零快照 `Lazy` 跨会话合并 Verify、`30,720 MiB` 主机锁页驻留池及 `/v1/responses` 接口），直接使用 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh)：
+
+```bash
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+脚本默认从 `$MODELS` 目录下读取 `qwen4-nvfp4/`、`qwen4-dflash2/`、`qwen4-gsq-rco/` 与 `swift-attn/`（模型来源与目录约定见 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh) 头部注释、[RTX 4090 基准评测](../benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)与[底层架构报告](../design/rtx4090-architecture-and-systems-report.zh-CN.md)）。脚本后的附加命令行参数（如 `--host`、`--port`、`--name`）会原样透传给 `astral serve-qwen4`。
+
+也可以直接通过命令行调用锁定预设：
+
+```bash
+ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
+ASTRAL_Q4_OVERLAY=/path/to/swift-attn \
+./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 \
+  --draft /path/to/qwen4-dflash2 \
+  --preset qwen4-rtx4090
+```
+
+若不使用预设、以最小自定义参数直接启动 `astral serve-qwen4`：
+
+```bash
+./target/release/astral serve-qwen4 /path/to/qwen4-nvfp4 --draft /path/to/qwen4-dflash2 --ctx 8192 --tmax 128
+```
+
+将 `--draft <dir>` 替换为 `--no-draft` 即可关闭投机解码。未指定预设时的命令行默认值为 `--ctx 8192`、`--tmax 128`、`--host 127.0.0.1`、`--port 8000`、`--name qwen4-35b-a3b`、`--queue 64`。全量参数与环境变量说明见 [Qwen4-35B-A3B 服务端参考](../serving/openai_compatible_server.md#qwen4-35b-a3b) 与[环境变量与预设](../configuration/environment_variables.zh-CN.md)。
+
+### 3. 发送请求
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "What is 17 * 23?"}], "max_tokens": 400}'
+```
+
+可通过 `GET /ready` 探测就绪状态（可接收请求时返回 `200 ready`，队列已满时返回 `503`）。
+
+---
+
+## 在 RTX 4090 上服务 Inkling 2 Mini
+
+### 1. 准备模型文件
+
+Astral 支持直接从 Inkling 2 Mini 原生检查点目录加载：包含 safetensors 权重、分词器（`tokenizer.json`）、配置文件（含 `mtp_config` 的 `config.json`）以及 DSpark 草稿权重（`mtp.safetensors`）。
+
+同样支持 GGUF 格式权重：将 `.gguf` 文件作为主模型路径传入，并通过 `--checkpoint <dir>` 指定包含分词器与草稿权重的原生目录即可。
+
+### 2. 启动服务端
+
+```bash
+./target/release/astral serve Inkling-2-Mini/
+```
+
+加载权重、草稿模型并完成 CUDA Graph 捕获约需半分钟；就绪后会打印：
+
+```text
+astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, DSpark draft, k = 6)
+```
+
+传入 `--no-draft` 可关闭投机解码；传入 `--dflash2 <dir>` 可改用 DFlash2 块扩散草稿模型；传入 `--ctx 205824` 可启用满血 200K 上下文（超过 `132,096` tokens 时自动开启 `FP8` 全局 K/V）。完整选项见[服务端参考](../serving/openai_compatible_server.md)。
+
+### 3. 发送请求
+
+使用 `curl`：
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "inkling-2-mini", "messages": [{"role": "user", "content": "What is 17 * 23?"}], "max_tokens": 400}'
+```
+
+使用 OpenAI Python SDK：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+resp = client.chat.completions.create(
+    model="inkling-2-mini",
+    messages=[{"role": "user", "content": "What is 17 * 23?"}],
+    max_tokens=400,
+)
+print(resp.choices[0].message.content)
+```
+
+模型的思考过程会单独在 `reasoning_content` 字段返回（并在 `usage.completion_tokens_details.reasoning_tokens` 中单独计量思考 token 数）。更多调用示例见 [`examples/`](../../examples/)。
+
+## 命令行离线生成
+
+无需启动 HTTP 服务，也可直接输入 token id 进行离线生成与投机一致性校验：
+
+```bash
+./target/release/astral generate Inkling-2-Mini/ 64 <token ids...>
+./target/release/astral spec-generate Inkling-2-Mini/ Inkling-2-Mini/ 6 512 @prompt.ids
+```
+
+`spec-generate` 会在投机生成结束后自动沿同一路径运行无草稿解码，并输出两者的逐位置吻合度报告。

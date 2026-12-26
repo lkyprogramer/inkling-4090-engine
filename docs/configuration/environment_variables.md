@@ -1,5 +1,7 @@
 # Environment Variables
 
+> **Language / 语言:** **English** · [简体中文](environment_variables.zh-CN.md)
+
 The defaults are the fastest measured configuration. The variables below exist for building, tuning and diagnosing.
 
 `astral settings` lists every variable with the values it takes.

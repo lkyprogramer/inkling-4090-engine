@@ -1,5 +1,7 @@
 # Benchmarks: Qwen4-35B-A3B on RTX 4090
 
+> **Language / 语言:** **English** · [简体中文](qwen4_35b_a3b_rtx4090.zh-CN.md)
+
 One RTX 4090 (24,564 MiB, PCIe Gen3 x16, driver 610.57.04) on a 16-core Xeon Silver 4216 host
 (62.46 GiB RAM, no swap). Unless marked multi-session below, figures are single-stream: one request
 at a time. Measurements were taken between 2026-12-13 and 2026-12-25 with production stopped for the

@@ -1,5 +1,7 @@
 # Speculative Decoding
 
+> **Language / 语言:** **English** · [简体中文](speculative_decoding.zh-CN.md)
+
 Astral accelerates both **Qwen4-35B-A3B** (`astral serve-qwen4`, with the DFlash2 block-diffusion draft and prompt lookup) and **Inkling 2 Mini** (`astral serve`, with DSpark `mtp.safetensors` or DFlash2). In both engines, every drafted token is verified by the target model: greedy decoding is token-for-token identical to plain decoding, and sampled decoding preserves the exact target distribution via residual resampling (`min(1, p/q)`).
 
 ---

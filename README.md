@@ -13,7 +13,7 @@ Single-card 200K-context MoE inference and coding-agent serving in Rust and hand
 </h3>
 
 <p align="center">
-| <a href="docs/design/rtx4090-architecture-and-systems-report.md"><b>Architecture Report</b></a> | <a href="docs/README.md"><b>Documentation</b></a> | <a href="docs/benchmarks/qwen4_35b_a3b_rtx4090.md"><b>Qwen4 Benchmarks</b></a> | <a href="docs/benchmarks/inkling2_mini_rtx4090.md"><b>Inkling Benchmarks</b></a> | <a href="docs/getting_started/quickstart.md"><b>Quickstart</b></a> | <a href="CONTRIBUTING.md"><b>Contributing</b></a> |
+| <a href="README.zh-CN.md"><b>简体中文</b></a> | <a href="docs/design/rtx4090-architecture-and-systems-report.md"><b>Architecture Report</b></a> | <a href="docs/README.md"><b>Documentation</b></a> | <a href="docs/benchmarks/qwen4_35b_a3b_rtx4090.md"><b>Qwen4 Benchmarks</b></a> | <a href="docs/benchmarks/inkling2_mini_rtx4090.md"><b>Inkling Benchmarks</b></a> | <a href="docs/getting_started/quickstart.md"><b>Quickstart</b></a> | <a href="CONTRIBUTING.md"><b>Contributing</b></a> |
 </p>
 
 > [!IMPORTANT]
@@ -31,7 +31,7 @@ Based on upstream `49a0a2b` (`~65K` lines of Rust across `15` crates + `~17K` li
 - **Inkling 2 Mini looped MoE (`astral serve`):** `sm_89` port (`1.90–1.92×` `llama.cpp` plain, `2.28×` with DSpark), `205,824`-token context via `3,072`-row SWA rings + `FP8 (E4M3)` global KV (`192.5 tok/s` with DFlash2 at `200K`), `19.2 s` `131K` cold prefill, variable loop-depth execution (`ASTRAL_PASSES=1..10`), and bit-identical read-only loop dynamics probes (`astral trace`).
 - **Verification & production governance:** three-tier numerical contracts (bit-identical, reference self-noise, paired `420 + 105` task gates), a GPU-free symbolic residency & fault-injection simulator (`3,000` seeds, `487,286` requests, `198,196` injected failures, zero cross-session leaks), an immutable `114`-setting preset validated before weight load, and compile-time `cuobjdump` SASS opcode verification.
 
-Full system design, memory formulas, kernel dispatch tables, and negative results: **[RTX 4090 Architecture, Kernels, and Systems Report](docs/design/rtx4090-architecture-and-systems-report.md)**.
+Full system design, memory formulas, kernel dispatch tables, and negative results: **[RTX 4090 Architecture, Kernels, and Systems Report](docs/design/rtx4090-architecture-and-systems-report.md)** ([简体中文版](docs/design/rtx4090-architecture-and-systems-report.zh-CN.md)).
 
 ---
 
@@ -123,10 +123,11 @@ Or serve **Inkling 2 Mini** from a native safetensors directory or GGUF checkpoi
 
 ### Documentation Map
 
-- **Architecture & Deep Dive:** [RTX 4090 Architecture, Kernels, and Systems Report](docs/design/rtx4090-architecture-and-systems-report.md) · [Qwen4 Code Review & Micro-Benchmarks](docs/design/qwen4-code-review-20261221.md) · [Loop Trace Probes](docs/trace.md)
-- **Serving & Configuration:** [OpenAI-Compatible Server](docs/serving/openai_compatible_server.md) · [Speculative Decoding](docs/features/speculative_decoding.md) · [Environment Variables & Presets](docs/configuration/environment_variables.md)
-- **Hardware & Benchmarks:** [Qwen4-35B-A3B on RTX 4090](docs/benchmarks/qwen4_35b_a3b_rtx4090.md) · [Inkling 2 Mini on RTX 4090](docs/benchmarks/inkling2_mini_rtx4090.md) · [RTX 4090 (`sm_89`) Notes](docs/hardware/rtx4090.md) · [Documentation Index](docs/README.md)
-- **Setup & Upstream:** [Installation](docs/getting_started/installation.md) · [Quickstart](docs/getting_started/quickstart.md) · [Upstream README](docs/UPSTREAM_README.md)
+- **Languages:** **English** · [简体中文首页 (`README.zh-CN.md`)](README.zh-CN.md) · [中文文档中心 (`docs/README.zh-CN.md`)](docs/README.zh-CN.md)
+- **Architecture & Deep Dive:** [RTX 4090 Architecture, Kernels, and Systems Report](docs/design/rtx4090-architecture-and-systems-report.md) ([简体中文](docs/design/rtx4090-architecture-and-systems-report.zh-CN.md)) · [Qwen4 Code Review & Micro-Benchmarks](docs/design/qwen4-code-review-20261221.md) · [Loop Trace Probes](docs/trace.md)
+- **Serving & Configuration:** [OpenAI-Compatible Server](docs/serving/openai_compatible_server.md) · [Speculative Decoding](docs/features/speculative_decoding.md) ([简体中文](docs/features/speculative_decoding.zh-CN.md)) · [Environment Variables & Presets](docs/configuration/environment_variables.md) ([简体中文](docs/configuration/environment_variables.zh-CN.md))
+- **Hardware & Benchmarks:** [Qwen4-35B-A3B on RTX 4090](docs/benchmarks/qwen4_35b_a3b_rtx4090.md) ([简体中文](docs/benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)) · [Inkling 2 Mini on RTX 4090](docs/benchmarks/inkling2_mini_rtx4090.md) · [RTX 4090 (`sm_89`) Notes](docs/hardware/rtx4090.md) · [Documentation Index](docs/README.md)
+- **Setup & Upstream:** [Installation](docs/getting_started/installation.md) · [Quickstart](docs/getting_started/quickstart.md) ([简体中文](docs/getting_started/quickstart.zh-CN.md)) · [Upstream README](docs/UPSTREAM_README.md)
 
 Issues and pull requests for this fork go to [lkyprogramer/inkling-4090-engine](https://github.com/lkyprogramer/inkling-4090-engine/issues); upstream issues belong upstream.
 

@@ -1,5 +1,7 @@
 # Supported Models
 
+> **Language / 语言:** **English** · [简体中文](supported_models.zh-CN.md)
+
 Each architecture in Astral is implemented natively, kernel by kernel, and verified against a reference implementation.
 
 | Model | Architecture | Weights | Server | Speculative decoding | Notes |
