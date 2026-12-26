@@ -28,7 +28,8 @@ astral serve <model> [options]
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
-| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the request queue is full |
+| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the engine is stopped, draining or its live queue is full |
+| `GET` | `/drained` | Opt-in loopback maintenance status. See below. |
 | `GET` | `/v1/models` | The served model and its context length |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
@@ -173,3 +174,13 @@ For concurrent sessions, `own_ms[1]` includes each full merged decode round expe
 ### Output time limit
 
 `ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.
+
+### Draining before maintenance
+
+Set `ASTRAL_DRAIN_FILE` to an absolute path in an existing local directory writable only by the operator. Leave the file absent during normal service. With this option unset the endpoint is disabled. Keep `/drained` private and exclude it from reverse proxies. It accepts loopback connections with an allowed Host header.
+
+1. Remove the instance from routing and create an empty regular file at the configured path. Keep it present until shutdown. New generation and tokenization requests get HTTP 503. Previously admitted jobs can finish, including requests that yield and resume. Health can remain green while readiness is false.
+2. Poll `GET /drained` locally. Proceed only on HTTP 200 with `requested` and `drained` both true. The live queue (`queued`), dispatched jobs still held by a worker or handler (`dispatched`) and admitted HTTP handlers (`handlers`) must all be zero. Counters can overlap. A marker lookup error blocks admission and cannot authorize shutdown.
+3. To cancel maintenance or allow service again, remove the marker and check `/ready`. A stale marker keeps a restarted instance draining.
+
+`recording` reports request-log availability independently of activity. It is null when logging is unconfigured and false after exhaustion or a write failure. File timestamps and missing events never establish idleness. On older builds without the drain endpoint, confirm quiescence independently before stopping the service.

@@ -50,6 +50,7 @@
 | `ASTRAL_CLIENT_READS` | 无上限 | 单源 IP 允许同时处于请求体上传阶段的连接数 |
 | `ASTRAL_ALLOWED_HOSTS` | 无 | 除字面 IP、`localhost` 与 `--host` 之外，允许出现在 `Host` 请求头中的逗号分隔域名白名单（等价于 `--allowed-host`，防浏览器 DNS 重绑定；设为 `*` 放行任意主机名） |
 | `ASTRAL_CACHE_PER_CLIENT` | 关闭 | 设为 `1` 时，每个请求仅复用同一客户端（按 `Authorization` 或源 IP 区分）产生的前缀缓存 |
+| `ASTRAL_DRAIN_FILE` | 未启用 | 受控目录下的绝对路径。创建标记文件后停止接收新任务，在本机查询 `GET /drained` 确认排空，移除文件后恢复接收 |
 | `ASTRAL_REQUEST_LOG_MIB` | `1024` | 请求事件日志文件体积上限（MiB，文件权限强制为 `0600`） |
 | `ASTRAL_PDL` | 开启（计算能力 ≥ 9.0） | 设为 `0` 禁用 Hopper Programmatic Dependent Launch |
 | `ASTRAL_NO_GRAPH` | 关闭 | 逐内核即时发射解码步，不使用 CUDA Graph |

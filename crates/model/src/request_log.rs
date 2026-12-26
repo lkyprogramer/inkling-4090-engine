@@ -36,6 +36,11 @@ impl RequestLog {
         Ok(Self(Arc::new(Mutex::new(Some(Out { file: BufWriter::new(file), left })))))
     }
 
+    /// Availability of logging is independent of worker activity.
+    pub fn recording(&self) -> bool {
+        self.0.lock().is_ok_and(|out| out.as_ref().is_some_and(|o| o.left > 0))
+    }
+
     pub fn request(&self, boot: u64, id: &str) -> RequestTrace {
         RequestTrace { log: self.clone(), boot, id: Arc::from(id), started: Instant::now() }
     }
@@ -108,6 +113,7 @@ mod tests {
         for _ in 0..2 {
             let t = RequestLog::with_max(&path, 1000).unwrap().request(1, "a");
             (0..50).for_each(|i| t.record("x", json!({ "i": i })));
+            assert!(!t.log.recording());
         }
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();

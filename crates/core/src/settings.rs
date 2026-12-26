@@ -62,6 +62,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_DRAFT_HEAD_FP4", Set),
     ("ASTRAL_DRAFT_KV_F32", Set),
     ("ASTRAL_DRAFT_KV_FULL", Set),
+    ("ASTRAL_DRAIN_FILE", Text),
     ("ASTRAL_DUMP_CONTEXT", Text),
     ("ASTRAL_DUMP_FIRST", Text),
     ("ASTRAL_DUMP_KINDS", Text),

@@ -249,8 +249,28 @@ impl Job {
     }
 }
 
+/// Only a local operator can create the marker. The cancellation flag stays
+/// alive for the entire worker job, including when the HTTP client is gone.
+/// A handler still writing the answer can keep it alive a little longer.
+struct Drain {
+    marker: PathBuf,
+    dispatched: Vec<std::sync::Weak<AtomicBool>>,
+}
+
+impl Drain {
+    fn requested(&self) -> std::io::Result<bool> {
+        match self.marker.symlink_metadata() {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(std::io::Error::other("expected a regular drain marker")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
+    drain: Option<Drain>,
     jobs: VecDeque<Job>,
     closed: bool,
     /// Q4-25 (`ASTRAL_SCHED=1`): jobs are picked by [`pick`] (else in order) and may give way ([`JobReceiver::should_yield`]).
@@ -260,6 +280,16 @@ struct Pending {
 }
 
 impl Pending {
+    fn draining(&self) -> bool {
+        self.drain.as_ref().is_some_and(|d| d.requested().unwrap_or(true))
+    }
+
+    // Probes must not emit request_end or remove entries. Submission reaps them
+    // once it actually needs the space, preserving the order of live jobs.
+    fn has_room(&self, capacity: usize) -> bool {
+        self.jobs.len() < capacity || self.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).nth(capacity - 1).is_none()
+    }
+
     /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
     fn take(&mut self) -> Option<Job> {
         self.take_if(|_| true)
@@ -276,7 +306,12 @@ impl Pending {
         } else {
             0
         };
-        self.jobs.remove(*at.get(i)?)
+        let job = self.jobs.remove(*at.get(i)?)?;
+        if let Some(d) = &mut self.drain {
+            d.dispatched.retain(|weak| weak.strong_count() != 0);
+            d.dispatched.push(Arc::downgrade(&job.cancel));
+        }
+        Some(job)
     }
 }
 
@@ -301,10 +336,13 @@ impl JobQueue {
         if p.closed {
             return Err("engine stopped".into());
         }
+        if p.draining() {
+            return Err("engine draining".into());
+        }
         // A job that gave way comes back whatever the length ([`JobReceiver::requeue`]), so it can be past the capacity.
         if p.jobs.len() >= self.capacity {
             p.jobs.retain(|j| !j.cancelled_in_queue());
-            if p.jobs.len() >= self.capacity {
+            if !p.has_room(self.capacity) {
                 return Err("server busy: request queue is full".into());
             }
         }
@@ -369,6 +407,12 @@ impl JobReceiver {
     pub(super) fn put_back(&self, job: Job) {
         let mut p = self.0.pending.lock().unwrap();
         if !p.closed {
+            if let Some(d) = &mut p.drain {
+                let flag = Arc::downgrade(&job.cancel);
+                if let Some(i) = d.dispatched.iter().position(|w| w.ptr_eq(&flag)) {
+                    d.dispatched.swap_remove(i);
+                }
+            }
             p.jobs.push_front(job);
             self.0.ready.notify_one();
         }
@@ -454,6 +498,13 @@ impl Engine {
             .map(|path| RequestLog::open(std::path::Path::new(&path)).map_err(|e| AstralError::Invalid(format!("ASTRAL_REQUEST_LOG: {e}"))))
             .transpose()?;
         let (tx, rx) = JobQueue::bounded(queue);
+        if let Some(path) = astral_core::settings::var_os("ASTRAL_DRAIN_FILE") {
+            let marker = PathBuf::from(path);
+            if !marker.is_absolute() || !marker.parent().is_some_and(|dir| dir.is_dir()) {
+                return Err(AstralError::Invalid("ASTRAL_DRAIN_FILE: use an absolute name in an existing operator directory".into()));
+            }
+            tx.pending.lock().unwrap().drain = Some(Drain { marker, dispatched: Vec::new() });
+        }
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
         std::thread::Builder::new()
             .name("astral-engine".into())
@@ -481,7 +532,31 @@ impl Engine {
     /// Whether a new request would be queued now: the engine runs and its queue has room.
     pub fn ready(&self) -> bool {
         let p = self.tx.pending.lock().unwrap();
-        !p.closed && p.jobs.len() < self.tx.capacity
+        !p.closed && p.has_room(self.tx.capacity) && !p.draining()
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.tx.pending.lock().unwrap().draining()
+    }
+
+    /// Test the marker under the same lock as admission, then sample HTTP
+    /// handlers. No new work can slip through while the marker stays present.
+    pub(super) fn drain_status(&self, handlers: impl FnOnce() -> usize) -> Option<(u16, serde_json::Value)> {
+        let p = self.tx.pending.lock().unwrap();
+        let drain = p.drain.as_ref()?;
+        let requested = drain.requested().ok();
+        let queued = p.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).count();
+        let dispatched = drain.dispatched.iter().filter(|w| w.strong_count() != 0).count();
+        let handlers = handlers();
+        let drained = !p.closed && requested == Some(true) && queued == 0 && dispatched == 0 && handlers == 0;
+        drop(p);
+        let recording = self.request_log.as_ref().map(RequestLog::recording);
+        Some((
+            if drained { 200 } else { 503 },
+            json!({
+                "requested":requested, "queued":queued, "dispatched":dispatched, "handlers":handlers, "drained":drained, "recording":recording,
+            }),
+        ))
     }
 
     /// Queues a request; `Err` when the queue is full (the caller answers 503).
@@ -689,6 +764,27 @@ mod queue_tests {
     }
 
     #[test]
+    fn readiness_counts_only_live_jobs_without_reaping_them() {
+        let (engine, rx) = Engine::test_engine();
+        let first = job(1);
+        let cancelled = first.cancel.clone();
+        engine.submit(first).unwrap();
+        assert!(!engine.ready());
+        assert!(engine.submit(job(2)).is_err());
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(engine.ready());
+        assert_eq!(engine.tx.pending.lock().unwrap().jobs.len(), 1);
+        engine.submit(job(3)).unwrap();
+        assert!(!engine.ready());
+        let last = rx.recv().unwrap();
+        assert_eq!(last.prompt, [3]);
+        assert!(engine.ready());
+        drop(rx);
+        assert!(!engine.ready());
+        assert!(engine.submit(job(4)).is_err());
+    }
+
+    #[test]
     fn expired_job_releases_capacity_without_reordering_live_jobs() {
         let (q, rx) = JobQueue::bounded(2);
         let expired = job(2);
@@ -756,6 +852,41 @@ mod queue_tests {
                 "phase": "queue", "finish": "cancelled", "committed_end": 0, "worker_enqueued_tokens": 0,
             })
         );
+    }
+
+    #[test]
+    fn a_quiet_worker_and_a_requeued_job_prevent_drain_even_without_logs() {
+        let (engine, rx) = Engine::test_engine();
+        let marker = std::env::temp_dir().join(format!("astral-drain-{}-{}", std::process::id(), crate::boot_id()));
+        let status = || engine.drain_status(|| 0).unwrap();
+        assert!(engine.drain_status(|| 0).is_none());
+        engine.tx.pending.lock().unwrap().drain = Some(Drain { marker: marker.clone(), dispatched: Vec::new() });
+        assert_eq!(status().0, 503);
+        engine.submit(job(1)).unwrap();
+        let active = rx.recv().unwrap();
+        std::fs::write(&marker, []).unwrap();
+        assert!(!engine.ready());
+        assert!(engine.submit(job(2)).is_err());
+        assert_eq!(status().1["dispatched"], 1);
+        assert_eq!(status().0, 503);
+        rx.requeue(active);
+        assert_eq!(status().1["queued"], 1);
+        assert_eq!(status().1["dispatched"], 0);
+        assert_eq!(status().0, 503);
+        let active = rx.recv().unwrap();
+        active.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(status().0, 503);
+        drop(active);
+        assert_eq!(engine.drain_status(|| 1).unwrap().0, 503);
+        assert_eq!(status().0, 200);
+        assert_eq!(status().1["recording"], serde_json::Value::Null);
+        std::fs::remove_file(&marker).unwrap();
+        assert!(engine.ready());
+        assert_eq!(status().0, 503);
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(status().0, 503);
+        assert!(!engine.ready());
+        std::fs::remove_dir(&marker).unwrap();
     }
 
     #[test]

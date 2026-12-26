@@ -443,6 +443,7 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
             ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
             ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
             ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
+            ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
             ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
             _ => http::respond_error_with_cors(&mut stream, 503, "server busy: too many connections", cors),
         };
@@ -461,7 +462,12 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
         ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
         ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
         ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
+        ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
         ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
+        ("GET", "/drained") if stream.peer_addr()?.ip().is_loopback() => match app.engine.drain_status(|| app.limits.client_requests.held()) {
+            Some((status, state)) => http::respond_json(&mut stream, status, &state),
+            None => http::respond_error(&mut stream, 404, "not found"),
+        },
         ("GET", "/v1/models") => http::respond_json_with_cors(
             &mut stream,
             200,
@@ -478,6 +484,9 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
             let Some(_turn) = client_turn(app, &stream, &req) else {
                 return too_many(&mut stream, cors);
             };
+            if app.engine.draining() {
+                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
+            }
             match parse(raw) {
                 Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, caller, cors),
                 Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
@@ -490,6 +499,9 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
             let Some(_turn) = client_turn(app, &stream, &req) else {
                 return too_many(&mut stream, cors);
             };
+            if app.engine.draining() {
+                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
+            }
             let body = match parse(raw) {
                 Ok(json) => Body { json, _room: room },
                 Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),

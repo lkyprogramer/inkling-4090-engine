@@ -157,6 +157,10 @@ impl<K: Hash + Eq + Copy> Tally<K> {
         Self { held: Arc::default(), limit }
     }
 
+    pub(crate) fn held(&self) -> usize {
+        self.held.lock().unwrap().values().sum()
+    }
+
     pub(crate) fn take(&self, key: K) -> Option<Counted<K>> {
         let mut held = self.held.lock().unwrap();
         let n = held.entry(key).or_insert(0);
