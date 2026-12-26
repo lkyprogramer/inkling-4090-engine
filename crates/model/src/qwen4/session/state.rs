@@ -154,17 +154,14 @@ impl StateSlot {
 fn map_rows(p: &KvPool, m: &mut SlotMem, cap: u32, rows: usize) -> Result<bool> {
     let rows = rows.min(cap as usize);
     if rows <= m.rows {
+        m.range.ensure_usable()?;
         return Ok(true);
     }
     let (sh, g) = (&p.shape, p.blocks.granule());
     let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
-    if p.blocks.available() < 2 * sh.layers * (new - old) {
+    let spans = (0..2 * sh.layers).map(|r| (r * sh.region + old, new - old));
+    if !m.range.map_spans(spans)? {
         return Ok(false);
-    }
-    for r in 0..2 * sh.layers {
-        if !m.range.map(r * sh.region + old, new - old)? {
-            return Err(bad("the block pool ran short during a reservation".into()));
-        }
     }
     m.rows = (new * g / sh.row).min(cap as usize);
     Ok(true)
@@ -1321,6 +1318,12 @@ impl Session {
     /// KV-1: the current state's K / V rows are mapped up to this row (all of them without a pool).
     pub fn rows_ready(&self) -> usize {
         self.mem.as_ref().map_or(usize::MAX, |m| m.rows)
+    }
+
+    /// A failed rollback can quarantine the active address range. Resetting
+    /// positions cannot repair it, and the worker must stop taking new jobs.
+    pub fn check_kv_range(&self) -> Result<()> {
+        self.mem.as_ref().map_or(Ok(()), |m| m.range.ensure_usable())
     }
 
     /// KV-1: maps the current state's K / V rows below `rows` (at most the capacity). False, with nothing changed, when the pool has

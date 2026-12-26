@@ -150,6 +150,11 @@ pub fn start(cfg: Qwen4Config) -> Result<Arc<Engine>> {
 /// back while no request comes, each second while a host chunk is being taken or a copy is to be waited for). An error: the queue
 /// is closed.
 fn wait_job(b: &mut Backend, rx: &JobReceiver) -> std::result::Result<Option<Job>, std::sync::mpsc::RecvError> {
+    // Returning drops the receiver, closing admission and waking pending handlers.
+    if let Err(e) = b.s.check_kv_range() {
+        eprintln!("astral: stopping worker: {e}");
+        return Err(std::sync::mpsc::RecvError);
+    }
     let busy = b.park.as_ref().is_some_and(Park::busy);
     let job = rx.recv_timeout(Duration::from_secs(if busy { 1 } else { 60 }))?;
     if let (None, Some(p)) = (&job, b.park.as_mut()) {

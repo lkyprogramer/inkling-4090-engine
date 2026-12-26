@@ -7,6 +7,7 @@
 use crate::{check, drv, sys, Context, PinnedBuffer, Stream};
 use astral_core::{AstralError, Result};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn device_prop(ctx: &Context) -> sys::CUmemAllocationProp {
@@ -30,6 +31,7 @@ pub struct VirtualRange {
     reserved: usize,
     granularity: usize,
     mapped: usize,
+    failed: bool,
     /// (offset, size, handle) of each physical allocation, in mapping order.
     maps: Vec<(usize, usize, sys::CUmemGenericAllocationHandle)>,
 }
@@ -57,7 +59,7 @@ impl VirtualRange {
         let mut base = 0;
         // SAFETY: out-pointer to a local; freed in Drop.
         check("cuMemAddressReserve", unsafe { (d.fns.cuMemAddressReserve)(&mut base, reserved, granularity, 0, 0) })?;
-        Ok(Self { ctx: ctx.clone(), base, reserved, granularity, mapped: 0, maps: Vec::new() })
+        Ok(Self { ctx: ctx.clone(), base, reserved, granularity, mapped: 0, failed: false, maps: Vec::new() })
     }
 
     pub fn base(&self) -> sys::CUdeviceptr {
@@ -79,6 +81,9 @@ impl VirtualRange {
     /// Ensures `[0, bytes)` is backed by physical memory (rounded up to the granularity).
     pub fn map_up_to(&mut self, bytes: usize) -> Result<()> {
         let target = round_up(bytes, self.granularity);
+        if self.failed {
+            return Err(AstralError::Invalid("virtual range rollback failed".into()));
+        }
         if target <= self.mapped {
             return Ok(());
         }
@@ -99,11 +104,22 @@ impl VirtualRange {
             unsafe { (d.fns.cuMemRelease)(handle) };
             return Err(e);
         }
-        self.maps.push((self.mapped, size, handle));
-        self.mapped = target;
         let access = sys::CUmemAccessDesc { location: prop.location, flags: sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
         // SAFETY: range just mapped; descriptor outlives the call.
-        check("cuMemSetAccess", unsafe { (d.fns.cuMemSetAccess)(at, size, &access, 1) })
+        if let Err(error) = check("cuMemSetAccess", unsafe { (d.fns.cuMemSetAccess)(at, size, &access, 1) }) {
+            // SAFETY: this new mapping has never been published. Drop retries a failed unmap.
+            if unsafe { (d.fns.cuMemUnmap)(at, size) } == 0 {
+                // SAFETY: the new handle has no remaining mapping.
+                unsafe { (d.fns.cuMemRelease)(handle) };
+            } else {
+                self.failed = true;
+                self.maps.push((self.mapped, size, handle));
+            }
+            return Err(error);
+        }
+        self.maps.push((self.mapped, size, handle));
+        self.mapped = target;
+        Ok(())
     }
 
     fn bounds(&self, offset: usize, len: usize) -> Result<()> {
@@ -209,7 +225,13 @@ impl BlockPool {
         let mut base = 0;
         // SAFETY: out-pointer to a local; freed in the range's Drop.
         check("cuMemAddressReserve", unsafe { (d.fns.cuMemAddressReserve)(&mut base, reserved, self.granule, 0, 0) })?;
-        Ok(Arc::new(PagedRange { pool: self.clone(), base, reserved, blocks: Mutex::new(vec![None; reserved / self.granule]) }))
+        Ok(Arc::new(PagedRange {
+            pool: self.clone(),
+            base,
+            reserved,
+            quarantined: AtomicBool::new(false),
+            blocks: Mutex::new(BlockTable { slots: vec![None; reserved / self.granule], failed: false }),
+        }))
     }
 }
 
@@ -227,13 +249,98 @@ impl Drop for BlockPool {
     }
 }
 
+type Handle = sys::CUmemGenericAllocationHandle;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageOp {
+    Bind,
+    Map(Handle),
+    Access,
+    Zero,
+    Sync,
+    Unmap,
+}
+
+struct BlockTable {
+    slots: Vec<Option<Handle>>,
+    failed: bool,
+}
+
+impl BlockTable {
+    fn usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(AstralError::Invalid("range quarantined after failed mapping rollback".into()));
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, spans: impl IntoIterator<Item = (usize, usize)>, free: &mut Vec<Handle>, mut run: impl FnMut(PageOp, usize, usize) -> Result<()>) -> Result<bool> {
+        self.usable()?;
+        let mut missing = Vec::new();
+        let mut previous = 0;
+        for (first, n) in spans {
+            let end = first
+                .checked_add(n)
+                .filter(|&e| first >= previous && e <= self.slots.len())
+                .ok_or_else(|| AstralError::Invalid(format!("unordered or invalid map of blocks {first} + {n} in a range of {}", self.slots.len())))?;
+            missing.extend((first..end).filter(|&i| self.slots[i].is_none()));
+            previous = end;
+        }
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        if free.len() < missing.len() {
+            return Ok(false);
+        }
+        run(PageOp::Bind, 0, 0)?;
+        let mut pending = Vec::with_capacity(missing.len());
+        let mut queued = false;
+        let init = (|| {
+            for &i in &missing {
+                let h = free.pop().ok_or_else(|| AstralError::Invalid("missing pool block".into()))?;
+                if let Err(e) = run(PageOp::Map(h), i, 1) {
+                    free.push(h);
+                    return Err(e);
+                }
+                pending.push((i, h));
+            }
+            for span in missing.chunk_by(|a, b| a + 1 == *b) {
+                run(PageOp::Access, span[0], span.len())?;
+                queued = true;
+                run(PageOp::Zero, span[0], span.len())?;
+            }
+            run(PageOp::Sync, 0, 0)
+        })();
+        if let Err(error) = init {
+            // A failed drain leaves possible writes in flight. Keep the VA and handles out of circulation.
+            if queued && run(PageOp::Sync, 0, 0).is_err() {
+                self.failed = true;
+                return Err(error);
+            }
+            for (i, h) in pending.into_iter().rev() {
+                if run(PageOp::Unmap, i, 1).is_ok() {
+                    free.push(h);
+                } else {
+                    self.failed = true;
+                }
+            }
+            return Err(error);
+        }
+        for (i, h) in pending {
+            self.slots[i] = Some(h);
+        }
+        Ok(true)
+    }
+}
+
 /// KV-1: an address range backed block by block from a [`BlockPool`]. Its addresses never move (captured graphs keep them); a
 /// kernel that touches an unmapped block faults and takes the context with it, so the caller maps what a launch reaches first.
 pub struct PagedRange {
     pool: Arc<BlockPool>,
     base: sys::CUdeviceptr,
     reserved: usize,
-    blocks: Mutex<Vec<Option<sys::CUmemGenericAllocationHandle>>>,
+    blocks: Mutex<BlockTable>,
+    quarantined: AtomicBool,
 }
 
 impl PagedRange {
@@ -256,49 +363,55 @@ impl PagedRange {
 
     /// Blocks mapped now.
     pub fn mapped(&self) -> usize {
-        self.blocks.lock().map_or(0, |b| b.iter().flatten().count())
+        self.blocks.lock().map_or(0, |b| b.slots.iter().flatten().count())
     }
 
     /// Backs blocks `first .. first + n` (those already mapped stay as they are); the new ones read as zeros. False, with nothing
     /// changed, when the pool has too few free blocks.
     pub fn map(&self, first: usize, n: usize) -> Result<bool> {
+        self.map_spans([(first, n)])
+    }
+
+    /// Check quarantine even when a caller already holds enough rows.
+    pub fn ensure_usable(&self) -> Result<()> {
+        if self.quarantined.load(Ordering::Acquire) {
+            return Err(AstralError::Invalid("range quarantined after failed mapping rollback".into()));
+        }
+        Ok(())
+    }
+
+    /// Initialize ascending, non-overlapping (first block, count) pairs as one transaction.
+    pub fn map_spans(&self, spans: impl IntoIterator<Item = (usize, usize)>) -> Result<bool> {
         let mut blocks = lock(&self.blocks)?;
-        let end = first.checked_add(n).filter(|&e| e <= blocks.len()).ok_or_else(|| AstralError::Invalid(format!("map of blocks {first} + {n} in a range of {}", blocks.len())))?;
-        let missing: Vec<usize> = (first..end).filter(|&i| blocks[i].is_none()).collect();
-        if missing.is_empty() {
-            return Ok(true);
-        }
         let mut free = lock(&self.pool.free)?;
-        if free.len() < missing.len() {
-            return Ok(false);
-        }
-        self.pool.ctx.bind()?;
-        let d = drv()?;
         let g = self.pool.granule;
-        for &i in &missing {
-            let Some(h) = free.pop() else { return Ok(false) };
-            // SAFETY: block i lies in our reservation and is unmapped; h is a free block of one granule.
-            if let Err(e) = check("cuMemMap", unsafe { (d.fns.cuMemMap)(self.base + (i * g) as u64, g, 0, h, 0) }) {
-                free.push(h);
-                return Err(e);
+        let result = blocks.map(spans, &mut free, |op, i, count| {
+            let (at, len) = (self.base + (i * g) as u64, count * g);
+            let d = drv()?;
+            // SAFETY: BlockTable holds both locks and supplies only reserved, disjoint new runs.
+            match op {
+                PageOp::Bind => self.pool.ctx.bind(),
+                PageOp::Map(h) => check("cuMemMap", unsafe { (d.fns.cuMemMap)(at, len, 0, h, 0) }),
+                PageOp::Access => {
+                    let access = sys::CUmemAccessDesc { location: device_prop(&self.pool.ctx).location, flags: sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+                    check("cuMemSetAccess", unsafe { (d.fns.cuMemSetAccess)(at, len, &access, 1) })
+                }
+                PageOp::Zero => check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(at, 0, len) }),
+                PageOp::Sync => crate::sync_legacy_stream(d),
+                PageOp::Unmap => check("cuMemUnmap", unsafe { (d.fns.cuMemUnmap)(at, len) }),
             }
-            blocks[i] = Some(h);
+        });
+        if blocks.failed {
+            self.quarantined.store(true, Ordering::Release);
         }
-        let access = sys::CUmemAccessDesc { location: device_prop(&self.pool.ctx).location, flags: sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
-        for run in missing.chunk_by(|a, b| a + 1 == *b) {
-            let (at, len) = (self.base + (run[0] * g) as u64, run.len() * g);
-            // SAFETY: the run was just mapped; the descriptor outlives the call.
-            check("cuMemSetAccess", unsafe { (d.fns.cuMemSetAccess)(at, len, &access, 1) })?;
-            // SAFETY: mapped and writable since the call above; a block may hold another range's old bytes.
-            check("cuMemsetD8_v2", unsafe { (d.fns.cuMemsetD8_v2)(at, 0, len) })?;
-        }
-        crate::sync_legacy_stream(d)?;
-        Ok(true)
+        result
     }
 
     /// KV-2: the device address of bytes `at .. at + bytes`, all of them in mapped blocks.
     fn mapped_at(&self, at: usize, bytes: usize) -> Result<sys::CUdeviceptr> {
-        let blocks = lock(&self.blocks)?;
+        let table = lock(&self.blocks)?;
+        table.usable()?;
+        let blocks = &table.slots;
         let g = self.pool.granule;
         let end = at.checked_add(bytes).filter(|&e| e <= self.reserved);
         if end.is_none_or(|e| blocks[at / g..e.div_ceil(g)].iter().any(Option::is_none)) {
@@ -342,6 +455,8 @@ impl PagedRange {
 
     fn unmap_after(&self, first: usize, n: usize, wait: bool) -> Result<usize> {
         let mut blocks = lock(&self.blocks)?;
+        blocks.usable()?;
+        let blocks = &mut blocks.slots;
         let end = first.saturating_add(n).min(blocks.len());
         if first >= end || blocks[first..end].iter().all(Option::is_none) {
             return Ok(0);
@@ -378,4 +493,78 @@ impl Drop for PagedRange {
             unsafe { (d.fns.cuMemAddressFree)(self.base, self.reserved) };
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mapping_faults_keep_old_blocks_and_require_full_initialization_on_retry() {
+    use PageOp::*;
+    for fault in [Map(1), Access, Zero, Sync] {
+        let mut table = BlockTable { slots: vec![None, Some(9), None], failed: false };
+        let mut free = vec![1, 2];
+        let mut injected = false;
+        assert!(table
+            .map([(0, 3)], &mut free, |op, i, _| {
+                if !injected && op == fault && (i == 2 || op == Sync) {
+                    injected = true;
+                    return Err(AstralError::Invalid("injected".into()));
+                }
+                assert_ne!(i, 1);
+                Ok(())
+            })
+            .is_err());
+        assert!(injected);
+        assert_eq!(table.slots, [None, Some(9), None]);
+        assert_eq!(free, [1, 2]);
+        let mut calls = Vec::new();
+        assert!(table
+            .map([(0, 3)], &mut free, |op, _, _| {
+                calls.push(op);
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(calls, [Bind, Map(2), Map(1), Access, Zero, Access, Zero, Sync]);
+        assert!(free.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_drain_or_unmap_quarantines_the_range() {
+    use PageOp::*;
+    for fault in [Sync, Unmap] {
+        let mut table = BlockTable { slots: vec![None, Some(9)], failed: false };
+        let mut free = vec![1];
+        assert!(table
+            .map([(0, 2)], &mut free, |op, _, _| {
+                if op == Zero || op == fault {
+                    return Err(AstralError::Invalid("injected".into()));
+                }
+                Ok(())
+            })
+            .is_err());
+        assert!(free.is_empty());
+        assert_eq!(table.slots, [None, Some(9)]);
+        assert!(table.map([(1, 1)], &mut free, |_, _, _| panic!("fast path")).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn third_region_failure_returns_the_entire_growth_budget() {
+    let mut table = BlockTable { slots: vec![None; 8], failed: false };
+    let mut free = vec![1, 2, 3, 4];
+    let spans = [(0, 1), (2, 1), (4, 1), (6, 1)];
+    assert!(table
+        .map(spans, &mut free, |op, i, _| {
+            if i == 4 && matches!(op, PageOp::Map(_)) {
+                return Err(AstralError::Invalid("third region".into()));
+            }
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(free, [1, 2, 3, 4]);
+    assert!(table.slots.iter().all(Option::is_none));
+    assert!(table.map(spans, &mut free, |_, _, _| Ok(())).unwrap());
+    assert_eq!(table.slots, [Some(4), None, Some(3), None, Some(2), None, Some(1), None]);
 }

@@ -106,8 +106,12 @@ pub(super) fn serve_turns(b: &mut Backend, rx: &JobReceiver) {
                 Err(e) => {
                     finish(b, &mut a, Err(e));
                     after_job(b, rx);
+                    continue;
                 }
             }
+        } else if let Err(e) = b.s.check_kv_range() {
+            eprintln!("astral: stopping worker: {e}");
+            return;
         }
         while let Some(id) = run.iter().find(|a| a.job.cancel.load(Ordering::Relaxed)).map(|a| a.id) {
             end_turns(b, rx, &mut run, id, Ok("cancelled"));
