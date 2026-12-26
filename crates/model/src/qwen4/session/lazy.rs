@@ -24,7 +24,7 @@ pub(super) struct Lazy {
     /// Verifies recorded so far ([`Unmade`]).
     pub(super) nth: u64,
     /// The parts of the last merged verify: first row, rows, PLE token history before them.
-    pub(super) parts: Vec<(usize, usize, Vec<i64>)>,
+    pub(super) parts: Vec<(usize, usize, Option<Vec<i64>>)>,
     /// Set while a lazy launch's kernels are launched or captured: conversations in the table.
     pub(super) run: Option<u32>,
     /// Keyed by (rows, 0 for [`Session::settle`]; the record written, or settled; conversations).
@@ -142,6 +142,36 @@ pub(super) struct LazyVisit<'a> {
     pub(super) segs: u32,
     pub(super) gdn: Option<(&'a mut LazyGdn, &'a LazyGdn)>,
     pub(super) ple: Option<(&'a mut DeviceBuffer<f32>, &'a DeviceBuffer<f32>)>,
+}
+
+// Even an empty history belongs to exactly one successful commit.
+fn commit_part(part: &mut (usize, usize, Option<Vec<i64>>), txn: &mut StateTxn, tokens: usize, accepted: usize) -> Result<(usize, Commit, Vec<i64>)> {
+    let (row, rows, before) = part;
+    if *rows != tokens || accepted >= tokens || before.is_none() {
+        return Err(bad(format!("invalid or repeated commit of {accepted} drafts: {tokens} tokens, {rows} verified")));
+    }
+    let commit = txn.commit(accepted as u64).map_err(txn_err)?;
+    Ok((*row, commit, before.take().ok_or_else(|| bad("share already committed".into()))?))
+}
+
+#[cfg(test)]
+#[test]
+fn failed_share_commit_preserves_history_for_retry() {
+    let mut part = (3, 3, Some(vec![7, 8]));
+    let mut txn = StateTxn::new(16);
+    let mut direct = txn.clone();
+    direct.begin(2).unwrap();
+    let mut original = part.clone();
+    assert!(commit_part(&mut part, &mut txn, 3, 1).is_err());
+    txn.begin(2).unwrap();
+    assert!(commit_part(&mut part, &mut txn, 2, 1).is_err());
+    assert!(commit_part(&mut part, &mut txn, 3, 3).is_err());
+    assert_eq!(part, original);
+    assert_eq!(commit_part(&mut part, &mut txn, 3, 1).unwrap(), commit_part(&mut original, &mut direct, 3, 1).unwrap());
+    txn.begin(2).unwrap();
+    assert!(commit_part(&mut part, &mut txn, 3, 1).is_err());
+    assert_eq!(txn.committed(), 2);
+    assert!(txn.open_step().is_some());
 }
 
 impl Session {
@@ -423,7 +453,7 @@ impl Session {
             } else {
                 after.push(before.clone());
             }
-            parts.push((r0, t, before.clone()));
+            parts.push((r0, t, Some(before.clone())));
             r0 += t;
         }
         self.drop_cands();
@@ -467,16 +497,13 @@ impl Session {
         self.usable()?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         let nth = z.nth;
-        let (r0, t, history) = z.parts.get_mut(i).map(|p| (p.0, p.1, std::mem::take(&mut p.2))).ok_or_else(|| bad(format!("no share {i} in the last merged verify")))?;
+        let part = z.parts.get_mut(i).ok_or_else(|| bad(format!("no share {i} in the last merged verify")))?;
         let toks = share.tokens;
-        if t != toks.len() || accepted >= t {
-            return Err(bad(format!("commit of {accepted} drafts of share {i}: {} tokens, {t} verified", toks.len())));
-        }
         let (txn, pos, hist, unmade, unfed) = match share.slot.as_deref_mut() {
             Some(l) => (&mut l.txn, &mut l.pos, &mut l.ple_history, &mut l.unmade, &mut l.unfed),
             None => (&mut self.txn, &mut self.pos, &mut self.ple_history, &mut self.unmade, &mut self.unfed),
         };
-        let c = txn.commit(accepted as u64).map_err(txn_err)?;
+        let (r0, c, history) = commit_part(part, txn, toks.len(), accepted)?;
         let n = accepted + 1;
         *hist = history;
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
