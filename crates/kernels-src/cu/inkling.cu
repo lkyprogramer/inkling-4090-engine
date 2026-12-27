@@ -928,7 +928,7 @@ extern "C" __global__ void astral_ink_conv_residual(const float* __restrict__ x,
 // its loads are half as large, so with 4 it is bound by loads in flight; on an RTX 4090 a global slot
 // at 128K takes 404 instead of 530 us (16 is slower: 897 us), while skipping the e4m3 decode altogether
 // saves only 4%.
-template <bool KV8, unsigned GK>
+template <bool KV8, unsigned GK, bool SINGLE = false>
 __device__ __forceinline__ void attn_split_body(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
@@ -944,7 +944,7 @@ __device__ __forceinline__ void attn_split_body(
     const unsigned kvh = h / (heads / kv_heads);
     const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
     const unsigned lo = (window && pos + 1 > window) ? pos + 1 - window : 0u;
-    // Split sp takes chunks sp, sp + gridDim.y, ... (a fixed split count serves any context).
+    // Split sp takes chunks sp, sp + gridDim.y, ... (or just chunk sp when SINGLE is true).
     if (lo + sp * ATT_CHUNK > pos) return;
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned width = kv_heads * HD;
@@ -1019,6 +1019,7 @@ __device__ __forceinline__ void attn_split_body(
         }
         m = mx;
     }
+    if constexpr (SINGLE) break;
     }
     __shared__ float wm[4], wl[4], wacc[4][HD];
     if (lane == 0) { wm[warp] = m; wl[warp] = l; }
@@ -1204,129 +1205,18 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_splitm8_kv8(
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
     unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows, unsigned nz) { attn_splitm_body<true, 8, 8>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows, nz); }
 
-template <bool KV8>
-__device__ __forceinline__ void attn_split1_body(
-    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
-    const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
-    float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
-    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { PDL_WAIT();
-    // blockIdx.z = query token at position pos_p[0] + z (causal: it sees positions <= its own).
-    constexpr unsigned HD = 128;
-    const unsigned h = blockIdx.x, sp = blockIdx.y, z = blockIdx.z;
-    q += (u64)z * heads * HD;
-    r += (u64)z * heads * n_rel;
-    sink += (u64)z * heads;
-    part += (u64)z * heads * max_splits * (HD + 2);
-    const unsigned kvh = h / (heads / kv_heads);
-    const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
-    const unsigned lo = (window && pos + 1 > window) ? pos + 1 - window : 0u;
-    // One 64-position chunk per split: the caller launches enough splits for the whole range
-    // (decode at full capacity, exact-size prefill). Faster per call than the looping form.
-    const unsigned start = lo + sp * ATT_CHUNK;
-    if (start > pos) return;
-    const unsigned end = min(pos + 1, start + ATT_CHUNK);
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
-    const unsigned width = kv_heads * HD;
-    const float4 qv = reinterpret_cast<const float4*>(q + (u64)h * HD)[lane];
-    const float rs = lane < n_rel ? r[(u64)h * n_rel + lane] : 0.0f;
-    const float sk = sink[h];
-    float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    // Keys warp, warp + 4, ...: processed 4 at a time as independent chains (loads, dots and
-    // reductions interleaved), then one online-softmax update per group.
-    constexpr unsigned GK = 4;
-    {
-    for (unsigned j0 = start + warp; j0 < end; j0 += 4u * GK) {
-        float sc[GK];
-        uint2 vr[GK];
-        float vsc[GK];
-#pragma unroll
-        for (unsigned u = 0; u < GK; ++u) {
-            const unsigned j = j0 + 4u * u;
-            const bool ok = j < end;
-            const unsigned jj = ok ? j : j0;
-            const u64 prow = kv_row(jj, rows);
-            const u64 row = prow * width + (u64)kvh * HD;
-            float4 kf;
-            float ks = scale;
-            if constexpr (KV8) {
-                kf = e4m3x4(reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(kc) + row)[lane]);
-                vr[u].x = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(vc) + row)[lane];
-                const u64 si = prow * kv_heads + kvh;
-                ks *= kv8_scales(kc, rows, width)[si];
-                vsc[u] = kv8_scales(vc, rows, width)[si];
-            } else {
-                const uint2 kr = reinterpret_cast<const uint2*>(kc + row)[lane];
-                vr[u] = reinterpret_cast<const uint2*>(vc + row)[lane];
-                const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-                const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-                kf = make_float4(k01.x, k01.y, k23.x, k23.y);
-            }
-            float tt = ks * (qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w);
-            const unsigned dist = pos - jj;
-            if (lane < n_rel && dist < extent) tt = fmaf(rel_bias[(u64)dist * n_rel + lane], rs, tt);
-            sc[u] = tt;
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-            for (unsigned u = 0; u < GK; ++u) sc[u] += __shfl_xor_sync(0xffffffffu, sc[u], o);
-        }
-        float mx = m;
-#pragma unroll
-        for (unsigned u = 0; u < GK; ++u) {
-            sc[u] = (j0 + 4u * u < end) ? sc[u] - sk : -INFINITY;
-            mx = fmaxf(mx, sc[u]);
-        }
-        const float c = expf(m - mx);
-        l *= c; a0 *= c; a1 *= c; a2 *= c; a3 *= c;
-#pragma unroll
-        for (unsigned u = 0; u < GK; ++u) {
-            const float p = expf(sc[u] - mx);
-            float4 vf;
-            float pv = p;
-            if constexpr (KV8) {
-                vf = e4m3x4(vr[u].x);
-                pv = p * vsc[u];
-            } else {
-                const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].x));
-                const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr[u].y));
-                vf = make_float4(v01.x, v01.y, v23.x, v23.y);
-            }
-            l += p;
-            a0 = fmaf(pv, vf.x, a0); a1 = fmaf(pv, vf.y, a1);
-            a2 = fmaf(pv, vf.z, a2); a3 = fmaf(pv, vf.w, a3);
-        }
-        m = mx;
-    }
-    }
-    __shared__ float wm[4], wl[4], wacc[4][HD];
-    if (lane == 0) { wm[warp] = m; wl[warp] = l; }
-    wacc[warp][lane * 4 + 0] = a0; wacc[warp][lane * 4 + 1] = a1;
-    wacc[warp][lane * 4 + 2] = a2; wacc[warp][lane * 4 + 3] = a3;
-    __syncthreads();
-    const float M = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
-    float* out = part + ((u64)h * max_splits + sp) * (HD + 2);
-    const unsigned d = threadIdx.x;   // 128 threads = HD
-    float acc = 0.0f, L = 0.0f;
-#pragma unroll
-    for (unsigned w = 0; w < 4; ++w) {
-        const float f = wm[w] == -INFINITY ? 0.0f : expf(wm[w] - M);
-        acc = fmaf(wacc[w][d], f, acc);
-        L = fmaf(wl[w], f, L);
-    }
-    out[2 + d] = acc;
-    if (d == 0) { out[0] = M; out[1] = L; }
-}
+// One 64-position chunk per split: the caller launches enough splits for the whole range
+// (decode at full capacity, exact-size prefill). Faster per call than the looping form.
 extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
-    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split1_body<false>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<false, 4, true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1_kv8(
     const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
     const __half* __restrict__ kc, const __half* __restrict__ vc, const float* __restrict__ rel_bias,
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
-    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split1_body<true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
+    unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true, 4, true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
 extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge(const float* __restrict__ part, float* __restrict__ out,
                                                                         const int* __restrict__ pos_p, unsigned window,
