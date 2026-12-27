@@ -132,7 +132,7 @@ What differs from the Inkling 2 Mini server:
 
 ## Shared caches
 
-Qwen4's prefix reuse (`ASTRAL_Q4_REUSE`, parked conversations, the shared prefix pool) is common to all clients. `cached_tokens` and the time to the first token therefore tell a client whether someone else recently sent a prompt that it can guess up to a stored boundary. Where clients do not trust each other, let the gateway set a `cache_salt` for each, or set `ASTRAL_CACHE_PER_CLIENT=1`, which keeps clients apart by their `Authorization` header, else by their address. `/tokenize` does not use the caches of tokenised text.
+Qwen4's prefix reuse (`ASTRAL_Q4_REUSE`, parked conversations, the shared prefix pool) is common to all clients. `cached_tokens` and the time to the first token therefore tell a client whether someone else recently sent a prompt that it can guess up to a stored boundary. Where clients do not trust each other, let the gateway set a `cache_salt` for each, or set `ASTRAL_CACHE_PER_CLIENT=1`, which keeps clients apart by their `Authorization` header, else by their address; Qwen4's text and tool tokenization caches are isolated by the same salt. Because tokenization caches still share global byte budgets, operators who require strict zero-sharing isolation can disable them with `ASTRAL_Q4_TOK_CACHE=0`. `/tokenize` does not use the caches of tokenised text.
 
 ## Tool calls that hold their own markup
 

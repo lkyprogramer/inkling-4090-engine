@@ -673,12 +673,12 @@ fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
 
 /// The prompt token ids of a request.
 fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, ApiErr> {
-    prompt_ids_anchored(app, body, chat_req).map(|(ids, _)| ids)
+    prompt_ids_anchored(app, body, chat_req, 0).map(|(ids, _)| ids)
 }
 
-/// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored`];
+/// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored_salted`];
 /// none otherwise).
-fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::Result<(Vec<u32>, Vec<usize>), ApiErr> {
+fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> std::result::Result<(Vec<u32>, Vec<usize>), ApiErr> {
     let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
     if chat_req || o.contains_key("messages") {
         let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
@@ -686,7 +686,7 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
         return match &app.proto {
             Proto::Qwen4(q) => {
                 let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
-                tokenized(app, "messages", || q.render_anchored(msgs, o.get("tools"), opt))
+                tokenized(app, "messages", || q.render_anchored_salted(msgs, o.get("tools"), opt, salt))
             }
             Proto::Inkling(ic) => {
                 let effort = o.get("reasoning_effort").or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
@@ -921,7 +921,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         },
         Some(v) => return ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")).respond(stream, cors),
     };
-    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
+    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req, salt) {
         Ok(p) => p,
         Err(e) => return e.respond(stream, cors),
     };

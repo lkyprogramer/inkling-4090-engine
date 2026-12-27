@@ -761,7 +761,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     };
     let echoed = echo_tools(body.json.get("tools"));
     drop(body);
-    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored(&req.messages, Some(&req.tools), req.opt)) {
+    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored_salted(&req.messages, Some(&req.tools), req.opt, salt)) {
         Ok(p) => p,
         Err(e) => return e.respond(stream, cors),
     };
