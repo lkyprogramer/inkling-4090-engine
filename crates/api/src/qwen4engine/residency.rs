@@ -52,6 +52,16 @@ pub(super) struct Park {
     pub(super) out: Option<Leaving>,
     // Both ends of a running slot copy whose stream failed to drain.
     pub(super) quarantined: Vec<(Box<Kept>, Vec<Extent>)>,
+    // Both ends of a host restore whose back stream failed to drain.
+    pub(super) quarantined_back: Vec<QuarantinedBack>,
+}
+
+/// Both ends of an undrained host restore held until [`HostTier::back`] synchronizes.
+pub(super) struct QuarantinedBack {
+    pub(super) slot: StateSlot,
+    pub(super) held: Held,
+    pub(super) ck: Option<Checkpoint>,
+    pub(super) from: From,
 }
 
 /// KV-2: a state on its way to the host.
@@ -656,13 +666,20 @@ impl Drop for Park {
     fn drop(&mut self) {
         if let Some(h) = &self.host {
             let drained = h.copy.synchronize().is_ok();
-            let _ = h.back.synchronize();
-            if !drained && (!self.quarantined.is_empty() || self.out.is_some()) {
+            let back_drained = h.back.synchronize().is_ok();
+            let keep_copy = !drained && (!self.quarantined.is_empty() || self.out.is_some());
+            let keep_back = !back_drained && !self.quarantined_back.is_empty();
+            if keep_copy {
                 if let Some(Goes::Lane(k)) = self.out.as_ref().map(|o| o.what) {
                     std::mem::forget(self.lanes.take(k));
                 }
                 // At shutdown there will be no further opportunity to prove the copy finished.
                 std::mem::forget(std::mem::take(&mut self.quarantined));
+            }
+            if keep_back {
+                std::mem::forget(std::mem::take(&mut self.quarantined_back));
+            }
+            if keep_copy || keep_back {
                 std::mem::forget(self.host.take());
             }
         }
@@ -1040,8 +1057,13 @@ pub(super) fn end_turns(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>
         }
         Place::Coming(c) => {
             let Coming { slot, held, ck, from, mut mv, .. } = *c;
-            if let Some(Err(e)) = b.park.as_ref().and_then(|p| p.host.as_ref()).map(|ht| mv.stop(&ht.back)) {
+            if let Some(park) = b.park.as_mut()
+                && let Some(Err(e)) = park.host.as_ref().map(|ht| mv.stop(&ht.back))
+            {
                 eprintln!("astral: {e}");
+                park.quarantined_back.push(QuarantinedBack { slot, held, ck, from });
+                drop_turn(b, a, result);
+                return;
             }
             drop(ck);
             Some((Some(slot), held, came_from(b.park.as_mut(), from)))
@@ -1191,24 +1213,36 @@ fn quarantine(park: &mut Park, a: &mut Active, h: Vec<Extent>) {
     park.quarantined.push((k, h));
 }
 
-fn reap_failed_copies(b: &mut Backend) {
+pub(super) fn reap_failed_copies(b: &mut Backend) {
     let (Some(park), Some(pc)) = (&mut b.park, &mut b.pc) else { return };
-    if park.quarantined.is_empty() {
-        return;
-    }
-    let Some(ht) = &mut park.host else { return };
-    if ht.copy.synchronize().is_err() {
-        return;
-    }
-    for (k, extents) in park.quarantined.drain(..) {
-        for e in extents {
-            ht.hs.free(e);
+    if !park.quarantined.is_empty()
+        && let Some(ht) = &mut park.host
+        && ht.copy.synchronize().is_ok()
+    {
+        for (k, extents) in park.quarantined.drain(..) {
+            for e in extents {
+                ht.hs.free(e);
+            }
+            if let Err(e) = pc.chain_of(k.held) {
+                eprintln!("astral: {e}");
+            }
+            if let Err(e) = b.s.release_state(k.slot) {
+                eprintln!("astral: {e}");
+            }
         }
-        if let Err(e) = pc.chain_of(k.held) {
-            eprintln!("astral: {e}");
-        }
-        if let Err(e) = b.s.release_state(k.slot) {
-            eprintln!("astral: {e}");
+    }
+    if !park.quarantined_back.is_empty() && park.host.as_ref().is_some_and(|ht| ht.back.synchronize().is_ok()) {
+        for q in std::mem::take(&mut park.quarantined_back) {
+            drop(q.ck);
+            if let (Some(h), Some(ht)) = (came_from(Some(park), q.from), park.host.as_mut()) {
+                h.release(&mut ht.hs);
+            }
+            if let Err(e) = pc.chain_of(q.held) {
+                eprintln!("astral: {e}");
+            }
+            if let Err(e) = b.s.release_state(q.slot) {
+                eprintln!("astral: {e}");
+            }
         }
     }
 }
@@ -1890,7 +1924,7 @@ pub(super) fn prepare(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, 
     if !activate(b, run, id) {
         return None;
     }
-    let Some(i) = index(run, id) else { return None };
+    let i = index(run, id)?;
     if !run[i].opened {
         let mut a = run.remove(i);
         let r = open_turn(b, run, &mut a);
@@ -1900,7 +1934,7 @@ pub(super) fn prepare(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, 
             return None;
         }
     }
-    let Some(i) = index(run, id) else { return None };
+    let i = index(run, id)?;
     let (class, prefill) = (run[i].job.class, matches!(run[i].ph, Phase::Prefill(_)));
     let at = b.s.committed() as usize;
     if !prefill && b.s.rows_ready() < (at + ROWS_ROUND).min(b.s.capacity as usize) {

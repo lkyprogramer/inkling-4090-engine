@@ -22,6 +22,7 @@
 //!   astral xm-score <model> <jobs.jsonl> <out.jsonl>   XM-01 byte-window loss and timing with run receipts
 //!   astral serve <model> [--checkpoint <dir>] [options]   the OpenAI-compatible server
 //!   astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [options]   the same server for Qwen4 (Q4-15)
+//!   astral build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]   build a frequency-ranked draft vocabulary for Qwen4 hybrid LM head
 //!
 //! `<model>` is a `.gguf` file or a safetensors checkpoint directory.
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
@@ -32,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+mod args;
 mod help;
 
 use astral_core::{printable, settings, Result};
@@ -47,6 +49,7 @@ use kbench::*;
 use qwen4::*;
 use qwen4_bench::*;
 
+#[derive(Debug)]
 enum CliError {
     Usage { cmd: Option<&'static str>, msg: String },
     Runtime(astral_core::AstralError),
@@ -106,6 +109,10 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
         CommandId::ServeQwen4 => {
             need_args(spec, rest, 1)?;
             cmd_serve_qwen4(rest)
+        }
+        CommandId::BuildDraftVocab => {
+            need_args(spec, rest, 1)?;
+            cmd_build_draft_vocab(rest)
         }
         CommandId::GgufInfo => {
             need_args(spec, rest, 1)?;
@@ -216,7 +223,7 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
                 let p = settings::preset(which)?;
                 p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
                 if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
-                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid");
+                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid (build with `astral build-draft-vocab`, or override ASTRAL_Q4_HEAD=nvfp4)");
                 }
                 p.given.iter().for_each(|n| println!("# {n}: from the environment"));
             } else {
@@ -291,7 +298,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if args[1..].iter().any(|a| help::is_help_flag(a)) {
+    if args[1..].iter().take_while(|a| a.as_str() != "--").any(|a| help::is_help_flag(a)) {
         print!("{}", help::render_command_help(spec));
         return ExitCode::SUCCESS;
     }
@@ -390,147 +397,237 @@ fn cmd_verify_embd(path: &str, log_path: &str) -> Result<bool> {
     Ok(ok)
 }
 
+struct SignalGuard {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        signal_hook::consts::signal::SIGINT => "SIGINT",
+        signal_hook::consts::signal::SIGTERM => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+fn install_shutdown_handler(shutdown: std::sync::Arc<astral_api::Shutdown>, timeout: std::time::Duration) -> Result<SignalGuard> {
+    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::signal::SIGINT, signal_hook::consts::signal::SIGTERM])
+        .map_err(|e| astral_core::AstralError::Invalid(format!("signal handler: {e}")))?;
+    let handle = signals.handle();
+    let thread = std::thread::Builder::new()
+        .name("astral-signal".into())
+        .spawn(move || {
+            for sig in signals.forever() {
+                let name = signal_name(sig);
+                // A model load can block before the listener exists. No requests need draining yet.
+                if !shutdown.is_requested() && !shutdown.is_serving() {
+                    eprintln!("astral: received {name} during startup, exiting");
+                    std::process::exit(128 + sig);
+                }
+                if shutdown.trigger() {
+                    eprintln!("astral: received {name}, starting graceful shutdown (timeout {}s); send again to force exit", timeout.as_secs());
+                } else {
+                    eprintln!("astral: received second signal ({name}), forcing immediate exit");
+                    std::process::exit(128 + sig);
+                }
+            }
+        })
+        .map_err(|e| astral_core::AstralError::Invalid(format!("signal thread: {e}")))?;
+    Ok(SignalGuard { handle, thread: Some(thread) })
+}
+
+fn parse_shutdown_timeout(value: &str) -> std::result::Result<std::time::Duration, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(std::time::Duration::from_secs)
+        .filter(|&timeout| std::time::Instant::now().checked_add(timeout).is_some())
+        .ok_or_else(|| format!("--shutdown-timeout {value} must be positive integer seconds within the supported deadline range"))
+}
+
 /// `serve <model> [--checkpoint <dir>] [--no-draft] [--k N] [--host H] [--port P] [--ctx N]
-/// [--name S] [--queue N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
+/// [--name S] [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
 /// DSpark draft (used unless `--no-draft`); it defaults to `<model>` when that is a directory.
-fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
-    if a.iter().any(|arg| help::is_help_flag(arg)) {
-        print!("{}", help::render_command_help(help::find_command("serve").expect("serve registered")));
-        return Ok(true);
-    }
-    let bad = |m: String| usage_err("serve", m);
-    let gguf = a.first().ok_or_else(|| bad("serve: missing model (a .gguf file or a checkpoint directory)".into()))?.clone();
+fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool) -> std::result::Result<(astral_api::ServerConfig, Option<std::time::Duration>), CliError> {
+    const MAX_CTX: u32 = astral_model::inkling::MAX_CONTEXT_KV8;
+    let bad = |m: String| usage_err("serve", format!("serve: {m}"));
+    let mut model = None::<String>;
     let mut draft_dir = None::<String>;
-    let (mut alt_dir, mut alt_from) = (None::<String>, 4096usize);
+    let (mut alt_dir, mut alt_from) = (None::<String>, None::<usize>);
     let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) =
         (None::<String>, true, 6usize, "127.0.0.1".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
+    let mut shutdown_timeout = None::<std::time::Duration>;
     let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
-    let mut i = 1;
-    while i < a.len() {
-        let val = |i: usize| a.get(i + 1).cloned().ok_or_else(|| bad(format!("serve: {} needs a value", a[i])));
-        match a[i].as_str() {
-            "--checkpoint" => {
-                ckpt = Some(val(i)?);
-                i += 1;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if model.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                model = Some(pos.to_string());
             }
-            "--no-draft" => draft = false,
-            "--draft" => {
-                draft_dir = Some(val(i)?);
-                i += 1;
+            args::Arg::Option("--checkpoint") => ckpt = Some(p.take_value("--checkpoint").map_err(bad)?.to_string()),
+            args::Arg::Option("--no-draft") => {
+                p.expect_no_value("--no-draft").map_err(bad)?;
+                draft = false;
             }
-            "--draft-alt" => {
-                alt_dir = Some(val(i)?);
-                i += 1;
+            args::Arg::Option("--draft") => draft_dir = Some(p.take_value("--draft").map_err(bad)?.to_string()),
+            args::Arg::Option("--draft-alt") => alt_dir = Some(p.take_value("--draft-alt").map_err(bad)?.to_string()),
+            args::Arg::Option("--alt-from") => {
+                let v = p.take_value("--alt-from").map_err(bad)?;
+                let parsed: usize = v.parse().map_err(|_| bad(format!("--alt-from must be a number (>= 1), got '{v}'")))?;
+                if parsed == 0 {
+                    return Err(bad("--alt-from must be >= 1".into()));
+                }
+                alt_from = Some(parsed);
             }
-            "--alt-from" => {
-                alt_from = val(i)?.parse().map_err(|_| bad("serve: --alt-from must be a number".into()))?;
-                i += 1;
+            args::Arg::Option("--k") => {
+                let v = p.take_value("--k").map_err(bad)?;
+                k = v.parse().map_err(|_| bad(format!("--k must be a number in 1..=7, got '{v}'")))?;
             }
-            "--k" => {
-                k = val(i)?.parse().map_err(|_| bad("serve: --k must be a number".into()))?;
-                i += 1;
+            args::Arg::Option("--host") => host = p.take_value("--host").map_err(bad)?.to_string(),
+            args::Arg::Option("--port") => {
+                let v = p.take_value("--port").map_err(bad)?;
+                port = v.parse().map_err(|_| bad(format!("--port must be a number (0..=65535), got '{v}'")))?;
             }
-            "--host" => {
-                host = val(i)?;
-                i += 1;
+            args::Arg::Option("--ctx") => {
+                let v = p.take_value("--ctx").map_err(bad)?;
+                let parsed: u32 = v.parse().map_err(|_| bad(format!("--ctx must be a number in 1..={MAX_CTX}, got '{v}'")))?;
+                if parsed == 0 || parsed > MAX_CTX {
+                    return Err(bad(format!("--ctx {parsed} must be in 1..={MAX_CTX}")));
+                }
+                ctx = parsed;
             }
-            "--port" => {
-                port = val(i)?.parse().map_err(|_| bad("serve: --port must be a number".into()))?;
-                i += 1;
+            args::Arg::Option("--name") => name = p.take_value("--name").map_err(bad)?.to_string(),
+            args::Arg::Option("--queue") => {
+                let v = p.take_value("--queue").map_err(bad)?;
+                let parsed: usize = v.parse().map_err(|_| bad(format!("--queue must be a number (>= 1), got '{v}'")))?;
+                if parsed == 0 {
+                    return Err(bad("--queue must be >= 1".into()));
+                }
+                queue = parsed;
             }
-            "--ctx" => {
-                ctx = val(i)?.parse().map_err(|_| bad("serve: --ctx must be a number".into()))?;
-                i += 1;
-            }
-            "--name" => {
-                name = val(i)?;
-                i += 1;
-            }
-            "--queue" => {
-                queue = val(i)?.parse().map_err(|_| bad("serve: --queue must be a number".into()))?;
-                i += 1;
-            }
-            "--cors-allow-origin" => {
-                cors_allowed_origins.push(val(i)?);
-                i += 1;
-            }
-            "--allowed-host" => {
-                allowed_hosts.push(val(i)?);
-                i += 1;
-            }
-            o => return Err(bad(format!("serve: unknown option {o}"))),
+            args::Arg::Option("--shutdown-timeout") => shutdown_timeout = Some(p.take_value("--shutdown-timeout").and_then(parse_shutdown_timeout).map_err(bad)?),
+            args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
+            args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        i += 1;
     }
-    let ckpt = ckpt.or_else(|| std::path::Path::new(&gguf).is_dir().then(|| gguf.clone()));
-    let ckpt = std::path::PathBuf::from(ckpt.ok_or_else(|| bad("serve: --checkpoint <dir> (tokenizer and draft) is required with a .gguf model".into()))?);
+
+    let gguf = model.ok_or_else(|| bad("missing model (a .gguf file or a checkpoint directory)".into()))?;
+    if draft && !(1..=7).contains(&k) {
+        return Err(bad(format!("--k {k} must be in 1..=7")));
+    }
+    if alt_from.is_some() && alt_dir.is_none() {
+        return Err(bad("--alt-from requires --draft-alt".into()));
+    }
+    let ckpt = ckpt.or_else(|| is_dir(std::path::Path::new(&gguf)).then(|| gguf.clone()));
+    let ckpt = std::path::PathBuf::from(ckpt.ok_or_else(|| bad("--checkpoint <dir> (tokenizer and draft) is required with a .gguf model".into()))?);
     let engine = astral_api::engine::EngineConfig {
         gguf: gguf.into(),
         draft: draft.then(|| draft_dir.map_or_else(|| ckpt.clone(), std::path::PathBuf::from)),
-        draft_alt: alt_dir.map(|d| (std::path::PathBuf::from(d), alt_from)),
+        draft_alt: alt_dir.map(|d| (std::path::PathBuf::from(d), alt_from.unwrap_or(4096))),
         k,
         ctx,
         queue,
     };
-    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
+    let config = astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins, allowed_hosts };
+    Ok((config, shutdown_timeout))
+}
+
+fn parse_serve_args(a: &[String]) -> std::result::Result<(astral_api::ServerConfig, Option<std::time::Duration>), CliError> {
+    parse_serve_args_with(a, |p| p.is_dir())
+}
+
+fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
+    let (cfg, shutdown_timeout) = parse_serve_args(a)?;
+    let shutdown_timeout = astral_api::resolve_shutdown_timeout(shutdown_timeout)?;
+    let shutdown = astral_api::Shutdown::new();
+    let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
+    astral_api::serve_with_shutdown(cfg, shutdown, shutdown_timeout)?;
     Ok(true)
 }
 
+struct ParsedServeQwen4 {
+    shutdown_timeout: Option<std::time::Duration>,
+    config: astral_api::Qwen4ServerConfig,
+    preset: Option<&'static settings::Preset>,
+}
+
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
-/// [--queue N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
+/// [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
-fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
-    if a.iter().any(|arg| help::is_help_flag(arg)) {
-        print!("{}", help::render_command_help(help::find_command("serve-qwen4").expect("serve-qwen4 registered")));
-        return Ok(true);
-    }
+fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4, CliError> {
     let bad = |m: String| usage_err("serve-qwen4", format!("serve-qwen4: {m}"));
-    let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
+    let mut dir = None::<String>;
     let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
     let (mut host, mut port, mut name, mut queue) = ("127.0.0.1".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
+    let mut shutdown_timeout = None::<std::time::Duration>;
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
-    let mut i = 1;
-    while i < a.len() {
-        let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
-        match a[i].as_str() {
-            "--no-draft" => {
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if dir.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                dir = Some(pos.to_string());
+            }
+            args::Arg::Option("--no-draft") => {
+                p.expect_no_value("--no-draft").map_err(bad)?;
                 no_draft = true;
-                i += 1;
-                continue;
             }
-            "--draft" => draft = Some(val(i)?.clone()),
-            "--ctx" => {
-                let v = val(i)?;
-                ctx = Some(v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("ctx {v}")))?);
+            args::Arg::Option("--draft") => draft = Some(p.take_value("--draft").map_err(bad)?.to_string()),
+            args::Arg::Option("--ctx") => {
+                let v = p.take_value("--ctx").map_err(bad)?;
+                ctx = Some(v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("--ctx {v} must be >= 1")))?);
             }
-            "--tmax" => {
-                let v = val(i)?;
-                tmax = Some(v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?);
+            args::Arg::Option("--tmax") => {
+                let v = p.take_value("--tmax").map_err(bad)?;
+                tmax = Some(v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("--tmax {v} must be in 1..=8192")))?);
             }
-            "--preset" => preset = Some(settings::preset(val(i)?).map_err(|e| bad(e.to_string()))?),
-            "--host" => host = val(i)?.clone(),
-            "--port" => {
-                let v = val(i)?;
-                port = v.parse().map_err(|_| bad(format!("port {v}")))?;
+            args::Arg::Option("--preset") => {
+                let v = p.take_value("--preset").map_err(bad)?;
+                preset = Some(settings::preset(v).map_err(|e| bad(e.to_string()))?);
             }
-            "--name" => name = val(i)?.clone(),
-            "--queue" => {
-                let v = val(i)?;
-                queue = v.parse().map_err(|_| bad(format!("queue {v}")))?;
+            args::Arg::Option("--host") => host = p.take_value("--host").map_err(bad)?.to_string(),
+            args::Arg::Option("--port") => {
+                let v = p.take_value("--port").map_err(bad)?;
+                port = v.parse().map_err(|_| bad(format!("--port must be a number (0..=65535), got '{v}'")))?;
             }
-            "--cors-allow-origin" => cors_allowed_origins.push(val(i)?.clone()),
-            "--allowed-host" => allowed_hosts.push(val(i)?.clone()),
-            "--loop" => loop_dir = Some(val(i)?.clone()),
-            "--passes" => {
-                let v = val(i)?;
-                passes = Some(v.parse().ok().filter(|&p: &u32| p > 0).ok_or_else(|| bad(format!("passes {v}")))?);
+            args::Arg::Option("--name") => name = p.take_value("--name").map_err(bad)?.to_string(),
+            args::Arg::Option("--queue") => {
+                let v = p.take_value("--queue").map_err(bad)?;
+                queue = v.parse().ok().filter(|&q: &usize| q > 0).ok_or_else(|| bad(format!("--queue {v} must be >= 1")))?;
             }
-            o => return Err(bad(format!("unknown option {o}"))),
+            args::Arg::Option("--shutdown-timeout") => shutdown_timeout = Some(p.take_value("--shutdown-timeout").and_then(parse_shutdown_timeout).map_err(bad)?),
+            args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
+            args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
+            args::Arg::Option("--loop") => loop_dir = Some(p.take_value("--loop").map_err(bad)?.to_string()),
+            args::Arg::Option("--passes") => {
+                let v = p.take_value("--passes").map_err(bad)?;
+                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| bad(format!("--passes {v} must be >= 1")))?);
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        i += 2;
     }
+
+    let dir = std::path::PathBuf::from(dir.ok_or_else(|| bad("missing checkpoint directory".into()))?);
     if no_draft == draft.is_some() {
         return Err(bad("give one of --draft <dir> and --no-draft".into()));
     }
@@ -542,14 +639,84 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
         return Err(bad("--passes needs --loop".into()));
     }
     let looped = loop_dir.map(|d| (std::path::PathBuf::from(d), passes));
-    if let Some(p) = preset {
-        settings::use_preset(p)?;
-    }
-    eprintln!("astral: {}", settings::check()?);
     let (ctx, tmax) = (ctx.unwrap_or(preset.map_or(8192, |p| p.ctx)), tmax.unwrap_or(preset.map_or(128, |p| p.tmax)));
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
+    let config = astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts };
+    Ok(ParsedServeQwen4 { config, preset, shutdown_timeout })
+}
+
+fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
+    let parsed = parse_serve_qwen4_args(a)?;
+    if let Some(p) = parsed.preset {
+        settings::use_preset(p)?;
+    }
+    eprintln!("astral: {}", settings::check()?);
+    let shutdown_timeout = astral_api::resolve_shutdown_timeout(parsed.shutdown_timeout)?;
+    let shutdown = astral_api::Shutdown::new();
+    let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
+    astral_api::serve_qwen4_with_shutdown(parsed.config, shutdown, shutdown_timeout)?;
+    Ok(true)
+}
+
+/// `build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]`: tokenize UTF-8 corpus
+/// text with `<dir>/tokenizer-compat/tokenizer.json` and write up to `--limit` (default 65536)
+/// distinct valid token IDs in descending frequency order for `ASTRAL_Q4_DRAFT_VOCAB`.
+fn cmd_build_draft_vocab(a: &[String]) -> std::result::Result<bool, CliError> {
+    use astral_api::draft_vocab::{DraftVocabBuilder, DEFAULT_LIMIT, MIN_DISTINCT_IDS};
+    use std::io::{BufReader, BufWriter};
+
+    let bad = |m: String| usage_err("build-draft-vocab", format!("build-draft-vocab: {m}"));
+    let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
+    let mut inputs: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut limit = DEFAULT_LIMIT;
+    let mut i = 1;
+    while i < a.len() {
+        let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
+        match a[i].as_str() {
+            "--input" => inputs.push(val(i)?.clone()),
+            "--out" => out_path = Some(val(i)?.clone()),
+            "--limit" => {
+                let v = val(i)?;
+                limit = v.parse().ok().filter(|&n| n >= MIN_DISTINCT_IDS).ok_or_else(|| bad(format!("--limit {v} (integer >= {MIN_DISTINCT_IDS})")))?;
+            }
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+
+    let mut builder = DraftVocabBuilder::from_checkpoint(&dir)?;
+    if inputs.is_empty() {
+        let stdin = std::io::stdin();
+        builder.feed_reader(stdin.lock())?;
+    } else {
+        for path in &inputs {
+            if path == "-" {
+                let stdin = std::io::stdin();
+                builder.feed_reader(stdin.lock())?;
+            } else {
+                let f = std::fs::File::open(path).map_err(|e| astral_core::AstralError::Invalid(format!("open input {path}: {e}")))?;
+                builder.feed_reader(BufReader::new(f))?;
+            }
+        }
+    }
+
+    match out_path.as_deref() {
+        None | Some("-") => {
+            let stdout = std::io::stdout();
+            let stats = builder.write_to(limit, BufWriter::new(stdout.lock()))?;
+            eprintln!("astral: wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {})", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
+        }
+        Some(path) => {
+            let mut bytes = Vec::new();
+            let stats = builder.write_to(limit, &mut bytes)?;
+            std::fs::write(path, bytes).map_err(|e| astral_core::AstralError::Invalid(format!("write output {path}: {e}")))?;
+            let models_dir = dir.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| "/path/to/models".to_string(), |p| p.display().to_string());
+            println!("wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {}) to {path}", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
+            println!("Launch with hybrid head:\n  MODELS={models_dir} DRAFT_VOCAB={path} ./examples/qwen4_rtx4090_serve.sh");
+        }
+    }
     Ok(true)
 }
 
@@ -564,4 +731,166 @@ fn read_ids(ids: &[String]) -> Result<Vec<u32>> {
         return Err(astral_core::AstralError::Invalid("no token ids".into()));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn usage_msg<T>(res: std::result::Result<T, CliError>) -> (&'static str, String) {
+        match res {
+            Ok(_) => panic!("expected usage error, got Ok"),
+            Err(CliError::Usage { cmd: Some(cmd), msg }) => (cmd, msg),
+            Err(CliError::Usage { cmd: None, msg }) => panic!("expected command-scoped usage error, got {msg}"),
+            Err(CliError::Runtime(e)) => panic!("expected usage error, got runtime error: {e}"),
+        }
+    }
+
+    #[test]
+    fn both_servers_accept_shutdown_timeout_before_or_after_model() {
+        let (_, timeout) = parse_serve_args_with(&strs(&["--shutdown-timeout=7", "model_dir"]), |_| true).unwrap();
+        let qwen = parse_serve_qwen4_args(&strs(&["qwen_dir", "--no-draft", "--shutdown-timeout", "7"])).unwrap();
+        assert_eq!(timeout, Some(std::time::Duration::from_secs(7)));
+        assert_eq!(qwen.shutdown_timeout, timeout);
+    }
+
+    #[test]
+    fn serve_reordered_equals_matches_positional_first() {
+        let a = parse_serve_args_with(&strs(&["--port=8080", "--ctx=4096", "model_dir"]), |_| true).unwrap();
+        let b = parse_serve_args_with(&strs(&["model_dir", "--port", "8080", "--ctx", "4096"]), |_| true).unwrap();
+        assert_eq!(a, b);
+        let (a, _) = a;
+        assert_eq!(a.port, 8080);
+        assert_eq!(a.engine.ctx, 4096);
+        assert_eq!(a.engine.gguf, PathBuf::from("model_dir"));
+        assert_eq!(a.tokenizer_dir, PathBuf::from("model_dir"));
+        assert_eq!(a.engine.draft, Some(PathBuf::from("model_dir")));
+    }
+
+    #[test]
+    fn serve_supports_repeatable_flags_alt_draft_and_double_dash() {
+        let (cfg, _) = parse_serve_args_with(
+            &strs(&[
+                "--checkpoint=ckpt_dir",
+                "--draft=draft_dir",
+                "--draft-alt=alt_dir",
+                "--alt-from=8192",
+                "--k=7",
+                "--port=0",
+                "--queue=16",
+                "--cors-allow-origin=https://a.test",
+                "--cors-allow-origin",
+                "https://b.test",
+                "--allowed-host=api.internal",
+                "--allowed-host",
+                "proxy.internal",
+                "--",
+                "--weird-model.gguf",
+            ]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(cfg.engine.gguf, PathBuf::from("--weird-model.gguf"));
+        assert_eq!(cfg.tokenizer_dir, PathBuf::from("ckpt_dir"));
+        assert_eq!(cfg.engine.draft, Some(PathBuf::from("draft_dir")));
+        assert_eq!(cfg.engine.draft_alt, Some((PathBuf::from("alt_dir"), 8192)));
+        assert_eq!(cfg.engine.k, 7);
+        assert_eq!(cfg.port, 0);
+        assert_eq!(cfg.engine.queue, 16);
+        assert_eq!(cfg.cors_allowed_origins, vec!["https://a.test", "https://b.test"]);
+        assert_eq!(cfg.allowed_hosts, vec!["api.internal", "proxy.internal"]);
+    }
+
+    #[test]
+    fn serve_rejects_invalid_ranges_and_flag_combinations() {
+        let over_ctx = (astral_model::inkling::MAX_CONTEXT_KV8 + 1).to_string();
+        for (argv, needle) in [
+            (vec!["model_dir", "--ctx", "0"], "--ctx"),
+            (vec!["model_dir", "--ctx", over_ctx.as_str()], "--ctx"),
+            (vec!["model_dir", "--k", "0"], "--k"),
+            (vec!["model_dir", "--k", "8"], "--k"),
+            (vec!["model_dir", "--queue", "0"], "--queue"),
+            (vec!["model_dir", "--alt-from", "4096"], "--draft-alt"),
+            (vec!["model_dir", "--draft-alt", "alt", "--alt-from", "0"], "--alt-from"),
+            (vec!["--port=8080"], "missing model"),
+            (vec!["model_dir", "extra_model"], "unexpected argument"),
+            (vec!["model_dir", "--port"], "needs a value"),
+            (vec!["model_dir", "--no-draft=1"], "does not take a value"),
+            (vec!["model_dir", "--bogus"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_serve_args_with(&strs(&argv), |_| true));
+            assert_eq!(cmd, "serve", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        // --no-draft skips --k range enforcement since draft is disabled.
+        let (cfg, _) = parse_serve_args_with(&strs(&["model_dir", "--no-draft", "--k", "0"]), |_| true).unwrap();
+        assert_eq!(cfg.engine.draft, None);
+    }
+
+    #[test]
+    fn serve_qwen4_reordered_equals_matches_positional_first() {
+        let a = parse_serve_qwen4_args(&strs(&["--no-draft", "--port=8081", "--queue=16", "--ctx=4096", "--tmax=256", "qwen_dir"])).unwrap();
+        let b = parse_serve_qwen4_args(&strs(&["qwen_dir", "--no-draft", "--port", "8081", "--queue", "16", "--ctx", "4096", "--tmax", "256"])).unwrap();
+        assert_eq!(a.config, b.config);
+        assert_eq!(a.config.port, 8081);
+        assert_eq!(a.config.engine.queue, 16);
+        assert_eq!(a.config.engine.ctx, 4096);
+        assert_eq!(a.config.engine.tmax, 256);
+        assert_eq!(a.config.engine.dir, PathBuf::from("qwen_dir"));
+        assert_eq!(a.config.tokenizer, PathBuf::from("qwen_dir/tokenizer-compat/tokenizer.json"));
+    }
+
+    #[test]
+    fn serve_qwen4_rejects_invalid_ranges_and_flag_combinations() {
+        for (argv, needle) in [
+            (vec!["--no-draft"], "missing checkpoint directory"),
+            (vec!["qwen_dir", "extra_dir", "--no-draft"], "unexpected argument"),
+            (vec!["qwen_dir"], "give one of --draft <dir> and --no-draft"),
+            (vec!["qwen_dir", "--draft=d", "--no-draft"], "give one of --draft <dir> and --no-draft"),
+            (vec!["qwen_dir", "--draft=d", "--loop=l"], "--loop takes --no-draft"),
+            (vec!["qwen_dir", "--no-draft", "--passes=2"], "--passes needs --loop"),
+            (vec!["qwen_dir", "--no-draft", "--loop=l", "--passes=0"], "--passes"),
+            (vec!["qwen_dir", "--no-draft", "--ctx=0"], "--ctx"),
+            (vec!["qwen_dir", "--no-draft", "--tmax=0"], "--tmax"),
+            (vec!["qwen_dir", "--no-draft", "--tmax=8193"], "--tmax"),
+            (vec!["qwen_dir", "--no-draft", "--queue=0"], "--queue"),
+            (vec!["qwen_dir", "--no-draft", "--port"], "needs a value"),
+            (vec!["qwen_dir", "--no-draft=true"], "does not take a value"),
+            (vec!["qwen_dir", "--no-draft", "--bogus"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_serve_qwen4_args(&strs(&argv)));
+            assert_eq!(cmd, "serve-qwen4", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn serve_and_serve_qwen4_reject_invalid_shutdown_timeout() {
+        let overflow = u64::MAX.to_string();
+        for bad in ["0", "-1", "abc", overflow.as_str()] {
+            let err = cmd_serve(&["model.gguf".into(), "--checkpoint".into(), "ckpt".into(), "--shutdown-timeout".into(), bad.into()]);
+            assert!(matches!(err, Err(CliError::Usage { cmd: Some("serve"), .. })), "serve {bad}");
+
+            let err = cmd_serve_qwen4(&["ckpt".into(), "--no-draft".into(), "--shutdown-timeout".into(), bad.into()]);
+            assert!(matches!(err, Err(CliError::Usage { cmd: Some("serve-qwen4"), .. })), "serve-qwen4 {bad}");
+        }
+    }
+
+    #[test]
+    fn signal_guard_installs_and_drops_cleanly() {
+        let shutdown = astral_api::Shutdown::new();
+        let guard = install_shutdown_handler(shutdown, std::time::Duration::from_secs(5)).unwrap();
+        drop(guard);
+    }
 }

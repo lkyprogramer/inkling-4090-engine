@@ -11,7 +11,7 @@
 `astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` 一键启用单张 RTX 4090 生产环境的完整配置集；运行 `astral settings qwen4-rtx4090` 可打印全部键值。带版本号的 `qwen4-rtx4090@1` 锁定该版共 `114` 项参数永不改变——若未来构建移除了该版本会直接拒绝启动，杜绝静默漂移。在命令行未显式传入 `--ctx` 与 `--tmax` 时，预设也会自动将其设为 `206,848` 与 `4,096`。
 
 - **覆盖与取消：** 进程环境变量优先级高于预设值；将某变量设为空串（`NAME=`）即可显式取消预设中的对应项。
-- **本机文件路径由环境变量提供：** 启动预设时必须设置 `ASTRAL_Q4_EXPERTS_GGUF` 与 `ASTRAL_Q4_OVERLAY`。混合输出头还需要 `ASTRAL_Q4_DRAFT_VOCAB`。`ASTRAL_REQUEST_LOG` 与 `ASTRAL_CODEX_CATALOG` 按需可选。
+- **本机文件路径由环境变量提供：** 启动预设时必须设置 `ASTRAL_Q4_EXPERTS_GGUF` 与 `ASTRAL_Q4_OVERLAY`。预设的 `ASTRAL_Q4_HEAD=hybrid` 需要 `ASTRAL_Q4_DRAFT_VOCAB`（可用 `astral build-draft-vocab <dir> --input corpus.txt --out ids.txt` 生成），也可覆盖 `ASTRAL_Q4_HEAD=nvfp4` 跳过词表直接启动（未设置 `DRAFT_VOCAB` 时 `examples/qwen4_rtx4090_serve.sh` 会自动应用该回退）。`ASTRAL_REQUEST_LOG` 与 `ASTRAL_CODEX_CATALOG` 按需可选。
 - `CUDA_MODULE_LOADING=EAGER` 由 NVIDIA CUDA 驱动直接读取，保留在外部环境中设置。
 
 无论是否使用预设，`serve-qwen4` 在加载任何权重文件之前都会一次性静态检查全部环境变量，并汇总输出所有错误后中止启动：不存在的变量名（附带最近似拼写提示）、超出范围的数值、缺少前置依赖开关的孤立变量、以及不存在的文件路径。启动日志首行会记录当前生效的预设版本及被外部环境变量覆盖的差集。
@@ -46,11 +46,14 @@
 | `ASTRAL_MAX_OUTPUT_TOKENS` | 无上限 | 服务端强制限制的单次请求最大输出 token 数（达到后返回 `finish_reason: "length"`） |
 | `ASTRAL_MAX_REQUEST_SECONDS` | 无上限 | 从请求产出首 token 到结束的最长允许秒数（达到后返回 `finish_reason: "length"`） |
 | `ASTRAL_IGNORE_EOS` | 允许 | 设为 `0` 时拒绝携带 `ignore_eos: true` 的请求 |
-| `ASTRAL_CLIENT_REQUESTS` | 无上限 | 单客户端允许同时排队或运行的最大请求数（优先按 `Authorization` 头识别客户端，否则按源 IP；超出返回 `429`；若前置网关共用同一密钥转发所有请求请勿开启） |
-| `ASTRAL_CLIENT_READS` | 无上限 | 单源 IP 允许同时处于请求体上传阶段的连接数 |
+| `ASTRAL_CLIENT_REQUESTS` | 无上限 | 单客户端允许同时排队或运行的最大请求数，默认严格按连接源 IP 计数（超出返回 `429`）；若部署在鉴权网关之后，可显式设置 `ASTRAL_TRUST_AUTH_CLIENT_KEY=1` 改按 `Authorization` 头区分客户端（若前置网关以同一源 IP 和同一密钥转发所有请求请勿开启） |
+| `ASTRAL_TRUST_AUTH_CLIENT_KEY` | 关闭 | 设为 `1` 时，`ASTRAL_CLIENT_REQUESTS` 改按 `Authorization` 请求头哈希区分客户端（无该头时回退源 IP）。仅在可信鉴权网关之后启用，因为 `astral` 本身不校验 `Authorization` 头，直连暴露时未认证客户端可通过轮换该头绕过并发限制 |
+| `ASTRAL_CLIENT_READS` | 无上限 | 单源 IP 同时读取请求头或请求体的连接数。等待下一条请求的空闲连接不占用该配额 |
 | `ASTRAL_ALLOWED_HOSTS` | 无 | 除字面 IP、`localhost` 与 `--host` 之外，允许出现在 `Host` 请求头中的逗号分隔域名白名单（等价于 `--allowed-host`，防浏览器 DNS 重绑定；设为 `*` 放行任意主机名） |
-| `ASTRAL_CACHE_PER_CLIENT` | 关闭 | 设为 `1` 时，每个请求仅复用同一客户端（按 `Authorization` 或源 IP 区分）产生的前缀缓存 |
+| `ASTRAL_CACHE_PER_CLIENT` | 关闭 | 设为 `1` 时，仅复用同一客户端的前缀、分词和工具缓存。客户端按 `Authorization` 区分，缺失时使用源 IP |
 | `ASTRAL_DRAIN_FILE` | 未启用 | 受控目录下的绝对路径。创建标记文件后停止接收新任务，在本机查询 `GET /drained` 确认排空，移除文件后恢复接收 |
+| `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` | `30` | 收到 `SIGINT` 或 `SIGTERM` 后等待在途请求完成的秒数，命令行 `--shutdown-timeout` 优先 |
+| `ASTRAL_Q4_ROW_MAP` | 开启 | Qwen4 预填和解码通过只读内存映射读取嵌入表和 PLE 表。设为 `0` 或映射失败时改用按位置读取 |
 | `ASTRAL_REQUEST_LOG_MIB` | `1024` | 请求事件日志文件体积上限（MiB，文件权限强制为 `0600`） |
 | `ASTRAL_PDL` | 开启（计算能力 ≥ 9.0） | 设为 `0` 禁用 Hopper Programmatic Dependent Launch |
 | `ASTRAL_NO_GRAPH` | 关闭 | 逐内核即时发射解码步，不使用 CUDA Graph |

@@ -176,8 +176,8 @@ pub struct Df2 {
     pub c1k_rho: f32,
     zero_ids: DeviceBuffer<i32>,
     items_blk: DeviceBuffer<u32>,
-    items_head: DeviceBuffer<u32>,
-    items_ctx: DeviceBuffer<u32>,
+    items_head_n: Vec<DeviceBuffer<u32>>,
+    items_ctx: Vec<DeviceBuffer<u32>>,
     capacity: u32,
 }
 
@@ -308,8 +308,8 @@ impl Df2 {
             chance: z(nd)?,
             zero_ids: DeviceBuffer::zeroed(ctx, nb)?,
             items_blk: item(ctx, nb, 0)?,
-            items_head: item(ctx, k, 0)?,
-            items_ctx: item(ctx, vmax, 0)?,
+            items_head_n: (1..=nd).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
+            items_ctx: (1..=vmax).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
             capacity,
             c1k_rho: c1k_rho()?,
             layers,
@@ -335,19 +335,25 @@ impl Df2 {
         let (d, kvh) = (c.hidden as u32, c.kv_heads as u32);
         let kvw = kvh * HEAD_DIM;
         let ru = rows as u32;
+        let ctx_items = if verify {
+            let idx = rows.checked_sub(1).ok_or_else(|| bad("df2 store_ctx: 0 rows".into()))?;
+            Some(self.items_ctx.get(idx).ok_or_else(|| bad(format!("df2 store_ctx: rows {rows} exceeds {}", self.items_ctx.len())))?)
+        } else {
+            None
+        };
         ops.df2_gather4(st, feats, tmax * c.hidden, &mut self.cat, ru, d)?;
         ops.quant(st, &self.cat, 4 * d, ru, &mut self.qa_cat)?;
         let wk = work_pf;
-        if verify {
-            mm_small(gemv, st, &self.fc, &self.qa_cat, ru, &mut self.ctx, &self.items_ctx)?;
+        if let Some(items) = ctx_items {
+            mm_small(gemv, st, &self.fc, &self.qa_cat, ru, &mut self.ctx, items)?;
         } else {
             gemv.launch_mma(st, &self.fc, &self.qa_cat, ru, &mut self.ctx, ru, &wk.items, wk.n_items, &wk.xidx, &wk.yidx, wk.idx_len)?;
         }
         ops.add_rms_q8(st, self.ctx.dptr(), self.ctx.len(), None, None, &self.hidden_norm, None, Some(&mut self.qa_ctx), ru, d, c.eps)?;
         for l in 0..c.layers {
             let lw = &self.layers[l];
-            if verify {
-                mm_small(gemv, st, &lw.wkv, &self.qa_ctx, ru, &mut self.kv, &self.items_ctx)?;
+            if let Some(items) = ctx_items {
+                mm_small(gemv, st, &lw.wkv, &self.qa_ctx, ru, &mut self.kv, items)?;
             } else {
                 gemv.launch_mma(st, &lw.wkv, &self.qa_ctx, ru, &mut self.kv, ru, &wk.items, wk.n_items, &wk.xidx, &wk.yidx, wk.idx_len)?;
             }
@@ -412,7 +418,7 @@ impl Df2 {
         let kr = n as u32;
         let vp = tw.output.n;
         ops.quant(st, &self.hid.view(d, n * d)?, du, kr, &mut self.qa_h)?;
-        mm_small(gemv, st, &tw.output, &self.qa_h, kr, &mut self.logits, &self.items_head)?;
+        mm_small(gemv, st, &tw.output, &self.qa_h, kr, &mut self.logits, &self.items_head_n[n - 1])?;
         ops.df2_topk(st, &self.logits, vp, self.vocab, kr, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?;
         gemv.launch_ids(st, &self.hproj, &self.hid.view(d, n * d)?, du, &mut self.gate, &self.zero_ids.view(0, n)?)?;
         let c1k = (self.c1k_rho > 0.0).then_some((smp as &dyn Dev<u32>, start, self.c1k_rho));

@@ -19,10 +19,16 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 For the measured production RTX 4090 configuration (`--preset qwen4-rtx4090@1`: `206,848`-token context, `5,120 MiB` CUDA VMM block pool across `4` active sessions, 6-bit dense & DFlash2 draft, `IQ3_S` routed experts, `FP8` K/V, zero-snapshot `Lazy` merged verify, `30,720 MiB` pinned host tier, and `/v1/responses`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
 
-Encode representative multilingual text with the model tokenizer into tokens.txt (whitespace-separated decimal IDs). Select the most frequent IDs as follows, with at least 16 distinct valid IDs.
+Start immediately with only `MODELS` set (when `DRAFT_VOCAB` is unset, the script falls back to `ASTRAL_Q4_HEAD=nvfp4`):
 
 ```bash
-tr -s '[:space:]' '\n' < tokens.txt | awk 'NF' | sort -n | uniq -c | sort -k1,1nr -k2,2n | awk 'NR <= 65536 {print $2}' > ids.txt
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+To upgrade to the measured `ASTRAL_Q4_HEAD=hybrid` head (recovering the 3%–4% draft acceptance gain), build a corpus-derived draft vocabulary (`ids.txt`, at least 16 and up to 65,536 distinct valid IDs) from representative UTF-8 text and pass `DRAFT_VOCAB`:
+
+```bash
+./target/release/astral build-draft-vocab /path/to/models/qwen4-nvfp4 --input corpus.txt --out ids.txt
 MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 

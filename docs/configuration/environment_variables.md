@@ -11,7 +11,7 @@ The defaults are the fastest measured configuration. The variables below exist f
 `astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` runs the settings production uses on an RTX 4090; `astral settings qwen4-rtx4090` prints them. `qwen4-rtx4090@1` names one version: its values never change, and a build that does not have it refuses to start. The preset also sets `--ctx` and `--tmax` when they are not given.
 
 - A variable set in the environment goes before the preset's value; set to nothing (`NAME=`), it takes the value away.
-- Paths are the machine's: `ASTRAL_Q4_EXPERTS_GGUF` and `ASTRAL_Q4_OVERLAY` must be set. The hybrid head requires `ASTRAL_Q4_DRAFT_VOCAB`. `ASTRAL_REQUEST_LOG` and `ASTRAL_CODEX_CATALOG` may be.
+- Paths are the machine's: `ASTRAL_Q4_EXPERTS_GGUF` and `ASTRAL_Q4_OVERLAY` must be set. The preset's `ASTRAL_Q4_HEAD=hybrid` requires `ASTRAL_Q4_DRAFT_VOCAB` (generate one with `astral build-draft-vocab <dir> --input corpus.txt --out ids.txt`), or override `ASTRAL_Q4_HEAD=nvfp4` to start without a vocabulary file (`examples/qwen4_rtx4090_serve.sh` applies this fallback automatically when `DRAFT_VOCAB` is unset). `ASTRAL_REQUEST_LOG` and `ASTRAL_CODEX_CATALOG` may be set optionally.
 - `CUDA_MODULE_LOADING=EAGER` is read by the CUDA driver and stays in the environment.
 
 With or without a preset, `serve-qwen4` checks the settings before it loads anything and stops with a list of everything wrong: a name nothing reads (with the nearest one that exists), a value out of range, a variable that does nothing without another one, a file that is not there. The start of its log says which preset runs and what the environment changes.
@@ -46,11 +46,14 @@ Run `astral settings qwen4-rtx4090@1` for the full sorted key-value list. By sub
 | `ASTRAL_MAX_OUTPUT_TOKENS` | none | Most output tokens of a request, whatever it asks for (`finish_reason: "length"`) |
 | `ASTRAL_MAX_REQUEST_SECONDS` | none | Longest time from a request's first token to its end (`finish_reason: "length"`) |
 | `ASTRAL_IGNORE_EOS` | on | `0` refuses requests with `ignore_eos: true` |
-| `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, the client being its `Authorization` header, else its address; one more gets `429`. Leave it off behind a gateway that sends all requests with one key |
-| `ASTRAL_CLIENT_READS` | none | Connections of one address still sending their request |
+| `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, keyed by peer IP address by default; one more gets `429`. Set `ASTRAL_TRUST_AUTH_CLIENT_KEY=1` behind an authenticating gateway to key by `Authorization` header instead (leave `ASTRAL_CLIENT_REQUESTS` off if a gateway forwards all requests from one IP with one key) |
+| `ASTRAL_TRUST_AUTH_CLIENT_KEY` | off | `1`: key `ASTRAL_CLIENT_REQUESTS` by the `Authorization` header hash (falling back to peer IP when absent). Only enable behind a trusted gateway that authenticates clients and blocks direct access, because `astral` does not validate `Authorization` headers |
+| `ASTRAL_CLIENT_READS` | none | Connections reading headers or bodies from one IP. Idle keep-alive connections are excluded |
 | `ASTRAL_ALLOWED_HOSTS` | none | Comma-separated names taken in the `Host` header beside addresses, `localhost` and `--host`, as `--allowed-host`; `*` takes any |
-| `ASTRAL_CACHE_PER_CLIENT` | off | `1`: a request reuses only prefixes kept from its own client (its `Authorization` header, else its address) |
+| `ASTRAL_CACHE_PER_CLIENT` | off | `1`: a request reuses only prefix, tokenization and tool cache entries from its own client (its `Authorization` header, else its address) |
 | `ASTRAL_DRAIN_FILE` | unset | Absolute operator-owned marker path. Create the file to block new work, check `GET /drained` locally, remove it to resume. |
+| `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Graceful shutdown drain timeout in seconds after `SIGINT` or `SIGTERM` (overridden by `--shutdown-timeout`) |
+| `ASTRAL_Q4_ROW_MAP` | on | Qwen4 reads embedding and PLE rows through read-only mappings for prefill and decode. Set to `0` to use positional reads, also used if mapping fails |
 | `ASTRAL_REQUEST_LOG_MIB` | `1024` | Size at which the request log ends |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |

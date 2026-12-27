@@ -111,10 +111,17 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 Serve **Qwen4-35B-A3B** with the production preset (`--ctx 206848 --tmax 4096`, VMM K/V pool, multi-tier parking, DFlash2, Chat + Responses APIs):
 
-[Build the required hybrid-head draft vocabulary from corpus frequencies](docs/getting_started/quickstart.md).
+Start immediately with zero extra configuration (unset `DRAFT_VOCAB` falls back to `ASTRAL_Q4_HEAD=nvfp4`):
 
 ```bash
-MODELS=/path/to/models DRAFT_VOCAB=/path/to/ids.txt ./examples/qwen4_rtx4090_serve.sh
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+To upgrade to the measured `hybrid` head, build a corpus-derived draft vocabulary with `astral build-draft-vocab` (see [Quickstart](docs/getting_started/quickstart.md)):
+
+```bash
+./target/release/astral build-draft-vocab /path/to/models/qwen4-nvfp4 --input corpus.txt --out ids.txt
+MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 
 Or serve **Inkling 2 Mini** from a native safetensors directory or GGUF checkpoint:

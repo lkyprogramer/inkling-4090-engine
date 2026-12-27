@@ -289,36 +289,6 @@ extern "C" __global__ void astral_dsp_markov_gate(const float* __restrict__ raw,
     q8_store(tanhf(o), xq, xd, i >> 5, i & 31u, nullptr);
 }
 
-// out[0] = argmax_i (y[i] + base[i] + fb[i]) over i < n. One block of 1024.
-extern "C" __global__ void __launch_bounds__(1024) astral_dsp_add_argmax(const float* __restrict__ y, const float* __restrict__ base,
-                                                                         const float* __restrict__ fb, unsigned n, int* __restrict__ out) { PDL_WAIT();
-    __shared__ float bv[32];
-    __shared__ unsigned bi[32];
-    float best = -INFINITY;
-    unsigned idx = 0xffffffffu;
-    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = y[i] + base[i] + fb[i];
-        if (v > best) { best = v; idx = i; }
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
-        const unsigned oi = __shfl_xor_sync(0xffffffffu, idx, o);
-        if (ob > best || (ob == best && oi < idx)) { best = ob; idx = oi; }
-    }
-    if ((threadIdx.x & 31u) == 0) { bv[threadIdx.x >> 5] = best; bi[threadIdx.x >> 5] = idx; }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        best = threadIdx.x < (blockDim.x >> 5) ? bv[threadIdx.x] : -INFINITY;
-        idx = threadIdx.x < (blockDim.x >> 5) ? bi[threadIdx.x] : 0xffffffffu;
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
-            const unsigned oi = __shfl_xor_sync(0xffffffffu, idx, o);
-            if (ob > best || (ob == best && oi < idx)) { best = ob; idx = oi; }
-        }
-        if (threadIdx.x == 0) out[0] = (int)idx;
-    }
-}
-
 // Greedy acceptance after verifying token[0..=k] (anchor + k drafts) at positions pos[0]..:
 // j = leading drafts equal to the target's picks; emits out = [j + 1, d_1..d_j, g_j];
 // token[0] = g_j (the next anchor); info = [n, j, n + j + 1]; pos[0] = n + j + 1. One thread.

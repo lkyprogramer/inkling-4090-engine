@@ -132,7 +132,7 @@ pub struct Gemv {
     /// Q4-14b: `astral_gemv_nvfp4_grouped` and whether [`Gemv::launch_ids_grouped`] uses it ([`Gemv::set_moe_group`]).
     grouped: Function,
     moe_group: bool,
-    /// Q4-14c: `astral_moe_sort_slots`, `astral_gemv_nvfp4_sorted` and whether the MoE uses them ([`Gemv::set_moe_sort`]).
+    /// Q4-14c: `astral_moe_sort_slots`, `astral_gemv_nvfp4_sorted` and whether the MoE uses them (`ASTRAL_MOE_SORT`, [`Gemv::moe_sort`]).
     sort_slots: Function,
     sorted: Function,
     /// Q4-17Q H2b step 1: `astral_gemv_<iq>_grouped` / `_sorted` in [`GemvType`]'s IQ order (bits of `astral_gemv_<iq>`).
@@ -198,8 +198,6 @@ pub struct Gemv {
     s8_lwn_fn: Function,
     s8_lw: u8,
     dense_s8: bool,
-    /// Q4-21 diagnostic: `astral_bench_mma` ([`Gemv::bench_mma`]).
-    bench_mma_fn: Function,
     s8_ws: std::sync::Mutex<Option<(QAct, usize)>>,
     /// Q4-21 (`ASTRAL_Q4_MIX_Q`): counts the fills of `s8_ws`, so that [`Gemv::launch_s8_filled`] can tell its fill was not replaced.
     s8_fills: std::sync::atomic::AtomicU64,
@@ -467,7 +465,6 @@ impl Gemv {
             },
             s8_sc: matches!(astral_core::settings::var("ASTRAL_Q4_S8_SC").as_deref(), Ok("1")),
             dense_s8: false,
-            bench_mma_fn: f("astral_bench_mma")?,
             s8_ws: std::sync::Mutex::new(None),
             s8_fills: std::sync::atomic::AtomicU64::new(0),
             hc_mix_mma_q: [f("astral_q4_hc_mix_mma_q")?, f("astral_q4_hc_mix_mma2q")?, f("astral_q4_hc_mix_mma_nq")?, f("astral_q4_hc_mix_mma2nq")?],
@@ -590,13 +587,8 @@ impl Gemv {
         self.moe_group
     }
 
-    /// Q4-14c: with `on` (the default; `ASTRAL_MOE_SORT=0` turns it off) the caller routes long launches through
-    /// [`Gemv::sort_slots`] and [`Gemv::launch_sorted`]. Only the time changes.
-    pub fn set_moe_sort(&mut self, on: bool) {
-        self.moe_sort = on;
-    }
-
-    /// The [`Gemv::set_moe_sort`] setting.
+    /// Q4-14c: whether the caller routes long launches through [`Gemv::sort_slots`] and [`Gemv::launch_sorted`]
+    /// (default on; `ASTRAL_MOE_SORT=0` turns it off). Only the time changes.
     pub fn moe_sort(&self) -> bool {
         self.moe_sort
     }

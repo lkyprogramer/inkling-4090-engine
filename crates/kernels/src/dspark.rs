@@ -75,7 +75,6 @@ pub struct DsparkOps {
     swiglu_q8: Function,
     markov_in: Function,
     markov_gate: Function,
-    add_argmax: Function,
     accept: Function,
     conv_commit: Function,
     rowmax_part: Function,
@@ -108,7 +107,6 @@ impl DsparkOps {
             swiglu_q8: f("astral_dsp_swiglu_q8")?,
             markov_in: f("astral_dsp_markov_in")?,
             markov_gate: f("astral_dsp_markov_gate")?,
-            add_argmax: f("astral_dsp_add_argmax")?,
             accept: f("astral_dsp_accept")?,
             conv_commit: f("astral_dsp_conv_commit")?,
             rowmax_part: f("astral_dsp_rowmax_part")?,
@@ -352,16 +350,6 @@ impl DsparkOps {
         let (mut pr, mut pc, mut pf, mut pb, mut ps, mut fi) = (raw.dptr(), ch.dptr(), cf.dptr(), bias.dptr(), state.dptr(), first as u32);
         let mut p = [param(&mut pr), param(&mut pc), param(&mut pf), param(&mut pb), param(&mut ps), param(&mut fi), param(&mut pq), param(&mut pd)];
         Self::go(&self.markov_gate, s, LaunchConfig { grid: (1, 1, 1), block: (rank, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-
-    /// `out[0] = argmax(y + base + fb)` over the first `n` values.
-    pub fn add_argmax(&self, s: &Stream, y: &dyn Dev<f32>, base: &dyn Dev<f32>, fb: &dyn Dev<f32>, n: u32, out: DevIndex) -> Result<()> {
-        for (what, b) in [("y", y), ("base", base), ("fb", fb)] {
-            need(what, b.dlen(), n as usize)?;
-        }
-        let (mut py, mut pb, mut pf, mut nn, mut po) = (y.dptr(), base.dptr(), fb.dptr(), n, out.ptr + 4 * out.idx as u64);
-        let mut p = [param(&mut py), param(&mut pb), param(&mut pf), param(&mut nn), param(&mut po)];
-        Self::go(&self.add_argmax, s, LaunchConfig { grid: (1, 1, 1), block: (1024, 1, 1), shared_mem_bytes: 0 }, &mut p)
     }
 
     /// Greedy acceptance of `k` drafts (`token[1..=k]`) against the target's picks `next_all`;

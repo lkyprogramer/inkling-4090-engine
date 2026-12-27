@@ -277,6 +277,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_SELFTEST_ONLY", Text),
     ("ASTRAL_SGEMM2", Flag),
     ("ASTRAL_SHARED_ROWS", Set),
+    ("ASTRAL_SHUTDOWN_TIMEOUT_SECONDS", Num(1, ANY)),
     ("ASTRAL_SIDE_BF16", Set),
     ("ASTRAL_SIM_SEEDS", Num(1, ANY)),
     ("ASTRAL_SMALL_DP4A", Set),
@@ -314,6 +315,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_TRACE_PREFILL", Set),
     ("ASTRAL_TRACE_SPARSE", Set),
     ("ASTRAL_TRACE_VALIDATE", Text),
+    ("ASTRAL_TRUST_AUTH_CLIENT_KEY", Flag),
     ("ASTRAL_WARM_PREFILL", Text),
     ("ASTRAL_WGMMA1", Set),
 ];
@@ -604,7 +606,7 @@ fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
     let asks = |n: &str| on(n) && !(n == "ASTRAL_Q4_SESSIONS" && get(n).is_some_and(|v| v == "1"));
     bad.extend(NEEDS.iter().filter(|(n, needed)| asks(n) && !asks(needed)).map(|(n, needed)| format!("{n} does nothing without {needed}")));
     if get("ASTRAL_Q4_HEAD").is_some_and(|v| v == "hybrid") && get("ASTRAL_Q4_DRAFT_VOCAB").is_none_or(|v| v.is_empty()) {
-        bad.push("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB".into());
+        bad.push("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (build one with `astral build-draft-vocab`, or set ASTRAL_Q4_HEAD=nvfp4)".into());
     }
     if on("ASTRAL_Q4_HC_Q8") && on("ASTRAL_Q4_PF_F16S") {
         bad.push("ASTRAL_Q4_HC_Q8=1 requires ASTRAL_Q4_PF_F16S=0".into());
@@ -725,7 +727,8 @@ mod tests {
     fn head_and_stream_dependencies_follow_overrides() {
         let p = Some(preset("qwen4-rtx4090@1").unwrap());
         let mut vars = env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_OVERLAY", "/")]);
-        assert!(problems(&vars, p).iter().any(|e| e.contains("DRAFT_VOCAB")));
+        let missing = problems(&vars, p);
+        assert!(missing.iter().any(|e| e.contains("DRAFT_VOCAB") && e.contains("astral build-draft-vocab") && e.contains("ASTRAL_Q4_HEAD=nvfp4")));
         for head in ["dense", "nvfp4"] {
             vars.push(("ASTRAL_Q4_HEAD".into(), head.into()));
             assert!(problems(&vars, p).is_empty());

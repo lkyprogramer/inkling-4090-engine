@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Synthetic Minds LTD
-//! A minimal HTTP/1.1 layer on `std::net`: one request per connection (`Connection: close`),
-//! `Content-Length` bodies, plain responses and Server-Sent Events.
+//! A minimal HTTP/1.1 layer on `std::net`: `Content-Length` and `Transfer-Encoding: chunked` bodies,
+//! `Expect: 100-continue`, bounded persistent connections (`Connection: keep-alive`), plain responses
+//! and Server-Sent Events.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -14,11 +15,15 @@ pub struct Request {
     pub origin: Option<String>,
     pub host: Option<String>,
     pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub keep_alive: bool,
     /// Q4-25: the scheduling headers kept (at most 64 characters each): `x-astral-priority` and Codex's `x-openai-subagent`.
     pub priority: Option<String>,
     pub subagent: Option<String>,
     /// A hash of the `Authorization` header, to tell clients apart; the header itself is not kept.
     pub client: Option<u64>,
+    /// Optional client-supplied `x-request-id` header (sanitized and capped at 64 chars).
+    pub request_id: Option<String>,
 }
 
 /// Limits of a request's head: the bytes of one line, the header lines and the bytes of all lines.
@@ -95,29 +100,119 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
 /// Reads one request with separate deadlines for the request head (request line and headers)
 /// and for the body once valid headers finish.
 pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration, body_time: Duration) -> Result<Option<Request>, ReadError> {
-    let whole = read_request_admitted(stream, head_time, body_time, crate::limits::MAX_BODY, |_| Ok(()))?;
+    let mut pending = Vec::new();
+    let whole = read_request_buffered(stream, &mut pending, head_time, body_time, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(()))?;
     Ok(whole.map(|(req, ())| req))
 }
 
-/// [`read_request_with_timeouts`] with bodies of at most `max_body` bytes. Once the head is in, `admit` gets the body's length and
-/// gives what the request holds from then on, or refuses it before any of the body is read.
-pub(crate) fn read_request_admitted<G>(
+/// Reads a single strict CRLF-terminated line while updating the body read deadline before each refill.
+fn chunk_line<R: BufRead>(r: &mut R, max_len: usize, too_large: (u16, &'static str), mut set_deadline: impl FnMut(&mut R)) -> Result<(Vec<u8>, usize), ReadError> {
+    let mut line = Vec::new();
+    loop {
+        set_deadline(r);
+        let avail = match r.fill_buf() {
+            Ok([]) => return Err(ReadError::Refused(400, "the chunked body is cut off")),
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len() + take > max_len {
+                return Err(ReadError::Refused(too_large.0, too_large.1));
+            }
+            line.extend_from_slice(&avail[..take]);
+            r.consume(take);
+            break;
+        }
+        let n = avail.len();
+        if line.len() + n > max_len {
+            return Err(ReadError::Refused(too_large.0, too_large.1));
+        }
+        line.extend_from_slice(avail);
+        r.consume(n);
+    }
+    let total = line.len();
+    if total < 2 || line[total - 2] != b'\r' || line[total - 1] != b'\n' {
+        return Err(ReadError::Refused(400, "malformed chunk CRLF"));
+    }
+    line.truncate(total - 2);
+    Ok((line, total))
+}
+
+/// Parses a strict RFC 9112 chunk-size line (`1*HEXDIG [ chunk-ext ]`, no leading whitespace).
+fn parse_chunk_size(line: &[u8]) -> Result<usize, ReadError> {
+    let size_bytes = match line.iter().position(|&b| b == b';') {
+        Some(semi) => {
+            let mut s = &line[..semi];
+            while let Some(&last) = s.last() {
+                if last == b' ' || last == b'\t' {
+                    s = &s[..s.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            s
+        }
+        None => line,
+    };
+    if size_bytes.is_empty() || !size_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ReadError::Refused(400, "bad chunk size"));
+    }
+    let s = std::str::from_utf8(size_bytes).map_err(|_| ReadError::Refused(400, "bad chunk size"))?;
+    usize::from_str_radix(s, 16).map_err(|_| ReadError::Refused(400, "bad chunk size"))
+}
+
+/// Reads `exact` bytes into `dst` while updating the body read deadline before each refill.
+fn read_exact_timed<R: BufRead>(r: &mut R, dst: &mut Vec<u8>, mut remaining: usize, eof_msg: &'static str, mut set_deadline: impl FnMut(&mut R, usize)) -> Result<(), ReadError> {
+    while remaining > 0 {
+        set_deadline(r, dst.len());
+        let n = match r.fill_buf() {
+            Ok([]) => return Err(ReadError::Refused(400, eof_msg)),
+            Ok(b) => {
+                let n = b.len().min(remaining);
+                dst.extend_from_slice(&b[..n]);
+                n
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        r.consume(n);
+        remaining -= n;
+    }
+    Ok(())
+}
+
+/// [`read_request_with_timeouts`] with bodies of at most `max_body` bytes and carry-over buffer `pending`
+/// for persistent connections. Once the head is in, `admit` receives `Some(len)` for `Content-Length`
+/// or `None` for `Transfer-Encoding: chunked`, and `grow` reserves incremental chunk bytes.
+pub(crate) fn read_request_buffered<G>(
     stream: &TcpStream,
+    pending: &mut Vec<u8>,
     head_time: Duration,
     body_time: Duration,
     max_body: usize,
-    admit: impl FnOnce(usize) -> Result<G, ReadError>,
+    admit: impl FnOnce(Option<usize>) -> Result<G, ReadError>,
+    mut grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
 ) -> Result<Option<(Request, G)>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
-    let mut r = BufReader::new(Timed { stream, until: Instant::now() + head_time });
+    let mut r = BufReader::new(Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time }));
     let mut room = MAX_HEAD;
     let Some(line) = head_line(&mut r, &mut room)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return refused(400, "bad request line") };
+    let version = parts.next().unwrap_or("HTTP/1.1");
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len: Option<usize> = None;
-    let (mut origin, mut content_type, mut host) = (None, None, None);
-    let (mut priority, mut subagent, mut client) = (None, None, None);
+    let mut saw_te = false;
+    let mut chunked = false;
+    let mut unsupported_te = false;
+    let mut expect_continue = false;
+    let mut expect_bad = false;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let (mut origin, mut content_type, mut content_encoding, mut host) = (None, None, None::<String>, None);
+    let (mut priority, mut subagent, mut client, mut request_id) = (None, None, None, None);
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
     loop {
@@ -143,7 +238,44 @@ pub(crate) fn read_request_admitted<G>(
             }
             len = Some(n);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
-            return refused(501, "transfer-encoding is not supported: send the body with a content-length");
+            saw_te = true;
+            let mut any = false;
+            for token in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                any = true;
+                if token.eq_ignore_ascii_case("chunked") {
+                    if chunked {
+                        return refused(400, "duplicate chunked transfer-encoding");
+                    }
+                    chunked = true;
+                } else {
+                    unsupported_te = true;
+                }
+            }
+            if !any {
+                return refused(400, "bad transfer-encoding");
+            }
+        } else if k.eq_ignore_ascii_case("expect") {
+            if v.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                expect_bad = true;
+            }
+        } else if k.eq_ignore_ascii_case("content-encoding") {
+            match &mut content_encoding {
+                Some(existing) => {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                }
+                None => content_encoding = Some(v.to_string()),
+            }
+        } else if k.eq_ignore_ascii_case("connection") {
+            for token in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if token.eq_ignore_ascii_case("close") {
+                    conn_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
         } else if k.eq_ignore_ascii_case("origin") {
             origin = Some(v.to_string());
         } else if k.eq_ignore_ascii_case("host") {
@@ -158,33 +290,114 @@ pub(crate) fn read_request_admitted<G>(
             subagent = Some(keep(v));
         } else if k.eq_ignore_ascii_case("authorization") {
             client = Some(client_key(v));
+        } else if k.eq_ignore_ascii_case("x-request-id") {
+            let cleaned: String = v.chars().filter(|c| !c.is_control()).take(64).collect();
+            if !cleaned.is_empty() {
+                request_id = Some(cleaned);
+            }
         }
     }
-    let len = len.unwrap_or(0);
-    if len > max_body {
-        return refused(413, "request body too large");
+    // RFC 9112 6.3: reject conflicting Transfer-Encoding and Content-Length to prevent request smuggling.
+    if saw_te && len.is_some() {
+        return refused(400, "request cannot have both Content-Length and Transfer-Encoding");
     }
-    let held = admit(len)?;
+    if unsupported_te {
+        return refused(501, "unsupported transfer-encoding: only chunked is supported");
+    }
+    if expect_bad {
+        return refused(417, "expectation failed: only 100-continue is supported");
+    }
+    let keep_alive = !conn_close && (version.eq_ignore_ascii_case("HTTP/1.1") || (version.eq_ignore_ascii_case("HTTP/1.0") && conn_keep_alive));
+    let mut held = if chunked {
+        admit(None)?
+    } else {
+        let len = len.unwrap_or(0);
+        if len > max_body {
+            return refused(413, "request body too large");
+        }
+        admit(Some(len))?
+    };
+    if expect_continue {
+        send(stream, b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
     // Valid headers finished: from the short head deadline to the body's, which a body slower than BODY_RATE meets early.
     let start = Instant::now();
-    // The buffer grows with what arrives, not with what the header claims.
-    let mut body = Vec::with_capacity(len.min(1 << 20));
-    while body.len() < len {
-        r.get_mut().until = start + body_time.min(slowest(body.len()));
-        let n = match r.fill_buf() {
-            Ok([]) => return refused(400, "the request body is cut off"),
-            Ok(b) => {
-                let n = b.len().min(len - body.len());
-                body.extend_from_slice(&b[..n]);
-                n
+    let body = if chunked {
+        let mut body = Vec::new();
+        loop {
+            let got = body.len();
+            let (size_line, _) = chunk_line(&mut r, MAX_LINE, (400, "chunk size line too large"), |reader| {
+                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+            })?;
+            let chunk_size = parse_chunk_size(&size_line)?;
+            if chunk_size == 0 {
+                let mut trailer_lines = 0usize;
+                let mut trailer_room = MAX_HEAD;
+                loop {
+                    let cap = MAX_LINE.min(trailer_room);
+                    let got = body.len();
+                    let (tline, raw_len) = chunk_line(&mut r, cap, (431, "request trailers too large"), |reader| {
+                        reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+                    })?;
+                    trailer_room -= raw_len;
+                    if tline.is_empty() {
+                        break;
+                    }
+                    trailer_lines += 1;
+                    if trailer_lines > MAX_HEADERS {
+                        return refused(431, "too many request trailers");
+                    }
+                }
+                break;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        r.consume(n);
+            if body.len().checked_add(chunk_size).is_none_or(|total| total > max_body) {
+                return refused(413, "request body too large");
+            }
+            grow(&mut held, chunk_size)?;
+            read_exact_timed(&mut r, &mut body, chunk_size, "the chunked body is cut off", |reader, got| {
+                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+            })?;
+            let mut crlf = Vec::with_capacity(2);
+            let got_after = body.len();
+            read_exact_timed(&mut r, &mut crlf, 2, "the chunked body is cut off", |reader, _| {
+                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got_after));
+            })?;
+            if crlf != b"\r\n" {
+                return refused(400, "malformed chunk CRLF");
+            }
+        }
+        body
+    } else {
+        let len = len.unwrap_or(0);
+        // The buffer grows with what arrives, not with what the header claims.
+        let mut body = Vec::with_capacity(len.min(1 << 20));
+        while body.len() < len {
+            r.get_mut().get_mut().1.until = start + body_time.min(slowest(body.len()));
+            let n = match r.fill_buf() {
+                Ok([]) => return refused(400, "the request body is cut off"),
+                Ok(b) => {
+                    let n = b.len().min(len - body.len());
+                    body.extend_from_slice(&b[..n]);
+                    n
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            r.consume(n);
+        }
+        body
+    };
+    let buf_rest = r.buffer().to_vec();
+    let (cursor, _) = r.into_inner().into_inner();
+    let pos = cursor.position() as usize;
+    let cur_inner = cursor.into_inner();
+    pending.clear();
+    pending.extend_from_slice(&buf_rest);
+    if pos < cur_inner.len() {
+        pending.extend_from_slice(&cur_inner[pos..]);
     }
     stream.set_read_timeout(None)?;
-    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, priority, subagent, client }, held)))
+    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, content_encoding, keep_alive, priority, subagent, client, request_id }, held)))
 }
 
 /// The longest the first `got` bytes of a body may have taken when the next ones come.
@@ -200,13 +413,13 @@ pub(crate) fn client_key(v: impl std::hash::Hash) -> u64 {
 
 /// The server owns blocking streams. A blocking write can make steady partial progress
 /// inside a single syscall for longer than SO_SNDTIMEO, so never begin one on a deadline.
-fn send(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<()> {
     send_parts(stream, &[bytes])
 }
 
-fn send_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
+fn send_parts(stream: &TcpStream, parts: &[&[u8]]) -> io::Result<()> {
     let Some(limit) = stream.write_timeout()? else {
-        return parts.iter().try_for_each(|part| stream.write_all(part));
+        return parts.iter().try_for_each(|part| (&*stream).write_all(part));
     };
     let start = Instant::now();
     stream.set_nonblocking(true)?;
@@ -215,7 +428,7 @@ fn send_parts(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
     result
 }
 
-fn write_parts(stream: &mut TcpStream, parts: &[&[u8]], start: Instant, limit: Duration, mut stalled: impl FnMut()) -> io::Result<()> {
+fn write_parts(stream: &TcpStream, parts: &[&[u8]], start: Instant, limit: Duration, mut stalled: impl FnMut()) -> io::Result<()> {
     parts.iter().try_for_each(|part| {
         let mut rest = *part;
         while !rest.is_empty() {
@@ -223,7 +436,7 @@ fn write_parts(stream: &mut TcpStream, parts: &[&[u8]], start: Instant, limit: D
             if left.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            match stream.write(rest) {
+            match (&*stream).write(rest) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     rest = &rest[n..];
@@ -326,7 +539,7 @@ impl PendingResponse {
     }
 
     fn client_disconnected(&mut self, stream: &mut TcpStream) -> bool {
-        self.check(stream, false, send)
+        self.check(stream, false, |s, b| send(s, b))
     }
 
     fn check(&mut self, stream: &mut TcpStream, nonblocking: bool, probe_write: impl FnOnce(&mut TcpStream, &[u8]) -> io::Result<()>) -> bool {
@@ -339,12 +552,18 @@ impl PendingResponse {
         if !nonblocking && stream.set_nonblocking(true).is_err() {
             return true;
         }
-        // Bytes after the request are dropped: left unread, they would hide the end of the stream.
-        let mut buf = [0; 1024];
-        let result = loop {
-            match stream.read(&mut buf) {
-                Ok(n) if n > 0 && self.extra <= MAX_EXTRA => self.extra += n,
-                r => break r,
+        // A later HTTP request may arrive while generation is pending. Leave it for the buffered reader.
+        let reusable = !self.streaming && RESPONSE.get().keep_alive;
+        let result = if reusable {
+            stream.peek(&mut [0; 1])
+        } else {
+            // On a closing connection discard trailing bytes so they cannot hide EOF.
+            let mut buf = [0; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 && self.extra <= MAX_EXTRA => self.extra += n,
+                    r => break r,
+                }
             }
         };
         if !nonblocking && stream.set_nonblocking(false).is_err() {
@@ -358,14 +577,21 @@ impl PendingResponse {
                 let probe = if self.streaming { b":\n\n".as_slice() } else { STATUS_PREFIX.as_bytes() };
                 probe_write(stream, probe).is_err()
             }
-            Ok(_) => true,
+            Ok(_) => !reusable,
             Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
         }
     }
 
     pub(crate) fn respond_json(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> io::Result<()> {
-        let extra = cors_headers(self.cors_origin.as_deref());
-        write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming, &extra)
+        self.respond_json_with_retry(stream, status, value, None)
+    }
+
+    pub(crate) fn respond_json_with_retry(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value, retry_after: Option<u32>) -> io::Result<()> {
+        let extra = extra_headers(self.cors_origin.as_deref(), retry_after);
+        if self.streaming || self.saw_eof || self.extra != 0 {
+            RESPONSE.set(ResponseOptions { keep_alive: false, ..RESPONSE.get() });
+        }
+        write_response(stream, status, "application/json", value.to_string().as_bytes(), false, self.saw_eof && !self.streaming, &extra)
     }
 }
 
@@ -378,6 +604,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -394,26 +621,73 @@ fn cors_headers(cors_origin: Option<&str>) -> String {
     }
 }
 
+fn extra_headers(cors_origin: Option<&str>, retry_after: Option<u32>) -> String {
+    let mut extra = cors_headers(cors_origin);
+    if let Some(secs) = retry_after {
+        use std::fmt::Write;
+        let _ = write!(extra, "Retry-After: {secs}\r\n");
+    }
+    extra
+}
+
 pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-    write_response(stream, status, content_type, body, false, "")
+    write_response(stream, status, content_type, body, false, false, "")
 }
 
 pub(crate) fn respond_with_cors(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], cors_origin: Option<&str>) -> io::Result<()> {
+    respond_opt_body(stream, status, content_type, body, cors_origin, false)
+}
+
+pub(crate) fn respond_opt_body(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
     let extra = cors_headers(cors_origin);
-    write_response(stream, status, content_type, body, false, &extra)
+    write_response(stream, status, content_type, body, head_only, false, &extra)
 }
 
 pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io::Result<()> {
     let extra = format!(
-        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
+        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
     );
-    write_response(stream, 200, "text/plain", b"", false, &extra)
+    write_response(stream, 200, "text/plain", b"", false, false, &extra)
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
+// A connection is served synchronously by one HTTP thread. Limit the options to one
+// dispatch, including error replies, and only reuse the socket after a complete write.
+#[derive(Clone, Copy)]
+struct ResponseOptions {
+    head_only: bool,
+    keep_alive: bool,
+    reusable: bool,
+}
+
+thread_local! {
+    static RESPONSE: std::cell::Cell<ResponseOptions> = const { std::cell::Cell::new(ResponseOptions { head_only: false, keep_alive: false, reusable: false }) };
+}
+
+pub(crate) fn with_response_options<T>(head_only: bool, keep_alive: bool, dispatch: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(ResponseOptions);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RESPONSE.set(self.0);
+        }
+    }
+    let _restore = Restore(RESPONSE.replace(ResponseOptions { head_only, keep_alive, reusable: false }));
+    let result = dispatch();
+    (result, RESPONSE.get().reusable)
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool, prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
+    let options = RESPONSE.get();
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
-    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n", reason(status), body.len());
-    send_parts(stream, &[head.as_bytes(), body])
+    let reusable = options.keep_alive && status < 400 && !prefix_sent;
+    let conn = if reusable { "keep-alive" } else { "close" };
+    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n{extra_headers}\r\n", reason(status), body.len());
+    if head_only || options.head_only {
+        send(stream, head.as_bytes())?;
+    } else {
+        send_parts(stream, &[head.as_bytes(), body])?;
+    }
+    RESPONSE.set(ResponseOptions { reusable, ..options });
+    Ok(())
 }
 
 pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) -> io::Result<()> {
@@ -421,27 +695,47 @@ pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) 
 }
 
 pub(crate) fn respond_json_with_cors(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>) -> io::Result<()> {
-    respond_with_cors(stream, status, "application/json", v.to_string().as_bytes(), cors_origin)
+    respond_json_opt_body(stream, status, v, cors_origin, false)
+}
+
+pub(crate) fn respond_json_with_headers(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>, retry_after: Option<u32>, head_only: bool) -> io::Result<()> {
+    let extra = extra_headers(cors_origin, retry_after);
+    write_response(stream, status, "application/json", v.to_string().as_bytes(), head_only, false, &extra)
+}
+
+pub(crate) fn respond_json_opt_body(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    respond_json_with_headers(stream, status, v, cors_origin, None, head_only)
 }
 
 /// SSE keepalive interval for long prefills and queued waits.
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
-/// OpenAI-style error body.
-fn error_body(status: u16, msg: &str) -> serde_json::Value {
-    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
-    let code = match status {
+/// Default OpenAI-style error code for an HTTP status.
+pub(crate) fn error_code_for_status(status: u16) -> &'static str {
+    match status {
         400 => "invalid_request",
         404 => "not_found",
         405 => "method_not_allowed",
         413 => "request_too_large",
+        415 => "unsupported_media_type",
+        417 => "expectation_failed",
         431 => "request_header_fields_too_large",
         501 => "not_implemented",
         503 => "server_is_overloaded",
         _ if status >= 500 => "server_error",
         _ => "invalid_request",
-    };
+    }
+}
+
+/// OpenAI-style error body with an explicit error code.
+fn error_body_with_code(status: u16, code: &str, msg: &str) -> serde_json::Value {
+    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
     serde_json::json!({ "error": { "message": msg, "type": kind, "param": serde_json::Value::Null, "code": code } })
+}
+
+/// OpenAI-style error body.
+fn error_body(status: u16, msg: &str) -> serde_json::Value {
+    error_body_with_code(status, error_code_for_status(status), msg)
 }
 
 pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
@@ -449,7 +743,43 @@ pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Resu
 }
 
 pub(crate) fn respond_error_with_cors(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>) -> io::Result<()> {
-    respond_json_with_cors(stream, status, &error_body(status, msg), cors_origin)
+    respond_error_opt_body(stream, status, msg, cors_origin, false)
+}
+
+pub(crate) fn respond_error_typed(stream: &mut TcpStream, status: u16, code: &str, msg: &str, cors_origin: Option<&str>, retry_after: Option<u32>) -> io::Result<()> {
+    respond_json_with_headers(stream, status, &error_body_with_code(status, code, msg), cors_origin, retry_after, false)
+}
+
+/// Best-effort non-blocking 503 overload response with `Retry-After`, safe to call on the accepting thread.
+pub(crate) fn write_busy_nonblocking(stream: &mut TcpStream, retry_after: u32, msg: &str) {
+    let body = error_body_with_code(503, "server_is_overloaded", msg).to_string();
+    let wire = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n{body}", body.len());
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut rest = wire.as_bytes();
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => break,
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut drain = [0u8; 4096];
+    let _ = stream.read(&mut drain);
+}
+
+pub(crate) fn respond_error_opt_body(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    respond_json_opt_body(stream, status, &error_body(status, msg), cors_origin, head_only)
+}
+
+pub(crate) fn respond_method_not_allowed(stream: &mut TcpStream, allow: &[&str], cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    let mut extra = format!("Allow: {}\r\n", allow.join(", "));
+    extra.push_str(&cors_headers(cors_origin));
+    let body = error_body(405, "method not allowed").to_string();
+    write_response(stream, 405, "application/json", body.as_bytes(), head_only, false, &extra)
 }
 
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
@@ -576,7 +906,9 @@ mod tests {
             ("empty length", "POST / HTTP/1.1\r\nContent-Length:\r\n\r\nabc", 400),
             ("two lengths", "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", 400),
             ("short body", "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabc", 400),
-            ("chunked", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 501),
+            ("unsupported transfer-encoding", "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", 501),
+            ("chunked with content-length", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", 400),
+            ("unsupported expect", "POST / HTTP/1.1\r\nExpect: something-else\r\nContent-Length: 0\r\n\r\n", 417),
             ("large body", "POST / HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n", 413),
         ] {
             assert_eq!(status(head.as_bytes()), Some(want), "{name}");
@@ -657,6 +989,42 @@ mod tests {
     }
 
     #[test]
+    fn chunk_deadline_advances_with_each_refill_and_stays_capped() {
+        let mut reader = BufReader::with_capacity(2, Cursor::new(b"abcdef\r\n"));
+        let mut body = Vec::new();
+        let mut deadlines = Vec::new();
+        let limit = slowest(3);
+        read_exact_timed(&mut reader, &mut body, 6, "short chunk", |_, got| deadlines.push(limit.min(slowest(got)))).unwrap();
+        assert_eq!(deadlines, [BODY_GRACE, slowest(2), limit]);
+        assert_eq!(body, b"abcdef");
+        assert_eq!(reader.fill_buf().unwrap(), b"\r\n");
+    }
+
+    #[test]
+    fn pending_keep_alive_response_preserves_the_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(2);
+        server.set_read_timeout(Some(timeout)).unwrap();
+        let body = "x".repeat(3 * MAX_EXTRA);
+        let (_, reusable) = with_response_options(false, true, || {
+            let mut pending = PendingResponse::new(false, None);
+            // This request arrives after the initial read, so none of its bytes are in the parser's buffer.
+            write!(client, "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            assert_eq!(server.peek(&mut [0; 1]).unwrap(), 1);
+            for _ in 0..2 {
+                assert!(!pending.client_disconnected(&mut server));
+            }
+            pending.respond_json(&mut server, 200, &serde_json::json!({})).unwrap();
+        });
+        assert!(reusable);
+        let next = read_request_with_timeouts(&server, timeout, timeout).unwrap().unwrap();
+        assert_eq!(next.path, "/tokenize");
+        assert_eq!(next.body, body.as_bytes());
+    }
+
+    #[test]
     fn bytes_after_the_request_do_not_hide_a_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let connect = || {
@@ -713,7 +1081,7 @@ mod tests {
         still_blocking(&server);
         let body = vec![0; 32 << 20];
         let start = Instant::now();
-        assert_eq!(send(&mut server, &body).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(send(&server, &body).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(server.write_timeout().unwrap(), timeout);
         still_blocking(&server);
@@ -838,5 +1206,156 @@ mod tests {
             assert!(Instant::now() < deadline, "did not detect dropped client");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn chunked_bodies_are_decoded_strictly() {
+        // Valid single chunk, multi-chunk (mixed hex case), chunk extensions, trailers, and empty chunked body.
+        let req = read(b"POST /v1/completions HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n").unwrap().unwrap();
+        assert_eq!(req.body, b"hello world");
+
+        let req = read(b"POST /v1/completions HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: CHUNKED\r\n\r\na\r\n0123456789\r\nA\r\nabcdefghij\r\n0\r\n\r\n").unwrap().unwrap();
+        assert_eq!(req.body, b"0123456789abcdefghij");
+
+        let req = read(b"POST /v1/completions HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").unwrap().unwrap();
+        assert!(req.body.is_empty());
+
+        // Malformed chunked framing and anti-smuggling cases.
+        for (name, wire, want) in [
+            ("non-hex size", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n", 400),
+            ("leading space in size", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", 400),
+            ("empty size line", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", 400),
+            ("overflow size", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n", 400),
+            ("bare LF after size", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n", 400),
+            ("bare LF after data", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\n0\r\n\r\n", 400),
+            ("bad CRLF after data", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n", 400),
+            ("truncated data", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel", 400),
+            ("truncated trailers", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: 1\r\n", 400),
+            ("duplicate chunked", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", 400),
+            ("empty transfer-encoding", "POST / HTTP/1.1\r\nTransfer-Encoding: \r\n\r\n", 400),
+            ("TE + CL conflict (chunked)", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 400),
+            ("TE + CL conflict (gzip)", "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello", 400),
+            ("unsupported coding", "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", 501),
+        ] {
+            assert_eq!(status(wire.as_bytes()), Some(want), "{name}");
+        }
+
+        // Chunked body exceeding max_body is rejected with 413.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = client.write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n5\r\nefghi\r\n0\r\n\r\n");
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            client
+        });
+        let mut pending = Vec::new();
+        let err = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, 8, |_| Ok(()), |_, _| Ok(())).err().unwrap();
+        assert!(matches!(err, ReadError::Refused(413, _)), "{err:?}");
+        drop(server);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn expect_100_continue_writes_interim_response_before_body() {
+        for (name, head, body, want_body) in [
+            ("content-length", b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".as_slice(), b"hello".as_slice(), b"hello".as_slice()),
+            (
+                "chunked",
+                b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+                b"5\r\nhello\r\n0\r\n\r\n".as_slice(),
+                b"hello".as_slice(),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let sender = std::thread::spawn(move || {
+                client.write_all(head).unwrap();
+                let mut interim = [0u8; 25];
+                client.read_exact(&mut interim).unwrap();
+                assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n", "{name}");
+                client.write_all(body).unwrap();
+                client
+            });
+            let req = read_request_with_timeouts(&server, Duration::from_secs(2), Duration::from_secs(2)).unwrap().unwrap();
+            assert_eq!(req.body.as_slice(), want_body, "{name}");
+            drop(server);
+            sender.join().unwrap();
+        }
+
+        // Oversized request with Expect: 100-continue is refused with 413 without sending 100 Continue.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n").unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf);
+            buf
+        });
+        let mut pending = Vec::new();
+        let err = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, 10, |_| Ok(()), |_, _| Ok(())).err().unwrap();
+        assert!(matches!(err, ReadError::Refused(413, _)), "{err:?}");
+        drop(server);
+        assert!(sender.join().unwrap().is_empty(), "must not send 100 Continue on refused request");
+    }
+
+    #[test]
+    fn content_encoding_and_keep_alive_headers_are_parsed() {
+        let req = read(b"POST /v1/completions HTTP/1.1\r\nHost: a\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n").unwrap().unwrap();
+        assert_eq!(req.content_encoding.as_deref(), Some("gzip"));
+        assert!(req.keep_alive);
+
+        let req = read(b"GET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap().unwrap();
+        assert!(!req.keep_alive);
+
+        let req = read(b"GET /health HTTP/1.0\r\nHost: a\r\n\r\n").unwrap().unwrap();
+        assert!(!req.keep_alive);
+
+        let req = read(b"GET /health HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n").unwrap().unwrap();
+        assert!(req.keep_alive);
+    }
+
+    #[test]
+    fn request_options_reset_and_only_successful_writes_allow_reuse() {
+        let (wire, reuse) = with_response_options(true, true, || capture_response(|s| respond(s, 200, "text/plain", b"ok")));
+        assert!(reuse);
+        assert!(wire.contains("Connection: keep-alive\r\n"));
+        assert!(wire.ends_with("\r\n\r\n"));
+        let (err, reuse) = with_response_options(true, true, || capture_response(|s| respond_error_typed(s, 503, "server_is_overloaded", "busy", None, Some(1))));
+        assert!(!reuse);
+        assert!(err.contains("Retry-After: 1\r\n"));
+        assert!(err.ends_with("\r\n\r\n"));
+        let (_, reuse) = with_response_options(false, true, || ());
+        assert!(!reuse);
+        let wire = capture_response(|s| respond(s, 200, "text/plain", b"ok"));
+        assert!(wire.contains("Connection: close\r\n"));
+        assert!(wire.ends_with("\r\n\r\nok"));
+    }
+
+    #[test]
+    fn head_only_and_method_not_allowed_emit_exact_headers() {
+        let head_ok = capture_response(|s| respond_opt_body(s, 200, "text/plain", b"ready", None, true));
+        let (head, body) = head_ok.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Type: text/plain\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 5\r\n"), "{head}");
+        assert!(body.is_empty(), "{body}");
+
+        let err_405 = capture_response(|s| respond_method_not_allowed(s, &["GET", "HEAD"], Some("https://ui.example"), false));
+        let (head, body) = err_405.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
+        assert!(head.contains("\r\nAllow: GET, HEAD\r\n"), "{head}");
+        assert!(head.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{head}");
+        assert!(body.contains("\"method_not_allowed\""), "{body}");
+
+        let head_405 = capture_response(|s| respond_method_not_allowed(s, &["POST"], None, true));
+        let (head, body) = head_405.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
+        assert!(body.is_empty(), "{body}");
     }
 }

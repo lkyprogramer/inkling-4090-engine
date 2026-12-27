@@ -191,11 +191,6 @@ impl GemmMxfp4MmaF32 {
         Ok(Self { variants, chosen_f32, chosen_f16, sm_count: std::sync::OnceLock::new() })
     }
 
-    /// The variant used for f32 (`false`) or f16 (`true`) activations.
-    pub fn variant(&self, f16_activations: bool) -> MmaVariant {
-        self.variants[if f16_activations { self.chosen_f16 } else { self.chosen_f32 }].0
-    }
-
     /// Blocks per SM to aim for when choosing the K split. At 2 the kernel was latency-bound
     /// (14% achieved occupancy, ncu 2026-11-24); for the default variant a sweep of 4..16 on
     /// the H100 PCIe was best at 8 (performance is a sawtooth in this value because the split

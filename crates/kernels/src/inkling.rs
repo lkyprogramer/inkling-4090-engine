@@ -1021,7 +1021,6 @@ impl InklingOps {
     /// `bank_row = cur, cur = y` or `cur += y`. Follow with [`InklingOps::conv_state`].
     #[allow(clippy::too_many_arguments)]
     /// `hist` (verify passes): also stores the conv inputs `src` there (`[ntok][channels]`).
-    #[allow(clippy::too_many_arguments)]
     pub fn conv_res_par(
         &self,
         s: &Stream,

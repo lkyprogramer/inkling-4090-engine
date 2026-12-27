@@ -111,10 +111,17 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 以锁定生产预设启动 **Qwen4-35B-A3B**（`--ctx 206848 --tmax 4096`、VMM K/V 块池、多级会话驻留、DFlash2、Chat + Responses 双接口）：
 
-[按语料词频生成混合输出头必需的草稿词表](docs/getting_started/quickstart.zh-CN.md)。
+首次启动无需额外词表即可直接运行（未设置 `DRAFT_VOCAB` 时自动回退至 `ASTRAL_Q4_HEAD=nvfp4`）：
 
 ```bash
-MODELS=/path/to/models DRAFT_VOCAB=/path/to/ids.txt ./examples/qwen4_rtx4090_serve.sh
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+若要升级至实测 `hybrid` 混合输出头，可使用 `astral build-draft-vocab` 从语料生成草稿词表（详见[快速上手](docs/getting_started/quickstart.zh-CN.md)）：
+
+```bash
+./target/release/astral build-draft-vocab /path/to/models/qwen4-nvfp4 --input corpus.txt --out ids.txt
+MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 
 或从原生 safetensors 目录 / GGUF 文件启动 **Inkling 2 Mini**：

@@ -64,6 +64,51 @@ fn bf16_rows_q8_0_rejects_bad_widths() {
     assert!(out.is_empty());
 }
 
+#[test]
+fn parallel_split_plane_q8_0_matches_reference_across_modes_and_threads() {
+    let (n, k) = (19usize, 96usize);
+    let raw: Vec<u8> = (0..n)
+        .flat_map(|r| {
+            let row: Vec<f32> = (0..k).map(|c| if r == 7 && c < 32 { 0.0 } else { ((c * 13 + r * 29) % 53) as f32 * 0.27 - 6.9 }).collect();
+            bf16(&row)
+        })
+        .collect();
+
+    // Standard Q8_0 (max = 127) vs bf16_rows_q8_0 + repack_q8_0.
+    let mut ref_blocks = Vec::new();
+    bf16_rows_q8_0(&raw, k, &mut ref_blocks).unwrap();
+    let (want_qs, want_sc) = astral_quant::repack_q8_0(&ref_blocks).unwrap();
+    for threads in [1usize, 4, 7] {
+        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&raw, k, 127, threads).unwrap();
+        assert_eq!((qs, sc), (want_qs.clone(), want_sc.clone()), "q8 threads={threads}");
+    }
+
+    // Clamped modes (max = 31, max = 15) vs bf16_rows_q8_0_max + repack_q8_0, plus packed q6 parity.
+    for max in [31u8, 15] {
+        let mut ref_blocks = Vec::new();
+        super::bf16_rows_q8_0_max(&raw, k, max, &mut ref_blocks).unwrap();
+        let (want_qs, want_sc) = astral_quant::repack_q8_0(&ref_blocks).unwrap();
+        let want_q6 = astral_quant::pack_q6_rows_parallel(&want_qs, n, k, 1).unwrap();
+        for threads in [1usize, 4, 7] {
+            let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&raw, k, max, threads).unwrap();
+            assert_eq!((&qs, &sc), (&want_qs, &want_sc), "max={max} threads={threads}");
+            let got_q6 = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads).unwrap();
+            assert_eq!(got_q6, want_q6, "q6 max={max} threads={threads}");
+        }
+    }
+
+    // Stacked multi-tensor append via quantize_bf16_q8_0_planes_into matches Load::q8 stacking.
+    let split_row = 7usize;
+    let (part_a, part_b) = raw.split_at(split_row * k * 2);
+    let (mut qs, mut sc) = (vec![0u8; split_row * k], vec![0u8; split_row * (k / 16)]);
+    astral_quant::quantize_bf16_q8_0_planes_into(part_a, k, 127, 4, &mut qs, &mut sc).unwrap();
+    let (q0, s0) = (qs.len(), sc.len());
+    qs.resize(q0 + (n - split_row) * k, 0);
+    sc.resize(s0 + (n - split_row) * (k / 16), 0);
+    astral_quant::quantize_bf16_q8_0_planes_into(part_b, k, 127, 7, &mut qs[q0..], &mut sc[s0..]).unwrap();
+    assert_eq!((qs, sc), (want_qs, want_sc));
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
@@ -530,4 +575,158 @@ fn unpark_host_copies_does_not_call_checkpoint_or_load_checkpoint() {
     assert!(!body.contains(".checkpoint("), "unpark_host_copies must not call Session::checkpoint");
     assert!(!body.contains(".load_checkpoint("), "unpark_host_copies must not call Session::load_checkpoint");
     assert!(!body.contains(".synchronize("), "unpark_host_copies must not run extra stream synchronizations");
+}
+
+fn serial_read_range_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &super::SafetensorsSet, emb_name: &str) -> super::Result<Vec<u16>> {
+    let mut rows = vec![0u16; tokens.len() * h];
+    let mut b = vec![0u8; 2 * h];
+    for (i, &t) in tokens.iter().enumerate() {
+        if t >= vocab {
+            return Err(super::bad(format!("token {t} outside the vocabulary")));
+        }
+        set.read_range(emb_name, u64::from(t) * 2 * h as u64, &mut b)?;
+        for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(b.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*c);
+        }
+    }
+    Ok(rows)
+}
+
+#[test]
+fn gather_embed_rows_matches_serial_read_range_across_modes() {
+    let vocab = 1024u32;
+    let h = 64usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let mut raw = Vec::with_capacity(vocab as usize * 2 * h);
+    let mut s = 0x1234_5678_9abc_def0u64;
+    for _ in 0..(vocab as usize * h) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        raw.extend_from_slice(&((s >> 48) as u16).to_le_bytes());
+    }
+    let dir = temp_dir("embed-gather");
+    write_safetensors(&dir.0, &[(&emb_name, "BF16", vec![u64::from(vocab), h as u64], raw)]);
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+
+    // Cover empty, single-threaded (<= EMB_ROWS_PER_READER), and multi-threaded (> EMB_ROWS_PER_READER) lengths.
+    for len in [0usize, 1, 17, 256, 257, 1500] {
+        let tokens: Vec<u32> = (0..len).map(|i| ((i * 7919 + 13) % vocab as usize) as u32).collect();
+        let want = serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap();
+        let loc_1t = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 1).unwrap();
+        let loc_8t = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 8).unwrap();
+        let map_1t = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, Some(&maps), 1).unwrap();
+        let map_8t = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, Some(&maps), 8).unwrap();
+        assert_eq!(loc_1t, want, "located 1t mismatch at len {len}");
+        assert_eq!(loc_8t, want, "located 8t mismatch at len {len}");
+        assert_eq!(map_1t, want, "mapped 1t mismatch at len {len}");
+        assert_eq!(map_8t, want, "mapped 8t mismatch at len {len}");
+
+        // Verify BF16 -> f32 widening equivalence for the first token when non-empty.
+        if let Some(&tok) = tokens.first() {
+            let row = maps.row(maps.emb, tok as usize * 2 * h, 2 * h).unwrap();
+            let wide_map: Vec<u32> = row.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c)) << 16).collect();
+            let wide_want: Vec<u32> = want[..h].iter().map(|&u| u32::from(u) << 16).collect();
+            assert_eq!(wide_map, wide_want, "widened f32 mismatch at len {len}");
+        }
+    }
+}
+
+#[test]
+fn gather_embed_rows_rejects_out_of_vocab_tokens() {
+    let vocab = 64u32;
+    let h = 16usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let raw = vec![0u8; vocab as usize * 2 * h];
+    let dir = temp_dir("embed-oob");
+    write_safetensors(&dir.0, &[(&emb_name, "BF16", vec![u64::from(vocab), h as u64], raw)]);
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+
+    // Small slice (1 thread) and large slice (multi-thread threshold) with out-of-vocab token near the end.
+    for mut tokens in [vec![0, 5, vocab, 1], vec![1; 600]] {
+        if tokens.len() == 600 {
+            tokens[550] = vocab + 7;
+            tokens[590] = vocab + 99;
+        }
+        let want_err = serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap_err().to_string();
+        for (m, readers) in [(None, 1), (None, 8), (Some(&maps), 1), (Some(&maps), 8)] {
+            let err = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, m, readers).unwrap_err().to_string();
+            assert_eq!(err, want_err);
+        }
+    }
+}
+
+#[test]
+#[ignore = "creates a ~1 GiB temporary safetensors file to measure 32,768-token warm-cache speedup"]
+fn bench_prefill_embed_gather_32k() {
+    use std::io::Write;
+    let vocab = 248_320u32;
+    let h = 2_048usize;
+    let n_tokens = 32_768usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let total_bytes = vocab as usize * 2 * h;
+    let dir = temp_dir("embed-bench-32k");
+    let path = dir.0.join("model.safetensors");
+    {
+        let header = serde_json::json!({
+            emb_name.as_str(): { "dtype": "BF16", "shape": [vocab, h], "data_offsets": [0, total_bytes] }
+        });
+        let hb = serde_json::to_vec(&header).unwrap();
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&(hb.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hb).unwrap();
+        let chunk = vec![0x3cu8; 4 << 20];
+        let mut left = total_bytes;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            f.write_all(&chunk[..n]).unwrap();
+            left -= n;
+        }
+        f.flush().unwrap();
+    }
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+    let _ = maps.maps[maps.emb.0].populate(maps.emb.1, maps.emb.2);
+
+    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i.wrapping_mul(110_351_5245).wrapping_add(12_345)) % vocab as usize) as u32).collect();
+    // Warm up once and verify bitwise equivalence.
+    let ref_rows = serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap();
+    let loc_rows = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 8).unwrap();
+    let map_rows = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, Some(&maps), 8).unwrap();
+    assert_eq!(loc_rows, ref_rows);
+    assert_eq!(map_rows, ref_rows);
+
+    let iters = 5usize;
+    let _ = super::take_host_rows();
+    for _ in 0..iters {
+        let t0 = std::time::Instant::now();
+        let _ = std::hint::black_box(serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap());
+        super::record_host_rows(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    let (n_ser, total_ser, max_ser) = super::take_host_rows();
+
+    for _ in 0..iters {
+        let t0 = std::time::Instant::now();
+        let _ = std::hint::black_box(super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 8).unwrap());
+        super::record_host_rows(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    let (n_loc, total_loc, max_loc) = super::take_host_rows();
+
+    for _ in 0..iters {
+        let t0 = std::time::Instant::now();
+        let _ = std::hint::black_box(super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, Some(&maps), 8).unwrap());
+        super::record_host_rows(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    let (n_map, total_map, max_map) = super::take_host_rows();
+
+    let avg_ser = total_ser / n_ser as f64;
+    let avg_loc = total_loc / n_loc as f64;
+    let avg_map = total_map / n_map as f64;
+    println!("32,768-token embed gather ({iters} iters, {vocab}x{h} BF16):");
+    println!("  serial read_range:      avg {avg_ser:.2} ms (max {max_ser:.2} ms)");
+    println!("  parallel read_located:  avg {avg_loc:.2} ms (max {max_loc:.2} ms, {:.2}x)", avg_ser / avg_loc);
+    println!("  parallel RowMaps mmap:  avg {avg_map:.2} ms (max {max_map:.2} ms, {:.2}x)", avg_ser / avg_map);
 }

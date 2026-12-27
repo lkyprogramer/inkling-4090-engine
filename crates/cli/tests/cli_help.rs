@@ -44,6 +44,7 @@ fn help_all_lists_all_33_commands_and_kbench_modes() {
     let all_33 = [
         "serve",
         "serve-qwen4",
+        "build-draft-vocab",
         "hw",
         "selftest",
         "version",
@@ -114,6 +115,8 @@ fn serve_and_serve_qwen4_help_intercept_before_positional_checks() {
 fn other_core_and_dev_commands_support_help() {
     for (args, expected) in [
         (&["hw", "--help"][..], "--bench-fresh"),
+        (&["build-draft-vocab", "--help"][..], "--limit"),
+        (&["help", "build-draft-vocab"][..], "--input"),
         (&["hw", "-h"][..], "--bench"),
         (&["selftest", "--help"][..], "astral selftest"),
         (&["version", "-h"][..], "--version"),
@@ -200,5 +203,108 @@ fn version_flags_and_subcommand_exit_zero() {
         let out = run_astral(args);
         assert_eq!(out.status.code(), Some(0), "args={args:?}, stderr={}", stderr(&out));
         assert!(stdout(&out).contains("astral "));
+    }
+}
+
+#[test]
+fn serve_qwen4_preset_without_draft_vocab_mentions_both_recovery_options() {
+    let out = Command::new(env!("CARGO_BIN_EXE_astral"))
+        .args(["serve-qwen4", "/tmp/unused", "--draft", "/tmp/unused-draft", "--preset", "qwen4-rtx4090"])
+        .env_clear()
+        .env("ASTRAL_Q4_EXPERTS_GGUF", "/")
+        .env("ASTRAL_Q4_OVERLAY", "/")
+        .output()
+        .expect("failed to spawn astral binary");
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("astral build-draft-vocab"), "stderr={err}");
+    assert!(err.contains("ASTRAL_Q4_HEAD=nvfp4"), "stderr={err}");
+}
+
+#[test]
+fn build_draft_vocab_end_to_end_and_min_id_validation() {
+    let base = std::env::temp_dir().join(format!("astral-draft-vocab-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ckpt = base.join("qwen4-nvfp4");
+    let tok_dir = ckpt.join("tokenizer-compat");
+    std::fs::create_dir_all(&tok_dir).unwrap();
+
+    // Minimal WordLevel tokenizer.json covering ASCII letters 'a'..'z' (IDs 0..25) + [UNK]=26.
+    let mut vocab = serde_json::Map::new();
+    for i in 0u8..26 {
+        vocab.insert(((b'a' + i) as char).to_string(), serde_json::json!(i));
+    }
+    vocab.insert("[UNK]".into(), serde_json::json!(26));
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": { "Regex": "[\\s\\S]" },
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "[UNK]"
+        }
+    });
+    std::fs::write(tok_dir.join("tokenizer.json"), serde_json::to_vec(&tok_json).unwrap()).unwrap();
+    std::fs::write(ckpt.join("config.json"), r#"{"text_config":{"vocab_size":26}}"#).unwrap();
+
+    let corpus = base.join("corpus.txt");
+    let out_ids = base.join("ids.txt");
+    std::fs::write(&corpus, "zzzzzaaabbbcdefghijklmnopq").unwrap();
+
+    let out = run_astral(&["build-draft-vocab", ckpt.to_str().unwrap(), "--input", corpus.to_str().unwrap(), "--out", out_ids.to_str().unwrap(), "--limit", "18"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("DRAFT_VOCAB="), "stdout={}", stdout(&out));
+
+    let ids: Vec<u32> = std::fs::read_to_string(&out_ids).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(ids.len(), 18);
+    assert_eq!(ids[0], 25); // 'z' (5x)
+    assert_eq!(ids[1], 0); // 'a' (3x)
+    assert_eq!(ids[2], 1); // 'b' (3x)
+
+    // Fewer than 16 distinct IDs must be rejected.
+    let original = std::fs::read(&out_ids).unwrap();
+    let tiny = base.join("tiny.txt");
+    std::fs::write(&tiny, "abcdefghijklmno").unwrap();
+    let bad = run_astral(&["build-draft-vocab", ckpt.to_str().unwrap(), "--input", tiny.to_str().unwrap(), "--out", out_ids.to_str().unwrap()]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("at least 16"), "stderr={}", stderr(&bad));
+    assert_eq!(std::fs::read(&out_ids).unwrap(), original, "invalid input must preserve the previous vocabulary");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn serve_and_serve_qwen4_fail_fast_with_exit_two_on_invalid_numeric_flags() {
+    for (args, expected_hint, expected_err) in [
+        (&["serve", "model_dir", "--ctx", "0"][..], "astral serve --help", "--ctx"),
+        (&["serve", "--ctx=0", "model_dir"][..], "astral serve --help", "--ctx"),
+        (&["serve", "model_dir", "--k", "0"][..], "astral serve --help", "--k"),
+        (&["serve", "model_dir", "--k", "8"][..], "astral serve --help", "--k"),
+        (&["serve", "model_dir", "--queue", "0"][..], "astral serve --help", "--queue"),
+        (&["serve", "model_dir", "--alt-from", "4096"][..], "astral serve --help", "--draft-alt"),
+        (&["serve", "--port=8080"][..], "astral serve --help", "missing model"),
+        (&["serve", "model_dir", "extra_dir"][..], "astral serve --help", "unexpected argument"),
+        (&["serve-qwen4", "qwen_dir", "--no-draft", "--queue", "0"][..], "astral serve-qwen4 --help", "--queue"),
+        (&["serve-qwen4", "--no-draft", "--queue=0", "qwen_dir"][..], "astral serve-qwen4 --help", "--queue"),
+        (&["serve-qwen4", "--no-draft", "--tmax=9000", "qwen_dir"][..], "astral serve-qwen4 --help", "--tmax"),
+        (&["serve-qwen4", "--no-draft"][..], "astral serve-qwen4 --help", "missing checkpoint directory"),
+    ] {
+        let out = run_astral(args);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}, stdout={}, stderr={}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).is_empty(), "args={args:?} should not write stdout");
+        let err = stderr(&out);
+        assert!(err.contains(expected_err), "args={args:?} stderr missing '{expected_err}':\n{err}");
+        assert!(err.contains(expected_hint), "args={args:?} stderr missing '{expected_hint}':\n{err}");
     }
 }

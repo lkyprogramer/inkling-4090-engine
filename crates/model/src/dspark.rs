@@ -16,7 +16,7 @@
 //! Markov head's `hidden_out` is folded into the target LM head (`fold = lm_head @ hidden_out`).
 
 use crate::dflash2::{Df2, Df2Config};
-use crate::inkling::{DevWork, Weights as TargetWeights};
+use crate::inkling::{DenseWork, DevWork, Weights as TargetWeights};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DeviceBuffer, GraphExec, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, HEAD_DIM};
@@ -179,14 +179,20 @@ fn head_to_nvfp4(ctx: &Arc<Context>, lm: &GemvMatrix) -> Result<GemvMatrix> {
     GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, 1, &q, &a, None)
 }
 
-/// One grouped dp4a work item (rows <= 8): activation rows `x0 + r` to output rows `r`.
-pub(crate) fn item(ctx: &Arc<Context>, rows: usize, x0: u32) -> Result<DeviceBuffer<u32>> {
+/// Host-side words for one grouped dp4a work item (`rows <= QITEM_ROWS`): activation rows `x0 + r`
+/// to output rows `r`.
+pub(crate) fn item_words(rows: usize, x0: u32) -> Vec<u32> {
     let mut it = QItem { e: 0, n: rows as u32, ..Default::default() };
     for r in 0..rows {
         it.xi[r] = x0 + r as u32;
         it.yi[r] = r as u32;
     }
-    DeviceBuffer::from_slice(ctx, &QItem::words(&[it]))
+    QItem::words(&[it])
+}
+
+/// One grouped dp4a work item (rows <= 8): activation rows `x0 + r` to output rows `r`.
+pub(crate) fn item(ctx: &Arc<Context>, rows: usize, x0: u32) -> Result<DeviceBuffer<u32>> {
+    DeviceBuffer::from_slice(ctx, &item_words(rows, x0))
 }
 
 /// `y[t] = m x[t]` for the `rows` (<= 8) activation rows of `x`: the fused T-token GEMV when it
@@ -668,10 +674,10 @@ struct DsparkScratch {
     state: DeviceBuffer<f32>,
     zero_ids: DeviceBuffer<i32>,
     items_blk: DeviceBuffer<u32>,
-    items_head: DeviceBuffer<u32>,
-    /// Grouped items of 1..=k rows (index n - 1), for the NVFP4 draft head.
+    /// Grouped items of 1..=k rows (index n - 1), for the draft head.
     items_head_n: Vec<DeviceBuffer<u32>>,
-    items_ctxv: DeviceBuffer<u32>,
+    /// Grouped items of 1..=k + 1 rows (index rows - 1), for verify-pass context ingest.
+    items_ctxv: Vec<DeviceBuffer<u32>>,
 }
 
 impl DsparkScratch {
@@ -713,9 +719,8 @@ impl DsparkScratch {
             state: z(r)?,
             zero_ids: DeviceBuffer::zeroed(ctx, nb)?,
             items_blk: item(ctx, nb, 0)?,
-            items_head: item(ctx, k, 0)?,
             items_head_n: (1..=k).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
-            items_ctxv: item(ctx, k + 1, 0)?,
+            items_ctxv: (1..=k + 1).map(|n| item(ctx, n, 0)).collect::<Result<_>>()?,
         })
     }
 }
@@ -749,6 +754,8 @@ pub struct Spec {
     pub(crate) work_pf: DevWork,
     /// Row count currently uploaded in `work_pf` (`0` before the first upload).
     pub(crate) work_pf_rows: usize,
+    /// Immutable per-length dense worklist bundles for verification row counts `1..=k + 1` (index `nv - 1`).
+    pub(crate) dense_work: Vec<DenseWork>,
     /// Cached CUDA graph for full `tmax`-row draft context ingest (`store_ctx`).
     pub(crate) prefill_ctx_graph: Option<GraphExec>,
     /// Round graphs by the number of drafts verified (index k, 1..=self.k).
@@ -808,6 +815,7 @@ impl Spec {
             part_i: DeviceBuffer::zeroed(ctx, 8 * astral_kernels::dspark::ARGMAX_PARTS as usize)?,
             work_pf: DevWork::new(ctx, tmax.div_ceil(astral_kernels::ops::MMA_TOKENS), tmax)?,
             work_pf_rows: 0,
+            dense_work: Vec::new(),
             prefill_ctx_graph: None,
             rounds: (0..=k).map(|_| None).collect(),
             rounds_other: (0..=k).map(|_| None).collect(),
@@ -825,14 +833,29 @@ impl Spec {
         })
     }
 
+    /// Allocates and uploads immutable per-length dense worklists for `1..=k + 1` rows once.
+    pub(crate) fn ensure_dense_work(&mut self, ctx: &Arc<Context>) -> Result<()> {
+        if self.dense_work.is_empty() {
+            let vmax = self.k + 1;
+            self.dense_work = (1..=vmax).map(|nv| DenseWork::new(ctx, nv)).collect::<Result<_>>()?;
+        }
+        Ok(())
+    }
+
     /// Writes the draft's context K/V for `rows` target tokens (feature rows `0..rows`) at
-    /// positions `pos..`; `verify` selects the fixed (k + 1)-row work list, else `work_pf`
+    /// positions `pos..`; `verify` selects the matching `rows`-row work item, else `work_pf`
     /// (uploaded by the caller for `rows`).
     pub(crate) fn store_ctx(&mut self, st: &Stream, gemv: &Gemv, rows: usize, pos: DevIndex, verify: bool) -> Result<()> {
         if let Some(df) = self.df2.as_deref_mut() {
             return df.store_ctx(st, gemv, &self.ops, &self.feats, self.tmax, rows, pos, verify, &self.work_pf);
         }
         let ds = self.dspark.as_mut().ok_or_else(|| bad("DFlash2 draft is not initialized".into()))?;
+        let ctx_items = if verify {
+            let idx = rows.checked_sub(1).ok_or_else(|| bad("store_ctx: 0 rows".into()))?;
+            Some(ds.items_ctxv.get(idx).ok_or_else(|| bad(format!("store_ctx: rows {rows} exceeds {}", ds.items_ctxv.len())))?)
+        } else {
+            None
+        };
         let c = &self.w.cfg;
         let (d, kvh) = (c.hidden, c.kv_heads as u32);
         let kvw = kvh * HEAD_DIM;
@@ -841,8 +864,8 @@ impl Spec {
             let lw = &self.w.layers[l];
             self.ops.mix4(st, &self.feats, tap, None, self.w.alpha[l], &mut ds.ctxmix, rows as u32, d as u32)?;
             self.ops.add_rms_q8(st, ds.ctxmix.dptr(), ds.ctxmix.len(), None, None, &lw.dflare_norm, None, Some(&mut ds.qa_d), rows as u32, d as u32, c.eps)?;
-            if verify {
-                mm_small(gemv, st, &lw.wkv_ctx, &ds.qa_d, rows as u32, &mut ds.kvctx, &ds.items_ctxv)?;
+            if let Some(items) = ctx_items {
+                mm_small(gemv, st, &lw.wkv_ctx, &ds.qa_d, rows as u32, &mut ds.kvctx, items)?;
             } else {
                 let wk = &self.work_pf;
                 gemv.launch_mma(st, &lw.wkv_ctx, &ds.qa_d, rows as u32, &mut ds.kvctx, rows as u32, &wk.items, wk.n_items, &wk.xidx, &wk.yidx, wk.idx_len)?;
@@ -906,7 +929,7 @@ impl Spec {
         self.ops.quant(st, &ds.hid.view(d, n * d)?, du, kr, &mut ds.qa_h)?;
         match &self.w.head_fp4 {
             Some(h) => gemv.launch_items(st, h, &ds.qa_h, kr, &mut ds.base, kr, &ds.items_head_n[n - 1], 1)?,
-            None => mm_small(gemv, st, &tw.output, &ds.qa_h, kr, &mut ds.base, &ds.items_head)?,
+            None => mm_small(gemv, st, &tw.output, &ds.qa_h, kr, &mut ds.base, &ds.items_head_n[n - 1])?,
         }
         gemv.launch_ids(st, &self.w.w_h, &ds.hid.view(d, n * d)?, du, &mut ds.ch, &ds.zero_ids.view(0, n)?)?;
         // Sequential Markov head (greedy).
@@ -994,5 +1017,19 @@ mod scratch_tests {
         let plan = DsparkScratchPlan::for_config(&dspark, tmax, vocab).unwrap();
         assert_eq!(plan.context_kv, 2_097_152);
         assert_eq!(plan.activation_rows, tmax);
+    }
+
+    #[test]
+    fn item_words_match_exact_row_count() {
+        for rows in 1..=astral_kernels::ops::QITEM_ROWS {
+            let w = item_words(rows, 0);
+            assert_eq!(w.len(), QItem::WORDS);
+            assert_eq!(w[0], 0);
+            assert_eq!(w[1], rows as u32);
+            for r in 0..rows {
+                assert_eq!(w[2 + r], r as u32);
+                assert_eq!(w[2 + astral_kernels::ops::QITEM_ROWS + r], r as u32);
+            }
+        }
     }
 }

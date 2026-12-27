@@ -346,9 +346,8 @@ impl Weights {
         let output_norm = l.vec("output_norm.weight")?;
         let output_res_query = l.vec("output_res_query.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
+        for (i, &swa) in cfg.swa.iter().enumerate() {
             let b = |s: &str| format!("blk.{i}.{s}");
-            let swa = cfg.swa[i];
             layers.push(Layer {
                 swa,
                 wq: l.mat(&b("attn_q.weight"))?,
@@ -518,6 +517,67 @@ impl DevWork {
     }
 }
 
+/// Host-side dense worklist descriptors for `rows` contiguous rows (`0..rows`).
+#[derive(Debug, Clone)]
+pub(crate) struct DenseWorkHost {
+    pub(crate) items_words: Vec<u32>,
+    pub(crate) work: MmaWork,
+    pub(crate) work4: MmaWork,
+}
+
+impl DenseWorkHost {
+    pub(crate) fn for_rows(rows: usize) -> Self {
+        let r = rows as u32;
+        let pairs: Vec<(u32, u32)> = (0..r).map(|i| (i, i)).collect();
+        let mut work = MmaWork::default();
+        work.push(0, &pairs);
+        let mut work4 = MmaWork::default();
+        work4.push_chunked(0, &pairs, 128);
+        let items_words = QItem::words(&QItem::dense(r));
+        Self { items_words, work, work4 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_bytes(&self) -> usize {
+        let work_words = |w: &MmaWork| w.items.len() + w.xidx.len() + w.yidx.len();
+        4 * (self.items_words.len() + work_words(&self.work) + work_words(&self.work4))
+    }
+}
+
+/// Borrowed view of device-side dense worklists (`items_dense`, `work`, `work4`).
+#[derive(Clone, Copy)]
+pub(crate) struct DenseWorkView<'a> {
+    pub(crate) items_dense: &'a DeviceBuffer<u32>,
+    pub(crate) work: &'a DevWork,
+    pub(crate) work4: &'a DevWork,
+}
+
+/// Immutable device-side dense worklist bundle for a fixed verification row count `rows`.
+pub(crate) struct DenseWork {
+    pub(crate) items_dense: DeviceBuffer<u32>,
+    pub(crate) work: DevWork,
+    pub(crate) work4: DevWork,
+}
+
+impl DenseWork {
+    pub(crate) fn new(ctx: &Arc<Context>, rows: usize) -> Result<Self> {
+        if rows == 0 {
+            return Err(bad("dense worklist: 0 rows".into()));
+        }
+        let host = DenseWorkHost::for_rows(rows);
+        let items_dense = DeviceBuffer::from_slice(ctx, &host.items_words)?;
+        let mut work = DevWork::new(ctx, host.work.n_items() as usize, rows)?;
+        work.upload(&host.work)?;
+        let mut work4 = DevWork::new(ctx, host.work4.n_items() as usize, rows)?;
+        work4.upload(&host.work4)?;
+        Ok(Self { items_dense, work, work4 })
+    }
+
+    pub(crate) fn view(&self) -> DenseWorkView<'_> {
+        DenseWorkView { items_dense: &self.items_dense, work: &self.work, work4: &self.work4 }
+    }
+}
+
 /// Largest context a session accepts: 128 Ki positions (the longest validated on an RTX 4090)
 /// plus room for the reply. The KV of the 8 full-attention slots grows by 32 KiB per position;
 /// the sliding-window slots are rings.
@@ -542,8 +602,7 @@ impl Exec<'_> {
     /// `y = W x` for `ntok` quantised rows in `qa`: the int8 GEMV for one token, the grouped
     /// GEMM over the dense items for more. `work4` (K22-E): the same rows as `work` in items of up
     /// to 128 tokens, for the 128 x 128 tile Q8_0 GEMM.
-    #[allow(clippy::too_many_arguments)]
-    fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: &DeviceBuffer<u32>, work: &DevWork, work4: Option<&DevWork>) -> Result<()> {
+    fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: DenseWorkView<'_>, allow_work4: bool) -> Result<()> {
         if ntok == 1 {
             let mut it = [MultiItem { m, x: qa, y }];
             if decode_mt() && Gemv::multi_t_ok(&it, 1) {
@@ -559,9 +618,11 @@ impl Exec<'_> {
                 return self.gemv.launch_q_multi_t(self.st, &mut it, ntok as u32);
             }
             let [MultiItem { y, .. }] = it;
-            self.gemv.launch_items(self.st, m, qa, ntok as u32, y, ntok as u32, dense, 1)
+            self.gemv.launch_items(self.st, m, qa, ntok as u32, y, ntok as u32, dense.items_dense, 1)
         } else if use_mma() && m.n.is_multiple_of(16) {
             let n = ntok as u32;
+            let work = dense.work;
+            let work4 = allow_work4.then_some(dense.work4);
             // K22-E: Q8_0 on the 128 x 128 tile where launch_mma would not split K (bit-identical) and
             // the grid has at least q8_mma4_min() blocks.
             if let (Some(w4), Some(min)) = (work4, q8_mma4_min())
@@ -574,7 +635,7 @@ impl Exec<'_> {
             self.gemv.launch_mma(self.st, m, qa, n, y, n, &work.items, work.n_items, &work.xidx, &work.yidx, work.idx_len)
         } else {
             let items = ntok.div_ceil(QITEM_ROWS) as u32;
-            self.gemv.launch_items(self.st, m, qa, ntok as u32, y, ntok as u32, dense, items)
+            self.gemv.launch_items(self.st, m, qa, ntok as u32, y, ntok as u32, dense.items_dense, items)
         }
     }
 
@@ -879,7 +940,7 @@ impl Session {
             return Ok(());
         }
         let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, graph, .. } = self;
-        let g = stream.capture(|st| forward(&Exec { st, gemv, ops, rms }, w, kc, vc, conv, s, *capacity, 0, 1, None, &mut SpecIo::none()))?;
+        let g = stream.capture(|st| forward(&Exec { st, gemv, ops, rms }, w, kc, vc, conv, s, *capacity, 0, 1, None, None, &mut SpecIo::none()))?;
         *graph = Some(g);
         Ok(())
     }
@@ -890,7 +951,7 @@ impl Session {
     /// give the same tokens.
     pub fn set_sampling(&mut self, p: Option<(f32, f32, u64)>) -> Result<()> {
         let words = match p {
-            Some((t, _, _)) if t == 0.0 => [0u32; 4],
+            Some((0.0, _, _)) => [0u32; 4],
             Some((t, top_p, seed)) if (1e-3..=100.0).contains(&t) && top_p > 0.0 && top_p <= 1.0 => [(1.0 / t).to_bits(), top_p.to_bits(), seed as u32, (seed >> 32) as u32],
             Some((t, top_p, _)) => return Err(bad(format!("sampling: temperature {t} / top_p {top_p} out of range"))),
             None => [0u32; 4],
@@ -921,10 +982,10 @@ impl Session {
         if eager {
             captured.clear();
             let ex = Exec { st: stream, gemv, ops, rms };
-            forward(&ex, w, kc, vc, conv, s, *capacity, *pos, 1, capture.then_some(captured), &mut SpecIo::none())?;
+            forward(&ex, w, kc, vc, conv, s, *capacity, *pos, 1, capture.then_some(captured), None, &mut SpecIo::none())?;
         } else {
             if graph.is_none() {
-                let g = stream.capture(|st| forward(&Exec { st, gemv, ops, rms }, w, kc, vc, conv, s, *capacity, 0, 1, None, &mut SpecIo::none()))?;
+                let g = stream.capture(|st| forward(&Exec { st, gemv, ops, rms }, w, kc, vc, conv, s, *capacity, 0, 1, None, None, &mut SpecIo::none()))?;
                 *graph = Some(g);
             }
             graph.as_ref().expect("graph captured above").launch(stream)?;
@@ -1046,7 +1107,7 @@ impl Session {
                 // PDL helps decode's small kernels but slows prefill's large ones: off while capturing.
                 let prev = stream.context().set_pdl(astral_core::settings::var_os("ASTRAL_PREFILL_PDL").is_some());
                 let captured_graph =
-                    stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, &mut spec_io(active_draft.as_deref_mut())));
+                    stream.capture(|st| forward(&Exec { st, gemv: ex.gemv, ops: ex.ops, rms: ex.rms }, w, kc, vc, conv, s, cap, p0, t, None, None, &mut spec_io(active_draft.as_deref_mut())));
                 stream.context().set_pdl(prev);
                 match captured_graph {
                     Ok(g) => {
@@ -1059,7 +1120,7 @@ impl Session {
                     Err(e) => Err(e),
                 }
             } else {
-                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), &mut spec_io(active_draft.as_deref_mut())).and_then(|_| stream.synchronize())
+                forward(&ex, w, kc, vc, conv, s, *capacity, *pos, t, capture.then_some(captured), None, &mut spec_io(active_draft.as_deref_mut())).and_then(|_| stream.synchronize())
             };
             DIAG_LIMIT.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
             r?;
@@ -1285,16 +1346,8 @@ impl Session {
         let Session { w, stream, gemv, ops, rms, kc, vc, conv, s, capacity, pos, spec, request_trace, sampled, .. } = self;
         let sp = spec.as_deref_mut().expect("checked above");
         let vmax = sp.k + 1;
-        // The verify pass's dense work list (prefill left its own in work[0]).
-        let mut dense = MmaWork::default();
-        dense.push(0, &(0..vmax as u32).map(|r| (r, r)).collect::<Vec<_>>());
-        s.work[0].upload(&dense)?;
-        let mut dense4 = MmaWork::default();
-        dense4.push_chunked(0, &(0..vmax as u32).map(|r| (r, r)).collect::<Vec<_>>(), 128);
-        s.work4.upload(&dense4)?;
-        let mut words = QItem::words(&QItem::dense(vmax as u32));
-        words.resize(s.items_dense.len(), 0);
-        s.items_dense.copy_from_slice(&words)?;
+        // Immutable per-length dense worklists for verify graphs (allocated once, isolated from prefill Scratch).
+        sp.ensure_dense_work(stream.context())?;
         let mut tok = vec![0i32; s.tmax];
         tok[0] = next as i32;
         s.token.copy_from_slice(&tok)?;
@@ -1326,6 +1379,7 @@ impl Session {
             let g = stream.capture(|st| {
                 let ex = Exec { st, gemv, ops, rms };
                 {
+                    let dense = sp.dense_work.get(nv - 1).ok_or_else(|| bad(format!("spec dense worklist: rows {nv} exceeds {}", sp.dense_work.len())))?.view();
                     let mut io = SpecIo {
                         feats: Some(&mut sp.feats),
                         taps,
@@ -1334,7 +1388,7 @@ impl Session {
                         all: Some((&mut sp.logits_all, &mut sp.next_all)),
                         argmax: Some((&sp.ops, &mut sp.part_v, &mut sp.part_i)),
                     };
-                    forward(&ex, w, kc, vc, conv, s, *capacity, 0, nv, None, &mut io)?;
+                    forward(&ex, w, kc, vc, conv, s, *capacity, 0, nv, None, Some(dense), &mut io)?;
                 }
                 sp.ops.accept(st, &sp.next_all, &mut s.token, kv as u32, &mut sp.out, &mut sp.info, &mut s.pos, sp.forced.as_ref().map(|f| f as &dyn Dev<i32>))?;
                 sp.ops.conv_commit(st, &sp.table, sp.entries, sp.max_ch, &sp.info)?;
@@ -1650,6 +1704,7 @@ fn forward(
     pos0: u32,
     ntok: usize,
     mut captured: Option<&mut Vec<(usize, Vec<f32>)>>,
+    dense: Option<DenseWorkView<'_>>,
     io: &mut SpecIo,
 ) -> Result<()> {
     let cfg = &w.cfg;
@@ -1674,7 +1729,7 @@ fn forward(
             let n = conv[slot].len();
             let ls = s.ls.as_mut().ok_or_else(|| bad("ls diag not allocated".into()))?;
             ls.conv.copy_range_from_async(0, &conv[slot], 0, n, ex.st)?;
-            layer(ex, w, s, &mut kc[slot], &mut vc[slot], &mut conv[slot], ip, loop_i, blocks, next_row, capacity, pos0, ntok, None)?;
+            layer(ex, w, s, &mut kc[slot], &mut vc[slot], &mut conv[slot], ip, loop_i, blocks, next_row, capacity, pos0, ntok, dense, None)?;
             let ls = s.ls.as_mut().ok_or_else(|| bad("ls diag not allocated".into()))?;
             conv[slot].copy_range_from_async(0, &ls.conv, 0, n, ex.st)?;
             return Ok(());
@@ -1700,7 +1755,7 @@ fn forward(
         }
         visit += 1;
         let mut hist = io.hist.as_deref_mut().map(|h| Hist { buf: &mut h[slot], rows: hist_rows });
-        layer(ex, w, s, &mut kc[slot], &mut vc[slot], &mut conv[slot], ip, loop_i, blocks, next_row, capacity, pos0, ntok, hist.as_mut())?;
+        layer(ex, w, s, &mut kc[slot], &mut vc[slot], &mut conv[slot], ip, loop_i, blocks, next_row, capacity, pos0, ntok, dense, hist.as_mut())?;
         if armed && let Some(p) = s.probe.as_deref_mut() {
             p.f(ex.st, "out", &s.cur, 0, d, Vec::new())?;
             p.lens(ex, w, &s.cur)?;
@@ -1785,7 +1840,8 @@ fn forward(
         }
         if let Some((lg, na)) = io.all.as_mut() {
             let vp = w.output.n as usize;
-            ex.mm(&w.output, &s.qa[0], lg, ntok, &s.items_dense, &s.work[0], None)?;
+            let dw = dense.unwrap_or(DenseWorkView { items_dense: &s.items_dense, work: &s.work[0], work4: &s.work4 });
+            ex.mm(&w.output, &s.qa[0], lg, ntok, dw, false)?;
             if cfg.softcap != 0.0 {
                 ex.ops.softcap(ex.st, &mut **lg, (vp * ntok) as u32, cfg.softcap)?;
             }
@@ -2053,6 +2109,7 @@ fn layer(
     capacity: u32,
     pos0: u32,
     ntok: usize,
+    dense: Option<DenseWorkView<'_>>,
     mut hist: Option<&mut Hist>,
 ) -> Result<()> {
     let cfg = &w.cfg;
@@ -2245,11 +2302,12 @@ fn layer(
         }
         side_fused = side;
     } else {
-        ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wrel, &s.qa[0], &mut s.r, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
-        ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+        let dw = dense.unwrap_or(DenseWorkView { items_dense: &s.items_dense, work: &s.work[0], work4: &s.work4 });
+        ex.mm(&l.wq, &s.qa[0], &mut s.q, ntok, dw, true)?;
+        ex.mm(&l.wgate, &s.qa[0], &mut s.gate, ntok, dw, true)?;
+        ex.mm(&l.wrel, &s.qa[0], &mut s.r, ntok, dw, true)?;
+        ex.mm(&l.wk, &s.qa[ik], &mut s.k, ntok, dw, true)?;
+        ex.mm(&l.wv, &s.qa[iv], &mut s.v, ntok, dw, true)?;
     }
     let (kp, vp) = (l.k_conv_proj.as_ref(), l.v_conv_proj.as_ref());
     if !side_fused {
@@ -2380,7 +2438,8 @@ fn layer(
     if armed && let Some(p) = s.probe.as_deref_mut() {
         p.f(st, "attn.out", &s.attn, 0, cfg.heads * cfg.head_dim, Vec::new())?;
     }
-    ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, &s.items_dense, &s.work[0], Some(&s.work4))?;
+    let dw = dense.unwrap_or(DenseWorkView { items_dense: &s.items_dense, work: &s.work[0], work4: &s.work4 });
+    ex.mm(&l.wo, &s.qa_attn, &mut s.o, ntok, dw, true)?;
     let starts_block = ip.is_multiple_of(cfg.attn_res_block);
     if starts_block && *next_row >= cfg.bank_rows() {
         return Err(bad("attention-residual bank full".into()));
@@ -2730,5 +2789,56 @@ mod prefill_tests {
         assert!(err.is_err());
         assert_eq!(fresh.work_pf_rows, 2048);
         assert_eq!(fresh.prefill_ctx_graph, None);
+    }
+
+    #[test]
+    fn per_length_dense_worklists_cover_exact_rows_and_fit_memory_budget() {
+        let mut total_bytes = 0usize;
+        for nv in 1..=17usize {
+            let h = DenseWorkHost::for_rows(nv);
+            total_bytes += h.device_bytes();
+
+            // QItem descriptors cover exactly 0..nv rows with no overflow entries.
+            let n_qitems = nv.div_ceil(QITEM_ROWS);
+            assert_eq!(h.items_words.len(), n_qitems * QItem::WORDS);
+            let mut seen_rows = Vec::new();
+            let (chunks, rem) = h.items_words.as_chunks::<{ QItem::WORDS }>();
+            assert!(rem.is_empty());
+            for chunk in chunks {
+                assert_eq!(chunk[0], 0);
+                let n = chunk[1] as usize;
+                assert!((1..=QITEM_ROWS).contains(&n));
+                for b in 0..n {
+                    let xi = chunk[2 + b];
+                    let yi = chunk[2 + QITEM_ROWS + b];
+                    assert_eq!(xi, yi);
+                    seen_rows.push(yi);
+                }
+            }
+            let expected: Vec<u32> = (0..nv as u32).collect();
+            assert_eq!(seen_rows, expected);
+
+            // Both MmaWork (64-row) and work4 (128-row) cover exactly 0..nv rows.
+            for wk in [&h.work, &h.work4] {
+                assert_eq!(wk.n_items(), 1);
+                assert_eq!(wk.items, vec![0, 0, nv as u32]);
+                assert_eq!(wk.xidx, expected);
+                assert_eq!(wk.yidx, expected);
+            }
+        }
+        // Acceptance criteria spot-checks: k = 15, kv = 4 (nv = 5) and kv = 10 (nv = 11).
+        let nv5 = DenseWorkHost::for_rows(5);
+        assert_eq!(nv5.items_words.len(), QItem::WORDS);
+        assert_eq!(nv5.items_words[1], 5);
+
+        let nv11 = DenseWorkHost::for_rows(11);
+        assert_eq!(nv11.items_words.len(), 2 * QItem::WORDS);
+        assert_eq!(nv11.items_words[1], 8);
+        assert_eq!(nv11.items_words[QItem::WORDS + 1], 3);
+        assert_eq!(nv11.work.yidx, (0..11u32).collect::<Vec<_>>());
+        assert_eq!(nv11.work4.yidx, (0..11u32).collect::<Vec<_>>());
+
+        // Constraint: total GPU memory for all per-nv worklist tables under 64 KiB for k <= 16.
+        assert!(total_bytes < 64 * 1024, "per-nv dense worklists used {total_bytes} bytes (>= 64 KiB)");
     }
 }

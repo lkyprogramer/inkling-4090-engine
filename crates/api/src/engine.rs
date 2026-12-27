@@ -10,12 +10,12 @@ use astral_model::request_log::{RequestLog, RequestTrace};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub gguf: PathBuf,
     /// Native checkpoint directory with `mtp.safetensors` (the DSpark draft); None: no draft.
@@ -164,6 +164,55 @@ pub struct ThinkBudget {
     pub end: Vec<u32>,
 }
 
+/// Readiness state of the engine worker and its request queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    QueueFull,
+    Draining,
+    Stopped,
+}
+
+/// Typed failure returned by [`Engine::submit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitError {
+    QueueFull,
+    Draining,
+    Stopped,
+}
+
+impl SubmitError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::QueueFull => "server busy: request queue is full",
+            Self::Draining => "engine draining",
+            Self::Stopped => "engine unavailable: worker stopped",
+        }
+    }
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Drop guard tracking a job currently dispatched to the engine worker.
+pub(crate) struct ActiveJob(Arc<AtomicUsize>);
+
+impl ActiveJob {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Job {
     pub prompt: Vec<u32>,
     pub max_tokens: usize,
@@ -192,6 +241,8 @@ pub struct Job {
     pub anchors: Vec<usize>,
     /// v3.0.465: the thinking budget (Qwen4).
     pub think: Option<ThinkBudget>,
+    /// Tracks this job while it is dispatched to the engine worker.
+    pub(crate) active: Option<ActiveJob>,
 }
 
 impl Job {
@@ -221,6 +272,7 @@ impl Job {
             yields,
             anchors: Vec::new(),
             think: None,
+            active: None,
         }
     }
 
@@ -254,7 +306,6 @@ impl Job {
 /// A handler still writing the answer can keep it alive a little longer.
 struct Drain {
     marker: PathBuf,
-    dispatched: Vec<std::sync::Weak<AtomicBool>>,
 }
 
 impl Drain {
@@ -271,6 +322,10 @@ impl Drain {
 #[derive(Default)]
 struct Pending {
     drain: Option<Drain>,
+    /// Set by the first shutdown signal (`SIGINT`/`SIGTERM`) even when `ASTRAL_DRAIN_FILE` is unset.
+    signal_drain: bool,
+    /// Weak cancellation handles of jobs currently dispatched to the worker or handler.
+    dispatched: Vec<std::sync::Weak<AtomicBool>>,
     jobs: VecDeque<Job>,
     closed: bool,
     /// Q4-25 (`ASTRAL_SCHED=1`): jobs are picked by [`pick`] (else in order) and may give way ([`JobReceiver::should_yield`]).
@@ -281,7 +336,7 @@ struct Pending {
 
 impl Pending {
     fn draining(&self) -> bool {
-        self.drain.as_ref().is_some_and(|d| d.requested().unwrap_or(true))
+        self.signal_drain || self.drain.as_ref().is_some_and(|d| d.requested().unwrap_or(true))
     }
 
     // Probes must not emit request_end or remove entries. Submission reaps them
@@ -291,12 +346,12 @@ impl Pending {
     }
 
     /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
-    fn take(&mut self) -> Option<Job> {
-        self.take_if(|_| true)
+    fn take(&mut self, running: &Arc<AtomicUsize>) -> Option<Job> {
+        self.take_if(|_| true, running)
     }
 
     /// [`Pending::take`] among the jobs `ok` allows.
-    fn take_if(&mut self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
+    fn take_if(&mut self, ok: impl Fn(&Job) -> bool, running: &Arc<AtomicUsize>) -> Option<Job> {
         self.jobs.retain(|j| !j.cancelled_in_queue());
         let at: Vec<usize> = (0..self.jobs.len()).filter(|&i| ok(&self.jobs[i])).collect();
         let i = if self.sched {
@@ -306,11 +361,10 @@ impl Pending {
         } else {
             0
         };
-        let job = self.jobs.remove(*at.get(i)?)?;
-        if let Some(d) = &mut self.drain {
-            d.dispatched.retain(|weak| weak.strong_count() != 0);
-            d.dispatched.push(Arc::downgrade(&job.cancel));
-        }
+        let mut job = self.jobs.remove(*at.get(i)?)?;
+        job.active = Some(ActiveJob::new(running));
+        self.dispatched.retain(|weak| weak.strong_count() != 0);
+        self.dispatched.push(Arc::downgrade(&job.cancel));
         Some(job)
     }
 }
@@ -319,6 +373,7 @@ struct JobQueue {
     capacity: usize,
     pending: Mutex<Pending>,
     ready: Condvar,
+    running: Arc<AtomicUsize>,
 }
 
 pub(super) struct JobReceiver(Arc<JobQueue>);
@@ -327,23 +382,23 @@ impl JobQueue {
     fn bounded(capacity: usize) -> (Arc<Self>, JobReceiver) {
         let sched = astral_core::settings::var_os("ASTRAL_SCHED").is_some_and(|v| v == "1");
         let pending = Mutex::new(Pending { sched, ..Pending::default() });
-        let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new() });
+        let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new(), running: Arc::new(AtomicUsize::new(0)) });
         (queue.clone(), JobReceiver(queue))
     }
 
-    fn submit(&self, job: Job) -> std::result::Result<(), String> {
+    fn submit(&self, job: Job) -> std::result::Result<(), SubmitError> {
         let mut p = self.pending.lock().unwrap();
         if p.closed {
-            return Err("engine stopped".into());
+            return Err(SubmitError::Stopped);
         }
         if p.draining() {
-            return Err("engine draining".into());
+            return Err(SubmitError::Draining);
         }
         // A job that gave way comes back whatever the length ([`JobReceiver::requeue`]), so it can be past the capacity.
         if p.jobs.len() >= self.capacity {
             p.jobs.retain(|j| !j.cancelled_in_queue());
             if !p.has_room(self.capacity) {
-                return Err("server busy: request queue is full".into());
+                return Err(SubmitError::QueueFull);
             }
         }
         if let Some(trace) = &job.trace {
@@ -365,7 +420,7 @@ impl JobReceiver {
     pub(super) fn recv(&self) -> std::result::Result<Job, mpsc::RecvError> {
         let mut p = self.0.pending.lock().unwrap();
         loop {
-            if let Some(job) = p.take() {
+            if let Some(job) = p.take(&self.0.running) {
                 return Ok(job);
             } else if p.closed {
                 return Err(mpsc::RecvError);
@@ -377,7 +432,7 @@ impl JobReceiver {
 
     /// KV-2: the next job among those `ok` allows, if one waits now.
     pub(super) fn try_recv(&self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
-        self.0.pending.lock().unwrap().take_if(ok)
+        self.0.pending.lock().unwrap().take_if(ok, &self.0.running)
     }
 
     /// Q4-25: the prefix marks of the recent conversations, for the waiting jobs' costs.
@@ -404,14 +459,13 @@ impl JobReceiver {
     }
 
     /// A capacity estimate proved optimistic. The job has not run or yielded.
-    pub(super) fn put_back(&self, job: Job) {
+    pub(super) fn put_back(&self, mut job: Job) {
+        job.active = None;
         let mut p = self.0.pending.lock().unwrap();
         if !p.closed {
-            if let Some(d) = &mut p.drain {
-                let flag = Arc::downgrade(&job.cancel);
-                if let Some(i) = d.dispatched.iter().position(|w| w.ptr_eq(&flag)) {
-                    d.dispatched.swap_remove(i);
-                }
+            let flag = Arc::downgrade(&job.cancel);
+            if let Some(i) = p.dispatched.iter().position(|w| w.ptr_eq(&flag)) {
+                p.dispatched.swap_remove(i);
             }
             p.jobs.push_front(job);
             self.0.ready.notify_one();
@@ -423,7 +477,7 @@ impl JobReceiver {
         let deadline = Instant::now() + d;
         let mut p = self.0.pending.lock().unwrap();
         loop {
-            if let Some(job) = p.take() {
+            if let Some(job) = p.take(&self.0.running) {
                 return Ok(Some(job));
             } else if p.closed {
                 return Err(mpsc::RecvError);
@@ -446,18 +500,37 @@ impl Drop for JobReceiver {
     }
 }
 
+struct WorkerHandle {
+    handle: std::thread::JoinHandle<()>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct NotifyDone(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for NotifyDone {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0 .0.lock() {
+            *done = true;
+            self.0 .1.notify_all();
+        }
+    }
+}
+
 pub struct Engine {
     tx: Arc<JobQueue>,
     pub capacity: u32,
     pub draft: bool,
     pub k: usize,
     request_log: Option<RequestLog>,
+    worker: Mutex<Option<WorkerHandle>>,
+    shutdown_timeout: Duration,
+    shutdown_deadline: Mutex<Option<Instant>>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.tx.pending.lock().unwrap().closed = true;
-        self.tx.ready.notify_one();
+        let deadline = self.shutdown_deadline.lock().ok().and_then(|d| *d).unwrap_or_else(|| Instant::now() + self.shutdown_timeout);
+        self.shutdown(deadline);
     }
 }
 
@@ -470,7 +543,19 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn test_engine_with_capacity(capacity: usize) -> (Arc<Self>, JobReceiver) {
         let (tx, rx) = JobQueue::bounded(capacity);
-        (Arc::new(Self { tx, capacity: 8192, draft: false, k: 0, request_log: None }), rx)
+        (
+            Arc::new(Self {
+                tx,
+                capacity: 8192,
+                draft: false,
+                k: 0,
+                request_log: None,
+                worker: Mutex::new(None),
+                shutdown_timeout: crate::DEFAULT_SHUTDOWN_TIMEOUT,
+                shutdown_deadline: Mutex::new(None),
+            }),
+            rx,
+        )
     }
 
     /// Loads the model on a new engine thread and returns once it is ready to serve.
@@ -503,12 +588,15 @@ impl Engine {
             if !marker.is_absolute() || !marker.parent().is_some_and(|dir| dir.is_dir()) {
                 return Err(AstralError::Invalid("ASTRAL_DRAIN_FILE: use an absolute name in an existing operator directory".into()));
             }
-            tx.pending.lock().unwrap().drain = Some(Drain { marker, dispatched: Vec::new() });
+            tx.pending.lock().unwrap().drain = Some(Drain { marker });
         }
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done = done.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("astral-engine".into())
             .spawn(move || {
+                let _notify = NotifyDone(worker_done);
                 let (b, capacity, draft, k) = match load() {
                     Ok(x) => x,
                     Err(e) => {
@@ -520,8 +608,96 @@ impl Engine {
                 serve(b, rx);
             })
             .map_err(|e| AstralError::Invalid(format!("engine thread: {e}")))?;
-        let (capacity, draft, k) = ready_rx.recv().map_err(|_| AstralError::Invalid("engine thread died while loading".into()))??;
-        Ok(Arc::new(Engine { tx, capacity, draft, k, request_log }))
+        let (capacity, draft, k) = match ready_rx.recv() {
+            Ok(Ok(info)) => info,
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = handle.join();
+                return Err(AstralError::Invalid("engine thread died while loading".into()));
+            }
+        };
+        Ok(Arc::new(Engine {
+            tx,
+            capacity,
+            draft,
+            k,
+            request_log,
+            worker: Mutex::new(Some(WorkerHandle { handle, done })),
+            shutdown_timeout: crate::DEFAULT_SHUTDOWN_TIMEOUT,
+            shutdown_deadline: Mutex::new(None),
+        }))
+    }
+
+    /// Marks the engine as draining in memory (used by shutdown signals even without `ASTRAL_DRAIN_FILE`).
+    pub(crate) fn begin_drain(&self) {
+        self.tx.pending.lock().unwrap().signal_drain = true;
+    }
+
+    /// Records the shutdown deadline so [`Engine::drop`] bounds worker teardown to the same grace period.
+    pub(crate) fn set_shutdown_deadline(&self, deadline: Instant) {
+        *self.shutdown_deadline.lock().unwrap() = Some(deadline);
+    }
+
+    /// Cancels all queued and dispatched jobs, closes the queue, and wakes the worker thread.
+    pub(crate) fn cancel_all(&self) {
+        let mut p = self.tx.pending.lock().unwrap();
+        p.signal_drain = true;
+        p.closed = true;
+        for job in p.jobs.drain(..) {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = job.cancelled_in_queue();
+        }
+        p.dispatched.retain(|w| {
+            if let Some(cancel) = w.upgrade() {
+                cancel.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        });
+        self.tx.ready.notify_all();
+    }
+
+    /// Closes the job queue and joins the `astral-engine` worker thread up to `deadline`.
+    /// If the deadline expires while work is still running, remaining jobs are cancelled and a
+    /// brief bounded unwind window is waited before detaching so a stuck GPU kernel cannot hang exit.
+    pub(crate) fn shutdown(&self, deadline: Instant) {
+        {
+            let mut p = self.tx.pending.lock().unwrap();
+            p.signal_drain = true;
+            p.closed = true;
+            self.tx.ready.notify_all();
+        }
+        let Some(worker) = self.worker.lock().ok().and_then(|mut w| w.take()) else {
+            return;
+        };
+        let wait_done = |until: Instant| -> bool {
+            let (lock, cvar) = &*worker.done;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                let now = Instant::now();
+                if now >= until {
+                    return false;
+                }
+                done = cvar.wait_timeout(done, until - now).unwrap().0;
+            }
+            true
+        };
+        let mut finished = wait_done(deadline);
+        if !finished {
+            eprintln!("astral: shutdown timeout expired; cancelling remaining engine work");
+            self.cancel_all();
+            let post_cancel = Duration::from_millis(500).min(self.shutdown_timeout.max(Duration::from_millis(50)));
+            finished = wait_done(Instant::now() + post_cancel);
+        }
+        if finished {
+            let _ = worker.handle.join();
+        } else {
+            eprintln!("astral: engine worker did not exit after cancellation; detaching worker thread");
+        }
     }
 
     /// Whether the engine still takes requests (false once its thread ended).
@@ -529,14 +705,43 @@ impl Engine {
         self.tx.pending.lock().is_ok_and(|p| !p.closed)
     }
 
+    /// Detailed readiness state distinguishing a stopped worker, draining, and a full queue.
+    pub fn readiness(&self) -> Readiness {
+        let Ok(p) = self.tx.pending.lock() else {
+            return Readiness::Stopped;
+        };
+        if p.closed {
+            Readiness::Stopped
+        } else if p.draining() {
+            Readiness::Draining
+        } else if p.has_room(self.tx.capacity) {
+            Readiness::Ready
+        } else {
+            Readiness::QueueFull
+        }
+    }
+
     /// Whether a new request would be queued now: the engine runs and its queue has room.
     pub fn ready(&self) -> bool {
-        let p = self.tx.pending.lock().unwrap();
-        !p.closed && p.has_room(self.tx.capacity) && !p.draining()
+        self.readiness() == Readiness::Ready
+    }
+
+    /// Number of requests currently dispatched to the engine worker.
+    pub(crate) fn running_requests(&self) -> usize {
+        self.tx.running.load(Ordering::Relaxed)
+    }
+
+    /// Number of live requests currently waiting in the queue.
+    pub(crate) fn waiting_requests(&self) -> usize {
+        self.tx.pending.lock().map_or(0, |p| p.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).count())
     }
 
     pub(super) fn draining(&self) -> bool {
         self.tx.pending.lock().unwrap().draining()
+    }
+
+    pub(super) fn has_drain(&self) -> bool {
+        self.tx.pending.lock().unwrap().drain.is_some()
     }
 
     /// Test the marker under the same lock as admission, then sample HTTP
@@ -544,9 +749,9 @@ impl Engine {
     pub(super) fn drain_status(&self, handlers: impl FnOnce() -> usize) -> Option<(u16, serde_json::Value)> {
         let p = self.tx.pending.lock().unwrap();
         let drain = p.drain.as_ref()?;
-        let requested = drain.requested().ok();
+        let requested = drain.requested().ok().map(|r| r || p.signal_drain);
         let queued = p.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).count();
-        let dispatched = drain.dispatched.iter().filter(|w| w.strong_count() != 0).count();
+        let dispatched = p.dispatched.iter().filter(|w| w.strong_count() != 0).count();
         let handlers = handlers();
         let drained = !p.closed && requested == Some(true) && queued == 0 && dispatched == 0 && handlers == 0;
         drop(p);
@@ -559,8 +764,8 @@ impl Engine {
         ))
     }
 
-    /// Queues a request; `Err` when the queue is full (the caller answers 503).
-    pub fn submit(&self, job: Job) -> std::result::Result<(), String> {
+    /// Queues a request; `Err` when the queue is full, draining, or stopped (the caller answers 503).
+    pub fn submit(&self, job: Job) -> std::result::Result<(), SubmitError> {
         self.tx.submit(job)
     }
 
@@ -760,6 +965,7 @@ mod queue_tests {
             yields: 0,
             anchors: Vec::new(),
             think: None,
+            active: None,
         }
     }
 
@@ -860,16 +1066,18 @@ mod queue_tests {
         let marker = std::env::temp_dir().join(format!("astral-drain-{}-{}", std::process::id(), crate::boot_id()));
         let status = || engine.drain_status(|| 0).unwrap();
         assert!(engine.drain_status(|| 0).is_none());
-        engine.tx.pending.lock().unwrap().drain = Some(Drain { marker: marker.clone(), dispatched: Vec::new() });
+        engine.tx.pending.lock().unwrap().drain = Some(Drain { marker: marker.clone() });
         assert_eq!(status().0, 503);
         engine.submit(job(1)).unwrap();
         let active = rx.recv().unwrap();
+        assert_eq!(engine.running_requests(), 1);
         std::fs::write(&marker, []).unwrap();
         assert!(!engine.ready());
         assert!(engine.submit(job(2)).is_err());
         assert_eq!(status().1["dispatched"], 1);
         assert_eq!(status().0, 503);
         rx.requeue(active);
+        assert_eq!(engine.running_requests(), 0);
         assert_eq!(status().1["queued"], 1);
         assert_eq!(status().1["dispatched"], 0);
         assert_eq!(status().0, 503);
@@ -877,6 +1085,7 @@ mod queue_tests {
         active.cancel.store(true, Ordering::Relaxed);
         assert_eq!(status().0, 503);
         drop(active);
+        assert_eq!(engine.running_requests(), 0);
         assert_eq!(engine.drain_status(|| 1).unwrap().0, 503);
         assert_eq!(status().0, 200);
         assert_eq!(status().1["recording"], serde_json::Value::Null);
@@ -895,6 +1104,132 @@ mod queue_tests {
         let worker = std::thread::spawn(move || reader.recv().is_err());
         drop(engine);
         assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn signal_drain_blocks_readiness_and_submission_without_drain_file() {
+        let (engine, _rx) = Engine::test_engine();
+        assert!(engine.ready());
+        assert!(!engine.draining());
+        assert!(engine.drain_status(|| 0).is_none());
+
+        engine.begin_drain();
+        assert!(engine.draining());
+        assert!(!engine.ready());
+        assert_eq!(engine.submit(job(1)).unwrap_err(), SubmitError::Draining);
+        // Without ASTRAL_DRAIN_FILE, /drained stays disabled.
+        assert!(engine.drain_status(|| 0).is_none());
+    }
+
+    #[test]
+    fn engine_drop_joins_worker_thread_and_runs_backend_destructor() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let backend_dropped = Arc::new(AtomicBool::new(false));
+        let flag = backend_dropped.clone();
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let engine = Engine::start_with(
+            4,
+            move || Ok((DropFlag(flag), 1024, false, 0)),
+            move |_backend, rx| {
+                while let Ok(job) = rx.recv() {
+                    let _ = job.tx.send(Event::Done { finish: "stop", cached: 0 });
+                    let _ = ran_tx.send(());
+                }
+                // Simulate brief cleanup work before backend drops.
+                std::thread::sleep(Duration::from_millis(30));
+            },
+        )
+        .unwrap();
+
+        engine.submit(job(1)).unwrap();
+        ran_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!backend_dropped.load(Ordering::SeqCst));
+        drop(engine);
+        // Engine::drop must have joined the astral-engine worker thread before returning.
+        assert!(backend_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn engine_shutdown_cancels_queued_and_dispatched_jobs_on_timeout_expiry() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let backend_dropped = Arc::new(AtomicBool::new(false));
+        let flag = backend_dropped.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let engine = Engine::start_with(
+            4,
+            move || Ok((DropFlag(flag), 1024, false, 0)),
+            move |_backend, rx| {
+                if let Ok(active) = rx.recv() {
+                    let _ = started_tx.send(());
+                    while !active.cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let job1 = job(1);
+        let cancel1 = job1.cancel.clone();
+        let job2 = job(2);
+        let cancel2 = job2.cancel.clone();
+        engine.submit(job1).unwrap();
+        engine.submit(job2).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let t0 = Instant::now();
+        engine.set_shutdown_deadline(Instant::now() + Duration::from_millis(40));
+        drop(engine);
+
+        assert!(cancel1.load(Ordering::Relaxed), "dispatched job should be cancelled on timeout");
+        assert!(cancel2.load(Ordering::Relaxed), "queued job should be cancelled on timeout");
+        assert!(backend_dropped.load(Ordering::SeqCst), "worker should unwind and be joined after cancel");
+        assert!(t0.elapsed() < Duration::from_secs(2), "shutdown took too long: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn engine_shutdown_does_not_hang_on_wedged_worker() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_release = release.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut engine = Engine::start_with(
+            2,
+            || Ok(((), 1024, false, 0)),
+            move |(), rx| {
+                let _job = rx.recv();
+                let _ = started_tx.send(());
+                let (lock, cvar) = &*worker_release;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    go = cvar.wait(go).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        Arc::get_mut(&mut engine).unwrap().shutdown_timeout = Duration::from_millis(50);
+
+        engine.submit(job(1)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let t0 = Instant::now();
+        engine.set_shutdown_deadline(Instant::now() + Duration::from_millis(30));
+        drop(engine);
+        assert!(t0.elapsed() < Duration::from_secs(2), "wedged worker hung Engine::drop: {:?}", t0.elapsed());
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
     }
 }
 

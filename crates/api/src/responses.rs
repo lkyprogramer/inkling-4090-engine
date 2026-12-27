@@ -23,7 +23,7 @@
 
 use crate::chat::Part;
 use crate::engine::{Event, Job};
-use crate::error::{opt_bool, validate_model, validate_tool_choice, ApiErr, HINTS};
+use crate::error::{opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
@@ -70,7 +70,7 @@ const DEFAULT_NAMESPACE: &str = "functions";
 
 /// The server's Responses settings, from the environment at start.
 pub(crate) struct Responses {
-    max_output: usize,
+    pub(crate) max_output: usize,
     /// The Codex model catalog (compact JSON), served at `GET /v1/codex/models`.
     pub(crate) catalog: Option<Vec<u8>>,
 }
@@ -87,6 +87,11 @@ impl Responses {
         };
         let catalog = astral_core::settings::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
         Ok(Some(Self { max_output, catalog }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(catalog: Option<Vec<u8>>) -> Self {
+        Self { max_output: DEFAULT_MAX_OUTPUT, catalog }
     }
 }
 
@@ -152,8 +157,8 @@ struct Request {
     sampling: Option<(f32, f32, u64)>,
     top_k: u32,
     max_output: Option<usize>,
+    think_budget: Option<usize>,
     stream: bool,
-    parallel: bool,
     /// Echoed in the response object.
     instructions: Value,
 }
@@ -176,6 +181,8 @@ const READ: &[&str] = &[
     "seed",
     "cache_salt",
     "max_output_tokens",
+    "thinking_token_budget",
+    "thinking_budget",
     "previous_response_id",
     "background",
     "conversation",
@@ -250,20 +257,32 @@ impl Request {
             }
         }
         let stream = opt_bool(o, "stream", "stream", false)?;
-        let parallel = opt_bool(o, "parallel_tool_calls", "parallel_tool_calls", true)?;
+        validate_parallel_tool_calls(o)?;
         let effort = match o.get("reasoning").filter(|v| !v.is_null()) {
             None => None,
-            Some(r) => match r.get("effort") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(e)) => Some(e.clone()),
-                Some(v) => return Err(ApiErr::bad("reasoning.effort", format!("reasoning.effort must be a string, got {v}"))),
-            },
+            Some(r) => {
+                let r = r.as_object().ok_or_else(|| ApiErr::bad("reasoning", "reasoning must be an object"))?;
+                match r.get("summary") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) if s == "auto" => {}
+                    Some(Value::String(s)) => {
+                        return Err(ApiErr::unsupported("reasoning.summary", format!("reasoning.summary {s:?} is not supported (auto or null only)")));
+                    }
+                    Some(v) => return Err(ApiErr::bad("reasoning.summary", format!("reasoning.summary must be a string, got {v}"))),
+                }
+                match r.get("effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(e)) => Some(e.clone()),
+                    Some(v) => return Err(ApiErr::bad("reasoning.effort", format!("reasoning.effort must be a string, got {v}"))),
+                }
+            }
         };
         let opt = Options::from_body(&json!({ "reasoning_effort": effort })).map_err(|e| ApiErr::unsupported("reasoning.effort", e))?;
         // Sampling: the request's fields, else the release's.
         let (s, _) = release_sampling(|k| o.get(k));
-        let sampling = crate::sampling(&s, default_seed).map_err(|e| ApiErr::bad("temperature", e))?;
-        let top_k = crate::top_k(&s).map_err(|e| ApiErr::bad("top_k", e))?;
+        let sampling = parse_sampling(&s, default_seed)?;
+        let top_k = parse_top_k(&s)?;
+        let think_budget = parse_think_budget(body)?;
         let max_output = match o.get("max_output_tokens") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().filter(|&m| m >= 1).ok_or_else(|| ApiErr::bad("max_output_tokens", format!("max_output_tokens must be a positive integer, got {v}")))? as usize),
@@ -284,8 +303,8 @@ impl Request {
             sampling,
             top_k,
             max_output,
+            think_budget,
             stream,
-            parallel,
             instructions: instructions.map_or(Value::Null, |s| json!(s)),
         })
     }
@@ -327,7 +346,7 @@ fn echo_tools(tools: Option<&Value>) -> Value {
         Value::Object(o.iter().filter_map(keep).collect())
     }
     match tools {
-        None => json!([]),
+        None | Some(Value::Null) => json!([]),
         Some(Value::Array(a)) => Value::Array(a.iter().map(echo).collect()),
         Some(_) => Value::Null,
     }
@@ -745,25 +764,35 @@ impl Output<'_> {
 }
 
 /// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crate::Caller, cors: Option<&str>) -> io::Result<()> {
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crate::Caller, cors: Option<&str>, started: Instant) -> io::Result<crate::RequestOutcome> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
-        return http::respond_error_with_cors(stream, 404, "not found", cors);
+        http::respond_error_with_cors(stream, 404, "not found", cors)?;
+        return Ok(crate::RequestOutcome::error(404, "not_found", None));
     };
     let n = app.reserve_id();
     let mut req = match Request::parse(&body.json, &app.model, || app.default_seed(n)) {
         Ok(r) => r,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(crate::RequestOutcome::from_api_err(&e, None));
+        }
     };
     let salt = match body.json.as_object().map_or(Ok(0), |o| caller.salt(o)) {
         Ok(s) => s,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(crate::RequestOutcome::from_api_err(&e, None));
+        }
     };
     let echoed = echo_tools(body.json.get("tools"));
     drop(body);
-    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored(&req.messages, Some(&req.tools), req.opt)) {
+    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored_salted(&req.messages, Some(&req.tools), req.opt, salt)) {
         Ok(p) => p,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(crate::RequestOutcome::from_api_err(&e, None));
+        }
     };
     let parser = q.parser(req.opt, Some(&req.tools)).given(Some(&req.messages));
     // Rendered: the messages are not held while the request waits and runs.
@@ -772,19 +801,22 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let (use_draft, room) = app.engine.request_room(prompt.len(), req.sampling.is_none() || spec_sampled);
     let cap = app.engine.capacity;
     if room == 0 {
-        return ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
+        let e = ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len()));
+        e.respond(stream, cors)?;
+        return Ok(crate::RequestOutcome::from_api_err(&e, None));
     }
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match req.max_output {
         None => cfg.max_output.min(room),
         Some(m) if m > room && !clamp => {
-            return ApiErr::new(
+            let e = ApiErr::new(
                 400,
                 "context_length_exceeded",
                 Some("max_output_tokens"),
                 format!("max_output_tokens {m} exceeds the context window: {room} tokens left after the {}-token input", prompt.len()),
-            )
-            .respond(stream, cors);
+            );
+            e.respond(stream, cors)?;
+            return Ok(crate::RequestOutcome::from_api_err(&e, None));
         }
         Some(m) => m.min(room),
     }
@@ -798,10 +830,14 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let trace = app.engine.request_trace(app.boot, &id);
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
-    // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
-    let think = match crate::think_budget(q, &Value::Null, &prompt) {
+    // v3.0.465: the request's thinking budget, else the server's default (ASTRAL_Q4_THINKING_BUDGET).
+    let think = match crate::think_budget(q, req.think_budget, &prompt) {
         Ok(t) => t,
-        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
+        Err(e) => {
+            let err = ApiErr::new(500, "server_error", None, e);
+            err.respond(stream, cors)?;
+            return Ok(crate::RequestOutcome::from_api_err(&err, Some(id)));
+        }
     };
     let job = Job {
         prompt: prompt.clone(),
@@ -821,10 +857,14 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         yields,
         anchors,
         think,
+        active: None,
     };
     if let Err(e) = app.engine.submit(job) {
-        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
+        let err = crate::submit_error_to_api_err(e);
+        err.respond(stream, cors)?;
+        return Ok(crate::RequestOutcome::from_api_err(&err, Some(id)));
     }
+    app.metrics.add_prompt_tokens(prompt.len() as u64);
     if let Some(t) = &trace {
         t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent }));
     }
@@ -833,7 +873,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let base = json!({
         "id": id, "object": "response", "created_at": created, "status": "in_progress", "background": false, "error": null,
         "incomplete_details": null, "instructions": req.instructions, "max_output_tokens": max_tokens, "model": app.model,
-        "output": [], "parallel_tool_calls": req.parallel, "previous_response_id": null,
+        "output": [], "parallel_tool_calls": true, "previous_response_id": null,
         "reasoning": { "effort": req.effort, "summary": null }, "store": false, "temperature": t, "top_p": p,
         "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echoed, "truncation": "disabled",
         "usage": null, "metadata": {},
@@ -847,7 +887,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors)
+    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, &id, cors, started)
 }
 
 /// The usage object.
@@ -859,17 +899,31 @@ fn usage(prompt: usize, cached: usize, output: usize, reasoning: usize) -> Value
     })
 }
 
-fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run(
+    app: &App,
+    out: &mut Output<'_>,
+    req: &Request,
+    rx: mpsc::Receiver<Event>,
+    mut parser: Qwen4Parser,
+    prompt: usize,
+    tag: &str,
+    id: &str,
+    cors: Option<&str>,
+    started: Instant,
+) -> io::Result<crate::RequestOutcome> {
     let mut pending = http::PendingResponse::new(out.streaming, cors);
     let (mut generated, mut reasoning_tokens, mut cached) = (0usize, 0usize, 0usize);
     let mut finish = "length";
     let mut error: Option<String> = None;
     let mut checked = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let mut last_token_at: Option<Instant> = None;
     loop {
         let ev = out.stream.clock.receive(&rx, out.stream.halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if out.gone || out.stream.disconnected(&mut pending) {
-                return Ok(());
+                return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
             }
             checked = Instant::now();
         }
@@ -880,6 +934,15 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
         let token = match ev {
             Ok(Event::Token(t)) => {
                 generated += 1;
+                app.metrics.add_generation_tokens(1);
+                let now = Instant::now();
+                if first_token_at.is_none() {
+                    first_token_at = Some(now);
+                    app.metrics.observe_ttft(now.saturating_duration_since(started));
+                } else if let Some(prev) = last_token_at {
+                    app.metrics.observe_tpot(now.saturating_duration_since(prev));
+                }
+                last_token_at = Some(now);
                 if parser.in_reasoning() && !parser.closes_reasoning(t) {
                     reasoning_tokens += 1;
                 }
@@ -913,22 +976,23 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
             out.close_reasoning("completed");
         }
         if out.gone {
-            return Ok(()); // client gone: dropping rx cancels the request
+            return Ok(crate::RequestOutcome::ok(200, Some(id.to_string()))); // client gone: dropping rx cancels the request
         }
         if token.is_none() {
             break;
         }
     }
     let use_ = usage(prompt, cached, generated, reasoning_tokens);
-    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &str, message: String| -> io::Result<()> {
+    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &'static str, message: String| -> io::Result<crate::RequestOutcome> {
         let mut o = out.object("failed");
         o["error"] = json!({ "code": code, "message": message });
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.failed", json!({ "response": o }));
-            return Ok(());
+            return Ok(crate::RequestOutcome::error(200, code, Some(id.to_string())));
         }
-        pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))
+        pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))?;
+        Ok(crate::RequestOutcome::error(500, code, Some(id.to_string())))
     };
     if let Some(e) = error {
         return fail(out, &pending, "server_error", e);
@@ -942,9 +1006,14 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.incomplete", json!({ "response": o }));
-            return Ok(());
+            if !out.gone {
+                app.metrics.observe_e2e(started.elapsed());
+            }
+            return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
         }
-        return pending.respond_json(out.stream.raw, 200, &o);
+        pending.respond_json(out.stream.raw, 200, &o)?;
+        app.metrics.observe_e2e(started.elapsed());
+        return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
     }
     let calls = match parser.tool_calls(tag) {
         Ok(c) => c,
@@ -959,9 +1028,6 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
         };
         named.push((c["id"].as_str().unwrap_or_default().to_string(), ns.clone(), name.clone(), f["arguments"].as_str().unwrap_or("{}").to_string()));
     }
-    if !req.parallel && named.len() > 1 {
-        return fail(out, &pending, "invalid_tool_call", format!("the answer makes {} tool calls but parallel_tool_calls is false", named.len()));
-    }
     out.close_reasoning("completed");
     out.close_message("completed");
     for (k, (call_id, ns, name, args)) in named.iter().enumerate() {
@@ -971,9 +1037,14 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
     o["usage"] = use_.clone();
     if out.streaming {
         out.emit("response.completed", json!({ "response": o }));
-        return Ok(());
+        if !out.gone {
+            app.metrics.observe_e2e(started.elapsed());
+        }
+        return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
     }
-    pending.respond_json(out.stream.raw, 200, &o)
+    pending.respond_json(out.stream.raw, 200, &o)?;
+    app.metrics.observe_e2e(started.elapsed());
+    Ok(crate::RequestOutcome::ok(200, Some(id.to_string())))
 }
 
 #[cfg(test)]
@@ -1007,6 +1078,8 @@ mod tests {
                 hosts: crate::Hosts::any(),
                 keepalive: http::SSE_KEEPALIVE,
                 limits: Default::default(),
+                metrics: Default::default(),
+                logger: Default::default(),
             },
             jobs,
         )
@@ -1126,7 +1199,7 @@ mod tests {
         let opt = Options { effort: Effort::XHigh, preserve_thinking: true };
         assert_eq!(q.render(&req.messages, Some(&req.tools), req.opt).unwrap(), q.render(&chat_messages, Some(&chat_tools), opt).unwrap());
         assert_eq!(req.sampling.map(|(t, p, _)| (t, p)), Some((1.0, 0.95)));
-        assert_eq!((req.top_k, req.stream, req.parallel, req.max_output), (20, true, true, None));
+        assert_eq!((req.top_k, req.stream, req.max_output, req.think_budget), (20, true, None, None));
         assert_eq!(req.names.by_model["goals__create_goal"], (Some("goals".to_string()), "create_goal".to_string()));
         assert_eq!(req.names.by_model["plain"], (None, "plain".to_string()));
     }
@@ -1147,9 +1220,21 @@ mod tests {
             (with("previous_response_id", json!("resp_1")), 400, "previous_response_id"),
             (with("background", json!(true)), 400, "background"),
             (with("tool_choice", json!("required")), 400, "tool_choice"),
+            (with("parallel_tool_calls", json!(false)), 400, "parallel_tool_calls"),
+            (with("parallel_tool_calls", json!("false")), 400, "parallel_tool_calls"),
             (with("text", json!({"format": {"type": "json_schema"}})), 400, "text.format"),
             (with("include", json!(["message.output_text.logprobs"])), 400, "include"),
+            (with("reasoning", json!("high")), 400, "reasoning"),
+            (with("reasoning", json!(123)), 400, "reasoning"),
             (with("reasoning", json!({"effort": "medium"})), 400, "reasoning.effort"),
+            (with("reasoning", json!({"summary": 123})), 400, "reasoning.summary"),
+            (with("reasoning", json!({"summary": "detailed"})), 400, "reasoning.summary"),
+            (with("temperature", json!(3)), 400, "temperature"),
+            (with("top_p", json!(1.5)), 400, "top_p"),
+            (with("seed", json!("abc")), 400, "seed"),
+            (with("top_k", json!(2.5)), 400, "top_k"),
+            (with("thinking_token_budget", json!(0)), 400, "thinking_token_budget"),
+            (with("thinking_budget", json!("8")), 400, "thinking_budget"),
             (with("tools", json!([{"type": "web_search"}])), 400, "tools[0].type"),
             (with("tools", json!([{"type": "function", "name": "a__b"}, {"type": "namespace", "name": "a", "tools": [{"type": "function", "name": "b"}]}])), 400, "tools[1].tools[0]"),
             (with("tools", json!([{"type": "function", "name": "bad name"}])), 400, "tools[0]"),
@@ -1166,9 +1251,17 @@ mod tests {
             let e = Request::parse(&body, "qwen4", || 1).err().unwrap_or_else(|| panic!("accepted {body}"));
             assert_eq!((e.status, e.param.as_deref()), (status, Some(param)), "{body}: {e:?}");
         }
+        // Check exact error codes for reasoning.summary and parallel_tool_calls.
+        assert_eq!(Request::parse(&with("parallel_tool_calls", json!(false)), "qwen4", || 1).err().unwrap().code, "unsupported_value");
+        assert_eq!(Request::parse(&with("parallel_tool_calls", json!("false")), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!("high")), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!({"summary": 123})), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!({"summary": "detailed"})), "qwen4", || 1).err().unwrap().code, "unsupported_value");
+        assert!(Request::parse(&with("reasoning", json!({"summary": "auto"})), "qwen4", || 1).is_ok());
+        assert!(Request::parse(&with("reasoning", json!({"summary": null})), "qwen4", || 1).is_ok());
         // The request's own settings win over the release's sampling and the cap.
-        let r = Request::parse(&json!({"model": "qwen4", "input": "hi", "temperature": 0, "max_output_tokens": 9, "parallel_tool_calls": false}), "qwen4", || 1).unwrap();
-        assert_eq!((r.sampling, r.max_output, r.parallel), (None, Some(9), false));
+        let r = Request::parse(&json!({"model": "qwen4", "input": "hi", "temperature": 0, "max_output_tokens": 9, "thinking_token_budget": 12}), "qwen4", || 1).unwrap();
+        assert_eq!((r.sampling, r.max_output, r.think_budget), (None, Some(9), Some(12)));
     }
 
     #[test]
@@ -1233,7 +1326,7 @@ mod tests {
         junk["tools"] = json!(["junk"]);
         let ns = json!([{"type": "namespace", "name": "n", "description": "e", "tools": [junk], "parameters": "junk", "strict": "junk"}, junk]);
         assert_eq!(echo_tools(Some(&ns)), json!([{"type": "namespace", "name": "n", "description": "e", "tools": [f]}, f]));
-        assert_eq!((echo_tools(None), echo_tools(Some(&Value::Null))), (json!([]), Value::Null));
+        assert_eq!((echo_tools(None), echo_tools(Some(&Value::Null))), (json!([]), json!([])));
     }
 
     #[test]
@@ -1464,7 +1557,6 @@ mod tests {
         for (name, tokens, extra) in [
             ("unknown tool", [text("p"), vec![c.think_close], call("g")].concat(), json!({})),
             ("no function name", [text("p"), vec![c.think_close, c.tool_open], text("\nplain\n"), vec![c.tool_close]].concat(), json!({})),
-            ("two calls, not parallel", [text("p"), vec![c.think_close], call("f"), call("f")].concat(), json!({"parallel_tool_calls": false})),
         ] {
             let mut body = json!({"model": "qwen4", "input": "go", "tools": tools, "stream": true});
             body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1583,5 +1675,103 @@ mod tests {
         assert!(in_progress >= 2, "expected initial + keepalive response.in_progress events: {evs:?}");
         assert_eq!(deltas(&evs, "response.output_text.delta"), "ok");
         assert_eq!(evs.last().unwrap()["type"], "response.completed");
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_is_rejected_before_generation() {
+        for stream in [false, true] {
+            let body = json!({"model": "qwen4", "input": "hi", "stream": stream, "parallel_tool_calls": false});
+            let (a, jobs) = app(None);
+            let (status, wire, job) = exchange(a, jobs, &post(&body), vec![], "stop");
+            assert!(status.contains(" 400 ") && job.is_none(), "{status} {wire}");
+            let error = &serde_json::from_str::<Value>(&wire).unwrap()["error"];
+            assert_eq!(error["code"], "unsupported_value");
+            assert_eq!(error["param"], "parallel_tool_calls");
+        }
+    }
+
+    #[test]
+    fn null_tools_echoes_empty_array_in_response() {
+        let c = toy().c;
+        let tokens = [vec![c.think_close], text("ok")].concat();
+        let (a, jobs) = app(None);
+        let (status, wire, _) = exchange(a, jobs, &post(&json!({"model": "qwen4", "input": "hi", "tools": null})), tokens, "stop");
+        assert!(status.ends_with("200 OK"), "{status} {wire}");
+        let resp: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(resp["tools"], json!([]));
+        assert_eq!(resp["parallel_tool_calls"], json!(true));
+    }
+
+    #[test]
+    fn responses_honors_and_validates_thinking_budget() {
+        for key in ["thinking_token_budget", "thinking_budget"] {
+            assert_eq!(unknown_fields(json!({"model": "qwen4", "input": "hi", key: 7}).as_object().unwrap()), None);
+
+            // Valid per-request budget reaches Job.think.
+            let (a, jobs) = app(None);
+            let body = json!({"model": "qwen4", "input": "hi", key: 7}).to_string();
+            std::thread::scope(|scope| {
+                let req = scope.spawn(|| crate::tests::post(&a, "/v1/responses", &body));
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+                assert_eq!(job.think.as_ref().map(|t| t.budget), Some(7));
+                job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+                let wire = req.join().unwrap();
+                assert!(wire.starts_with("HTTP/1.1 200 OK"), "{wire}");
+            });
+
+            // Invalid per-request budget returns 400 invalid_value with exact param and submits no job.
+            let (a, jobs) = app(None);
+            let (status, wire, job) = exchange(a, jobs, &post(&json!({"model": "qwen4", "input": "hi", key: 0})), vec![], "stop");
+            assert!(status.contains(" 400 ") && job.is_none(), "{status} {wire}");
+            let error = &serde_json::from_str::<Value>(&wire).unwrap()["error"];
+            assert_eq!(error["code"], "invalid_value");
+            assert_eq!(error["param"], key);
+        }
+    }
+
+    #[test]
+    fn responses_distinguishes_queue_full_and_stopped_worker_503_and_logs() {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let (mut a, jobs) = app(None);
+        a.logger = crate::obs::HttpLogger::with_hook(Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        }));
+        let send = |a: &App, body: &Value| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            client.write_all(post(body).as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            crate::handle(a, server).unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            wire
+        };
+
+        // Queue full -> 503 server_is_overloaded with Retry-After.
+        a.engine.submit(Job::new_for_test(vec![1])).unwrap();
+        let req = json!({"model": "qwen4", "input": "hi", "stream": false});
+        let wire_full = send(&a, &req);
+        let (head, body) = wire_full.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Retry-After: 1"), "expected Retry-After on queue-full /v1/responses: {head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "{v}");
+
+        // Worker stopped -> 503 engine_unavailable with worker-stopped message and no Retry-After.
+        drop(jobs);
+        let wire_stopped = send(&a, &req);
+        let (head, body) = wire_stopped.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(!head.contains("Retry-After:"), "stopped worker /v1/responses must omit Retry-After: {head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "engine_unavailable", "{v}");
+        assert!(v["error"]["message"].as_str().is_some_and(|m| m.contains("stopped")), "{v}");
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert_eq!((logged[0].path.as_str(), logged[0].status, logged[0].error_code), ("/v1/responses", 503, Some("server_is_overloaded")));
+        assert_eq!((logged[1].path.as_str(), logged[1].status, logged[1].error_code), ("/v1/responses", 503, Some("engine_unavailable")));
     }
 }

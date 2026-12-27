@@ -62,10 +62,4 @@ impl KernelRegistry {
         }
         Ok(f)
     }
-
-    pub fn module_names(&self) -> Vec<&'static str> {
-        let mut v: Vec<_> = self.modules.keys().copied().collect();
-        v.sort();
-        v
-    }
 }

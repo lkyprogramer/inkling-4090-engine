@@ -12,13 +12,14 @@
 //! them, which can differ from Python's repr (`1e-5` against `1e-05`).
 
 use crate::chat::{Part, TokenDecoder};
+pub use crate::chat_cache::without_cache;
+use crate::chat_cache::{cache_budget_from_env, counting, hash_value, value_eq_ordered, SegCache, ToolSpec, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET};
 use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
@@ -187,406 +188,6 @@ impl StaticIds {
     }
 }
 
-type SegKey = (u64, usize);
-
-enum Bucket {
-    One(usize),
-    Many(Vec<usize>),
-}
-
-impl Bucket {
-    fn push(&mut self, slot: usize) {
-        match self {
-            Bucket::One(first) => {
-                let first = *first;
-                *self = Bucket::Many(vec![first, slot]);
-            }
-            Bucket::Many(v) => v.push(slot),
-        }
-    }
-
-    /// Removes `slot`; returns `true` if the bucket is now empty.
-    fn remove(&mut self, slot: usize) -> bool {
-        match self {
-            Bucket::One(x) => *x == slot,
-            Bucket::Many(v) => {
-                if let Some(pos) = v.iter().position(|&x| x == slot) {
-                    v.swap_remove(pos);
-                }
-                if v.len() == 1 {
-                    *self = Bucket::One(v[0]);
-                    false
-                } else {
-                    v.is_empty()
-                }
-            }
-        }
-    }
-}
-
-struct LruNode {
-    key: SegKey,
-    text: String,
-    ids: Vec<u32>,
-    cuts: Vec<(usize, usize)>,
-    bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-struct LruShard {
-    nodes: Vec<Option<LruNode>>,
-    free: Vec<usize>,
-    index: HashMap<SegKey, Bucket>,
-    /// The nodes with cuts, by their first one: what [`LruShard::find_prefix`] looks through.
-    with_cuts: BTreeSet<(usize, usize)>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    bytes: usize,
-    budget: usize,
-    len: usize,
-}
-
-impl LruShard {
-    fn new(budget: usize) -> Self {
-        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), with_cuts: BTreeSet::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
-    }
-
-    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)]) -> usize {
-        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of::<LruNode>()
-    }
-
-    fn find_slot(&self, key: SegKey, text: &str) -> Option<usize> {
-        match self.index.get(&key)? {
-            Bucket::One(slot) => self.nodes[*slot].as_ref().is_some_and(|n| n.text == text).then_some(*slot),
-            Bucket::Many(slots) => slots.iter().copied().find(|&slot| self.nodes[slot].as_ref().is_some_and(|n| n.text == text)),
-        }
-    }
-
-    fn unlink(&mut self, slot: usize) {
-        let (prev, next) = {
-            let n = self.nodes[slot].as_mut().expect("live slot");
-            (n.prev.take(), n.next.take())
-        };
-        match prev {
-            Some(p) => self.nodes[p].as_mut().expect("prev live").next = next,
-            None => self.head = next,
-        }
-        match next {
-            Some(nx) => self.nodes[nx].as_mut().expect("next live").prev = prev,
-            None => self.tail = prev,
-        }
-    }
-
-    fn push_front(&mut self, slot: usize) {
-        let old_head = self.head;
-        {
-            let n = self.nodes[slot].as_mut().expect("live slot");
-            n.prev = None;
-            n.next = old_head;
-        }
-        match old_head {
-            Some(h) => self.nodes[h].as_mut().expect("head live").prev = Some(slot),
-            None => self.tail = Some(slot),
-        }
-        self.head = Some(slot);
-    }
-
-    fn move_to_front(&mut self, slot: usize) {
-        if self.head == Some(slot) {
-            return;
-        }
-        self.unlink(slot);
-        self.push_front(slot);
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let Some(slot) = self.tail else { return false };
-        self.unlink(slot);
-        let node = self.nodes[slot].take().expect("tail live");
-        self.bytes = self.bytes.saturating_sub(node.bytes);
-        self.len -= 1;
-        if let Some(bucket) = self.index.get_mut(&node.key)
-            && bucket.remove(slot)
-        {
-            self.index.remove(&node.key);
-        }
-        if let Some(&(first, _)) = node.cuts.first() {
-            self.with_cuts.remove(&(first, slot));
-        }
-        self.free.push(slot);
-        true
-    }
-
-    fn get(&mut self, key: SegKey, text: &str, out: &mut Vec<u32>) -> bool {
-        let Some(slot) = self.find_slot(key, text) else {
-            return false;
-        };
-        out.extend_from_slice(&self.nodes[slot].as_ref().expect("live slot").ids);
-        self.move_to_front(slot);
-        true
-    }
-
-    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
-        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts);
-        if self.budget == 0 || entry_bytes > self.budget {
-            return;
-        }
-        if let Some(slot) = self.find_slot(key, &text) {
-            let n = self.nodes[slot].as_mut().expect("live slot");
-            if n.cuts.is_empty() && !cuts.is_empty() {
-                let extra = cuts.len() * std::mem::size_of::<(usize, usize)>();
-                self.with_cuts.insert((cuts[0].0, slot));
-                n.cuts = cuts;
-                n.bytes += extra;
-                self.bytes += extra;
-            }
-            self.move_to_front(slot);
-            while self.bytes > self.budget && self.len > 1 {
-                self.evict_lru();
-            }
-            return;
-        }
-        while self.bytes + entry_bytes > self.budget {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-        let first = cuts.first().map(|c| c.0);
-        let node = LruNode { key, text, ids, cuts, bytes: entry_bytes, prev: None, next: None };
-        let slot = if let Some(s) = self.free.pop() {
-            self.nodes[s] = Some(node);
-            s
-        } else {
-            let s = self.nodes.len();
-            self.nodes.push(Some(node));
-            s
-        };
-        if let Some(first) = first {
-            self.with_cuts.insert((first, slot));
-        }
-        match self.index.get_mut(&key) {
-            Some(b) => b.push(slot),
-            None => {
-                self.index.insert(key, Bucket::One(slot));
-            }
-        }
-        self.push_front(slot);
-        self.bytes += entry_bytes;
-        self.len += 1;
-    }
-
-    fn find_prefix(&self, text: &str, best: &mut Option<(usize, Vec<u32>, Vec<(usize, usize)>)>) {
-        // A node whose first cut is not 4 bytes inside `text` has none that is.
-        for &(first, slot) in &self.with_cuts {
-            if first + 4 > text.len() {
-                break;
-            }
-            let node = self.nodes[slot].as_ref().expect("live slot");
-            let lcp = node.text.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(node.text.len().min(text.len()));
-            if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
-                && best.as_ref().is_none_or(|x| b > x.0)
-            {
-                *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
-            }
-        }
-    }
-}
-
-struct SegCache {
-    hasher: RandomState,
-    shards: Vec<Mutex<LruShard>>,
-    #[cfg(test)]
-    hits: std::sync::atomic::AtomicUsize,
-}
-
-impl SegCache {
-    fn new(total_budget: usize) -> Self {
-        let num_shards = if total_budget < SEG_CACHE_SHARDS * 64 * 1024 { 1 } else { SEG_CACHE_SHARDS };
-        let shard_budget = total_budget / num_shards;
-        let shards = (0..num_shards).map(|_| Mutex::new(LruShard::new(shard_budget))).collect();
-        Self {
-            hasher: RandomState::new(),
-            shards,
-            #[cfg(test)]
-            hits: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    fn key(&self, text: &str) -> (usize, SegKey) {
-        let hash = self.hasher.hash_one(text);
-        let shard = (hash as usize) & (self.shards.len() - 1);
-        (shard, (hash, text.len()))
-    }
-
-    fn get(&self, text: &str, out: &mut Vec<u32>) -> (usize, SegKey, bool) {
-        let (shard_idx, key) = self.key(text);
-        let hit = self.shards[shard_idx].lock().is_ok_and(|mut s| s.get(key, text, out));
-        #[cfg(test)]
-        if hit {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        (shard_idx, key, hit)
-    }
-
-    fn insert(&self, shard_idx: usize, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
-        if let Ok(mut s) = self.shards[shard_idx].lock() {
-            s.insert(key, text, ids, cuts);
-        }
-    }
-
-    fn find_prefix(&self, text: &str) -> Option<(usize, Vec<u32>, Vec<(usize, usize)>)> {
-        let mut best = None;
-        for shard in &self.shards {
-            if let Ok(s) = shard.lock() {
-                s.find_prefix(text, &mut best);
-            }
-        }
-        best
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().len).sum()
-    }
-
-    #[cfg(test)]
-    fn hits(&self) -> usize {
-        self.hits.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-struct ToolsCacheEntry {
-    hash: u64,
-    tools: Vec<Value>,
-    ids: Vec<u32>,
-    bytes: usize,
-}
-
-struct ToolsCache {
-    hasher: RandomState,
-    entries: std::collections::VecDeque<ToolsCacheEntry>,
-    bytes: usize,
-    budget: usize,
-    #[cfg(test)]
-    hits: usize,
-}
-
-impl ToolsCache {
-    fn new(budget: usize) -> Self {
-        Self {
-            hasher: RandomState::new(),
-            entries: std::collections::VecDeque::new(),
-            bytes: 0,
-            budget,
-            #[cfg(test)]
-            hits: 0,
-        }
-    }
-
-    fn hash_tools(&self, tools: &[ToolView<'_>]) -> u64 {
-        let mut h = self.hasher.build_hasher();
-        tools.len().hash(&mut h);
-        for t in tools {
-            hash_tool_view(t, &mut h);
-        }
-        h.finish()
-    }
-
-    fn get(&mut self, hash: u64, tools: &[ToolView<'_>], out: &mut Vec<u32>) -> bool {
-        let Some(pos) = self.entries.iter().position(|e| e.hash == hash && tool_views_eq_ordered(tools, &e.tools)) else {
-            return false;
-        };
-        out.extend_from_slice(&self.entries[pos].ids);
-        #[cfg(test)]
-        {
-            self.hits += 1;
-        }
-        if pos > 0
-            && let Some(entry) = self.entries.remove(pos)
-        {
-            self.entries.push_front(entry);
-        }
-        true
-    }
-
-    fn insert(&mut self, hash: u64, tools: &[ToolView<'_>], ids: Vec<u32>) {
-        if self.budget == 0 {
-            return;
-        }
-        if let Some(pos) = self.entries.iter().position(|e| e.hash == hash && tool_views_eq_ordered(tools, &e.tools)) {
-            if pos > 0
-                && let Some(entry) = self.entries.remove(pos)
-            {
-                self.entries.push_front(entry);
-            }
-            return;
-        }
-        let owned_tools: Vec<Value> = tools.iter().map(ToolView::to_owned_value).collect();
-        let bytes = owned_tools.iter().map(estimate_value_bytes).sum::<usize>() + ids.len() * std::mem::size_of::<u32>() + std::mem::size_of::<ToolsCacheEntry>();
-        if bytes > self.budget {
-            return;
-        }
-        while self.bytes + bytes > self.budget || self.entries.len() >= TOOLS_CACHE_MAX {
-            let Some(old) = self.entries.pop_back() else { break };
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-        self.bytes += bytes;
-        self.entries.push_front(ToolsCacheEntry { hash, tools: owned_tools, ids, bytes });
-    }
-}
-
-fn estimate_value_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => std::mem::size_of::<Value>(),
-        Value::String(s) => std::mem::size_of::<Value>() + s.len(),
-        Value::Array(a) => std::mem::size_of::<Value>() + a.iter().map(estimate_value_bytes).sum::<usize>(),
-        Value::Object(o) => std::mem::size_of::<Value>() + o.iter().map(|(k, x)| k.len() + estimate_value_bytes(x)).sum::<usize>(),
-    }
-}
-
-fn hash_value<H: Hasher>(v: &Value, h: &mut H) {
-    match v {
-        Value::Null => 0u8.hash(h),
-        Value::Bool(b) => {
-            1u8.hash(h);
-            b.hash(h);
-        }
-        Value::Number(n) => {
-            2u8.hash(h);
-            if let Some(u) = n.as_u64() {
-                0u8.hash(h);
-                u.hash(h);
-            } else if let Some(i) = n.as_i64() {
-                1u8.hash(h);
-                i.hash(h);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(h);
-                f.to_bits().hash(h);
-            }
-        }
-        Value::String(s) => {
-            3u8.hash(h);
-            s.hash(h);
-        }
-        Value::Array(a) => {
-            4u8.hash(h);
-            a.len().hash(h);
-            for x in a {
-                hash_value(x, h);
-            }
-        }
-        Value::Object(o) => {
-            5u8.hash(h);
-            o.len().hash(h);
-            for (k, x) in o {
-                k.hash(h);
-                hash_value(x, h);
-            }
-        }
-    }
-}
-
 fn hash_tool_view<H: Hasher>(t: &ToolView<'_>, h: &mut H) {
     match t {
         ToolView::AsIs(v) => hash_value(v, h),
@@ -599,26 +200,6 @@ fn hash_tool_view<H: Hasher>(t: &ToolView<'_>, h: &mut H) {
             "function".hash(h);
             hash_value(inner, h);
         }
-    }
-}
-
-fn value_eq_ordered(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => match (x.as_u64(), y.as_u64()) {
-            (Some(u1), Some(u2)) => u1 == u2,
-            (None, None) => match (x.as_i64(), y.as_i64()) {
-                (Some(i1), Some(i2)) => i1 == i2,
-                (None, None) => x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits),
-                _ => false,
-            },
-            _ => false,
-        },
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(va, vb)| value_eq_ordered(va, vb)),
-        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && value_eq_ordered(va, vb)),
-        _ => false,
     }
 }
 
@@ -638,8 +219,18 @@ fn tool_view_eq_ordered(view: &ToolView<'_>, cached: &Value) -> bool {
     }
 }
 
-fn tool_views_eq_ordered(views: &[ToolView<'_>], cached: &[Value]) -> bool {
-    views.len() == cached.len() && views.iter().zip(cached.iter()).all(|(v, c)| tool_view_eq_ordered(v, c))
+impl ToolSpec for ToolView<'_> {
+    fn hash_spec<H: Hasher>(&self, h: &mut H) {
+        hash_tool_view(self, h);
+    }
+
+    fn eq_ordered(&self, cached: &Value) -> bool {
+        tool_view_eq_ordered(self, cached)
+    }
+
+    fn to_owned_value(&self) -> Value {
+        ToolView::to_owned_value(self)
+    }
 }
 
 /// The tokenizer twice (scaffolding with the control tokens, data without) and the control ids.
@@ -669,11 +260,6 @@ pub struct Qwen4Chat {
 #[cfg(test)]
 static PREFIX_REUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-const SEG_CACHE_MIN: usize = 64;
-const SEG_CACHE_BUDGET: usize = 64 * 1024 * 1024;
-const SEG_CACHE_SHARDS: usize = 16;
-const TOOLS_CACHE_BUDGET: usize = 4 * 1024 * 1024;
-const TOOLS_CACHE_MAX: usize = 64;
 const TOK_PAR: usize = 16;
 const TOK_PAR_MIN: usize = 65536;
 
@@ -711,30 +297,6 @@ pub fn par_pieces(text: &str, n: usize) -> Vec<&str> {
     }
     cuts.push(text.len());
     cuts.windows(2).map(|w| &text[w[0]..w[1]]).filter(|p| !p.is_empty()).collect()
-}
-
-thread_local! {
-    /// Q4-21: set on this thread while a request only counts tokens ([`without_cache`]).
-    static NO_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Q4-21: runs `f` without the caches of tokenised segments on this thread: a request that only counts tokens (/tokenize) does not push
-/// the segments of conversations out, and how long it takes does not tell which texts other clients sent.
-pub fn without_cache<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            NO_CACHE.set(false);
-        }
-    }
-    NO_CACHE.set(true);
-    let _reset = Reset;
-    f()
-}
-
-/// Whether this thread's request only counts tokens ([`without_cache`]).
-pub(crate) fn counting() -> bool {
-    NO_CACHE.get()
 }
 
 const IM_START: &str = "<|im_start|>";
@@ -856,13 +418,14 @@ impl Qwen4Chat {
             return Err("protocol control token ids must be distinct".into());
         }
         let static_ids = StaticIds::new(&tok, &data)?;
-        let cache = astral_core::settings::var_os("ASTRAL_Q4_TOK_CACHE").is_none_or(|v| v != "0");
-        let cache_budget = astral_core::settings::var("ASTRAL_Q4_TOK_CACHE_BYTES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(SEG_CACHE_BUDGET);
         let par = astral_core::settings::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
         let par_min = astral_core::settings::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
         let prefix = astral_core::settings::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
         let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix, cap: Cap::NONE };
-        Ok(if cache { q.with_seg_cache_budget(cache_budget) } else { q })
+        Ok(match cache_budget_from_env() {
+            Some(budget) => q.with_seg_cache_budget(budget),
+            None => q,
+        })
     }
 
     /// With `on`, data segments of at least SEG_CACHE_MIN bytes and tool blocks are cached in a bounded LRU cache.
@@ -879,6 +442,11 @@ impl Qwen4Chat {
         self.seg_cache = Some(SegCache::new(bytes));
         self.tools_cache = Some(Mutex::new(ToolsCache::new(bytes.min(TOOLS_CACHE_BUDGET))));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_counts(&self) -> (usize, usize) {
+        (self.seg_cache.as_ref().map_or(0, SegCache::len), self.tools_cache.as_ref().map_or(0, |c| c.lock().unwrap().entries.len()))
     }
 
     /// Tokens that end a generation.
@@ -970,19 +538,19 @@ impl Qwen4Chat {
     }
 
     /// A data segment.
-    fn dt(&self, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+    fn dt(&self, out: &mut Vec<u32>, text: &str, salt: u64) -> Result<(), String> {
         self.cap.check(out.len(), text.len(), counting())?;
         let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN && !counting()) else {
             return self.enc_data(out, text);
         };
-        let (shard_idx, key, hit) = cache.get(text, out);
+        let (shard_idx, key, hit) = cache.get(salt, text, out);
         if hit {
             return Ok(());
         }
         // TOK_PREFIX: the longest start of a cached segment that ends at one of its cuts at least 4 bytes inside the common
         // start, so that the character after the cut (a letter or digit after a '\n') is the same in both texts and the cut is
         // one in `text` too: its ids are encode's ids of that start.
-        let base = if self.prefix { cache.find_prefix(text) } else { None };
+        let base = if self.prefix { cache.find_prefix(salt, text) } else { None };
         let (ids, cuts) = match base {
             Some((b, mut ids, mut cuts)) => {
                 #[cfg(test)]
@@ -1015,6 +583,11 @@ impl Qwen4Chat {
     /// are any) the system and developer messages before the first other one. A client sends the first alike in every
     /// conversation, the second in every conversation of one setting (a working directory may be in it).
     pub fn render_anchored(&self, messages: &Value, tools: Option<&Value>, opt: Options) -> Result<(Vec<u32>, Vec<usize>), String> {
+        self.render_anchored_salted(messages, tools, opt, 0)
+    }
+
+    /// Like [`Qwen4Chat::render_anchored`], isolating segment and tool tokenization caches by `salt`.
+    pub fn render_anchored_salted(&self, messages: &Value, tools: Option<&Value>, opt: Options, salt: u64) -> Result<(Vec<u32>, Vec<usize>), String> {
         let msgs = normalize_messages_view(messages, opt.preserve_thinking)?;
         let tools = normalize_tools_view(tools)?;
         let mut out = Vec::new();
@@ -1023,7 +596,7 @@ impl Qwen4Chat {
         out.extend_from_slice(self.static_ids.effort(opt.effort));
         if !tools.is_empty() {
             out.extend_from_slice(&self.static_ids.nl2);
-            self.tools_block(&mut out, &tools)?;
+            self.tools_block(&mut out, &tools, salt)?;
         }
         out.extend_from_slice(&self.static_ids.im_end_nl);
         let first = out.len();
@@ -1034,20 +607,20 @@ impl Qwen4Chat {
             match m.role {
                 Role::System => {
                     out.extend_from_slice(&self.static_ids.im_start_system);
-                    self.content(&mut out, m.obj.get("content"))?;
+                    self.content(&mut out, m.obj.get("content"), salt)?;
                     out.extend_from_slice(&self.static_ids.im_end_nl);
                 }
                 Role::User => {
                     out.extend_from_slice(&self.static_ids.im_start_user);
-                    self.content(&mut out, m.obj.get("content"))?;
+                    self.content(&mut out, m.obj.get("content"), salt)?;
                     out.extend_from_slice(&self.static_ids.im_end_nl);
                 }
                 Role::Tool => {
                     out.extend_from_slice(&self.static_ids.im_start_tool);
-                    self.content(&mut out, m.obj.get("content"))?;
+                    self.content(&mut out, m.obj.get("content"), salt)?;
                     out.extend_from_slice(&self.static_ids.nl_im_end_nl);
                 }
-                Role::Assistant => self.assistant(&mut out, m)?,
+                Role::Assistant => self.assistant(&mut out, m, salt)?,
             }
             if lead {
                 anchor = out.len();
@@ -1082,20 +655,20 @@ impl Qwen4Chat {
         }
     }
 
-    fn content(&self, out: &mut Vec<u32>, content: Option<&Value>) -> Result<(), String> {
+    fn content(&self, out: &mut Vec<u32>, content: Option<&Value>, salt: u64) -> Result<(), String> {
         match content {
             None | Some(Value::Null) => Ok(()),
-            Some(Value::String(s)) => self.dt(out, s),
+            Some(Value::String(s)) => self.dt(out, s, salt),
             other => {
                 for p in Self::content_parts(other)? {
-                    self.dt(out, &p)?;
+                    self.dt(out, &p, salt)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn assistant(&self, out: &mut Vec<u32>, m: &MsgView<'_>) -> Result<(), String> {
+    fn assistant(&self, out: &mut Vec<u32>, m: &MsgView<'_>, salt: u64) -> Result<(), String> {
         out.extend_from_slice(&self.static_ids.im_start_assistant);
         let mut parts = Self::content_parts(m.obj.get("content"))?;
         // Only the outer whitespace of the content is canonicalised: from the first non-empty part on (a part
@@ -1120,15 +693,15 @@ impl Qwen4Chat {
         }
         out.extend_from_slice(&self.static_ids.think_open);
         let reasoning = reasoning_text(m.reasoning);
-        self.dt(out, reasoning.trim_matches(py_space))?;
+        self.dt(out, reasoning.trim_matches(py_space), salt)?;
         out.extend_from_slice(&self.static_ids.think_close);
         for p in &parts {
-            self.dt(out, p)?;
+            self.dt(out, p, salt)?;
         }
         if let Some(calls) = m.obj.get("tool_calls").filter(|v| !v.is_null()) {
             let calls = calls.as_array().ok_or("tool_calls must be a list")?;
             for tc in calls {
-                self.tool_call(out, tc)?;
+                self.tool_call(out, tc, salt)?;
             }
         }
         out.extend_from_slice(&self.static_ids.im_end);
@@ -1136,7 +709,7 @@ impl Qwen4Chat {
         Ok(())
     }
 
-    fn tool_call(&self, out: &mut Vec<u32>, tc: &Value) -> Result<(), String> {
+    fn tool_call(&self, out: &mut Vec<u32>, tc: &Value, salt: u64) -> Result<(), String> {
         let (name, args) = match tc.get("function") {
             Some(f @ Value::Object(_)) => (f.get("name"), f.get("arguments")),
             _ => (tc.get("name"), tc.get("arguments")),
@@ -1146,11 +719,11 @@ impl Qwen4Chat {
             match raw.strip_prefix('\n') {
                 Some(rest) => {
                     out.extend_from_slice(&self.static_ids.tool_open_nl);
-                    self.dt(out, rest)?;
+                    self.dt(out, rest, salt)?;
                 }
                 None => {
                     out.extend_from_slice(&self.static_ids.tool_open);
-                    self.dt(out, raw)?;
+                    self.dt(out, raw, salt)?;
                 }
             }
             out.extend_from_slice(&self.static_ids.tool_close);
@@ -1161,17 +734,17 @@ impl Qwen4Chat {
         write_arguments(args, &mut body)?;
         body.push_str("</function>\n");
         out.extend_from_slice(&self.static_ids.tool_open_nl);
-        self.dt(out, &body)?;
+        self.dt(out, &body, salt)?;
         out.extend_from_slice(&self.static_ids.tool_close);
         Ok(())
     }
 
-    fn tools_block(&self, out: &mut Vec<u32>, tools: &[ToolView<'_>]) -> Result<(), String> {
+    fn tools_block(&self, out: &mut Vec<u32>, tools: &[ToolView<'_>], salt: u64) -> Result<(), String> {
         let tools_cache = self.tools_cache.as_ref().filter(|_| !counting());
         let hash = if let Some(cache) = tools_cache {
             if let Ok(mut c) = cache.lock() {
-                let h = c.hash_tools(tools);
-                if c.get(h, tools, out) {
+                let h = c.hash_tools(salt, tools);
+                if c.get(salt, h, tools, out) {
                     return Ok(());
                 }
                 Some(h)
@@ -1184,7 +757,7 @@ impl Qwen4Chat {
         let mut block = Vec::with_capacity(self.static_ids.tools_header.len() + self.static_ids.tools_footer.len() + tools.len() * 64);
         block.extend_from_slice(&self.static_ids.tools_header);
         for t in tools {
-            self.dt(&mut block, &py_json_tool(t))?;
+            self.dt(&mut block, &py_json_tool(t), salt)?;
             block.extend_from_slice(&self.static_ids.nl);
         }
         block.extend_from_slice(&self.static_ids.tools_footer);
@@ -1192,7 +765,7 @@ impl Qwen4Chat {
         if let (Some(cache), Some(h)) = (tools_cache, hash)
             && let Ok(mut c) = cache.lock()
         {
-            c.insert(h, tools, block);
+            c.insert(salt, h, tools, block);
         }
         Ok(())
     }
@@ -1936,7 +1509,7 @@ mod tests {
         let mut n = 0;
         for x in &texts {
             let mut got = Vec::new();
-            q.dt(&mut got, x).unwrap();
+            q.dt(&mut got, x, 0).unwrap();
             let mut want = Vec::new();
             Qwen4Chat::enc(&q.data, &mut want, x).unwrap();
             assert_eq!(got, want, "text of {} bytes", x.len());
@@ -2246,36 +1819,41 @@ mod tests {
     }
 
     #[test]
-    fn find_prefix_matches_a_walk_over_all_nodes() {
-        // The search before the index of nodes with cuts: every live node, whatever it holds.
-        let walk = |s: &LruShard, text: &str| {
-            let lcp = |a: &str| a.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
-            s.nodes.iter().flatten().flat_map(|n| n.cuts.iter().filter(|c| c.0 + 4 <= lcp(&n.text)).map(|&(b, k)| (b, n.ids[..k].to_vec()))).max_by_key(|x| x.0)
-        };
-        let mut x = 7u64;
-        let mut rand = |n: usize| {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (x >> 33) as usize % n
-        };
-        let mut shard = LruShard::new(6000);
-        let (mut found, mut evicted) = (0, 0);
-        for _ in 0..4000 {
-            // Texts of few letters, so that many share a start; one id a byte, so that a prefix has the same ids everywhere.
-            let len = 1 + rand(40);
-            let text: String = (0..len).map(|i| if i % 9 == 8 { ['x', 'y'][rand(2)] } else { 'a' }).collect();
-            let mut best = None;
-            shard.find_prefix(&text, &mut best);
-            assert_eq!(best.as_ref().map(|b| (b.0, b.1.clone())), walk(&shard, &text), "{text}");
-            found += usize::from(best.is_some());
-            let cuts = if rand(3) == 0 { Vec::new() } else { (1..len).filter(|i| i % 5 == 0).map(|i| (i, i)).collect() };
-            let before = shard.len;
-            shard.insert((len as u64 % 7, len), text.clone(), text.bytes().map(u32::from).collect(), cuts);
-            evicted += usize::from(shard.len <= before);
-            let live: Vec<_> = shard.nodes.iter().enumerate().filter_map(|(i, n)| Some((n.as_ref()?.cuts.first()?.0, i))).collect();
-            assert_eq!(shard.with_cuts.len(), live.len());
-            assert!(live.iter().all(|k| shard.with_cuts.contains(k)));
+    fn prefix_reuse_parity_with_uncached_enc() {
+        let mut q = toy();
+        (q.par, q.prefix, q.par_min) = (true, true, 4096);
+        let base: String = (0..500).map(|i| format!("line {i:04} alpha beta gamma delta.\n")).collect();
+        assert!(base.len() > 16384);
+        let mid = base.len() / 2;
+        let variants = [
+            base.clone(),
+            format!("{base}Follow-up question one.\n"),
+            format!("{base}Follow-up question two.\n"),
+            format!("{}INSERTED{}", &base[..mid], &base[mid..]),
+            base[..base.len() - 500].to_string(),
+        ];
+        let cache = q.seg_cache.as_ref().unwrap();
+        for (idx, v) in variants.iter().enumerate() {
+            if idx == 0 {
+                assert!(cache.find_prefix(0, v).is_none(), "cold cache should have no prefix hit");
+            } else {
+                assert!(cache.find_prefix(0, v).is_some(), "variant {idx} must hit a cached prefix");
+            }
+            let mut got = Vec::new();
+            q.dt(&mut got, v, 0).unwrap();
+            let mut want = Vec::new();
+            Qwen4Chat::enc(&q.data, &mut want, v).unwrap();
+            assert_eq!(got, want, "token ID mismatch for len={}", v.len());
         }
-        assert!(found > 1000 && evicted > 1000, "{found} {evicted}");
+
+        // Short miss (< PREFIX_STRIDE + 4) still matches uncached enc and does not match find_prefix.
+        let short_miss = &base[..1024];
+        assert!(cache.find_prefix(0, short_miss).is_none());
+        let mut got_short = Vec::new();
+        q.dt(&mut got_short, short_miss, 0).unwrap();
+        let mut want_short = Vec::new();
+        Qwen4Chat::enc(&q.data, &mut want_short, short_miss).unwrap();
+        assert_eq!(got_short, want_short);
     }
 
     #[test]
@@ -2342,9 +1920,9 @@ mod tests {
         let extended = format!("{base}extra trailing ask for this turn.\n");
         let before = PREFIX_REUSED.load(std::sync::atomic::Ordering::Relaxed);
         let mut got1 = Vec::new();
-        q.dt(&mut got1, &base).unwrap();
+        q.dt(&mut got1, &base, 0).unwrap();
         let mut got2 = Vec::new();
-        q.dt(&mut got2, &extended).unwrap();
+        q.dt(&mut got2, &extended, 0).unwrap();
         let mut want2 = Vec::new();
         Qwen4Chat::enc(&q.data, &mut want2, &extended).unwrap();
         assert_eq!(got2, want2);
@@ -2379,5 +1957,133 @@ mod tests {
                 h.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn salted_caches_isolate_clients_and_hit_within_same_salt() {
+        let mut chat = toy();
+        (chat.par, chat.prefix, chat.par_min) = (true, true, 4096);
+        let uncached = toy().with_seg_cache(false);
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let (salt_a, salt_b) = (0x1111_2222_3333_4445u64, 0x9999_8888_7777_6667u64);
+
+        let exact_seg: String = (0..300).map(|i| format!("exact-seg line {i} payload words.\n")).collect();
+        let prefix_base: String = (0..400).map(|i| format!("prefix-base line {i} payload words.\n")).collect();
+        let prefix_ext = format!("{prefix_base}extra trailing prompt for this client.\n");
+        let tools = json!([
+            {"type": "function", "function": {"name": "search_docs", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}}},
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+        ]);
+
+        let msgs_exact = json!([{"role": "user", "content": exact_seg}]);
+        let msgs_prefix_base = json!([{"role": "user", "content": prefix_base}]);
+        let msgs_prefix_ext = json!([{"role": "user", "content": prefix_ext}]);
+
+        let want_exact = uncached.render_anchored(&msgs_exact, Some(&tools), opt).unwrap();
+        let want_ext = uncached.render_anchored(&msgs_prefix_ext, None, opt).unwrap();
+
+        // Client A populates SegCache (exact + prefix cuts) and ToolsCache under salt_a.
+        assert_eq!(chat.render_anchored_salted(&msgs_exact, Some(&tools), opt, salt_a).unwrap(), want_exact);
+        chat.render_anchored_salted(&msgs_prefix_base, None, opt, salt_a).unwrap();
+
+        let seg_cache = chat.seg_cache.as_ref().unwrap();
+        let tools_cache = chat.tools_cache.as_ref().unwrap();
+        assert_eq!(seg_cache.hits(), 0);
+        assert_eq!(seg_cache.prefix_hits(), 0);
+        assert_eq!(tools_cache.lock().unwrap().hits, 0);
+
+        // Client B with salt_b must get zero hits on exact segment, prefix reuse, and tools cache.
+        assert_eq!(chat.render_anchored_salted(&msgs_exact, Some(&tools), opt, salt_b).unwrap(), want_exact);
+        assert_eq!(seg_cache.hits(), 0, "SegCache must not hit across distinct salts");
+        assert_eq!(seg_cache.prefix_hits(), 0, "SegCache::find_prefix must not hit across distinct salts");
+        assert_eq!(tools_cache.lock().unwrap().hits, 0, "ToolsCache must not hit across distinct salts");
+
+        assert_eq!(chat.render_anchored_salted(&msgs_prefix_ext, None, opt, salt_b).unwrap(), want_ext);
+        assert_eq!(seg_cache.hits(), 0, "SegCache must not hit across distinct salts on extended prefix");
+        assert_eq!(seg_cache.prefix_hits(), 0, "SegCache::find_prefix must not reuse Client A's cuts for Client B");
+
+        // Same-salt replays for Client A must hit SegCache, ToolsCache, and SegCache::find_prefix.
+        assert_eq!(chat.render_anchored_salted(&msgs_exact, Some(&tools), opt, salt_a).unwrap(), want_exact);
+        assert_eq!(seg_cache.hits(), 1, "same-salt exact segment replay must hit SegCache");
+        assert_eq!(tools_cache.lock().unwrap().hits, 1, "same-salt tools replay must hit ToolsCache");
+
+        assert_eq!(chat.render_anchored_salted(&msgs_prefix_ext, None, opt, salt_a).unwrap(), want_ext);
+        assert_eq!(seg_cache.prefix_hits(), 1, "same-salt extended segment must reuse cached prefix");
+    }
+
+    #[test]
+    fn salted_caches_eliminate_cross_client_timing_speedup() {
+        let mut chat = toy();
+        (chat.par, chat.prefix, chat.par_min) = (true, true, 4096);
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let (salt_a, salt_b) = (0xdead_beef_cafe_0001u64, 0xdead_beef_cafe_0003u64);
+
+        // 128 KiB segment and 80-tool schema.
+        let mut seg = String::with_capacity(132 * 1024);
+        for i in 0..4096 {
+            let _ = writeln!(seg, "line {i:04} alpha beta gamma delta");
+        }
+        assert!(seg.len() >= 128 * 1024);
+        let seg_ext = format!("{seg}trailing question for extended prefix check.\n");
+        let tools: Value = Value::Array(
+            (0..80)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": format!("tool_fn_{i:02}"),
+                            "description": format!("Execute operation {i} with structured arguments and validation."),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string", "description": "Target path"},
+                                    "count": {"type": "integer", "description": "Item count"}
+                                },
+                                "required": ["path"]
+                            }
+                        }
+                    })
+                })
+                .collect(),
+        );
+
+        let msgs_seg = json!([{"role": "user", "content": seg}]);
+        let msgs_ext = json!([{"role": "user", "content": seg_ext}]);
+        let msgs_short = json!([{"role": "user", "content": "hi"}]);
+
+        // Measure uncached baselines.
+        let t0 = std::time::Instant::now();
+        without_cache(|| chat.render_anchored_salted(&msgs_seg, None, opt, salt_b)).unwrap();
+        let seg_uncached_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        without_cache(|| chat.render_anchored_salted(&msgs_short, Some(&tools), opt, salt_b)).unwrap();
+        let tools_uncached_us = t1.elapsed().as_micros();
+
+        // Client A warms the caches under salt_a.
+        chat.render_anchored_salted(&msgs_seg, Some(&tools), opt, salt_a).unwrap();
+
+        // Client B renders the same 128 KiB segment, extended prefix, and 80-tool schema under salt_b.
+        let t2 = std::time::Instant::now();
+        chat.render_anchored_salted(&msgs_seg, None, opt, salt_b).unwrap();
+        let seg_warm_client_b_us = t2.elapsed().as_micros();
+
+        let t3 = std::time::Instant::now();
+        chat.render_anchored_salted(&msgs_short, Some(&tools), opt, salt_b).unwrap();
+        let tools_warm_client_b_us = t3.elapsed().as_micros();
+
+        // Confirm zero cross-client cache hits before Client B extends its own segment.
+        assert_eq!(chat.seg_cache.as_ref().unwrap().hits(), 0);
+        assert_eq!(chat.seg_cache.as_ref().unwrap().prefix_hits(), 0);
+        assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().hits, 0);
+
+        // Client B rendering extended prefix under a third salt_c also must not reuse salt_a or salt_b.
+        let salt_c = 0xdead_beef_cafe_0005u64;
+        chat.render_anchored_salted(&msgs_ext, None, opt, salt_c).unwrap();
+        assert_eq!(chat.seg_cache.as_ref().unwrap().prefix_hits(), 0);
+
+        let seg_ratio = seg_uncached_us as f64 / seg_warm_client_b_us.max(1) as f64;
+        let tools_ratio = tools_uncached_us as f64 / tools_warm_client_b_us.max(1) as f64;
+        assert!(seg_ratio < 5.0 && tools_ratio < 5.0, "unexpected cross-client speedup: seg_ratio={seg_ratio:.2} ({seg_uncached_us}us vs {seg_warm_client_b_us}us), tools_ratio={tools_ratio:.2} ({tools_uncached_us}us vs {tools_warm_client_b_us}us)");
     }
 }

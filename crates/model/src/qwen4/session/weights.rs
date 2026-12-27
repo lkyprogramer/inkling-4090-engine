@@ -20,7 +20,7 @@ pub(super) struct Load<'a> {
     pub(super) dense_q8: bool,
     pub(super) dense_keep: Vec<String>,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW=g1,g2`, B class): with `dense_q8`, these groups' Q8_0 values are limited to
-    /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`bf16_rows_q8_0_max`]).
+    /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`astral_quant::quantize_bf16_q8_0_planes_into`]).
     pub(super) dense_low: Vec<String>,
     pub(super) dense_low_max: u8,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6=1`): the `dense_low` groups (max ≤ 31) held packed in six bits ([`GemvMatrix::upload_q6`]).
@@ -40,6 +40,7 @@ pub(super) struct Load<'a> {
 /// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
 /// quantised from its exact BF16 values in blocks of 32 as ggml's `quantize_row_q8_0_ref`
 /// (`astral_quant::quantize_q8_0_into`: `d = amax / 127`, round to nearest, `d` stored as f16).
+#[cfg(test)]
 pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result<()> {
     if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) {
         return Err(bad(format!("Q8_0 rows: {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
@@ -60,6 +61,7 @@ pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result
 /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW`): [`bf16_rows_q8_0`] with the values limited to ±`max` (1..=127): per block of 32,
 /// `d = amax / max`, values rounded to nearest (and clamped to ±`max`), `d` stored as f16. `max` 127 is [`bf16_rows_q8_0`]'s
 /// rule; 31 and 15 give the values of a six- and a five-bit format in the Q8_0 layout, so the kernels are unchanged.
+#[cfg(test)]
 pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u8>) -> Result<()> {
     if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) || !(1..=127).contains(&max) {
         return Err(bad(format!("Q8_0 rows (max {max}): {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
@@ -144,7 +146,7 @@ fn check_head_vocab(head: HeadKind, packed_head: bool, ids: Option<&[u32]>, voca
     }
     let Some(ids) = ids else {
         if head == HeadKind::Hybrid {
-            return Err(bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB".into()));
+            return Err(bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (build one with `astral build-draft-vocab`, or set ASTRAL_Q4_HEAD=nvfp4)".into()));
         }
         return Ok(());
     };
@@ -247,31 +249,37 @@ impl Load<'_> {
             return self.mat(names);
         }
         if self.dense_low.iter().any(|g| g == group) {
-            return self.q8_max(names, self.dense_low_max);
+            return self.q8_stack(names, self.dense_low_max, self.dense_q6);
         }
         self.q8(names)
     }
 
-    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`bf16_rows_q8_0_max`]; `ASTRAL_Q4_DENSE_LOW`).
-    fn q8_max(&mut self, names: &[String], max: u8) -> Result<GemvMatrix> {
-        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`astral_quant::quantize_bf16_q8_0_planes_into`]; `ASTRAL_Q4_DENSE_LOW`).
+    fn q8_stack(&mut self, names: &[String], max: u8, pack_q6: bool) -> Result<GemvMatrix> {
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (mut qs, mut sc, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for name in names {
             let (dtype, shape, b) = self.read(name)?;
             let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
-            if dtype != "BF16" || (k != 0 && k != *cols) || !cols.is_multiple_of(32) || b.len() as u64 != rows * cols * 2 {
+            if dtype != "BF16" || (k != 0 && k != *cols) || *cols == 0 || !cols.is_multiple_of(32) || rows.checked_mul(*cols).and_then(|v| v.checked_mul(2)) != Some(b.len() as u64) {
                 return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with {k} columns, a multiple of 32)", b.len())));
             }
             k = *cols;
-            n += rows;
-            bf16_rows_q8_0_max(&b, k as usize, max, &mut blocks)?;
+            n = n.checked_add(*rows).ok_or_else(|| bad(format!("{name}: stacked row count overflows")))?;
+            let cols = usize::try_from(k).map_err(|_| bad(format!("{name}: row width {k} overflows")))?;
+            let (q0, s0) = (qs.len(), sc.len());
+            qs.resize(q0 + b.len() / 2, 0);
+            sc.resize(s0 + b.len() / 32, 0);
+            astral_quant::quantize_bf16_q8_0_planes_into(&b, cols, max, threads, &mut qs[q0..], &mut sc[s0..])?;
         }
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let m = if self.dense_q6 {
-            let packed = astral_quant::pack_q6_rows(&qs, n as usize, k as usize)?;
-            self.q6_max = self.q6_max.max(n as usize * k as usize);
-            GemvMatrix::upload_q6(self.ctx, n as u32, k as u32, &packed, &sc)?
+        let n = u32::try_from(n).map_err(|_| bad(format!("Q8 stack: row count {n} overflows")))?;
+        let k = u32::try_from(k).map_err(|_| bad(format!("Q8 stack: row width {k} overflows")))?;
+        let m = if pack_q6 {
+            let packed = astral_quant::pack_q6_rows_parallel(&qs, n as usize, k as usize, threads)?;
+            self.q6_max = self.q6_max.max(qs.len());
+            GemvMatrix::upload_q6(self.ctx, n, k, &packed, &sc)?
         } else {
-            GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
+            GemvMatrix::upload(self.ctx, GemvType::Q8_0, n, k, 1, &qs, &sc, None)?
         };
         self.bytes += m.bytes();
         Ok(m)
@@ -317,11 +325,10 @@ impl Load<'_> {
         let gather = |set: &[u32]| -> Vec<u8> { set.iter().flat_map(|&t| b[t as usize * k * 2..(t as usize + 1) * k * 2].iter().copied()).collect() };
         let (ba, bb) = (gather(&ids), gather(&rest));
         drop(b);
-        let mut blocks = Vec::new();
-        bf16_rows_q8_0(&ba, k, &mut blocks)?;
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&ba, k, 127, threads)?;
+        drop(ba);
+        let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
         let p = astral_quant::quantize_bf16_nvfp4(&bb, rest.len(), k, threads)?;
         let nv = GemvMatrix::upload_head_tc(self.ctx, rest.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
         let m = GemvMatrix::upload_head_split(self.ctx, n as u32, q8, nv, ids)?;
@@ -331,21 +338,7 @@ impl Load<'_> {
 
     /// The BF16 stack `names` as one Q8_0 matrix (see [`Self::dense`]).
     fn q8(&mut self, names: &[String]) -> Result<GemvMatrix> {
-        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
-        for name in names {
-            let (dtype, shape, b) = self.read(name)?;
-            let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
-            if dtype != "BF16" || (k != 0 && k != *cols) || !cols.is_multiple_of(32) || b.len() as u64 != rows * cols * 2 {
-                return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with {k} columns, a multiple of 32)", b.len())));
-            }
-            k = *cols;
-            n += rows;
-            bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
-        }
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
-        self.bytes += m.bytes();
-        Ok(m)
+        self.q8_stack(names, 127, false)
     }
 
     /// The routed experts of one layer as two NVFP4 stacks: `gate_up` (`[gate inter | up inter][hidden]`
@@ -747,6 +740,8 @@ pub(super) struct Layer {
 pub struct Weights {
     pub spec: Qwen4Spec,
     pub(super) set: Arc<SafetensorsSet>,
+    /// Pre-located `embed_tokens.weight` tensor handle for unmapped `read_located` reads.
+    pub(super) emb_loc: TensorLoc,
     pub(super) layers: Vec<Layer>,
     pub(super) final_hc: Hc,
     pub(super) lm_head: GemvMatrix,
@@ -773,6 +768,7 @@ impl Weights {
     pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
         let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
         let set = Arc::new(SafetensorsSet::open(dir)?);
+        let emb_loc = set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad(format!("no tensor {PREFIX}embed_tokens.weight")))?;
         let s = spec.clone();
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
         if s.qsa.head_dim != astral_kernels::qwen4::Q4_HD || s.gdn.key_dim != 128 || s.gdn.value_dim != 128 || s.gdn.conv_kernel != 4 || s.qsa.index_kv_heads != 1 {
@@ -797,7 +793,7 @@ impl Weights {
             return Err(bad("ASTRAL_Q4_DENSE_KEEP needs ASTRAL_Q4_DENSE=q8".into()));
         }
         // L4 (v3.0.435, default unset, B class): ASTRAL_Q4_DENSE_LOW=g1,g2 (with q8) limits those groups' Q8_0 values to
-        // ±ASTRAL_Q4_DENSE_LOW_MAX (default 31) (see bf16_rows_q8_0_max).
+        // ±ASTRAL_Q4_DENSE_LOW_MAX (default 31) (see Load::q8_stack).
         let dense_low: Vec<String> = match astral_core::settings::var("ASTRAL_Q4_DENSE_LOW") {
             Ok(v) if !v.is_empty() => v.split(',').map(str::to_string).collect(),
             _ => Vec::new(),
@@ -981,7 +977,7 @@ impl Weights {
             HeadKind::Dense => l.dense("lm_head", &["lm_head.weight".to_string()])?,
             HeadKind::Nvfp4 => l.head_nvfp4("lm_head.weight")?,
             HeadKind::Hybrid => {
-                let ids = ids.as_deref().ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (its rows stay Q8_0)".into()))?;
+                let ids = ids.as_deref().ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (build one with `astral build-draft-vocab`, or set ASTRAL_Q4_HEAD=nvfp4)".into()))?;
                 l.head_hybrid("lm_head.weight", ids)?
             }
         };
@@ -1007,7 +1003,7 @@ impl Weights {
             None => "nvfp4".to_string(),
             Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
         };
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
+        Ok(Self { spec, set: set.clone(), emb_loc, layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
     }
 }
 
@@ -1025,7 +1021,8 @@ mod head_tests {
         assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&[]), 17, false).is_err());
         assert!(check_head_vocab(HeadKind::Dense, true, Some(&[0]), 17, false).is_ok());
         assert_eq!(parse_vocab("2 1 2").unwrap(), [1, 2]);
-        assert!(check_head_vocab(HeadKind::Hybrid, false, None, 17, true).is_err());
+        let err = check_head_vocab(HeadKind::Hybrid, false, None, 17, true).unwrap_err().to_string();
+        assert!(err.contains("astral build-draft-vocab") && err.contains("ASTRAL_Q4_HEAD=nvfp4"), "{err}");
         assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&ids), 16, true).is_err());
         assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids[..15]), 17, true).is_err());
         assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids), 15, true).is_err());

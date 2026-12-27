@@ -279,7 +279,7 @@ mod tests {
         f.set_len(MAX_HEADER + 100).unwrap();
         f.write_all_at(&(MAX_HEADER + 1).to_le_bytes(), 0).unwrap();
         assert_invalid(Safetensors::open(&t.0).err().expect("open must fail"));
-        assert_invalid(read_index(&t.0).err().expect("an index of that size"));
+        assert_invalid(read_index(&t.0).expect_err("an index of that size"));
     }
 
     #[test]
@@ -313,7 +313,7 @@ mod tests {
         let st = Safetensors::open(&f.0).unwrap();
         let crafted = StTensor { name: "crafted".into(), dtype: "U8".into(), shape: vec![4], offset: u64::MAX, len: 4 };
         let mut out = [0u8; 1];
-        assert_invalid(st.read_range_into(&crafted, 1, &mut out).err().expect("read must fail"));
+        assert_invalid(st.read_range_into(&crafted, 1, &mut out).expect_err("read must fail"));
     }
 
     #[test]

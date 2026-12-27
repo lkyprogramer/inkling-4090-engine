@@ -16,8 +16,8 @@ use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS, SAMPLE_CAP};
 use residency::{
-    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, round_room, runs, settle_aside, settle_left, spaced, write_ahead, HostTier, Kept, Park, Place, ROWS_AHEAD,
-    ROWS_ROUND,
+    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, reap_failed_copies, round_room, runs, settle_aside, settle_left, spaced, write_ahead, HostTier, Kept, Park,
+    Place, ROWS_AHEAD, ROWS_ROUND,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -41,7 +41,7 @@ use sampling::*;
 use stats::*;
 use turns::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Config {
     /// Release directory (weights and `tokenizer-compat/`).
     pub dir: PathBuf,
@@ -306,11 +306,14 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         let n = s.warm_host_tables(4)?;
         eprintln!("astral: embedding and PLE tables read ({:.2} GiB in {:.1} s)", n as f64 / f64::from(1u32 << 30), t0.elapsed().as_secs_f64());
     }
-    // ASTRAL_Q4_ROW_MAP=1 (default off): the same tables mapped, for the few rows of a decode round.
-    if flag("ASTRAL_Q4_ROW_MAP") {
+    // ASTRAL_Q4_ROW_MAP (default on; set ASTRAL_Q4_ROW_MAP=0 to disable): map the embedding and PLE tables read-only
+    // for prefill and decode row gathers, falling back to parallel TensorLoc pread if mmap fails.
+    if row_map_enabled(astral_core::settings::var_os("ASTRAL_Q4_ROW_MAP").as_deref()) {
         let t0 = std::time::Instant::now();
-        let ok = s.map_host_tables()?;
-        eprintln!("astral: embedding and PLE tables mapped in {:.1} s{}", t0.elapsed().as_secs_f64(), if ok { "" } else { " (their pages not ahead)" });
+        match s.map_host_tables() {
+            Ok(ok) => eprintln!("astral: embedding and PLE tables mapped in {:.1} s{}", t0.elapsed().as_secs_f64(), if ok { "" } else { " (their pages not ahead)" }),
+            Err(e) => eprintln!("astral: warning: embedding and PLE tables not mapped ({e}); falling back to parallel pread"),
+        }
     }
     // Q4-24 (ASTRAL_Q4_DROP_LOAD_CACHE=1): the page cache of the files read only at load (their weights are on the device now: the
     // model's shards outside the host tables, the GGUF experts, the overlay, the draft) goes back to free memory, which the host
@@ -385,6 +388,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 copies: Vec::new(),
                 out: None,
                 quarantined: Vec::new(),
+                quarantined_back: Vec::new(),
             })
         }
     };
@@ -822,8 +826,20 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
     Ok((next, fin))
 }
 
+fn row_map_enabled(val: Option<&std::ffi::OsStr>) -> bool {
+    val != Some(std::ffi::OsStr::new("0"))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn row_map_enabled_defaults_on_with_zero_opt_out() {
+    use std::ffi::OsStr;
+    assert!(row_map_enabled(None));
+    assert!(row_map_enabled(Some(OsStr::new("1"))));
+    assert!(!row_map_enabled(Some(OsStr::new("0"))));
+}
 
 #[test]
 fn interleaved_reads_stay_with_the_request_that_launched_them() {

@@ -13,29 +13,39 @@ astral serve <model> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
+| `--draft <dir>` | checkpoint dir | Override DSpark draft directory |
+| `--draft-alt <dir>` | none | Alternate draft directory for long contexts |
+| `--alt-from <n>` | `4096` | Context length threshold (prompt tokens) to switch to `--draft-alt` (requires `--draft-alt`) |
 | `--no-draft` | off | Serve without speculative decoding |
 | `--k <n>` | `6` | Most drafted tokens verified per round (1–7) |
 | `--host <addr>` | `127.0.0.1` | Listen address. `0.0.0.0` serves other machines too; there is no authentication, so put a gateway in front of it |
-| `--port <port>` | `8000` | Listen port |
+| `--port <port>` | `8000` | Listen port (0–65535). Use `0` for an OS-assigned port and read the bound address and port from the startup log |
 | `--ctx <n>` | `8192` | Context length in tokens (prompt + output); Inkling 2 Mini: up to 205,824, FP8 global K/V above 132,096 |
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
-| `--queue <n>` | `64` | Requests that may wait; more get `503` |
+| `--queue <n>` | `64` | Maximum waiting requests (at least 1). A full queue returns `503` |
+| `--shutdown-timeout <secs>` | `30` | Positive whole seconds to drain. Overrides `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` |
 | `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent |
-| `--allowed-host <name>` | none | Name clients may address the server by, beside addresses, `localhost` and `--host`; repeatable, or a comma-separated list in `ASTRAL_ALLOWED_HOSTS`; `*` takes any. A request with another name in its `Host` header gets `403` (except `/health` and `/ready`), so that a web page cannot reach the server by rebinding its own name |
+| `--allowed-host <name>` | none | Name clients may address the server by, beside addresses, `localhost` and `--host`; repeatable, or a comma-separated list in `ASTRAL_ALLOWED_HOSTS`; `*` takes any. A request with another name in its `Host` header gets `403` (except `/health`, `/ready` and `/metrics`), so that a web page cannot reach the server by rebinding its own name |
 
 ## Endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
-| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the engine is stopped, draining or its live queue is full |
-| `GET` | `/drained` | Opt-in loopback maintenance status. See below. |
-| `GET` | `/v1/models` | The served model and its context length |
+| `GET`, `HEAD` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
+| `GET`, `HEAD` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the engine is stopped, draining or its live queue is full |
+| `GET`, `HEAD` | `/metrics` | Prometheus text format (0.0.4). Restrict access at the gateway |
+| `GET`, `HEAD` | `/drained` | Opt-in loopback maintenance status. See below. |
+| `GET`, `HEAD` | `/v1/models` | The served model and its context length |
+| `GET`, `HEAD` | `/v1/models/{id}` | Single-model lookup (percent-decoded `{id}`); returns `200` with the served model object or `404` (`model_not_found`) |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
+| `GET`, `HEAD` | `/v1/codex/models` | Qwen4 with Responses enabled and `ASTRAL_CODEX_CATALOG` configured |
+| `POST` | `/v1/responses` | Stateless Qwen4 Responses API with `ASTRAL_RESPONSES=1` |
 | `POST` | `/tokenize` | Token ids of a `prompt` or of chat `messages` |
 
-`POST` requests need `Content-Type: application/json`; anything else gets `415`.
+`HEAD` returns the headers and status of the corresponding `GET` without a body. The server reserves capacity for `GET` and `HEAD` on `/health`, `/ready` and `/metrics` under connection pressure. Disabled routes return `404`. Unsupported methods on active routes return `405` with `Allow`. Send JSON with `Content-Type: application/json` on all POST routes.
+
+`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections and HTTP counts by route and status class. The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code and request ID.
 
 ## Request parameters
 
@@ -60,13 +70,15 @@ astral serve <model> [options]
 | `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
 | `cache_salt` | both, `/v1/responses` | A string that is not empty (as in vLLM): the request reuses only prefixes kept from requests with the same one, and leaves its own to them. See [shared caches](#shared-caches) |
 
-Boolean flags (`stream`, `ignore_eos`, `speculative`, `stream_options.include_usage`, `parallel_tool_calls`) are strictly validated and reject non-boolean values with `400` (`invalid_value`) and the exact `param` path.
+For boolean flags (`stream`, `ignore_eos`, `speculative`, `stream_options.include_usage`, `parallel_tool_calls`), omission or `null` selects the default. Other non-boolean values return `400` (`invalid_value`) with the exact `param` path. Chat and Responses support only `true` for an explicit `parallel_tool_calls` value. They reject `false` before generation.
 
 Unsupported OpenAI parameters return `400` (`unsupported_value`) with `param` naming the field when set to non-default values: `response_format` (anything other than `{"type": "text"}`), `n` (anything other than `1`), non-zero `frequency_penalty` or `presence_penalty`, non-empty `logit_bias`, `logprobs` (other than `false`, or `0` on `/v1/completions`), non-zero `top_logprobs`, and `parallel_tool_calls: false`. Explicit no-op defaults (`n: 1`, `frequency_penalty: 0`, `presence_penalty: 0`, `logprobs: false`, `response_format: {"type": "text"}`) and benign hint fields (`user`, `metadata`, etc.) are accepted.
 
 Sampling is active for both Inkling 2 Mini (`astral serve`) and Qwen4-35B-A3B (`astral serve-qwen4`). Requests default to greedy decoding unless sampling is enabled (`temperature >= 1e-3` and `top_p >= 1e-6`; for Qwen4 chat, `ASTRAL_Q4_DEFAULT_SAMPLING=1` supplies the release defaults when sampling parameters are omitted).
 
 ## Responses
+
+On `POST /v1/responses`, supply the served `model` and `input`. Pass `reasoning` as an object or `null`. Its `effort` takes a Qwen4 effort string or `null`, and `summary` accepts only `"auto"` or `null`. Omitted or null `temperature`, `top_p` and `top_k` default individually to `1.0`, `0.95` and `20`. The same range and type checks apply as for chat. Omitted or null `tools` is returned as `[]`.
 
 **Compatibility change for `POST /v1/responses`.** Earlier builds accepted and echoed `strict: true` without enforcing the schema. Both streaming and non-streaming requests now return HTTP 400 before generation for any such function, including namespace members. The error identifies the field (for example `tools[1].strict` or `tools[0].tools[1].strict`). Omitting `strict` or passing `false` or `null` preserves best-effort calls. Validate their arguments before execution. Other values receive HTTP 400.
 
@@ -100,29 +112,59 @@ Common HTTP statuses and string `error.code` values:
 - `400` `context_length_exceeded` (`param`: `messages`, `prompt`, `input`, `max_tokens`, `max_completion_tokens`, or `max_output_tokens`) — prompt or output budget exceeds the context window
 - `400` `invalid_value` (`param`: offending field path) — invalid parameter type or range (for example non-boolean `stream` or `stream_options.include_usage`)
 - `400` `unsupported_value` (`param`: offending field name) — unsupported non-default OpenAI parameter (for example `response_format`, `n`, `logprobs`, `tool_choice`)
-- `404` `model_not_found` (`param`: `model`) — `/v1/responses` only: the requested model does not match the served model id
-- `503` `server_is_overloaded` (`param`: `null`) — request queue or connection limit is full
-- `500` `invalid_tool_call` / `server_error` — runtime generation or tool-call parsing failure
+- `404` `model_not_found` — unknown model on `/v1/models/{id}` or `/v1/responses`
+- `405` `method_not_allowed` — unsupported method on an active route
+- `413` `request_too_large` — request body exceeds `ASTRAL_MAX_BODY_MIB`
+- `415` `unsupported_media_type` — missing or incorrect JSON content type, or compressed request body
+- `417` `expectation_failed` — unsupported `Expect` value
+- `429` `rate_limit_exceeded` — this client has reached its concurrent request limit
+- `431` `request_header_fields_too_large` — request line, headers or trailers exceed the limits below
+- `500` `invalid_tool_call` / `server_error` — tool-call parsing or generation failure
+- `501` `not_implemented` — unsupported transfer coding
+- `503` `server_is_overloaded` — queue, connection or body-memory capacity exhausted. A full engine queue returns `Retry-After: 1`
+- `503` `engine_unavailable` — engine draining or worker stopped. No `Retry-After` header
+
+Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses).
+
+## HTTP/1.1 transport and limits
+
+`astral serve` and `astral serve-qwen4` implement HTTP/1.1 directly on `std::net` (no async runtime or TLS):
+
+- **Request framing**: Supports `Content-Length` and `Transfer-Encoding: chunked` (strict hex chunk sizes, CRLF verification, bounded trailer skipping). Requests with both `Transfer-Encoding` and `Content-Length` are rejected with `400`; unsupported transfer codings return `501`.
+- **`Expect: 100-continue`**: After request headers and admission checks pass, the server immediately writes `HTTP/1.1 100 Continue\r\n\r\n` before reading the body. Unsupported `Expect` values return `417 Expectation Failed`.
+- **`Content-Encoding`**: Only uncompressed request bodies (absent or `identity`) are supported. Compressed bodies (`gzip`, `br`, `deflate`, etc.) are rejected with `415 Unsupported Media Type` before JSON parsing.
+- **Persistent connections (`keep-alive`)**: Non-streaming `200` responses can keep HTTP/1.1 connections open unless the client sends `Connection: close`, capped at **100 requests per connection** and a **5-second idle read timeout** between requests. Expect the connection to close for SSE, errors, draining, reserved probes or a response whose status prefix was sent early.
+- **Head and body limits**:
+  - Request head: max `16 KiB` per line, `128` header lines, `64 KiB` total head bytes (and the same caps for chunked trailers); larger heads return `431`.
+  - Request body: default `8 MiB` per request (`ASTRAL_MAX_BODY_MIB`; larger bodies return `413`), and `64 MiB` across all concurrently read/parsed bodies (`ASTRAL_BODIES_MIB`; exhaustion returns `503`).
+- **Timeouts**:
+  - Request head read: `5s` (`250ms` on the reserved probe lane).
+  - Request body read: `120s` total, with a `5s` grace period and a `16 KiB/s` minimum average receive rate thereafter.
+  - Response write: `120s` (`1s` on the reserved fast-probe lane).
+  - Keep-alive idle between requests: `5s`.
+
+`ASTRAL_CLIENT_READS` limits concurrent reads per peer IP. `ASTRAL_CLIENT_REQUESTS` limits concurrent generation and tokenization requests per peer IP across routes. Both are unlimited by default. With `ASTRAL_TRUST_AUTH_CLIENT_KEY=1`, the request limit uses a hash of the Authorization header when present and falls back to the peer IP. Enable this only behind an authenticating gateway that controls the header. A direct client could otherwise rotate headers to evade the limit. [Cache isolation](#shared-caches) is configured separately.
 
 ## Current limitations
 
 - Text input only; image parts are rejected.
+- HTTP/1.1 over plain TCP only: put a reverse proxy (such as nginx or Caddy) in front for TLS termination, HTTP/2, or transparent request decompression.
 - Requests run one at a time, in arrival order, from a bounded queue; on Qwen4, `ASTRAL_Q4_SESSIONS` lets several take turns (below). A client that disconnects cancels its request.
 
 ## Qwen4-35B-A3B
 
 ```bash
-astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--preset P] [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N]
+astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--preset P] [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]
 ```
 
-The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts the production settings, the preset `qwen4-rtx4090` ([presets](../configuration/environment_variables.md#presets)). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; host, port and queue as above.
+The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts the production settings, the preset `qwen4-rtx4090` ([presets](../configuration/environment_variables.md#presets)). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; `--host`, `--port`, `--queue`, `--shutdown-timeout`, `--cors-allow-origin` and `--allowed-host` behave as above. `--loop <dir>` serves a Looped-Qwen4 checkpoint (requires `--no-draft`), and `--passes <T>` overrides the checkpoint's default `num_passes` (requires `--loop`).
 
 What differs from the Inkling 2 Mini server:
 
 | Item | Qwen4 |
 |---|---|
 | `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` (or `none`); other values return `400` |
-| `thinking_token_budget` or `thinking_budget` | Thinking tokens a request may spend; when the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
+| `thinking_token_budget` or `thinking_budget` | Positive integer on chat and Responses. The first non-null field in the order shown wins. This limits thinking tokens per request. When the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
 | Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
 | `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
 | `usage.prompt_tokens_details.cached_tokens` | The prompt prefix the engine reused instead of computing it |
@@ -132,7 +174,9 @@ What differs from the Inkling 2 Mini server:
 
 ## Shared caches
 
-Qwen4's prefix reuse (`ASTRAL_Q4_REUSE`, parked conversations, the shared prefix pool) is common to all clients. `cached_tokens` and the time to the first token therefore tell a client whether someone else recently sent a prompt that it can guess up to a stored boundary. Where clients do not trust each other, let the gateway set a `cache_salt` for each, or set `ASTRAL_CACHE_PER_CLIENT=1`, which keeps clients apart by their `Authorization` header, else by their address. `/tokenize` does not use the caches of tokenised text.
+Qwen4 can reuse prompt prefixes across clients. Cache hits and first-token timing may reveal whether another client sent a guessed prefix. Both Inkling and Qwen4 also cache tokenized text and tools. All these lookups use the request salt.
+
+For separate clients, have the gateway set a distinct nonempty `cache_salt` per client, or enable `ASTRAL_CACHE_PER_CLIENT=1` to include the Authorization header hash (peer IP if absent) in the salt. When both are set, both must match. This setting is independent of `ASTRAL_TRUST_AUTH_CLIENT_KEY`. Clients still share cache capacity. `ASTRAL_Q4_TOK_CACHE=0` disables text and tool tokenization caches on both models. `/tokenize` bypasses them.
 
 ## Tool calls that hold their own markup
 
@@ -175,12 +219,18 @@ For concurrent sessions, `own_ms[1]` includes each full merged decode round expe
 
 `ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.
 
-### Draining before maintenance
+### Graceful shutdown and draining
 
-Set `ASTRAL_DRAIN_FILE` to an absolute path in an existing local directory writable only by the operator. Leave the file absent during normal service. With this option unset the endpoint is disabled. Keep `/drained` private and exclude it from reverse proxies. It accepts loopback connections with an allowed Host header.
+During model loading, `SIGINT` or `SIGTERM` exits immediately with status `128 + signal`. Once listening, both servers start draining and stop accepting connections on the first signal. No marker file is required. Requests that still reach admission during the drain receive `503` on `/ready`, generation and tokenization routes. New TCP connections may fail outright.
+
+Active handlers and the engine worker share a drain deadline. Set a positive number of seconds with `--shutdown-timeout`, then `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` if the flag is absent (default `30`). On normal shutdown the server closes the queue and joins the worker. At timeout it requests cancellation and allows a short additional wait. A stuck worker may be detached, so a complete log flush is not guaranteed. A second signal forces immediate exit with status `128 + signal`.
+
+#### Operator marker-file draining (`ASTRAL_DRAIN_FILE`)
+
+`ASTRAL_DRAIN_FILE` remains supported for operators who want to drain traffic and verify quiescence before sending `SIGTERM` (for example, behind a load balancer that polls `/ready` before removing an instance). Set `ASTRAL_DRAIN_FILE` to an absolute path in an existing local directory writable only by the operator. Leave the file absent during normal service. With this option unset the `/drained` endpoint is disabled. Keep `/drained` private and exclude it from reverse proxies. It accepts loopback connections with an allowed Host header.
 
 1. Remove the instance from routing and create an empty regular file at the configured path. Keep it present until shutdown. New generation and tokenization requests get HTTP 503. Previously admitted jobs can finish, including requests that yield and resume. Health can remain green while readiness is false.
-2. Poll `GET /drained` locally. Proceed only on HTTP 200 with `requested` and `drained` both true. The live queue (`queued`), dispatched jobs still held by a worker or handler (`dispatched`) and admitted HTTP handlers (`handlers`) must all be zero. Counters can overlap. A marker lookup error blocks admission and cannot authorize shutdown.
-3. To cancel maintenance or allow service again, remove the marker and check `/ready`. A stale marker keeps a restarted instance draining.
+2. Poll `GET /drained` locally. Proceed only on HTTP 200 with `requested` and `drained` both true. The live queue (`queued`), dispatched jobs still held by a worker or handler (`dispatched`) and admitted HTTP handlers (`handlers`) must all be zero. Counters can overlap. A marker lookup error blocks admission and cannot authorize shutdown. If a shutdown signal arrives while `ASTRAL_DRAIN_FILE` is configured, in-memory signal draining activates alongside the marker check and `GET /drained` reports `requested: true` (unless marker lookup failed).
+3. To cancel maintenance or allow service again before sending a shutdown signal, remove the marker and check `/ready`. A stale marker keeps a restarted instance draining.
 
 `recording` reports request-log availability independently of activity. It is null when logging is unconfigured and false after exhaustion or a write failure. File timestamps and missing events never establish idleness. On older builds without the drain endpoint, confirm quiescence independently before stopping the service.

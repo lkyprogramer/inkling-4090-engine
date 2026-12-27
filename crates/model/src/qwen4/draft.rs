@@ -263,7 +263,7 @@ impl GpuDraft {
         }
         validate_vocab(s.vocab, lm_rows as usize)?;
         // Q4-17d (default bf16): ASTRAL_Q4_DRAFT=q8 loads the draft's matrices in Q8_0, each row quantised from its
-        // BF16 values as the trunk's dense Q8_0 (super::session::bf16_rows_q8_0). Norms, convolution bases and the
+        // BF16 values as the trunk's dense Q8_0 (astral_quant::quantize_bf16_q8_0_planes). Norms, convolution bases and the
         // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
         // q6: values of at most 31 packed in six bits, on tensor cores in proposals.
         let (q8, q6) = match astral_core::settings::var("ASTRAL_Q4_DRAFT").as_deref() {
@@ -289,6 +289,7 @@ impl GpuDraft {
             }
             set.read(name, 1 << 30)
         };
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let mut weight_bytes = 0u64;
         let mut mat = |names: &[(String, usize)], k: usize| -> Result<GemvMatrix> {
             let mut b = Vec::new();
@@ -298,15 +299,12 @@ impl GpuDraft {
                 n += rows;
             }
             let m = if q8 {
-                let mut blocks = Vec::new();
-                super::session::bf16_rows_q8_0(&b, k, &mut blocks)?;
-                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+                let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 127, threads)?;
                 GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
             } else if q6 {
-                let mut blocks = Vec::new();
-                super::session::bf16_rows_q8_0_max(&b, k, 31, &mut blocks)?;
-                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-                GemvMatrix::upload_q6(ctx, n as u32, k as u32, &astral_quant::pack_q6_rows(&qs, n, k)?, &sc)?
+                let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 31, threads)?;
+                let packed = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads)?;
+                GemvMatrix::upload_q6(ctx, n as u32, k as u32, &packed, &sc)?
             } else {
                 GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?
             };
@@ -1066,6 +1064,14 @@ impl GpuDraft {
     }
 }
 
+/// The draft selector reads the target head and allocates at most 4096 rows per partition.
+pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
+    if vocab > lm_rows || vocab.div_ceil(DF2_PARTS as usize) > 4096 {
+        return Err(bad(format!("vocabulary {vocab} for a LM head of {lm_rows} rows")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// Values of at most 31, the largest of each block at 31, each product with the scale within half a step (and the scale's f16 rounding).
@@ -1086,12 +1092,4 @@ mod tests {
         }
         assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
     }
-}
-
-/// The draft selector reads the target head and allocates at most 4096 rows per partition.
-pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
-    if vocab > lm_rows || vocab.div_ceil(DF2_PARTS as usize) > 4096 {
-        return Err(bad(format!("vocabulary {vocab} for a LM head of {lm_rows} rows")));
-    }
-    Ok(())
 }
