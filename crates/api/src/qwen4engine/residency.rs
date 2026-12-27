@@ -1890,7 +1890,7 @@ pub(super) fn prepare(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, 
     if !activate(b, run, id) {
         return None;
     }
-    let Some(i) = index(run, id) else { return None };
+    let i = index(run, id)?;
     if !run[i].opened {
         let mut a = run.remove(i);
         let r = open_turn(b, run, &mut a);
@@ -1900,7 +1900,7 @@ pub(super) fn prepare(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>, 
             return None;
         }
     }
-    let Some(i) = index(run, id) else { return None };
+    let i = index(run, id)?;
     let (class, prefill) = (run[i].job.class, matches!(run[i].ph, Phase::Prefill(_)));
     let at = b.s.committed() as usize;
     if !prefill && b.s.rows_ready() < (at + ROWS_ROUND).min(b.s.capacity as usize) {

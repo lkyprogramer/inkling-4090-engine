@@ -283,36 +283,6 @@ fn mx_layout(base: &str, packed: &str, shape: &[u64], scale: &str, scales: &[u64
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_and_converted_values_diverge_only_when_reencoded() {
-        let packed = [0x77; 32];
-        let nv = convert_parallel(&packed, &[127, 109], 1, 64).unwrap();
-        assert_eq!(nv.reencoded_blocks, 1);
-        let mx = native_values(&packed, 1, 64, &nv).unwrap().unwrap();
-        assert_eq!(mx, [0x77; 32]);
-        assert_eq!(astral_quant::e2m1_value(mx[16] & 15), 6.0);
-        assert_eq!(astral_quant::e2m1_value(nv.qs[16] & 15), 3.0);
-        assert_eq!(nv.qs.iter().filter(|&&v| v == 0x55).count(), 16);
-        let exact = convert_parallel(&packed, &[127, 110], 1, 64).unwrap();
-        assert!(native_values(&packed, 1, 64, &exact).unwrap().is_none());
-    }
-
-    #[test]
-    fn reject_misaligned_projection_planes_before_stacking() {
-        for (base, width) in [("gate_proj", 1), ("up_proj", 3)] {
-            assert!(mx_layout(base, "U8", &[128, 32], "U8", &[128, width]).is_err());
-        }
-        assert!(mx_layout("q_proj", "U8", &[128, 32], "BF16", &[128, 2]).is_err());
-        assert!(mx_layout("q_proj", "BF16", &[128, 32], "U8", &[128, 2]).is_err());
-        assert!(mx_layout("q_proj", "U8", &[128, 16], "U8", &[128, 1]).is_err());
-        assert!(mx_layout("q_proj", "U8", &[128, 32], "U8", &[128, 2]).is_ok());
-    }
-}
-
 impl Weights {
     pub fn load(ctx: &Arc<Context>, dir: &Path) -> Result<Self> {
         let cfg = Config::from_dir(dir)?;
@@ -353,9 +323,9 @@ impl Weights {
             l.mat(&["lm_head"])?
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
+        for (i, &full) in cfg.full_attn.iter().enumerate() {
             let b = |s: &str| format!("{P}layers.{i}.{s}");
-            let mixer = if cfg.full_attn[i] {
+            let mixer = if full {
                 Mixer::Full {
                     wqkv: l.mat(&[&b("self_attn.q_proj"), &b("self_attn.k_proj"), &b("self_attn.v_proj")])?,
                     wo: l.mat(&[&b("self_attn.o_proj")])?,
@@ -760,3 +730,33 @@ pub fn load(ctx: &Arc<Context>, dir: &Path) -> Result<Weights> {
 
 #[allow(dead_code)]
 fn _assert_dev(_: &dyn Dev<f32>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_and_converted_values_diverge_only_when_reencoded() {
+        let packed = [0x77; 32];
+        let nv = convert_parallel(&packed, &[127, 109], 1, 64).unwrap();
+        assert_eq!(nv.reencoded_blocks, 1);
+        let mx = native_values(&packed, 1, 64, &nv).unwrap().unwrap();
+        assert_eq!(mx, [0x77; 32]);
+        assert_eq!(astral_quant::e2m1_value(mx[16] & 15), 6.0);
+        assert_eq!(astral_quant::e2m1_value(nv.qs[16] & 15), 3.0);
+        assert_eq!(nv.qs.iter().filter(|&&v| v == 0x55).count(), 16);
+        let exact = convert_parallel(&packed, &[127, 110], 1, 64).unwrap();
+        assert!(native_values(&packed, 1, 64, &exact).unwrap().is_none());
+    }
+
+    #[test]
+    fn reject_misaligned_projection_planes_before_stacking() {
+        for (base, width) in [("gate_proj", 1), ("up_proj", 3)] {
+            assert!(mx_layout(base, "U8", &[128, 32], "U8", &[128, width]).is_err());
+        }
+        assert!(mx_layout("q_proj", "U8", &[128, 32], "BF16", &[128, 2]).is_err());
+        assert!(mx_layout("q_proj", "BF16", &[128, 32], "U8", &[128, 2]).is_err());
+        assert!(mx_layout("q_proj", "U8", &[128, 16], "U8", &[128, 1]).is_err());
+        assert!(mx_layout("q_proj", "U8", &[128, 32], "U8", &[128, 2]).is_ok());
+    }
+}

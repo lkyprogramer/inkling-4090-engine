@@ -1066,6 +1066,14 @@ impl GpuDraft {
     }
 }
 
+/// The draft selector reads the target head and allocates at most 4096 rows per partition.
+pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
+    if vocab > lm_rows || vocab.div_ceil(DF2_PARTS as usize) > 4096 {
+        return Err(bad(format!("vocabulary {vocab} for a LM head of {lm_rows} rows")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// Values of at most 31, the largest of each block at 31, each product with the scale within half a step (and the scale's f16 rounding).
@@ -1086,12 +1094,4 @@ mod tests {
         }
         assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
     }
-}
-
-/// The draft selector reads the target head and allocates at most 4096 rows per partition.
-pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
-    if vocab > lm_rows || vocab.div_ceil(DF2_PARTS as usize) > 4096 {
-        return Err(bad(format!("vocabulary {vocab} for a LM head of {lm_rows} rows")));
-    }
-    Ok(())
 }

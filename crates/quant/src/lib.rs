@@ -701,8 +701,8 @@ fn e2m1_encode(v: f32) -> u8 {
     const VALS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let a = v.abs();
     let mut best = 0usize;
-    for i in 1..8 {
-        let (d, db) = ((a - VALS[i]).abs(), (a - VALS[best]).abs());
+    for (i, &val) in VALS.iter().enumerate().skip(1) {
+        let (d, db) = ((a - val).abs(), (a - VALS[best]).abs());
         if d < db || (d == db && i % 2 == 0) {
             best = i;
         }
@@ -1299,7 +1299,7 @@ mod modelopt_tests {
             if v == 0.0 {
                 assert_eq!(code, 0, "zero {i}");
             }
-            assert_eq!(got.signum() * v.signum() >= 0.0 || got == 0.0, true, "sign {i}");
+            assert!(got.signum() * v.signum() >= 0.0 || got == 0.0, "sign {i}");
         }
         // The engine's planes decode the same values.
         let p = modelopt_nvfp4_to_planes(&w, &sc, s2, n, k).unwrap();
@@ -1571,7 +1571,7 @@ mod nvfp4_encode_tests {
     #[test]
     fn nvfp4_round_trip_is_close() {
         // Pseudo-random values over a few orders of magnitude, and an all-zero sub-block.
-        let mut x: Vec<f32> = (0..640).map(|i| ((i as f32 * 0.7311).sin() * 3.0) * 10f32.powi((i / 64) as i32 % 4 - 2)).collect();
+        let mut x: Vec<f32> = (0..640).map(|i| ((i as f32 * 0.7311).sin() * 3.0) * 10f32.powi((i / 64) % 4 - 2)).collect();
         for v in &mut x[64..80] {
             *v = 0.0;
         }

@@ -277,7 +277,7 @@ pub(super) fn q4_moe_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) 
     let mats = 16usize;
     // Verify-like routing (8 tokens x 8 of a few experts), one expert taking 20 slots (three passes), ids out of range
     // (clamped to the last expert, merging with its slots), the smallest launch, and 64 slots over all experts.
-    let verify: Vec<i32> = (0..64).map(|i| ((i % 8) * 2 + (i / 8) % 3) as i32 % mats as i32).collect();
+    let verify: Vec<i32> = (0..64).map(|i| ((i % 8) * 2 + (i / 8) % 3) % mats as i32).collect();
     let crowd: Vec<i32> = (0..24).map(|i| if i % 6 == 5 { 2 } else { 4 }).collect();
     let wild = vec![15, -1, 3, 99, 15, 3, 0, i32::MAX];
     let wide: Vec<i32> = (0..64).map(|i| ((i * 7 + 3) % mats) as i32).collect();

@@ -346,9 +346,8 @@ impl Weights {
         let output_norm = l.vec("output_norm.weight")?;
         let output_res_query = l.vec("output_res_query.weight")?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
+        for (i, &swa) in cfg.swa.iter().enumerate() {
             let b = |s: &str| format!("blk.{i}.{s}");
-            let swa = cfg.swa[i];
             layers.push(Layer {
                 swa,
                 wq: l.mat(&b("attn_q.weight"))?,
@@ -890,7 +889,7 @@ impl Session {
     /// give the same tokens.
     pub fn set_sampling(&mut self, p: Option<(f32, f32, u64)>) -> Result<()> {
         let words = match p {
-            Some((t, _, _)) if t == 0.0 => [0u32; 4],
+            Some((0.0, _, _)) => [0u32; 4],
             Some((t, top_p, seed)) if (1e-3..=100.0).contains(&t) && top_p > 0.0 && top_p <= 1.0 => [(1.0 / t).to_bits(), top_p.to_bits(), seed as u32, (seed >> 32) as u32],
             Some((t, top_p, _)) => return Err(bad(format!("sampling: temperature {t} / top_p {top_p} out of range"))),
             None => [0u32; 4],
