@@ -70,7 +70,7 @@ const DEFAULT_NAMESPACE: &str = "functions";
 
 /// The server's Responses settings, from the environment at start.
 pub(crate) struct Responses {
-    max_output: usize,
+    pub(crate) max_output: usize,
     /// The Codex model catalog (compact JSON), served at `GET /v1/codex/models`.
     pub(crate) catalog: Option<Vec<u8>>,
 }

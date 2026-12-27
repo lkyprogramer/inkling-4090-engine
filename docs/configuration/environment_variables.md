@@ -46,7 +46,8 @@ Run `astral settings qwen4-rtx4090@1` for the full sorted key-value list. By sub
 | `ASTRAL_MAX_OUTPUT_TOKENS` | none | Most output tokens of a request, whatever it asks for (`finish_reason: "length"`) |
 | `ASTRAL_MAX_REQUEST_SECONDS` | none | Longest time from a request's first token to its end (`finish_reason: "length"`) |
 | `ASTRAL_IGNORE_EOS` | on | `0` refuses requests with `ignore_eos: true` |
-| `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, the client being its `Authorization` header, else its address; one more gets `429`. Leave it off behind a gateway that sends all requests with one key |
+| `ASTRAL_CLIENT_REQUESTS` | none | Requests of one client queued or running at once, keyed by peer IP address by default; one more gets `429`. Set `ASTRAL_TRUST_AUTH_CLIENT_KEY=1` behind an authenticating gateway to key by `Authorization` header instead (leave `ASTRAL_CLIENT_REQUESTS` off if a gateway forwards all requests from one IP with one key) |
+| `ASTRAL_TRUST_AUTH_CLIENT_KEY` | off | `1`: key `ASTRAL_CLIENT_REQUESTS` by the `Authorization` header hash (falling back to peer IP when absent). Only enable behind a trusted gateway that authenticates clients and blocks direct access, because `astral` does not validate `Authorization` headers |
 | `ASTRAL_CLIENT_READS` | none | Connections of one address still sending their request |
 | `ASTRAL_ALLOWED_HOSTS` | none | Comma-separated names taken in the `Host` header beside addresses, `localhost` and `--host`, as `--allowed-host`; `*` takes any |
 | `ASTRAL_CACHE_PER_CLIENT` | off | `1`: a request reuses only prefixes kept from its own client (its `Authorization` header, else its address) |

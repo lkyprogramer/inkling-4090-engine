@@ -314,6 +314,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_TRACE_PREFILL", Set),
     ("ASTRAL_TRACE_SPARSE", Set),
     ("ASTRAL_TRACE_VALIDATE", Text),
+    ("ASTRAL_TRUST_AUTH_CLIENT_KEY", Flag),
     ("ASTRAL_WARM_PREFILL", Text),
     ("ASTRAL_WGMMA1", Set),
 ];

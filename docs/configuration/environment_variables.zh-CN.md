@@ -46,7 +46,8 @@
 | `ASTRAL_MAX_OUTPUT_TOKENS` | 无上限 | 服务端强制限制的单次请求最大输出 token 数（达到后返回 `finish_reason: "length"`） |
 | `ASTRAL_MAX_REQUEST_SECONDS` | 无上限 | 从请求产出首 token 到结束的最长允许秒数（达到后返回 `finish_reason: "length"`） |
 | `ASTRAL_IGNORE_EOS` | 允许 | 设为 `0` 时拒绝携带 `ignore_eos: true` 的请求 |
-| `ASTRAL_CLIENT_REQUESTS` | 无上限 | 单客户端允许同时排队或运行的最大请求数（优先按 `Authorization` 头识别客户端，否则按源 IP；超出返回 `429`；若前置网关共用同一密钥转发所有请求请勿开启） |
+| `ASTRAL_CLIENT_REQUESTS` | 无上限 | 单客户端允许同时排队或运行的最大请求数，默认严格按连接源 IP 计数（超出返回 `429`）；若部署在鉴权网关之后，可显式设置 `ASTRAL_TRUST_AUTH_CLIENT_KEY=1` 改按 `Authorization` 头区分客户端（若前置网关以同一源 IP 和同一密钥转发所有请求请勿开启） |
+| `ASTRAL_TRUST_AUTH_CLIENT_KEY` | 关闭 | 设为 `1` 时，`ASTRAL_CLIENT_REQUESTS` 改按 `Authorization` 请求头哈希区分客户端（无该头时回退源 IP）。仅在可信鉴权网关之后启用，因为 `astral` 本身不校验 `Authorization` 头，直连暴露时未认证客户端可通过轮换该头绕过并发限制 |
 | `ASTRAL_CLIENT_READS` | 无上限 | 单源 IP 允许同时处于请求体上传阶段的连接数 |
 | `ASTRAL_ALLOWED_HOSTS` | 无 | 除字面 IP、`localhost` 与 `--host` 之外，允许出现在 `Host` 请求头中的逗号分隔域名白名单（等价于 `--allowed-host`，防浏览器 DNS 重绑定；设为 `*` 放行任意主机名） |
 | `ASTRAL_CACHE_PER_CLIENT` | 关闭 | 设为 `1` 时，每个请求仅复用同一客户端（按 `Authorization` 或源 IP 区分）产生的前缀缓存 |

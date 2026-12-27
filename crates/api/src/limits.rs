@@ -31,8 +31,10 @@ pub(crate) struct Limits {
     pub(crate) time: Option<Duration>,
     /// Whether `ignore_eos` is taken (`ASTRAL_IGNORE_EOS=0`: refused).
     pub(crate) ignore_eos: bool,
-    /// Requests of one client, by its API key, else its address (`ASTRAL_CLIENT_REQUESTS`; none without it).
+    /// Requests of one client, by its address (or `Authorization` header with `ASTRAL_TRUST_AUTH_CLIENT_KEY=1`) (`ASTRAL_CLIENT_REQUESTS`; none without it).
     pub(crate) client_requests: Tally<u64>,
+    /// Whether `ASTRAL_CLIENT_REQUESTS` trusts the `Authorization` header hash to distinguish clients (`ASTRAL_TRUST_AUTH_CLIENT_KEY=1`).
+    pub(crate) trust_auth_client_key: bool,
     /// Connections of one address still sending their request (`ASTRAL_CLIENT_READS`; none without it).
     pub(crate) client_reads: Tally<IpAddr>,
 }
@@ -48,6 +50,7 @@ impl Default for Limits {
             time: None,
             ignore_eos: true,
             client_requests: Tally::new(usize::MAX),
+            trust_auth_client_key: false,
             client_reads: Tally::new(usize::MAX),
         }
     }
@@ -73,6 +76,7 @@ impl Limits {
         l.time = num("ASTRAL_MAX_REQUEST_SECONDS")?.map(|n| Duration::from_secs(n as u64));
         l.ignore_eos = astral_core::settings::var_os("ASTRAL_IGNORE_EOS").is_none_or(|v| v != "0");
         l.client_requests = Tally::new(num("ASTRAL_CLIENT_REQUESTS")?.unwrap_or(usize::MAX));
+        l.trust_auth_client_key = astral_core::settings::var_os("ASTRAL_TRUST_AUTH_CLIENT_KEY").is_some_and(|v| v == "1");
         l.client_reads = Tally::new(num("ASTRAL_CLIENT_READS")?.unwrap_or(usize::MAX));
         Ok(l)
     }
@@ -272,5 +276,10 @@ mod tests {
     fn short_cuts_at_a_character() {
         assert_eq!(short("abc".into(), 3), "abc");
         assert_eq!(short("aéb".into(), 2), "a…");
+    }
+
+    #[test]
+    fn default_limits_do_not_trust_auth_client_key() {
+        assert!(!Limits::default().trust_auth_client_key);
     }
 }

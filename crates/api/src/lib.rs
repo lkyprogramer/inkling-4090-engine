@@ -378,13 +378,26 @@ fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, co
     }
 }
 
+fn non_loopback_warnings(addr: &str, local: std::io::Result<std::net::SocketAddr>, trust_auth_client_key: bool) -> Vec<String> {
+    if !local.is_ok_and(|a| !a.ip().is_loopback()) {
+        return Vec::new();
+    }
+    let mut warnings = vec![format!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key")];
+    if trust_auth_client_key {
+        warnings.push(format!(
+            "astral: warning: ASTRAL_TRUST_AUTH_CLIENT_KEY=1 is set while listening on non-loopback address {addr}; unauthenticated clients can bypass ASTRAL_CLIENT_REQUESTS by rotating Authorization headers unless an authenticating gateway restricts access"
+        ));
+    }
+    warnings
+}
+
 fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
     let app = Arc::new(app);
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
-    if listener.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
-        eprintln!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key");
+    for warning in non_loopback_warnings(&addr, listener.local_addr(), app.limits.trust_auth_client_key) {
+        eprintln!("{warning}");
     }
     let counters = ListenCounters::default();
     serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
@@ -529,13 +542,20 @@ fn parse(raw: Vec<u8>) -> serde_json::Result<Value> {
 }
 
 /// A turn among the requests of this one's client; None when it has too many.
+/// Keys strictly on the connection peer IP by default; uses `Authorization` only with `ASTRAL_TRUST_AUTH_CLIENT_KEY=1`.
 fn client_turn(app: &App, stream: &TcpStream, req: &http::Request) -> Option<limits::Counted<u64>> {
-    app.limits.client_requests.take(client_of(stream, req))
+    let key = if app.limits.trust_auth_client_key { client_of(stream, req) } else { peer_client_key(stream) };
+    app.limits.client_requests.take(key)
+}
+
+/// The client by its connection address.
+fn peer_client_key(stream: &TcpStream) -> u64 {
+    http::client_key(stream.peer_addr().ok().map(|a| a.ip()))
 }
 
 /// The client: by its `Authorization` header, else by its address.
 fn client_of(stream: &TcpStream, req: &http::Request) -> u64 {
-    req.client.unwrap_or_else(|| http::client_key(stream.peer_addr().ok().map(|a| a.ip())))
+    req.client.unwrap_or_else(|| peer_client_key(stream))
 }
 
 fn too_many(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<()> {
@@ -1902,6 +1922,130 @@ mod tests {
         let (mut app, _jobs) = test_app();
         super::Arc::get_mut(&mut app).unwrap().limits.client_requests = super::limits::Tally::new(0);
         assert!(post(&app, "/v1/completions", "{}").starts_with("HTTP/1.1 429 Too Many Requests"));
+    }
+
+    fn send_post(addr: std::net::SocketAddr, path: &str, auth: Option<&str>, body: &str) -> String {
+        use std::io::{Read, Write};
+        let mut client = super::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        let auth_line = auth.map_or(String::new(), |v| format!("Authorization: {v}\r\n"));
+        write!(client, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut wire = String::new();
+        let _ = client.read_to_string(&mut wire);
+        wire
+    }
+
+    #[test]
+    fn client_requests_keys_on_peer_ip_by_default_across_endpoints() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, jobs) = test_app();
+        let app_mut = super::Arc::get_mut(&mut app).unwrap();
+        app_mut.proto = super::Proto::Qwen4(Box::new(crate::qwen4chat::toy()));
+        app_mut.responses = Some(super::responses::Responses { max_output: 64, catalog: None });
+        app_mut.limits.client_requests = super::limits::Tally::new(1);
+        assert!(!app_mut.limits.trust_auth_client_key);
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(8), &counters, Some(stop)))
+        };
+
+        let comp_body = r#"{"prompt":[1,2]}"#;
+        let chat_body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let resp_body = r#"{"input":"hi"}"#;
+        let tok_body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let ta = std::thread::spawn(move || send_post(addr, "/v1/completions", Some("Bearer client-nonce-1"), comp_body));
+        let job_a = jobs.recv_timeout(super::Duration::from_secs(3)).unwrap().unwrap();
+
+        for (i, (path, body)) in [("/v1/completions", comp_body), ("/v1/chat/completions", chat_body), ("/v1/responses", resp_body), ("/tokenize", tok_body)].into_iter().enumerate() {
+            let auth = format!("Bearer client-nonce-{}", i + 2);
+            let resp_b = send_post(addr, path, Some(&auth), body);
+            assert!(resp_b.starts_with("HTTP/1.1 429 Too Many Requests\r\n") && resp_b.contains("rate_limit_exceeded"), "{path}: {resp_b}");
+        }
+        assert!(jobs.recv_timeout(super::Duration::from_millis(100)).unwrap().is_none(), "no second job should be admitted while peer IP is at limit");
+
+        job_a.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+        drop(job_a);
+        assert!(ta.join().unwrap().starts_with("HTTP/1.1 200"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_requests_keys_on_authorization_when_opted_in() {
+        use std::sync::atomic::Ordering;
+
+        let (mut app, jobs) = test_app();
+        let app_mut = super::Arc::get_mut(&mut app).unwrap();
+        app_mut.limits.client_requests = super::limits::Tally::new(1);
+        app_mut.limits.trust_auth_client_key = true;
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(8), &counters, Some(stop)))
+        };
+
+        let payload = r#"{"prompt":[1,2]}"#;
+        let ta = std::thread::spawn(move || send_post(addr, "/v1/completions", Some("Bearer client-nonce-1"), payload));
+        let job_a = jobs.recv_timeout(super::Duration::from_secs(3)).unwrap().unwrap();
+
+        // Distinct Authorization header is treated as a distinct client when opted in.
+        let tb = std::thread::spawn(move || send_post(addr, "/v1/completions", Some("Bearer client-nonce-2"), payload));
+        let job_b = jobs.recv_timeout(super::Duration::from_secs(3)).unwrap().unwrap();
+
+        // Same Authorization header as an in-flight request is rejected with 429.
+        let resp_dup = send_post(addr, "/v1/completions", Some("Bearer client-nonce-1"), payload);
+        assert!(resp_dup.starts_with("HTTP/1.1 429 Too Many Requests\r\n") && resp_dup.contains("rate_limit_exceeded"), "{resp_dup}");
+
+        // Without Authorization, requests fall back to peer IP and still enforce the limit.
+        let tc = std::thread::spawn(move || send_post(addr, "/v1/completions", None, payload));
+        let job_c = jobs.recv_timeout(super::Duration::from_secs(3)).unwrap().unwrap();
+        let resp_no_auth_dup = send_post(addr, "/v1/completions", None, payload);
+        assert!(resp_no_auth_dup.starts_with("HTTP/1.1 429 Too Many Requests\r\n") && resp_no_auth_dup.contains("rate_limit_exceeded"), "{resp_no_auth_dup}");
+
+        for job in [job_a, job_b, job_c] {
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+        }
+        assert!(ta.join().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(tb.join().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(tc.join().unwrap().starts_with("HTTP/1.1 200"));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_loopback_warning_flags_trust_auth_client_key() {
+        let v4_loopback: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let v6_loopback: std::net::SocketAddr = "[::1]:8080".parse().unwrap();
+        let all_v4: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let all_v6: std::net::SocketAddr = "[::]:8080".parse().unwrap();
+
+        assert!(super::non_loopback_warnings("127.0.0.1:8080", Ok(v4_loopback), true).is_empty());
+        assert!(super::non_loopback_warnings("[::1]:8080", Ok(v6_loopback), true).is_empty());
+
+        let default_non_loopback = super::non_loopback_warnings("0.0.0.0:8080", Ok(all_v4), false);
+        assert_eq!(default_non_loopback.len(), 1);
+        assert!(!default_non_loopback[0].contains("ASTRAL_TRUST_AUTH_CLIENT_KEY"));
+
+        for (addr, sock) in [("0.0.0.0:8080", all_v4), ("[::]:8080", all_v6)] {
+            let warned = super::non_loopback_warnings(addr, Ok(sock), true);
+            assert_eq!(warned.len(), 2);
+            assert!(warned[1].contains("ASTRAL_TRUST_AUTH_CLIENT_KEY=1") && warned[1].contains(addr), "{warned:?}");
+        }
     }
 
     #[test]
