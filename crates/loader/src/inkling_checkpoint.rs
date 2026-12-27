@@ -284,9 +284,13 @@ fn plan(src: &Source, cfg: &Json) -> Result<Plan> {
             let base = s(st);
             let shape = src.shape(&base)?;
             let [e, n, kb] = shape[..] else { return Err(bad(format!("{base}: shape {shape:?}"))) };
+            if split && !n.is_multiple_of(2) {
+                return Err(bad(format!("{base}: split expert rows {n} must be even")));
+            }
             match src.dtype(&base)?.as_str() {
                 "U8" => {
-                    p.push((g(&format!("{gg}.weight")), vec![kb * 2, n, e], GgmlType::Nvfp4, Recipe::Nvfp4(base.clone(), split)));
+                    let k = kb.checked_mul(2).ok_or_else(|| bad(format!("{base}: shape {shape:?} overflows")))?;
+                    p.push((g(&format!("{gg}.weight")), vec![k, n, e], GgmlType::Nvfp4, Recipe::Nvfp4(base.clone(), split)));
                     p.push((g(&format!("{gg}.scale")), vec![e], GgmlType::F32, Recipe::ExpertScale(base)));
                 }
                 "F8_E4M3" => p.push((g(&format!("{gg}.weight")), vec![kb, n, e], GgmlType::Q8_0, Recipe::Mxfp8ToQ8(base, split))),
@@ -444,12 +448,23 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             out
         }
         Recipe::MsgQuery(i) => {
+            if dim == 0 {
+                return Err(bad("cross-pass queries: hidden_size is 0".into()));
+            }
+            let r0 = i.checked_mul(2).ok_or_else(|| bad(format!("cross-pass queries: layer index {i} overflows")))?;
+            let r1 = r0.checked_add(1).ok_or_else(|| bad(format!("cross-pass queries: layer index {i} overflows")))?;
             let q = src.f32("model.llm.middle_cycle_cross_pass_queries")?;
             let kv = src.f32("model.llm.middle_cycle_cross_pass_kv_queries")?;
-            let row = |v: &[f32], r: usize| v.get(r * dim..(r + 1) * dim).map(<[f32]>::to_vec).ok_or_else(|| bad(format!("cross-pass queries: no row {r}")));
-            let mut out = Vec::with_capacity(4 * dim);
-            for part in [row(&q, 2 * i)?, row(&kv, 2 * i)?, row(&kv, 2 * i + 1)?, row(&q, 2 * i + 1)?] {
-                out.extend(part);
+            fn row(v: &[f32], r: usize, dim: usize) -> Result<&[f32]> {
+                let start = r.checked_mul(dim).ok_or_else(|| bad(format!("cross-pass queries: row {r} overflows")))?;
+                let end = start.checked_add(dim).ok_or_else(|| bad(format!("cross-pass queries: row {r} overflows")))?;
+                v.get(start..end).ok_or_else(|| bad(format!("cross-pass queries: no row {r}")))
+            }
+            let parts = [row(&q, r0, dim)?, row(&kv, r0, dim)?, row(&kv, r1, dim)?, row(&q, r1, dim)?];
+            let cap = dim.checked_mul(4).ok_or_else(|| bad("cross-pass queries: output size overflows".into()))?;
+            let mut out = Vec::with_capacity(cap);
+            for part in parts {
+                out.extend_from_slice(part);
             }
             f32_bytes(&out)
         }
@@ -468,15 +483,33 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             f32_bytes(&amax)
         }
         Recipe::Nvfp4(base, split) => {
-            let (k, n, e) = (info.dims[0] as usize, info.dims[1] as usize, info.dims[2] as usize);
+            let [k, n, e] = info.dims[..] else { return Err(bad(format!("{base}: expected 3D NVFP4 shape, got {:?}", info.dims))) };
+            let (k, n, e) = (
+                usize::try_from(k).map_err(|_| bad(format!("{base}: NVFP4 dimensions overflow")))?,
+                usize::try_from(n).map_err(|_| bad(format!("{base}: NVFP4 dimensions overflow")))?,
+                usize::try_from(e).map_err(|_| bad(format!("{base}: NVFP4 dimensions overflow")))?,
+            );
+            if *split && !n.is_multiple_of(2) {
+                return Err(bad(format!("{base}: split expert rows {n} must be even")));
+            }
+            if !k.is_multiple_of(64) {
+                return Err(bad(format!("{base}: NVFP4 row width {k} not a multiple of 64")));
+            }
+            let en = e.checked_mul(n).ok_or_else(|| bad(format!("{base}: NVFP4 dimensions overflow")))?;
+            let total = en.checked_mul(k).ok_or_else(|| bad(format!("{base}: NVFP4 dimensions overflow")))?;
+            let nb = k / 64;
+            let row_bytes = nb.checked_mul(36).ok_or_else(|| bad(format!("{base}: NVFP4 output size overflows")))?;
+            let out_bytes = en.checked_mul(row_bytes).ok_or_else(|| bad(format!("{base}: NVFP4 output size overflows")))?;
             let w = src.raw(base)?;
             let sc = src.raw(&format!("{base}_scale"))?;
-            if w.len() != e * n * k / 2 || sc.len() != e * n * k / 16 {
+            if w.len() != total / 2 || sc.len() != total / 16 {
                 return Err(bad(format!("{base}: unexpected NVFP4 sizes")));
             }
-            let nb = k / 64;
-            let mut out = vec![0u8; e * n * nb * 36];
-            par_rows(&mut out, nb * 36, |row, dst| {
+            if out_bytes == 0 {
+                return Ok(Vec::new());
+            }
+            let mut out = vec![0u8; out_bytes];
+            par_rows(&mut out, row_bytes, |row, dst| {
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
                 let qs = &w[sr * k / 2..(sr + 1) * k / 2];
@@ -504,15 +537,33 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             out
         }
         Recipe::Mxfp8ToQ8(base, split) => {
-            let (k, n, e) = (info.dims[0] as usize, info.dims[1] as usize, info.dims[2] as usize);
+            let [k, n, e] = info.dims[..] else { return Err(bad(format!("{base}: expected 3D MXFP8 shape, got {:?}", info.dims))) };
+            let (k, n, e) = (
+                usize::try_from(k).map_err(|_| bad(format!("{base}: MXFP8 dimensions overflow")))?,
+                usize::try_from(n).map_err(|_| bad(format!("{base}: MXFP8 dimensions overflow")))?,
+                usize::try_from(e).map_err(|_| bad(format!("{base}: MXFP8 dimensions overflow")))?,
+            );
+            if *split && !n.is_multiple_of(2) {
+                return Err(bad(format!("{base}: split expert rows {n} must be even")));
+            }
+            if !k.is_multiple_of(32) {
+                return Err(bad(format!("{base}: MXFP8 row width {k} not a multiple of 32")));
+            }
+            let en = e.checked_mul(n).ok_or_else(|| bad(format!("{base}: MXFP8 dimensions overflow")))?;
+            let total = en.checked_mul(k).ok_or_else(|| bad(format!("{base}: MXFP8 dimensions overflow")))?;
+            let row_bytes = (k / 32).checked_mul(34).ok_or_else(|| bad(format!("{base}: MXFP8 output size overflows")))?;
+            let out_bytes = en.checked_mul(row_bytes).ok_or_else(|| bad(format!("{base}: MXFP8 output size overflows")))?;
             let w = src.raw(base)?;
             let sc = src.raw(&format!("{base}_scale"))?;
-            if w.len() != e * n * k || sc.len() != e * n * k / 32 {
+            if w.len() != total || sc.len() != total / 32 {
                 return Err(bad(format!("{base}: unexpected MXFP8 sizes")));
             }
+            if out_bytes == 0 {
+                return Ok(Vec::new());
+            }
             let lut: Vec<f32> = (0..=255u8).map(e4m3).collect();
-            let mut out = vec![0u8; e * n * k / 32 * 34];
-            par_rows(&mut out, k / 32 * 34, |row, dst| {
+            let mut out = vec![0u8; out_bytes];
+            par_rows(&mut out, row_bytes, |row, dst| {
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
                 let x: Vec<f32> = (0..k).map(|j| lut[w[sr * k + j] as usize] * e8m0(sc[sr * k / 32 + j / 32])).collect();
@@ -849,6 +900,212 @@ mod tests {
             let open_err = open(&ckpt).err().expect("open must reject non-string shard").to_string();
             assert!(open_err.contains("shard is not a string"), "val={val} err={open_err}");
         }
+    }
+
+    fn minimal_config(hidden_size: u64, core_start: u64, core_end: u64) -> Json {
+        serde_json::json!({
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "num_hidden_layers": 1,
+                "model_max_length": 64,
+                "hidden_size": hidden_size,
+                "intermediate_size": 64,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "rms_norm_eps": 1e-5,
+                "head_dim": 64,
+                "n_routed_experts": 1,
+                "num_experts_per_tok": 1,
+                "route_scale": 1.0,
+                "vocab_size": 32,
+                "unpadded_vocab_size": 32,
+                "sliding_window_size": 16,
+                "rel_extent": 16,
+                "local_layer_ids": [0],
+                "d_rel": 8,
+                "qk_l2_clip_threshold": 1.0,
+                "rel_l2_clip_threshold": 1.0,
+                "log_scaling_n_floor": 1.0,
+                "log_scaling_alpha": 1.0,
+                "mlp_gate_softcap": 1.0,
+                "mlp_up_softcap": 1.0,
+                "n_layers_per_attn_res_block": 1,
+                "final_logit_softcapping": 1.0,
+                "sconv_kernel_size": 4,
+                "loop_config": {
+                    "num_passes": 1,
+                    "core_start": core_start,
+                    "core_end": core_end,
+                    "gate_rank": 1,
+                    "is_varloop": false
+                }
+            }
+        })
+    }
+
+    fn write_minimal_checkpoint(tag: &str, cfg: &Json, w13_dtype: &str, w13_shape: &[u64], w13_bytes: &[u8]) -> Fixture {
+        let root = std::env::temp_dir().join(format!("astral-native-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let dir = Fixture(root);
+        std::fs::write(dir.0.join("config.json"), serde_json::to_vec(cfg).unwrap()).unwrap();
+
+        let bf16_row = [0u8; 64];
+        let bf16_one = [0u8; 2];
+        let f32_one = 1.0f32.to_le_bytes();
+        let f32_two = [1.0f32, 2.0f32].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let w2_bytes = [0u8; 2 * 32];
+        let w2_scale = [0x38u8; 2 * 4];
+        let mut tensors: Vec<TensorFixture<'_>> = vec![
+            ("model.llm.embed.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.embed_norm.weight", "F32", &[1], &f32_one),
+            ("model.llm.unembed.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.norm.weight", "F32", &[1], &f32_one),
+            ("model.llm.attn_res.output_query", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.attn.wq_du.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.wk_dv.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.wv_dv.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.wo_ud.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.gate_attn.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.wr_du.weight", "BF16", &[1, 32], &bf16_row),
+            ("model.llm.layers.0.attn.q_l2_clip.scale", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.attn.rel_l2_clip.scale", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.attn.rel_logits_proj.proj", "F32", &[1, 1], &f32_one),
+            ("model.llm.layers.0.attn.attn_sink_proj.weight", "BF16", &[1, 1], &bf16_one),
+            ("model.llm.layers.0.attn.k_sconv.weight", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.attn.v_sconv.weight", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.attn_sconv.weight", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.mlp_sconv.weight", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.mlp.gate.weight", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.mlp.gate.bias", "F32", &[1], &f32_one),
+            ("model.llm.attn_res.mlp_queries.0", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.mlp.experts.w13_weight", w13_dtype, w13_shape, w13_bytes),
+            ("model.llm.layers.0.mlp.experts.w2_weight", "U8", &[1, 2, 32], &w2_bytes),
+            ("model.llm.layers.0.mlp.experts.w2_weight_scale", "F8_E4M3", &[1, 2, 4], &w2_scale),
+            ("model.llm.layers.0.mlp.experts.w2_weight_amax", "F32", &[1], &f32_one),
+            ("model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator", "F32", &[], &f32_one),
+            ("model.llm.middle_cycle_cross_pass_queries", "F32", &[2, 1], &f32_two),
+            ("model.llm.middle_cycle_cross_pass_kv_queries", "F32", &[2, 1], &f32_two),
+        ];
+        for ctrl in [
+            "model.llm.layers.0.controllers.attn.down_weight",
+            "model.llm.layers.0.controllers.attn.forget_weight",
+            "model.llm.layers.0.controllers.attn.gain_weight",
+            "model.llm.layers.0.controllers.k.down_weight",
+            "model.llm.layers.0.controllers.k.forget_weight",
+            "model.llm.layers.0.controllers.k.gain_weight",
+            "model.llm.layers.0.controllers.v.down_weight",
+            "model.llm.layers.0.controllers.v.forget_weight",
+            "model.llm.layers.0.controllers.v.gain_weight",
+            "model.llm.layers.0.controllers.mlp.down_weight",
+            "model.llm.layers.0.controllers.mlp.forget_weight",
+            "model.llm.layers.0.controllers.mlp.gain_weight",
+        ] {
+            tensors.push((ctrl, "F32", &[1], &f32_one));
+        }
+        write_safetensors(&dir.0.join("model.safetensors"), &tensors);
+        dir
+    }
+
+    #[test]
+    fn plan_rejects_u8_expert_kb_mul_overflow() {
+        let cfg = minimal_config(64, 0, 0);
+        let dir = write_minimal_checkpoint("kb-overflow", &cfg, "U8", &[0, 2, 1u64 << 63], &[]);
+        let err = crate::open_model(&dir.0).err().expect("kb * 2 overflow must be rejected");
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn plan_and_build_reject_odd_split_expert_rows() {
+        let cfg = minimal_config(64, 0, 0);
+        // Reject odd n = 3 in plan() / open_model() for both NVFP4 ("U8") and MXFP8 ("F8_E4M3").
+        let nvfp4_dir = write_minimal_checkpoint("odd-split-nvfp4", &cfg, "U8", &[1, 3, 32], &[0u8; 3 * 32]);
+        let err = crate::open_model(&nvfp4_dir.0).err().expect("odd NVFP4 split rows must be rejected");
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("must be even"), "{err}");
+
+        let mxfp8_dir = write_minimal_checkpoint("odd-split-mxfp8", &cfg, "F8_E4M3", &[1, 3, 32], &[0x38u8; 3 * 32]);
+        let err = crate::open_model(&mxfp8_dir.0).err().expect("odd MXFP8 split rows must be rejected");
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("must be even"), "{err}");
+
+        // Defense-in-depth: direct build() calls also reject odd n = 3 when split = true without panicking.
+        let (_dir, src) = fixture(
+            "odd-split-direct",
+            &[
+                ("nvfp4", "U8", &[1, 3, 32], &[0u8; 3 * 32]),
+                ("nvfp4_scale", "F8_E4M3", &[1, 3, 4], &[0x38u8; 3 * 4]),
+                ("mxfp8", "F8_E4M3", &[1, 3, 32], &[0x38u8; 3 * 32]),
+                ("mxfp8_scale", "U8", &[1, 3, 1], &[127u8; 3]),
+            ],
+        );
+        let nvfp4_info = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![64, 3, 1], ty: GgmlType::Nvfp4, offset: 0, n_elements: 192, n_bytes: 108 };
+        let err = build(&src, &Recipe::Nvfp4("nvfp4".into(), true), &nvfp4_info, 0).unwrap_err();
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("must be even"), "{err}");
+
+        let mxfp8_info = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![32, 3, 1], ty: GgmlType::Q8_0, offset: 0, n_elements: 96, n_bytes: 102 };
+        let err = build(&src, &Recipe::Mxfp8ToQ8("mxfp8".into(), true), &mxfp8_info, 0).unwrap_err();
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("must be even"), "{err}");
+    }
+
+    #[test]
+    fn msg_query_validates_bounds_and_overflow_before_allocation() {
+        // End-to-end oversized hidden_size = 2^50 must return Invalid without OOM abort.
+        let cfg = minimal_config(1u64 << 50, 0, 1);
+        let dir = write_minimal_checkpoint("msg-query-huge", &cfg, "U8", &[1, 2, 32], &[0u8; 2 * 32]);
+        let gguf = crate::open_model(&dir.0).unwrap();
+        let info = gguf.tensor("blk.0.loop_msg_query.weight").unwrap();
+        let err = gguf.read_tensor(info).unwrap_err();
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("no row 0"), "{err}");
+
+        // Direct build() checks for dim == 0, oversized dim, and layer/row index overflow.
+        let f32_two = [1.0f32, 2.0f32].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let (_dir, src) =
+            fixture("msg-query-direct", &[("model.llm.middle_cycle_cross_pass_queries", "F32", &[2, 1], &f32_two), ("model.llm.middle_cycle_cross_pass_kv_queries", "F32", &[2, 1], &f32_two)]);
+        let dummy_info = TensorInfo { name: "blk.0.loop_msg_query.weight".into(), dims: vec![1, 4], ty: GgmlType::F32, offset: 0, n_elements: 4, n_bytes: 16 };
+        for (layer_idx, dim, needle) in [
+            (0, 0, "hidden_size is 0"),
+            (0, 1usize << 50, "no row 0"),
+            (usize::MAX, 1, "overflows"),
+            (usize::MAX / 2 + 1, 1, "overflows"),
+            (usize::MAX / 2, 2, "overflows"),
+            (1, usize::MAX / 2, "overflows"),
+        ] {
+            let err = build(&src, &Recipe::MsgQuery(layer_idx), &dummy_info, dim).unwrap_err();
+            assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+            assert!(err.to_string().contains(needle), "layer={layer_idx} dim={dim} err={err}");
+        }
+    }
+
+    #[test]
+    fn expert_recipes_handle_zero_dims_and_overflow() {
+        let (_dir, src) = fixture("expert-edge", &[("empty", "U8", &[0, 2, 32], &[]), ("empty_scale", "F8_E4M3", &[0, 2, 4], &[])]);
+
+        // Zero-sized tensors (e == 0 or n == 0) succeed with empty output and no division by zero.
+        for (dims, ty, recipe) in [
+            (vec![64, 2, 0], GgmlType::Nvfp4, Recipe::Nvfp4("empty".into(), true)),
+            (vec![64, 0, 2], GgmlType::Nvfp4, Recipe::Nvfp4("empty".into(), true)),
+            (vec![32, 2, 0], GgmlType::Q8_0, Recipe::Mxfp8ToQ8("empty".into(), true)),
+            (vec![32, 0, 2], GgmlType::Q8_0, Recipe::Mxfp8ToQ8("empty".into(), true)),
+        ] {
+            let info = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims, ty, offset: 0, n_elements: 0, n_bytes: 0 };
+            assert!(build(&src, &recipe, &info, 0).unwrap().is_empty());
+        }
+
+        // Overflowing dimension products return AstralError::Invalid before allocation.
+        let nvfp4_overflow = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![64, 1 << 32, 1 << 32], ty: GgmlType::Nvfp4, offset: 0, n_elements: 0, n_bytes: 0 };
+        let err = build(&src, &Recipe::Nvfp4("empty".into(), false), &nvfp4_overflow, 0).unwrap_err();
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
+
+        let mxfp8_overflow = TensorInfo { name: "blk.0.ffn_gate_up_exps.weight".into(), dims: vec![32, 1 << 32, 1 << 32], ty: GgmlType::Q8_0, offset: 0, n_elements: 0, n_bytes: 0 };
+        let err = build(&src, &Recipe::Mxfp8ToQ8("empty".into(), false), &mxfp8_overflow, 0).unwrap_err();
+        assert!(matches!(err, AstralError::Invalid(_)), "unexpected error variant: {err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
     }
 
     /// Compares every tensor of a checkpoint with a GGUF conversion of it. Run with
