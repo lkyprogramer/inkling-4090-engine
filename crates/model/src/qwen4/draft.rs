@@ -289,6 +289,7 @@ impl GpuDraft {
             }
             set.read(name, 1 << 30)
         };
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let mut weight_bytes = 0u64;
         let mut mat = |names: &[(String, usize)], k: usize| -> Result<GemvMatrix> {
             let mut b = Vec::new();
@@ -298,15 +299,12 @@ impl GpuDraft {
                 n += rows;
             }
             let m = if q8 {
-                let mut blocks = Vec::new();
-                super::session::bf16_rows_q8_0(&b, k, &mut blocks)?;
-                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
+                let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 127, threads)?;
                 GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
             } else if q6 {
-                let mut blocks = Vec::new();
-                super::session::bf16_rows_q8_0_max(&b, k, 31, &mut blocks)?;
-                let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-                GemvMatrix::upload_q6(ctx, n as u32, k as u32, &astral_quant::pack_q6_rows(&qs, n, k)?, &sc)?
+                let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 31, threads)?;
+                let packed = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads)?;
+                GemvMatrix::upload_q6(ctx, n as u32, k as u32, &packed, &sc)?
             } else {
                 GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?
             };

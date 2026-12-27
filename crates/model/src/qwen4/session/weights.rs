@@ -20,7 +20,7 @@ pub(super) struct Load<'a> {
     pub(super) dense_q8: bool,
     pub(super) dense_keep: Vec<String>,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW=g1,g2`, B class): with `dense_q8`, these groups' Q8_0 values are limited to
-    /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`bf16_rows_q8_0_max`]).
+    /// ±`dense_low_max` (`ASTRAL_Q4_DENSE_LOW_MAX`, default 31: six bits) ([`astral_quant::quantize_bf16_q8_0_planes_into`]).
     pub(super) dense_low: Vec<String>,
     pub(super) dense_low_max: u8,
     /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_Q6=1`): the `dense_low` groups (max ≤ 31) held packed in six bits ([`GemvMatrix::upload_q6`]).
@@ -40,6 +40,7 @@ pub(super) struct Load<'a> {
 /// Q4-17a / Q4-17d: BF16 rows of `k` values (`k` a multiple of 32) appended to `blocks` as Q8_0 blocks, each row
 /// quantised from its exact BF16 values in blocks of 32 as ggml's `quantize_row_q8_0_ref`
 /// (`astral_quant::quantize_q8_0_into`: `d = amax / 127`, round to nearest, `d` stored as f16).
+#[cfg(test)]
 pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result<()> {
     if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) {
         return Err(bad(format!("Q8_0 rows: {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
@@ -60,6 +61,7 @@ pub(crate) fn bf16_rows_q8_0(b: &[u8], k: usize, blocks: &mut Vec<u8>) -> Result
 /// L4 (v3.0.435, `ASTRAL_Q4_DENSE_LOW`): [`bf16_rows_q8_0`] with the values limited to ±`max` (1..=127): per block of 32,
 /// `d = amax / max`, values rounded to nearest (and clamped to ±`max`), `d` stored as f16. `max` 127 is [`bf16_rows_q8_0`]'s
 /// rule; 31 and 15 give the values of a six- and a five-bit format in the Q8_0 layout, so the kernels are unchanged.
+#[cfg(test)]
 pub(crate) fn bf16_rows_q8_0_max(b: &[u8], k: usize, max: u8, blocks: &mut Vec<u8>) -> Result<()> {
     if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(2 * k) || !(1..=127).contains(&max) {
         return Err(bad(format!("Q8_0 rows (max {max}): {} bytes are not BF16 rows of {k} values (a multiple of 32)", b.len())));
@@ -252,9 +254,10 @@ impl Load<'_> {
         self.q8(names)
     }
 
-    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`bf16_rows_q8_0_max`]; `ASTRAL_Q4_DENSE_LOW`).
+    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`astral_quant::quantize_bf16_q8_0_planes_into`]; `ASTRAL_Q4_DENSE_LOW`).
     fn q8_max(&mut self, names: &[String], max: u8) -> Result<GemvMatrix> {
-        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (mut qs, mut sc, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for name in names {
             let (dtype, shape, b) = self.read(name)?;
             let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
@@ -263,11 +266,14 @@ impl Load<'_> {
             }
             k = *cols;
             n += rows;
-            bf16_rows_q8_0_max(&b, k as usize, max, &mut blocks)?;
+            let (rows, cols) = (*rows as usize, *cols as usize);
+            let (q0, s0) = (qs.len(), sc.len());
+            qs.resize(q0 + rows * cols, 0);
+            sc.resize(s0 + rows * (cols / 16), 0);
+            astral_quant::quantize_bf16_q8_0_planes_into(&b, cols, max, threads, &mut qs[q0..], &mut sc[s0..])?;
         }
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
         let m = if self.dense_q6 {
-            let packed = astral_quant::pack_q6_rows(&qs, n as usize, k as usize)?;
+            let packed = astral_quant::pack_q6_rows_parallel(&qs, n as usize, k as usize, threads)?;
             self.q6_max = self.q6_max.max(n as usize * k as usize);
             GemvMatrix::upload_q6(self.ctx, n as u32, k as u32, &packed, &sc)?
         } else {
@@ -317,11 +323,10 @@ impl Load<'_> {
         let gather = |set: &[u32]| -> Vec<u8> { set.iter().flat_map(|&t| b[t as usize * k * 2..(t as usize + 1) * k * 2].iter().copied()).collect() };
         let (ba, bb) = (gather(&ids), gather(&rest));
         drop(b);
-        let mut blocks = Vec::new();
-        bf16_rows_q8_0(&ba, k, &mut blocks)?;
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
-        let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&ba, k, 127, threads)?;
+        drop(ba);
+        let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
         let p = astral_quant::quantize_bf16_nvfp4(&bb, rest.len(), k, threads)?;
         let nv = GemvMatrix::upload_head_tc(self.ctx, rest.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
         let m = GemvMatrix::upload_head_split(self.ctx, n as u32, q8, nv, ids)?;
@@ -331,7 +336,8 @@ impl Load<'_> {
 
     /// The BF16 stack `names` as one Q8_0 matrix (see [`Self::dense`]).
     fn q8(&mut self, names: &[String]) -> Result<GemvMatrix> {
-        let (mut blocks, mut n, mut k) = (Vec::new(), 0u64, 0u64);
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (mut qs, mut sc, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
         for name in names {
             let (dtype, shape, b) = self.read(name)?;
             let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
@@ -340,9 +346,12 @@ impl Load<'_> {
             }
             k = *cols;
             n += rows;
-            bf16_rows_q8_0(&b, k as usize, &mut blocks)?;
+            let (rows, cols) = (*rows as usize, *cols as usize);
+            let (q0, s0) = (qs.len(), sc.len());
+            qs.resize(q0 + rows * cols, 0);
+            sc.resize(s0 + rows * (cols / 16), 0);
+            astral_quant::quantize_bf16_q8_0_planes_into(&b, cols, 127, threads, &mut qs[q0..], &mut sc[s0..])?;
         }
-        let (qs, sc) = astral_quant::repack_q8_0(&blocks)?;
         let m = GemvMatrix::upload(self.ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?;
         self.bytes += m.bytes();
         Ok(m)

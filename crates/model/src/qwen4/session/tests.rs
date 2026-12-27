@@ -64,6 +64,51 @@ fn bf16_rows_q8_0_rejects_bad_widths() {
     assert!(out.is_empty());
 }
 
+#[test]
+fn parallel_split_plane_q8_0_matches_reference_across_modes_and_threads() {
+    let (n, k) = (19usize, 96usize);
+    let raw: Vec<u8> = (0..n)
+        .flat_map(|r| {
+            let row: Vec<f32> = (0..k).map(|c| if r == 7 && c < 32 { 0.0 } else { ((c * 13 + r * 29) % 53) as f32 * 0.27 - 6.9 }).collect();
+            bf16(&row)
+        })
+        .collect();
+
+    // Standard Q8_0 (max = 127) vs bf16_rows_q8_0 + repack_q8_0.
+    let mut ref_blocks = Vec::new();
+    bf16_rows_q8_0(&raw, k, &mut ref_blocks).unwrap();
+    let (want_qs, want_sc) = astral_quant::repack_q8_0(&ref_blocks).unwrap();
+    for threads in [1usize, 4, 7] {
+        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&raw, k, 127, threads).unwrap();
+        assert_eq!((qs, sc), (want_qs.clone(), want_sc.clone()), "q8 threads={threads}");
+    }
+
+    // Clamped modes (max = 31, max = 15) vs bf16_rows_q8_0_max + repack_q8_0, plus packed q6 parity.
+    for max in [31u8, 15] {
+        let mut ref_blocks = Vec::new();
+        super::bf16_rows_q8_0_max(&raw, k, max, &mut ref_blocks).unwrap();
+        let (want_qs, want_sc) = astral_quant::repack_q8_0(&ref_blocks).unwrap();
+        let want_q6 = astral_quant::pack_q6_rows_parallel(&want_qs, n, k, 1).unwrap();
+        for threads in [1usize, 4, 7] {
+            let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&raw, k, max, threads).unwrap();
+            assert_eq!((&qs, &sc), (&want_qs, &want_sc), "max={max} threads={threads}");
+            let got_q6 = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads).unwrap();
+            assert_eq!(got_q6, want_q6, "q6 max={max} threads={threads}");
+        }
+    }
+
+    // Stacked multi-tensor append via quantize_bf16_q8_0_planes_into matches Load::q8 stacking.
+    let split_row = 7usize;
+    let (part_a, part_b) = raw.split_at(split_row * k * 2);
+    let (mut qs, mut sc) = (vec![0u8; split_row * k], vec![0u8; split_row * (k / 16)]);
+    astral_quant::quantize_bf16_q8_0_planes_into(part_a, k, 127, 4, &mut qs, &mut sc).unwrap();
+    let (q0, s0) = (qs.len(), sc.len());
+    qs.resize(q0 + (n - split_row) * k, 0);
+    sc.resize(s0 + (n - split_row) * (k / 16), 0);
+    astral_quant::quantize_bf16_q8_0_planes_into(part_b, k, 127, 7, &mut qs[q0..], &mut sc[s0..]).unwrap();
+    assert_eq!((qs, sc), (want_qs, want_sc));
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
