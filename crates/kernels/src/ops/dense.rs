@@ -191,7 +191,7 @@ impl Gemv {
             if m.q6 && self.q8_f16 && !large {
                 let f = &self.f16q6[if big { 0 } else { 1 }];
                 let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-                // SAFETY: params match GEMM_Q6_F16_ENTRY in gemv.cu (GEMM_Q8_F16_ENTRY's list); upload_q6 sized the packed rows
+                // SAFETY: params match GEMM_Q8_ENTRY in gemv.cu; upload_q6 sized the packed rows
                 // (n of 3 k / 4 bytes, k % 32 == 0, so every 8- and 4-byte load is aligned and inside its row) and the scales;
                 // x / y as for the Q8_0 entries.
                 return unsafe { f.launch(cfg, stream, &mut params) };
@@ -209,7 +209,7 @@ impl Gemv {
                 (true, false) => &self.f16q_s,
             };
             let mut params = [param(&mut pq), param(&mut pa), param(&mut px), param(&mut py), param(&mut n), param(&mut k), param(&mut xs), param(&mut t), param(&mut psc)];
-            // SAFETY: params match the GEMM_Q8_TF32_ENTRY and GEMM_Q8_F16_ENTRY kernels in gemv.cu (the same signature); the value plane (k bytes per row) and the
+            // SAFETY: params match the GEMM_Q8_ENTRY kernels in gemv.cu (the same signature); the value plane (k bytes per row) and the
             // scale plane (k / 32 f16 per row) were validated at upload and x / y by `check`; k % 32 == 0 (each 16-byte
             // cp.async stays inside a row's block), x_stride % 4 == 0 and x 16-byte aligned; rows past `rows` or n are
             // zero-filled, not read.
