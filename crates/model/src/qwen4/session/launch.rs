@@ -682,8 +682,9 @@ impl Session {
         self.s.pos.copy_prefix_from_pinned_async(&self.pin.pos, rl, &self.stream)
     }
 
-    /// `ASTRAL_Q4_ROW_MAP=1`: maps the embedding table's and the PLE table's files, so that a decode round's rows are copied from the page
-    /// cache without system calls; the tables' pages are mapped ahead (false when the kernel cannot: they are then on first use).
+    /// `ASTRAL_Q4_ROW_MAP` (default on, `0` to disable): maps the embedding table's and the PLE table's files, so that
+    /// prefill and decode rows are copied from the page cache without system calls; the tables' pages are mapped ahead
+    /// (false when the kernel cannot: they are then faulted on first use).
     pub fn map_host_tables(&mut self) -> Result<bool> {
         let m = RowMaps::new(&self.w)?;
         let ok = std::iter::once(&m.emb).chain(&m.parts).all(|&(i, at, n)| m.maps[i].populate(at, n));
@@ -697,8 +698,7 @@ impl Session {
     /// the bytes read.
     pub fn warm_host_tables(&self, threads: usize) -> Result<u64> {
         const PIECE: u64 = 64 << 20;
-        let emb = self.w.set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad("warm: no embed_tokens".into()))?;
-        let mut locs = vec![emb];
+        let mut locs = vec![self.w.emb_loc.clone()];
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
             locs.extend(p.parts.iter().cloned());
         }
@@ -744,29 +744,13 @@ impl Session {
         let t0 = std::time::Instant::now();
         let s = &self.w.spec;
         let h = s.hidden as usize;
-        // ASTRAL_Q4_ROW_MAP=1: a verify's or step's rows from the mapped files (a prefill's many rows stay with the readers).
-        let maps = self.row_maps.as_ref().filter(|_| tokens.len() <= self.s.lmax);
-        let emb_name = format!("{PREFIX}embed_tokens.weight");
-        let mut rows = vec![0u16; tokens.len() * h];
-        let mut b = vec![0u8; 2 * h];
-        for (i, &t) in tokens.iter().enumerate() {
-            if t >= s.vocab {
-                return Err(bad(format!("token {t} outside the vocabulary")));
-            }
-            let row = match maps.and_then(|m| m.row(m.emb, t as usize * 2 * h, 2 * h)) {
-                Some(r) => r,
-                None => {
-                    self.w.set.read_range(&emb_name, t as u64 * 2 * h as u64, &mut b)?;
-                    &b
-                }
-            };
-            for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(row.as_chunks::<2>().0) {
-                *d = u16::from_le_bytes(*c);
-            }
-        }
+        let maps = self.row_maps.as_ref();
+        let ple_layer = self.w.layers.iter().find_map(|l| l.ple.as_ref());
+        let readers = ple_layer.map_or(8, |p| p.readers);
+        let rows = gather_embed_rows(tokens, s.vocab, h, &self.w.set, &self.w.emb_loc, maps, readers)?;
         let mut hist_out = hist.to_vec();
         let mut ple = None;
-        if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
+        if let Some(p) = ple_layer {
             let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
             let ids = p.hash.ids(&mut hist_out, &toks);
             let d = s.ple.head_dim() as usize;
@@ -1127,4 +1111,51 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Gathers `tokens.len()` BF16 embedding rows of width `h` into a packed `Vec<u16>`.
+///
+/// Uses read-only `RowMaps` when available and falls back to pre-located `TensorLoc` `read_located`
+/// (`pread`) with a per-thread scratch buffer otherwise. Splits across up to `readers` worker threads
+/// when `tokens.len() > EMB_ROWS_PER_READER`.
+pub(super) fn gather_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &SafetensorsSet, emb_loc: &TensorLoc, maps: Option<&RowMaps>, readers: usize) -> Result<Vec<u16>> {
+    if let Some(&t) = tokens.iter().find(|&&t| t >= vocab) {
+        return Err(bad(format!("token {t} outside the vocabulary")));
+    }
+    let mut rows = vec![0u16; tokens.len() * h];
+    if tokens.is_empty() {
+        return Ok(rows);
+    }
+    let row_bytes = 2 * h;
+    let read_chunk = |toks: &[u32], out: &mut [u16]| -> Result<()> {
+        let mut b = if maps.is_none() { vec![0u8; row_bytes] } else { Vec::new() };
+        for (&t, dst) in toks.iter().zip(out.chunks_exact_mut(h)) {
+            let row = match maps.and_then(|m| m.row(m.emb, t as usize * row_bytes, row_bytes)) {
+                Some(r) => r,
+                None => {
+                    if b.is_empty() {
+                        b.resize(row_bytes, 0);
+                    }
+                    set.read_located(emb_loc, u64::from(t) * row_bytes as u64, &mut b)?;
+                    &b
+                }
+            };
+            for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes(*c);
+            }
+        }
+        Ok(())
+    };
+    let n = readers.clamp(1, 64).min(tokens.len().div_ceil(EMB_ROWS_PER_READER)).max(1);
+    if n == 1 {
+        read_chunk(tokens, &mut rows)?;
+    } else {
+        let per = tokens.len().div_ceil(n);
+        let read_chunk = &read_chunk;
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = tokens.chunks(per).zip(rows.chunks_mut(per * h)).map(|(t, o)| sc.spawn(move || read_chunk(t, o))).collect();
+            hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("embedding reader thread panicked".into()))?)
+        })?;
+    }
+    Ok(rows)
 }

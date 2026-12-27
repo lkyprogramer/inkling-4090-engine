@@ -77,7 +77,7 @@ impl Session {
             return Ok(f(r));
         }
         let mut b = vec![0u8; 2 * h];
-        self.w.set.read_range(&format!("{PREFIX}embed_tokens.weight"), u64::from(token) * 2 * h as u64, &mut b)?;
+        self.w.set.read_located(&self.w.emb_loc, u64::from(token) * 2 * h as u64, &mut b)?;
         Ok(f(&b))
     }
 
@@ -203,14 +203,13 @@ impl Session {
         let nt = t as u32;
         let eps = sp.rms_eps as f32;
         // Embedding rows.
-        let emb_name = format!("{PREFIX}embed_tokens.weight");
         let mut b = vec![0u8; 2 * hu];
         let mut rows = vec![0u16; t * hu];
         for (i, &tok) in tokens.iter().enumerate() {
             if tok >= sp.vocab {
                 return Err(bad(format!("token {tok} outside the vocabulary")));
             }
-            w.set.read_range(&emb_name, u64::from(tok) * 2 * hu as u64, &mut b)?;
+            w.set.read_located(&w.emb_loc, u64::from(tok) * 2 * hu as u64, &mut b)?;
             for (d, c) in rows[i * hu..(i + 1) * hu].iter_mut().zip(b.as_chunks::<2>().0) {
                 *d = u16::from_le_bytes(*c);
             }

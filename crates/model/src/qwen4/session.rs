@@ -206,6 +206,9 @@ const SPARSE_ROWS: usize = 128;
 /// M4-E: PLE rows per reader thread before a launch's rows are split (a decode or verify launch reads on the caller's).
 const PLE_ROWS_PER_READER: usize = 512;
 
+/// Embedding rows per reader thread before a launch's rows are split across worker threads.
+const EMB_ROWS_PER_READER: usize = 256;
+
 /// M4-A2: the launch's first position and those of its later `SPARSE_ROWS` blocks, `pos + j SPARSE_ROWS`.
 fn row_positions(pos: u32, t: usize) -> Vec<i32> {
     (0..t.div_ceil(SPARSE_ROWS)).map(|j| (pos as usize + j * SPARSE_ROWS) as i32).collect()
@@ -699,7 +702,7 @@ impl Session {
     }
 }
 
-/// The host tables' files mapped (`ASTRAL_Q4_ROW_MAP=1`): a decode round's few rows are copied without system calls.
+/// The host tables' files mapped (`ASTRAL_Q4_ROW_MAP`, default on): prefill and decode rows are copied without system calls.
 struct RowMaps {
     maps: Vec<astral_gpu::FileMap>,
     /// Which map the embedding table and each part of the PLE table is in, its first byte there and its length.
@@ -708,10 +711,10 @@ struct RowMaps {
 }
 
 impl RowMaps {
-    fn new(w: &Weights) -> Result<Self> {
+    fn from_locs(set: &SafetensorsSet, emb_loc: &TensorLoc, ple_parts: &[TensorLoc]) -> Result<Self> {
         let (mut maps, mut shards) = (Vec::new(), Vec::new());
         let mut at = |l: &TensorLoc| -> Result<(usize, usize, usize)> {
-            let (shard, f) = w.set.file_of(l)?;
+            let (shard, f) = set.file_of(l)?;
             let i = match shards.iter().position(|&s| s == shard) {
                 Some(i) => i,
                 None => {
@@ -722,10 +725,14 @@ impl RowMaps {
             };
             Ok((i, l.tensor().offset as usize, l.tensor().len as usize))
         };
-        let emb = at(&w.set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad("no embed_tokens".into()))?)?;
-        let ple = w.layers.iter().find_map(|l| l.ple.as_ref());
-        let parts = ple.map_or(Ok(Vec::new()), |p| p.parts.iter().map(&mut at).collect::<Result<Vec<_>>>())?;
+        let emb = at(emb_loc)?;
+        let parts = ple_parts.iter().map(&mut at).collect::<Result<Vec<_>>>()?;
         Ok(Self { maps, emb, parts })
+    }
+
+    fn new(w: &Weights) -> Result<Self> {
+        let ple_parts = w.layers.iter().find_map(|l| l.ple.as_ref()).map_or(&[][..], |p| p.parts.as_slice());
+        Self::from_locs(&w.set, &w.emb_loc, ple_parts)
     }
 
     fn row(&self, (map, first, len): (usize, usize, usize), start: usize, n: usize) -> Option<&[u8]> {

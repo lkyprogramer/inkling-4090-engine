@@ -747,6 +747,8 @@ pub(super) struct Layer {
 pub struct Weights {
     pub spec: Qwen4Spec,
     pub(super) set: Arc<SafetensorsSet>,
+    /// Pre-located `embed_tokens.weight` tensor handle for unmapped `read_located` reads.
+    pub(super) emb_loc: TensorLoc,
     pub(super) layers: Vec<Layer>,
     pub(super) final_hc: Hc,
     pub(super) lm_head: GemvMatrix,
@@ -773,6 +775,7 @@ impl Weights {
     pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
         let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
         let set = Arc::new(SafetensorsSet::open(dir)?);
+        let emb_loc = set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad(format!("no tensor {PREFIX}embed_tokens.weight")))?;
         let s = spec.clone();
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
         if s.qsa.head_dim != astral_kernels::qwen4::Q4_HD || s.gdn.key_dim != 128 || s.gdn.value_dim != 128 || s.gdn.conv_kernel != 4 || s.qsa.index_kv_heads != 1 {
@@ -1007,7 +1010,7 @@ impl Weights {
             None => "nvfp4".to_string(),
             Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
         };
-        Ok(Self { spec, set: set.clone(), layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
+        Ok(Self { spec, set: set.clone(), emb_loc, layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
     }
 }
 
