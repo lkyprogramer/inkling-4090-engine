@@ -199,3 +199,176 @@ fn a_failed_stop_cannot_publish_an_incomplete_lane_copy() {
     assert!(park.lanes.get(key).unwrap().on_device());
     w.check();
 }
+
+fn coming_own(seed: u64) -> (World, u64) {
+    let mut w = two_requests(seed);
+    let id = w.run[0].id;
+    assert!(residency::set_aside(&mut w.b, &mut w.run, id).unwrap());
+    assert!(matches!(w.run[0].place, Place::Host(_)));
+    back_from_host(&mut w.b, &w.rx, &mut w.run);
+    assert!(matches!(&w.run[0].place, Place::Coming(c) if matches!(c.from, residency::From::Own(_))));
+    w.check();
+    (w, id)
+}
+
+fn coming_shared(seed: u64) -> (World, u64) {
+    let mut w = two_requests(seed);
+    let prefix = w.run[1].job.prompt.clone();
+    {
+        let park = w.b.park.as_mut().unwrap();
+        park.pool_max = 2;
+        park.pool_min = 4;
+        assert!(park.store(&mut w.b.s, &prefix, 0).unwrap());
+    }
+    let mut prompt = prefix;
+    prompt.extend([3; 8]);
+    let mut job = Job::new_for_test(prompt);
+    job.class = Class::Interactive;
+    job.max_tokens = 2;
+    let mut a = new_turn(&mut w.b, &w.run, job);
+    let id = a.id;
+    assert!(residency::begin_beside(&mut w.b, &mut w.run, &mut a).unwrap());
+    assert!(matches!(&a.place, Place::Coming(c) if matches!(c.from, residency::From::Shared(_))));
+    w.run.push(a);
+    w.check();
+    (w, id)
+}
+
+#[test]
+fn failed_back_wait_quarantines_own_restore_until_back_stream_drains() {
+    for path in ["cancel", "pump"] {
+        let (mut w, id) = coming_own(6);
+        let used = w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used();
+        let free = w.b.s.free.get();
+        assert!(used > 0);
+        BACK_WAIT_ERROR.set(true);
+        if path == "cancel" {
+            end_turns(&mut w.b, &w.rx, &mut w.run, id, Ok("cancelled"));
+        } else {
+            let Place::Coming(c) = &mut w.run[0].place else { panic!("expected Place::Coming") };
+            c.mv.faults.one_in = 1;
+            move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        }
+        w.check();
+        assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+        assert_eq!(w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used(), used);
+        assert_eq!(w.b.s.free.get(), free);
+        assert_eq!(w.b.ended.len(), 1);
+        assert_eq!(w.b.ended[0].id, id);
+        assert_eq!(w.b.ended[0].result.is_err(), path == "pump");
+        // Still blocked while ht.back cannot synchronize.
+        move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        w.check();
+        assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+        assert_eq!(w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used(), used);
+        assert_eq!(w.b.s.free.get(), free);
+        // Once ht.back drains, reaping frees both ends.
+        BACK_WAIT_ERROR.set(false);
+        move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        w.check();
+        assert!(w.b.park.as_ref().unwrap().quarantined_back.is_empty());
+        assert_eq!(w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used(), 0);
+        assert!(w.b.s.free.get() > free);
+    }
+}
+
+#[test]
+fn failed_back_wait_keeps_shared_prefix_pinned_until_back_stream_drains() {
+    for path in ["cancel", "pump"] {
+        let (mut w, id) = coming_shared(6);
+        let free = w.b.s.free.get();
+        let pins = |w: &World| w.b.park.as_ref().unwrap().pool.values().map(|e| e.pins).sum::<usize>();
+        assert_eq!(pins(&w), 1);
+        BACK_WAIT_ERROR.set(true);
+        if path == "cancel" {
+            end_turns(&mut w.b, &w.rx, &mut w.run, id, Ok("cancelled"));
+        } else {
+            let a = w.run.iter_mut().find(|a| a.id == id).unwrap();
+            let Place::Coming(c) = &mut a.place else { panic!("expected Place::Coming") };
+            c.mv.faults.one_in = 1;
+            move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        }
+        w.check();
+        assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+        assert_eq!(pins(&w), 1);
+        assert!(!w.b.park.as_mut().unwrap().drop_shared());
+        assert_eq!(w.b.s.free.get(), free);
+        assert_eq!(w.b.ended.len(), 1);
+        assert_eq!(w.b.ended[0].id, id);
+        assert_eq!(w.b.ended[0].result.is_err(), path == "pump");
+        // Still pinned while ht.back cannot synchronize.
+        move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        w.check();
+        assert_eq!(pins(&w), 1);
+        assert!(!w.b.park.as_mut().unwrap().drop_shared());
+        // Once ht.back drains, reaping unpins the shared prefix and releases the slot.
+        BACK_WAIT_ERROR.set(false);
+        move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        w.check();
+        assert!(w.b.park.as_ref().unwrap().quarantined_back.is_empty());
+        assert_eq!(pins(&w), 0);
+        assert!(w.b.s.free.get() > free);
+        assert!(w.b.park.as_mut().unwrap().drop_shared());
+        w.check();
+    }
+}
+
+#[test]
+fn copy_and_back_quarantines_reap_independently() {
+    let (mut w, back_id) = coming_own(6);
+    BACK_WAIT_ERROR.set(true);
+    end_turns(&mut w.b, &w.rx, &mut w.run, back_id, Ok("cancelled"));
+    assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+    // Add another request so we can also quarantine a copy on ht.copy.
+    let mut job = Job::new_for_test(vec![4; 16]);
+    job.class = Class::Interactive;
+    job.max_tokens = 2;
+    let mut a = new_turn(&mut w.b, &w.run, job);
+    assert!(residency::begin_beside(&mut w.b, &mut w.run, &mut a).unwrap());
+    assert!(World::advance(&mut w.b, &mut a, &w.rng).unwrap().is_none());
+    w.run.push(a);
+    let copy_id = w.run[0].id;
+    assert!(residency::leave(&mut w.b, &mut w.run, copy_id).unwrap());
+    SLOT_WAIT_ERROR.set(true);
+    end_turns(&mut w.b, &w.rx, &mut w.run, copy_id, Ok("cancelled"));
+    w.check();
+    assert_eq!(w.b.park.as_ref().unwrap().quarantined.len(), 1);
+    assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+    // Recovering ht.back reaps quarantined_back even while ht.copy still fails.
+    BACK_WAIT_ERROR.set(false);
+    reap_failed_copies(&mut w.b);
+    w.check();
+    assert!(w.b.park.as_ref().unwrap().quarantined_back.is_empty());
+    assert_eq!(w.b.park.as_ref().unwrap().quarantined.len(), 1);
+    // Recovering ht.copy reaps quarantined.
+    SLOT_WAIT_ERROR.set(false);
+    reap_failed_copies(&mut w.b);
+    w.check();
+    assert!(w.b.park.as_ref().unwrap().quarantined.is_empty());
+    assert_eq!(w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used(), 0);
+}
+
+#[test]
+fn park_drop_retains_quarantined_back_buffers_when_back_stream_never_drains() {
+    for drained in [false, true] {
+        let (mut w, id) = coming_own(6);
+        BACK_WAIT_ERROR.set(true);
+        end_turns(&mut w.b, &w.rx, &mut w.run, id, Ok("cancelled"));
+        w.check();
+        assert_eq!(w.b.park.as_ref().unwrap().quarantined_back.len(), 1);
+        let free = w.b.s.free.clone();
+        let alive = w.b.s.alive.clone();
+        let free_before = free.get();
+        let alive_before = Rc::strong_count(&alive);
+        BACK_WAIT_ERROR.set(!drained);
+        drop(w.b.park.take());
+        BACK_WAIT_ERROR.set(false);
+        if drained {
+            assert!(free.get() > free_before);
+            assert!(Rc::strong_count(&alive) < alive_before);
+        } else {
+            assert_eq!(free.get(), free_before);
+            assert_eq!(Rc::strong_count(&alive), alive_before);
+        }
+    }
+}

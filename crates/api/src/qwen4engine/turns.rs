@@ -92,6 +92,7 @@ pub(super) fn serve_turns(b: &mut Backend, rx: &JobReceiver) {
             if let Some(Err(e)) = b.park.as_mut().map(Park::stop_out) {
                 eprintln!("astral: {e}");
             }
+            reap_failed_copies(b);
             let job = match wait_job(b, rx) {
                 Ok(Some(job)) => job,
                 Ok(None) => continue,
@@ -111,6 +112,10 @@ pub(super) fn serve_turns(b: &mut Backend, rx: &JobReceiver) {
             }
         } else if let Err(e) = b.s.check_kv_range() {
             eprintln!("astral: stopping worker: {e}");
+            let msg = format!("stopping worker: {e}");
+            while let Some(id) = run.iter().find(|a| matches!(a.place, Place::Coming(_) | Place::Leaving(_))).map(|a| a.id) {
+                end_turns(b, rx, &mut run, id, Err(AstralError::Invalid(msg.clone())));
+            }
             return;
         }
         while let Some(id) = run.iter().find(|a| a.job.cancel.load(Ordering::Relaxed)).map(|a| a.id) {

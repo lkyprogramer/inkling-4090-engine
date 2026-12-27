@@ -16,8 +16,8 @@ use astral_model::qwen4::draft_ref::DraftSpec;
 use astral_model::qwen4::hostpark::{self, HostStore};
 use astral_model::qwen4::session::{Chain, Checkpoint, Held, HostMove, HostParked, Parked, PrefillRun, PrefixCache, Session, Share, StateSlot, Weights, END_MARKS, SAMPLE_CAP};
 use residency::{
-    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, round_room, runs, settle_aside, settle_left, spaced, write_ahead, HostTier, Kept, Park, Place, ROWS_AHEAD,
-    ROWS_ROUND,
+    activate, admit, back_from_host, begin, end_turns, index, level, move_along, prepare, reap_failed_copies, round_room, runs, settle_aside, settle_left, spaced, write_ahead, HostTier, Kept, Park,
+    Place, ROWS_AHEAD, ROWS_ROUND,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -385,6 +385,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
                 copies: Vec::new(),
                 out: None,
                 quarantined: Vec::new(),
+                quarantined_back: Vec::new(),
             })
         }
     };

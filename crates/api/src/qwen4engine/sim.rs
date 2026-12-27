@@ -11,7 +11,7 @@ use astral_core::{AstralError, Result};
 use astral_model::qwen4::hostpark::{Arena, Extent, ALIGN};
 use astral_model::qwen4::session::{RunId, Runs};
 use prefix::{Chain, Held, PrefixCache};
-use residency::{admit, back_from_host, begin, end_turns, move_along, prepare, runs, settle_aside, settle_left, write_ahead, HostTier, Park, Place, Tier};
+use residency::{admit, back_from_host, begin, end_turns, move_along, prepare, reap_failed_copies, runs, settle_aside, settle_left, write_ahead, HostTier, Park, Place, Tier};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -51,22 +51,27 @@ struct Context;
 struct Stream {
     mark: bool,
     out: bool,
+    back: bool,
 }
 
 thread_local! {
     static PARTIAL_COPY: Cell<bool> = const { Cell::new(false) };
     static SLOT_WAIT_ERROR: Cell<bool> = const { Cell::new(false) };
+    static BACK_WAIT_ERROR: Cell<bool> = const { Cell::new(false) };
     static SWAP_ERROR: Cell<bool> = const { Cell::new(false) };
     static MARK_WAIT_FAILURES: Cell<u32> = const { Cell::new(0) };
 }
 
 impl Stream {
     fn new(_: &Arc<Context>) -> Result<Self> {
-        Ok(Stream { mark: true, out: false })
+        Ok(Stream { mark: true, out: false, back: false })
     }
     fn synchronize(&self) -> Result<()> {
         if self.out && SLOT_WAIT_ERROR.get() {
             return Err(bad("slot stream wait failed on purpose".into()));
+        }
+        if self.back && BACK_WAIT_ERROR.get() {
+            return Err(bad("back stream wait failed on purpose".into()));
         }
         if self.mark && MARK_WAIT_FAILURES.get() > 0 {
             MARK_WAIT_FAILURES.set(MARK_WAIT_FAILURES.get() - 1);
@@ -844,8 +849,8 @@ impl World {
         pc.reserve(&mut s, 3 + rng.below(6)).unwrap();
         let host = HostTier {
             hs: HostStore { arena: Arena::new((1 + rng.below(8)) * CHUNK, CHUNK.next_multiple_of(ALIGN)), growing: false },
-            copy: Stream { mark: false, out: true },
-            back: Stream::default(),
+            copy: Stream { mark: false, out: true, back: false },
+            back: Stream { mark: false, out: false, back: true },
             ctx: s.ctx.clone(),
             idle: Duration::from_secs(if rng.below(3) == 0 { 0 } else { 600 }),
             ttl: Duration::from_secs(7200),
@@ -870,6 +875,7 @@ impl World {
             copies: Vec::new(),
             out: None,
             quarantined: Vec::new(),
+            quarantined_back: Vec::new(),
         };
         let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1 };
         let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), ended: Vec::new(), how: Vec::new() };
@@ -976,6 +982,7 @@ impl World {
         let World { b, rx, run, rng, seen } = self;
         if run.is_empty() {
             b.park.as_mut().unwrap().stop_out().unwrap();
+            reap_failed_copies(b);
             let Some(job) = rx.try_recv(|_| true) else { return };
             let mut a = new_turn(b, run, job);
             match begin(b, &mut a) {
@@ -1071,6 +1078,12 @@ impl World {
             }
         }
         p.out.iter().for_each(|o| host(&o.h));
+        for q in &p.quarantined_back {
+            states += 1;
+            if let residency::From::Own(h) = &q.from {
+                host(h);
+            }
+        }
         for (k, extents) in &p.quarantined {
             states += 1;
             k.slot.check();
@@ -1078,7 +1091,8 @@ impl World {
         }
         assert!(p.pool.len() <= p.pool_max, "shared prefix pool over capacity");
         let pins: usize = p.pool.values().map(|e| e.pins).sum();
-        let coming = self.run.iter().filter(|a| matches!(&a.place, Place::Coming(c) if matches!(c.from, residency::From::Shared(_)))).count();
+        let coming = self.run.iter().filter(|a| matches!(&a.place, Place::Coming(c) if matches!(c.from, residency::From::Shared(_)))).count()
+            + p.quarantined_back.iter().filter(|q| matches!(q.from, residency::From::Shared(_))).count();
         assert_eq!(pins, coming, "shared prefixes pinned for nobody, or not pinned");
         let used = p.host.as_ref().unwrap().hs.used();
         assert_eq!(held, used, "host memory held, and taken");
