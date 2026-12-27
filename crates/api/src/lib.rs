@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Synthetic Minds LTD
 //! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini and (Q4-15) Qwen4.
 //!
-//! Endpoints: `GET /health` (the engine runs; 503 once it stopped), `GET /ready` (a request would be queued now),
-//! `GET /v1/models`, `POST /v1/completions`,
+//! Endpoints: `GET`/`HEAD /health` (the engine runs; 503 once it stopped), `GET`/`HEAD /ready` (a request would be queued now),
+//! `GET`/`HEAD /v1/models`, `GET`/`HEAD /v1/models/{id}`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
 //! `POST /tokenize`; with ASTRAL_RESPONSES=1 (Qwen4) also `POST /v1/responses` and `GET /v1/codex/models` ([`responses`]). One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
@@ -23,6 +23,7 @@ mod limits;
 pub mod qwen4chat;
 pub mod qwen4engine;
 mod responses;
+mod routes;
 
 use astral_core::{AstralError, Result};
 use chat::{InklingChat, OutputParser, Part};
@@ -438,18 +439,19 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
     };
     let raw = std::mem::take(&mut req.body);
     let cors = app.cors_origin(&req);
+    let head_only = req.method == "HEAD";
     if fast.is_some() {
-        return match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
-            ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
-            ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
-            ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
-            ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
-            _ => http::respond_error_with_cors(&mut stream, 503, "server busy: too many connections", cors),
+        return match routes::resolve(&req.method, &req.path, |_| false) {
+            routes::Resolution::Matched { spec, .. } if spec.fast_probe => match spec.id {
+                routes::RouteId::Health => handle_health(app, &mut stream, cors, head_only),
+                routes::RouteId::Ready => handle_ready(app, &mut stream, cors, head_only),
+                _ => http::respond_error_opt_body(&mut stream, 503, "server busy: too many connections", cors, head_only),
+            },
+            _ => http::respond_error_opt_body(&mut stream, 503, "server busy: too many connections", cors, head_only),
         };
     }
-    if !matches!(req.path.as_str(), "/health" | "/ready") && !app.hosts.takes(req.host.as_deref()) {
-        return http::respond_error(&mut stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)");
+    if !routes::is_fast_probe_path(&req.path) && !app.hosts.takes(req.host.as_deref()) {
+        return http::respond_error_opt_body(&mut stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)", None, head_only);
     }
     if req.method == "OPTIONS" {
         return match cors {
@@ -458,62 +460,84 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
         };
     }
     let caller = Caller::of(&stream, &req);
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
-        ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
-        ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
-        ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
-        ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
-        ("GET", "/drained") if stream.peer_addr()?.ip().is_loopback() => match app.engine.drain_status(|| app.limits.client_requests.held()) {
-            Some((status, state)) => http::respond_json(&mut stream, status, &state),
-            None => http::respond_error(&mut stream, 404, "not found"),
+    let gate_active = |gate: routes::Gate| match gate {
+        routes::Gate::Always => true,
+        routes::Gate::DrainLoopback => app.engine.has_drain() && stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()),
+        routes::Gate::Responses => app.responses.is_some(),
+        routes::Gate::CodexCatalog => app.responses.as_ref().is_some_and(|r| r.catalog.is_some()),
+    };
+    match routes::resolve(&req.method, &req.path, gate_active) {
+        routes::Resolution::Matched { spec, param } => match spec.id {
+            routes::RouteId::Health => handle_health(app, &mut stream, cors, head_only),
+            routes::RouteId::Ready => handle_ready(app, &mut stream, cors, head_only),
+            routes::RouteId::Drained => match app.engine.drain_status(|| app.limits.client_requests.held()) {
+                Some((status, state)) => http::respond_json_opt_body(&mut stream, status, &state, None, head_only),
+                None => http::respond_error_opt_body(&mut stream, 404, "not found", None, head_only),
+            },
+            routes::RouteId::Models => http::respond_json_opt_body(&mut stream, 200, &json!({ "object": "list", "data": [model_object(app)] }), cors, head_only),
+            routes::RouteId::ModelById => handle_model_by_id(app, &mut stream, param.unwrap_or_default(), cors, head_only),
+            routes::RouteId::CodexModels => {
+                http::respond_opt_body(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors, head_only)
+            }
+            routes::RouteId::Responses | routes::RouteId::Completions | routes::RouteId::ChatCompletions | routes::RouteId::Tokenize => {
+                if !is_json_content_type(req.content_type.as_deref()) {
+                    return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
+                }
+                let Some(_turn) = client_turn(app, &stream, &req) else {
+                    return too_many(&mut stream, cors);
+                };
+                if app.engine.draining() {
+                    return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
+                }
+                let body = match parse(raw) {
+                    Ok(json) => Body { json, _room: room },
+                    Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
+                };
+                match spec.id {
+                    routes::RouteId::Responses => responses::handle(app, &mut stream, body, caller, cors),
+                    routes::RouteId::Tokenize => tokenize(app, &mut stream, body, cors),
+                    routes::RouteId::Completions => generate(app, &mut stream, body, false, caller, cors),
+                    routes::RouteId::ChatCompletions => generate(app, &mut stream, body, true, caller, cors),
+                    _ => unreachable!(),
+                }
+            }
         },
-        ("GET", "/v1/models") => http::respond_json_with_cors(
-            &mut stream,
-            200,
-            &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
-            cors,
-        ),
-        ("GET", "/v1/codex/models") if app.responses.as_ref().is_some_and(|r| r.catalog.is_some()) => {
-            http::respond_with_cors(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)
-        }
-        ("POST", "/v1/responses") if app.responses.is_some() => {
-            if !is_json_content_type(req.content_type.as_deref()) {
-                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
-            }
-            let Some(_turn) = client_turn(app, &stream, &req) else {
-                return too_many(&mut stream, cors);
-            };
-            if app.engine.draining() {
-                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
-            }
-            match parse(raw) {
-                Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, caller, cors),
-                Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
-            }
-        }
-        ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
-            if !is_json_content_type(req.content_type.as_deref()) {
-                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
-            }
-            let Some(_turn) = client_turn(app, &stream, &req) else {
-                return too_many(&mut stream, cors);
-            };
-            if app.engine.draining() {
-                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
-            }
-            let body = match parse(raw) {
-                Ok(json) => Body { json, _room: room },
-                Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
-            };
-            match p {
-                "/tokenize" => tokenize(app, &mut stream, body, cors),
-                "/v1/completions" => generate(app, &mut stream, body, false, caller, cors),
-                _ => generate(app, &mut stream, body, true, caller, cors),
-            }
-        }
-        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error_with_cors(&mut stream, 405, "method not allowed", cors),
-        _ => http::respond_error_with_cors(&mut stream, 404, "not found", cors),
+        routes::Resolution::MethodNotAllowed(allow) => http::respond_method_not_allowed(&mut stream, allow, cors, head_only),
+        routes::Resolution::NotFound => http::respond_error_opt_body(&mut stream, 404, "not found", cors, head_only),
+    }
+}
+
+fn handle_health(app: &App, stream: &mut TcpStream, cors: Option<&str>, head_only: bool) -> std::io::Result<()> {
+    if !app.engine.running() {
+        http::respond_error_opt_body(stream, 503, "engine stopped", cors, head_only)
+    } else {
+        http::respond_opt_body(stream, 200, "text/plain", b"ok", cors, head_only)
+    }
+}
+
+fn handle_ready(app: &App, stream: &mut TcpStream, cors: Option<&str>, head_only: bool) -> std::io::Result<()> {
+    if app.engine.ready() {
+        http::respond_opt_body(stream, 200, "text/plain", b"ready", cors, head_only)
+    } else if app.engine.draining() {
+        http::respond_error_opt_body(stream, 503, "engine draining", cors, head_only)
+    } else {
+        http::respond_error_opt_body(stream, 503, "server busy: request queue is full", cors, head_only)
+    }
+}
+
+fn model_object(app: &App) -> Value {
+    json!({ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity })
+}
+
+fn handle_model_by_id(app: &App, stream: &mut TcpStream, raw_id: &str, cors: Option<&str>, head_only: bool) -> std::io::Result<()> {
+    let decoded = match routes::percent_decode(raw_id) {
+        Ok(id) => id,
+        Err(msg) => return ApiErr::bad("model", msg).respond_opt_body(stream, cors, head_only),
+    };
+    if decoded == app.model {
+        http::respond_json_opt_body(stream, 200, &model_object(app), cors, head_only)
+    } else {
+        ApiErr::new(404, "model_not_found", Some("model"), format!("model {decoded:?} is not served here (this server serves {:?})", app.model)).respond_opt_body(stream, cors, head_only)
     }
 }
 
@@ -2344,7 +2368,7 @@ mod tests {
         assert!(preflight_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_ok}");
         assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_ok}");
         assert!(preflight_ok.contains("\r\nVary: Origin\r\n"), "{preflight_ok}");
-        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_ok}");
         assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"), "{preflight_ok}");
 
         let preflight_denied = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n", false);
@@ -2722,5 +2746,268 @@ mod tests {
                 assert_eq!(text, "hello", "{chunks:?}");
             }
         }
+    }
+
+    fn send_on_lane(app: &super::App, method: &str, path: &str, fast_only: bool) -> (String, String) {
+        use std::io::{Read, Write};
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        write!(client, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let fast = if fast_only { super::Slot::try_acquire(&Default::default(), 1) } else { None };
+        let lane = super::Lane { head: None, bodies: None, head_time: super::http::HEAD_READ_TIME, body_time: super::http::READ_TIME, fast };
+        super::handle_connection(app, server, lane, None).unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), body.to_string())
+    }
+
+    fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    #[test]
+    fn model_by_id_get_head_percent_decoding_and_errors() {
+        let (mut app, _jobs) = test_app();
+        super::Arc::get_mut(&mut app).unwrap().model = "org/model-1".into();
+
+        // GET /v1/models and GET /v1/models/{id} return identical model metadata.
+        let (list_head, list_body) = send_on_lane(&app, "GET", "/v1/models", false);
+        assert!(list_head.starts_with("HTTP/1.1 200 OK"), "{list_head}");
+        let list_json: Value = serde_json::from_str(&list_body).unwrap();
+        let list_entry = &list_json["data"][0];
+
+        let (get_head, get_body) = send_on_lane(&app, "GET", "/v1/models/org%2Fmodel-1", false);
+        assert!(get_head.starts_with("HTTP/1.1 200 OK"), "{get_head}");
+        let get_json: Value = serde_json::from_str(&get_body).unwrap();
+        assert_eq!(get_json["id"], "org/model-1");
+        assert_eq!(get_json["object"], list_entry["object"]);
+        assert_eq!(get_json["owned_by"], list_entry["owned_by"]);
+        assert_eq!(get_json["max_model_len"], list_entry["max_model_len"]);
+        assert!(get_json["created"].is_u64());
+
+        // HEAD /v1/models and HEAD /v1/models/{id} match Content-Type and Content-Length with empty bodies.
+        let (head_list, head_list_body) = send_on_lane(&app, "HEAD", "/v1/models", false);
+        assert!(head_list.starts_with("HTTP/1.1 200 OK"), "{head_list}");
+        assert_eq!(header_value(&head_list, "content-type"), Some("application/json"));
+        assert_eq!(header_value(&head_list, "content-length"), Some(list_body.len().to_string().as_str()));
+        assert!(head_list_body.is_empty(), "{head_list_body}");
+
+        let (head_one, head_one_body) = send_on_lane(&app, "HEAD", "/v1/models/org%2Fmodel-1", false);
+        assert!(head_one.starts_with("HTTP/1.1 200 OK"), "{head_one}");
+        assert_eq!(header_value(&head_one, "content-type"), Some("application/json"));
+        assert_eq!(header_value(&head_one, "content-length"), Some(get_body.len().to_string().as_str()));
+        assert!(head_one_body.is_empty(), "{head_one_body}");
+
+        // Unknown model -> 404 model_not_found with param "model".
+        let (miss_head, miss_body) = send_on_lane(&app, "GET", "/v1/models/unknown", false);
+        assert!(miss_head.starts_with("HTTP/1.1 404 Not Found"), "{miss_head}");
+        let miss_json: Value = serde_json::from_str(&miss_body).unwrap();
+        assert_eq!(miss_json["error"]["code"], "model_not_found");
+        assert_eq!(miss_json["error"]["param"], "model");
+
+        let (head_miss, head_miss_body) = send_on_lane(&app, "HEAD", "/v1/models/unknown", false);
+        assert!(head_miss.starts_with("HTTP/1.1 404 Not Found"), "{head_miss}");
+        assert_eq!(header_value(&head_miss, "content-length"), Some(miss_body.len().to_string().as_str()));
+        assert!(head_miss_body.is_empty(), "{head_miss_body}");
+
+        // Malformed percent-encoding -> 400 without panicking.
+        for bad in ["/v1/models/%ZZ", "/v1/models/abc%2", "/v1/models/%FF"] {
+            let (bad_head, bad_body) = send_on_lane(&app, "GET", bad, false);
+            assert!(bad_head.starts_with("HTTP/1.1 400 Bad Request"), "{bad}: {bad_head}");
+            let bad_json: Value = serde_json::from_str(&bad_body).unwrap();
+            assert_eq!(bad_json["error"]["code"], "invalid_value", "{bad}: {bad_json}");
+        }
+
+        // Trailing slash or extra path segment -> 404 not_found.
+        for other in ["/v1/models/", "/v1/models/org/model-1"] {
+            let (h, b) = send_on_lane(&app, "GET", other, false);
+            assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{other}: {h}");
+            let v: Value = serde_json::from_str(&b).unwrap();
+            assert_eq!(v["error"]["code"], "not_found", "{other}: {v}");
+        }
+    }
+
+    #[test]
+    fn head_probes_match_get_in_normal_and_fast_only_modes() {
+        let (app, jobs) = test_app();
+
+        for fast_only in [false, true] {
+            let (h_health, b_health) = send_on_lane(&app, "HEAD", "/health", fast_only);
+            assert!(h_health.starts_with("HTTP/1.1 200 OK"), "fast={fast_only}: {h_health}");
+            assert_eq!(header_value(&h_health, "content-type"), Some("text/plain"));
+            assert_eq!(header_value(&h_health, "content-length"), Some("2"));
+            assert!(b_health.is_empty(), "fast={fast_only}: {b_health}");
+
+            let (h_ready, b_ready) = send_on_lane(&app, "HEAD", "/ready", fast_only);
+            assert!(h_ready.starts_with("HTTP/1.1 200 OK"), "fast={fast_only}: {h_ready}");
+            assert_eq!(header_value(&h_ready, "content-type"), Some("text/plain"));
+            assert_eq!(header_value(&h_ready, "content-length"), Some("5"));
+            assert!(b_ready.is_empty(), "fast={fast_only}: {b_ready}");
+        }
+
+        // Fill the single-slot test queue: /ready returns 503 with matching Content-Length and empty HEAD body.
+        let (tx, _rx) = super::mpsc::channel();
+        let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1], 0);
+        app.engine
+            .submit(super::Job {
+                prompt: vec![1],
+                salt: 0,
+                max_tokens: 1,
+                stop_ids: vec![],
+                use_draft: false,
+                sampling: None,
+                top_k: 0,
+                cancel: Default::default(),
+                halt: Default::default(),
+                tx,
+                trace: None,
+                class,
+                marks,
+                queued,
+                yields,
+                anchors: vec![],
+                think: None,
+            })
+            .unwrap();
+
+        for fast_only in [false, true] {
+            let (get_head, get_body) = send_on_lane(&app, "GET", "/ready", fast_only);
+            let (head_head, head_body) = send_on_lane(&app, "HEAD", "/ready", fast_only);
+            assert!(get_head.starts_with("HTTP/1.1 503 Service Unavailable"), "fast={fast_only}: {get_head}");
+            assert!(head_head.starts_with("HTTP/1.1 503 Service Unavailable"), "fast={fast_only}: {head_head}");
+            assert_eq!(header_value(&head_head, "content-type"), Some("application/json"));
+            assert_eq!(header_value(&head_head, "content-length"), Some(get_body.len().to_string().as_str()));
+            assert!(head_body.is_empty(), "fast={fast_only}: {head_body}");
+        }
+
+        // Drop engine worker: /health returns 503 with matching Content-Length and empty HEAD body.
+        drop(jobs);
+        for fast_only in [false, true] {
+            let (get_head, get_body) = send_on_lane(&app, "GET", "/health", fast_only);
+            let (head_head, head_body) = send_on_lane(&app, "HEAD", "/health", fast_only);
+            assert!(get_head.starts_with("HTTP/1.1 503 Service Unavailable"), "fast={fast_only}: {get_head}");
+            assert!(head_head.starts_with("HTTP/1.1 503 Service Unavailable"), "fast={fast_only}: {head_head}");
+            assert_eq!(header_value(&head_head, "content-type"), Some("application/json"));
+            assert_eq!(header_value(&head_head, "content-length"), Some(get_body.len().to_string().as_str()));
+            assert!(head_body.is_empty(), "fast={fast_only}: {head_body}");
+        }
+    }
+
+    #[test]
+    fn method_not_allowed_emits_allow_header_and_respects_feature_gates() {
+        // 1. Feature-gated routes disabled: any method returns 404 without Allow.
+        let (app, _jobs) = test_app();
+        for (method, path) in [
+            ("GET", "/v1/responses"),
+            ("POST", "/v1/responses"),
+            ("HEAD", "/v1/responses"),
+            ("GET", "/v1/codex/models"),
+            ("POST", "/v1/codex/models"),
+            ("HEAD", "/v1/codex/models"),
+            ("GET", "/drained"),
+            ("POST", "/drained"),
+        ] {
+            let (head, body) = send_on_lane(&app, method, path, false);
+            assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{method} {path}: {head}");
+            assert_eq!(header_value(&head, "allow"), None, "{method} {path}: {head}");
+            if method == "HEAD" {
+                assert!(body.is_empty(), "{method} {path}: {body}");
+            }
+        }
+
+        // 2. Enable Responses + Codex catalog and verify 405 + Allow on every active route.
+        let (mut app, _jobs) = test_app();
+        let catalog = br#"{"models":[{"slug":"fixture"}]}"#.to_vec();
+        super::Arc::get_mut(&mut app).unwrap().responses = Some(super::responses::Responses::for_test(Some(catalog.clone())));
+
+        // Active HEAD /v1/codex/models matches GET Content-Length with empty body.
+        let (codex_head, codex_body) = send_on_lane(&app, "HEAD", "/v1/codex/models", false);
+        assert!(codex_head.starts_with("HTTP/1.1 200 OK"), "{codex_head}");
+        assert_eq!(header_value(&codex_head, "content-type"), Some("application/json"));
+        assert_eq!(header_value(&codex_head, "content-length"), Some(catalog.len().to_string().as_str()));
+        assert!(codex_body.is_empty(), "{codex_body}");
+
+        for (method, path, expected_allow) in [
+            ("POST", "/health", "GET, HEAD"),
+            ("DELETE", "/ready", "GET, HEAD"),
+            ("POST", "/v1/models", "GET, HEAD"),
+            ("DELETE", "/v1/models/fixture", "GET, HEAD"),
+            ("GET", "/v1/completions", "POST"),
+            ("HEAD", "/v1/completions", "POST"),
+            ("GET", "/v1/chat/completions", "POST"),
+            ("PUT", "/tokenize", "POST"),
+            ("GET", "/v1/responses", "POST"),
+            ("HEAD", "/v1/responses", "POST"),
+            ("POST", "/v1/codex/models", "GET, HEAD"),
+        ] {
+            let (head, body) = send_on_lane(&app, method, path, false);
+            assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed"), "{method} {path}: {head}");
+            assert_eq!(header_value(&head, "allow"), Some(expected_allow), "{method} {path}: {head}");
+            if method == "HEAD" {
+                assert!(body.is_empty(), "{method} {path}: {body}");
+            } else {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["error"]["code"], "method_not_allowed", "{method} {path}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn idle_sockets_cannot_starve_head_health_probes() {
+        use std::sync::atomic::Ordering;
+
+        let (app, _jobs) = test_app();
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 8,
+            reading: 3,
+            bodies: 3,
+            fast_reading: 2,
+            head_time: super::Duration::from_millis(250),
+            body_time: super::Duration::from_secs(5),
+            fast_head_time: super::Duration::from_millis(120),
+        };
+        let counters = super::Arc::new(super::ListenCounters::default());
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let counters = counters.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        let idle: Vec<_> = (0..limits.reading).map(|_| super::TcpStream::connect(addr).unwrap()).collect();
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == limits.reading);
+
+        // HEAD probes succeed on the reserved fast-probe lane with exact Content-Length and empty bodies.
+        let health = send_raw(addr, b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (h_head, h_body) = health.split_once("\r\n\r\n").unwrap();
+        assert!(h_head.starts_with("HTTP/1.1 200 OK"), "{h_head}");
+        assert_eq!(header_value(h_head, "content-length"), Some("2"));
+        assert!(h_body.is_empty(), "{h_body}");
+
+        let ready = send_raw(addr, b"HEAD /ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (r_head, r_body) = ready.split_once("\r\n\r\n").unwrap();
+        assert!(r_head.starts_with("HTTP/1.1 200 OK"), "{r_head}");
+        assert_eq!(header_value(r_head, "content-length"), Some("5"));
+        assert!(r_body.is_empty(), "{r_body}");
+
+        // Non-probe HEAD routes are still rejected with 503 on the fast-probe lane (with empty body).
+        let models = send_raw(addr, b"HEAD /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (m_head, m_body) = models.split_once("\r\n\r\n").unwrap();
+        assert!(m_head.starts_with("HTTP/1.1 503 Service Unavailable"), "{m_head}");
+        assert!(m_body.is_empty(), "{m_body}");
+
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0);
+        drop(idle);
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
     }
 }

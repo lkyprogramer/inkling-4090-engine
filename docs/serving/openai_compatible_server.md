@@ -27,15 +27,16 @@ astral serve <model> [options]
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
-| `GET` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the engine is stopped, draining or its live queue is full |
-| `GET` | `/drained` | Opt-in loopback maintenance status. See below. |
-| `GET` | `/v1/models` | The served model and its context length |
+| `GET`, `HEAD` | `/health` | Liveness check: `200` (`ok`) while the engine runs, `503` once it stopped |
+| `GET`, `HEAD` | `/ready` | Readiness check: `200` (`ready`) when capacity is available, `503` when the engine is stopped, draining or its live queue is full |
+| `GET`, `HEAD` | `/drained` | Opt-in loopback maintenance status. See below. |
+| `GET`, `HEAD` | `/v1/models` | The served model and its context length |
+| `GET`, `HEAD` | `/v1/models/{id}` | Single-model lookup (percent-decoded `{id}`); returns `200` with the served model object or `404` (`model_not_found`) |
 | `POST` | `/v1/completions` | Text completion; `prompt` is a string or a list of token ids |
 | `POST` | `/v1/chat/completions` | Chat completion with the checkpoint's chat template |
 | `POST` | `/tokenize` | Token ids of a `prompt` or of chat `messages` |
 
-`POST` requests need `Content-Type: application/json`; anything else gets `415`.
+`HEAD` is supported on every `GET` endpoint (including `/health` and `/ready` under connection saturation) and returns the same status, `Content-Type`, and `Content-Length` as `GET` with an empty body. Requests using an unsupported HTTP method on an active endpoint return `405 Method Not Allowed` with an `Allow` header listing that route's supported methods; disabled feature-gated endpoints return `404`. `POST` requests need `Content-Type: application/json`; anything else gets `415`.
 
 ## Request parameters
 
@@ -100,7 +101,8 @@ Common HTTP statuses and string `error.code` values:
 - `400` `context_length_exceeded` (`param`: `messages`, `prompt`, `input`, `max_tokens`, `max_completion_tokens`, or `max_output_tokens`) — prompt or output budget exceeds the context window
 - `400` `invalid_value` (`param`: offending field path) — invalid parameter type or range (for example non-boolean `stream` or `stream_options.include_usage`)
 - `400` `unsupported_value` (`param`: offending field name) — unsupported non-default OpenAI parameter (for example `response_format`, `n`, `logprobs`, `tool_choice`)
-- `404` `model_not_found` (`param`: `model`) — `/v1/responses` only: the requested model does not match the served model id
+- `404` `model_not_found` (`param`: `model`) — `GET /v1/models/{id}` and `/v1/responses`: the requested model does not match the served model id
+- `405` `method_not_allowed` (`param`: `null`) — unsupported HTTP method on an active route (includes an `Allow` header listing the route's supported methods)
 - `503` `server_is_overloaded` (`param`: `null`) — request queue or connection limit is full
 - `500` `invalid_tool_call` / `server_error` — runtime generation or tool-call parsing failure
 

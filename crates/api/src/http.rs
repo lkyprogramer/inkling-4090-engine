@@ -365,7 +365,7 @@ impl PendingResponse {
 
     pub(crate) fn respond_json(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> io::Result<()> {
         let extra = cors_headers(self.cors_origin.as_deref());
-        write_response(stream, status, "application/json", value.to_string().as_bytes(), self.saw_eof && !self.streaming, &extra)
+        write_response(stream, status, "application/json", value.to_string().as_bytes(), false, self.saw_eof && !self.streaming, &extra)
     }
 }
 
@@ -395,33 +395,41 @@ fn cors_headers(cors_origin: Option<&str>) -> String {
 }
 
 pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-    write_response(stream, status, content_type, body, false, "")
+    write_response(stream, status, content_type, body, false, false, "")
 }
 
 pub(crate) fn respond_with_cors(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], cors_origin: Option<&str>) -> io::Result<()> {
+    respond_opt_body(stream, status, content_type, body, cors_origin, false)
+}
+
+pub(crate) fn respond_opt_body(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
     let extra = cors_headers(cors_origin);
-    write_response(stream, status, content_type, body, false, &extra)
+    write_response(stream, status, content_type, body, head_only, false, &extra)
 }
 
 pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io::Result<()> {
     let extra = format!(
-        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
+        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
     );
-    write_response(stream, 200, "text/plain", b"", false, &extra)
+    write_response(stream, 200, "text/plain", b"", false, false, &extra)
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool, prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
     let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n", reason(status), body.len());
-    send_parts(stream, &[head.as_bytes(), body])
+    if head_only {
+        send(stream, head.as_bytes())
+    } else {
+        send_parts(stream, &[head.as_bytes(), body])
+    }
 }
 
 pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) -> io::Result<()> {
     respond(stream, status, "application/json", v.to_string().as_bytes())
 }
 
-pub(crate) fn respond_json_with_cors(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>) -> io::Result<()> {
-    respond_with_cors(stream, status, "application/json", v.to_string().as_bytes(), cors_origin)
+pub(crate) fn respond_json_opt_body(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    respond_opt_body(stream, status, "application/json", v.to_string().as_bytes(), cors_origin, head_only)
 }
 
 /// SSE keepalive interval for long prefills and queued waits.
@@ -449,7 +457,18 @@ pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Resu
 }
 
 pub(crate) fn respond_error_with_cors(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>) -> io::Result<()> {
-    respond_json_with_cors(stream, status, &error_body(status, msg), cors_origin)
+    respond_error_opt_body(stream, status, msg, cors_origin, false)
+}
+
+pub(crate) fn respond_error_opt_body(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    respond_json_opt_body(stream, status, &error_body(status, msg), cors_origin, head_only)
+}
+
+pub(crate) fn respond_method_not_allowed(stream: &mut TcpStream, allow: &[&str], cors_origin: Option<&str>, head_only: bool) -> io::Result<()> {
+    let mut extra = format!("Allow: {}\r\n", allow.join(", "));
+    extra.push_str(&cors_headers(cors_origin));
+    let body = error_body(405, "method not allowed").to_string();
+    write_response(stream, 405, "application/json", body.as_bytes(), head_only, false, &extra)
 }
 
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
@@ -838,5 +857,28 @@ mod tests {
             assert!(Instant::now() < deadline, "did not detect dropped client");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn head_only_and_method_not_allowed_emit_exact_headers() {
+        let head_ok = capture_response(|s| respond_opt_body(s, 200, "text/plain", b"ready", None, true));
+        let (head, body) = head_ok.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Type: text/plain\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 5\r\n"), "{head}");
+        assert!(body.is_empty(), "{body}");
+
+        let err_405 = capture_response(|s| respond_method_not_allowed(s, &["GET", "HEAD"], Some("https://ui.example"), false));
+        let (head, body) = err_405.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
+        assert!(head.contains("\r\nAllow: GET, HEAD\r\n"), "{head}");
+        assert!(head.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{head}");
+        assert!(body.contains("\"method_not_allowed\""), "{body}");
+
+        let head_405 = capture_response(|s| respond_method_not_allowed(s, &["POST"], None, true));
+        let (head, body) = head_405.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
+        assert!(body.is_empty(), "{body}");
     }
 }

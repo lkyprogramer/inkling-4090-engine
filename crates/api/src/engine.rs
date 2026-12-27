@@ -539,6 +539,10 @@ impl Engine {
         self.tx.pending.lock().unwrap().draining()
     }
 
+    pub(super) fn has_drain(&self) -> bool {
+        self.tx.pending.lock().unwrap().drain.is_some()
+    }
+
     /// Test the marker under the same lock as admission, then sample HTTP
     /// handlers. No new work can slip through while the marker stays present.
     pub(super) fn drain_status(&self, handlers: impl FnOnce() -> usize) -> Option<(u16, serde_json::Value)> {

@@ -50,7 +50,11 @@ impl ApiErr {
     }
 
     pub(crate) fn respond(&self, stream: &mut TcpStream, cors: Option<&str>) -> io::Result<()> {
-        http::respond_json_with_cors(stream, self.status, &self.body(), cors)
+        self.respond_opt_body(stream, cors, false)
+    }
+
+    pub(crate) fn respond_opt_body(&self, stream: &mut TcpStream, cors: Option<&str>, head_only: bool) -> io::Result<()> {
+        http::respond_json_opt_body(stream, self.status, &self.body(), cors, head_only)
     }
 
     pub(crate) fn respond_pending(&self, pending: &http::PendingResponse, stream: &mut TcpStream) -> io::Result<()> {
