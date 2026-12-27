@@ -101,12 +101,35 @@ Common HTTP statuses and string `error.code` values:
 - `400` `invalid_value` (`param`: offending field path) — invalid parameter type or range (for example non-boolean `stream` or `stream_options.include_usage`)
 - `400` `unsupported_value` (`param`: offending field name) — unsupported non-default OpenAI parameter (for example `response_format`, `n`, `logprobs`, `tool_choice`)
 - `404` `model_not_found` (`param`: `model`) — `/v1/responses` only: the requested model does not match the served model id
-- `503` `server_is_overloaded` (`param`: `null`) — request queue or connection limit is full
+- `413` `request_too_large` (`param`: `null`) — request body exceeds `ASTRAL_MAX_BODY_MIB`
+- `415` `unsupported_media_type` (`param`: `null`) — `POST` request missing `Content-Type: application/json` or using a compressed `Content-Encoding` (anything other than absent or `identity`)
+- `417` `expectation_failed` (`param`: `null`) — unsupported `Expect` header (only `Expect: 100-continue` is supported)
+- `431` `request_header_fields_too_large` (`param`: `null`) — request line, header, or trailer section exceeds head limits
+- `501` `not_implemented` (`param`: `null`) — unsupported `Transfer-Encoding` coding (only `chunked` is supported)
+- `503` `server_is_overloaded` (`param`: `null`) — request queue, connection, or concurrent body-memory limit is full
 - `500` `invalid_tool_call` / `server_error` — runtime generation or tool-call parsing failure
+
+## HTTP/1.1 transport and limits
+
+`astral serve` and `astral serve-qwen4` implement HTTP/1.1 directly on `std::net` (no async runtime or TLS):
+
+- **Request framing**: Supports `Content-Length` and `Transfer-Encoding: chunked` (strict hex chunk sizes, CRLF verification, bounded trailer skipping). Requests with both `Transfer-Encoding` and `Content-Length` are rejected with `400`; unsupported transfer codings return `501`.
+- **`Expect: 100-continue`**: After request headers and admission checks pass, the server immediately writes `HTTP/1.1 100 Continue\r\n\r\n` before reading the body. Unsupported `Expect` values return `417 Expectation Failed`.
+- **`Content-Encoding`**: Only uncompressed request bodies (absent or `identity`) are supported. Compressed bodies (`gzip`, `br`, `deflate`, etc.) are rejected with `415 Unsupported Media Type` before JSON parsing.
+- **Persistent connections (`keep-alive`)**: Non-streaming `200` responses keep HTTP/1.1 connections open unless the client sends `Connection: close`, capped at **100 requests per connection** and a **5-second idle read timeout** between requests. SSE streaming responses, error responses, draining instances, and reserved fast-probe lanes always emit `Connection: close`.
+- **Head and body limits**:
+  - Request head: max `16 KiB` per line, `128` header lines, `64 KiB` total head bytes (and the same caps for chunked trailers); larger heads return `431`.
+  - Request body: default `8 MiB` per request (`ASTRAL_MAX_BODY_MIB`; larger bodies return `413`), and `64 MiB` across all concurrently read/parsed bodies (`ASTRAL_BODIES_MIB`; exhaustion returns `503`).
+- **Timeouts**:
+  - Request head read: `5s` (`250ms` on the reserved fast-probe lane for `/health` and `/ready`).
+  - Request body read: `120s` total, with a `5s` grace period and a `16 KiB/s` minimum average receive rate thereafter.
+  - Response write: `120s` (`1s` on the reserved fast-probe lane).
+  - Keep-alive idle between requests: `5s`.
 
 ## Current limitations
 
 - Text input only; image parts are rejected.
+- HTTP/1.1 over plain TCP only: put a reverse proxy (such as nginx or Caddy) in front for TLS termination, HTTP/2, or transparent request decompression.
 - Requests run one at a time, in arrival order, from a bounded queue; on Qwen4, `ASTRAL_Q4_SESSIONS` lets several take turns (below). A client that disconnects cancels its request.
 
 ## Qwen4-35B-A3B

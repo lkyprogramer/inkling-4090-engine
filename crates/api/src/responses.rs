@@ -744,26 +744,36 @@ impl Output<'_> {
     }
 }
 
-/// `POST /v1/responses`.
-pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crate::Caller, cors: Option<&str>) -> io::Result<()> {
+/// `POST /v1/responses`. Returns whether the connection may remain open for keep-alive.
+pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crate::Caller, cors: Option<&str>, keep_alive: bool) -> io::Result<bool> {
     let t_prompt = Instant::now();
     let (Some(cfg), Proto::Qwen4(q)) = (&app.responses, &app.proto) else {
-        return http::respond_error_with_cors(stream, 404, "not found", cors);
+        http::respond_error_with_cors(stream, 404, "not found", cors)?;
+        return Ok(false);
     };
     let n = app.reserve_id();
     let mut req = match Request::parse(&body.json, &app.model, || app.default_seed(n)) {
         Ok(r) => r,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(false);
+        }
     };
     let salt = match body.json.as_object().map_or(Ok(0), |o| caller.salt(o)) {
         Ok(s) => s,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(false);
+        }
     };
     let echoed = echo_tools(body.json.get("tools"));
     drop(body);
     let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored(&req.messages, Some(&req.tools), req.opt)) {
         Ok(p) => p,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            return Ok(false);
+        }
     };
     let parser = q.parser(req.opt, Some(&req.tools)).given(Some(&req.messages));
     // Rendered: the messages are not held while the request waits and runs.
@@ -772,19 +782,21 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let (use_draft, room) = app.engine.request_room(prompt.len(), req.sampling.is_none() || spec_sampled);
     let cap = app.engine.capacity;
     if room == 0 {
-        return ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
+        ApiErr::new(400, "context_length_exceeded", Some("input"), format!("the input of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors)?;
+        return Ok(false);
     }
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match req.max_output {
         None => cfg.max_output.min(room),
         Some(m) if m > room && !clamp => {
-            return ApiErr::new(
+            ApiErr::new(
                 400,
                 "context_length_exceeded",
                 Some("max_output_tokens"),
                 format!("max_output_tokens {m} exceeds the context window: {room} tokens left after the {}-token input", prompt.len()),
             )
-            .respond(stream, cors);
+            .respond(stream, cors)?;
+            return Ok(false);
         }
         Some(m) => m.min(room),
     }
@@ -801,7 +813,10 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
     let think = match crate::think_budget(q, &Value::Null, &prompt) {
         Ok(t) => t,
-        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
+        Err(e) => {
+            ApiErr::bad("input", e).respond(stream, cors)?;
+            return Ok(false);
+        }
     };
     let job = Job {
         prompt: prompt.clone(),
@@ -823,7 +838,8 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         think,
     };
     if let Err(e) = app.engine.submit(job) {
-        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
+        ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors)?;
+        return Ok(false);
     }
     if let Some(t) = &trace {
         t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent }));
@@ -847,7 +863,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors)
+    run(app, &mut out, &req, rx, parser, prompt.len(), &tag, cors, keep_alive)
 }
 
 /// The usage object.
@@ -859,8 +875,8 @@ fn usage(prompt: usize, cached: usize, output: usize, reasoning: usize) -> Value
     })
 }
 
-fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>) -> io::Result<()> {
-    let mut pending = http::PendingResponse::new(out.streaming, cors);
+fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>, mut parser: Qwen4Parser, prompt: usize, tag: &str, cors: Option<&str>, keep_alive: bool) -> io::Result<bool> {
+    let mut pending = http::PendingResponse::with_keep_alive(out.streaming, keep_alive, cors);
     let (mut generated, mut reasoning_tokens, mut cached) = (0usize, 0usize, 0usize);
     let mut finish = "length";
     let mut error: Option<String> = None;
@@ -869,7 +885,7 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
         let ev = out.stream.clock.receive(&rx, out.stream.halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if out.gone || out.stream.disconnected(&mut pending) {
-                return Ok(());
+                return Ok(false);
             }
             checked = Instant::now();
         }
@@ -913,22 +929,23 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
             out.close_reasoning("completed");
         }
         if out.gone {
-            return Ok(()); // client gone: dropping rx cancels the request
+            return Ok(false); // client gone: dropping rx cancels the request
         }
         if token.is_none() {
             break;
         }
     }
     let use_ = usage(prompt, cached, generated, reasoning_tokens);
-    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &str, message: String| -> io::Result<()> {
+    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &str, message: String| -> io::Result<bool> {
         let mut o = out.object("failed");
         o["error"] = json!({ "code": code, "message": message });
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.failed", json!({ "response": o }));
-            return Ok(());
+            return Ok(false);
         }
-        pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))
+        pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))?;
+        Ok(false)
     };
     if let Some(e) = error {
         return fail(out, &pending, "server_error", e);
@@ -942,9 +959,10 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.incomplete", json!({ "response": o }));
-            return Ok(());
+            return Ok(false);
         }
-        return pending.respond_json(out.stream.raw, 200, &o);
+        pending.respond_json(out.stream.raw, 200, &o)?;
+        return Ok(pending.can_keep_alive());
     }
     let calls = match parser.tool_calls(tag) {
         Ok(c) => c,
@@ -971,9 +989,10 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
     o["usage"] = use_.clone();
     if out.streaming {
         out.emit("response.completed", json!({ "response": o }));
-        return Ok(());
+        return Ok(false);
     }
-    pending.respond_json(out.stream.raw, 200, &o)
+    pending.respond_json(out.stream.raw, 200, &o)?;
+    Ok(pending.can_keep_alive())
 }
 
 #[cfg(test)]

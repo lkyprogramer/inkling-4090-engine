@@ -106,6 +106,20 @@ impl Room {
     }
 }
 
+impl Taken {
+    /// Reserves `bytes` more from the same [`Room`], returning `false` if there is not enough room left.
+    pub(crate) fn take_more(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut left = self.room.left.lock().unwrap();
+        let Some(next) = left.checked_sub(bytes) else { return false };
+        *left = next;
+        self.bytes += bytes;
+        true
+    }
+}
+
 impl Drop for Taken {
     fn drop(&mut self) {
         *self.room.left.lock().unwrap() += self.bytes;
