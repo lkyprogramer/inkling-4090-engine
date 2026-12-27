@@ -873,4 +873,21 @@ mod tests {
             assert!(qwen4.contains(expected), "serve-qwen4 help missing {expected}:\n{qwen4}");
         }
     }
+
+    #[test]
+    fn serving_docs_cover_all_serve_and_serve_qwen4_flags() {
+        let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/serving/openai_compatible_server.md");
+        let doc = std::fs::read_to_string(&doc_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+        let (serve_doc, qwen4_doc) = doc.split_once("## Qwen4-35B-A3B").expect("docs/serving/openai_compatible_server.md must have a '## Qwen4-35B-A3B' section");
+
+        let flag_name = |spec: &FlagSpec| spec.flag.split_whitespace().next().unwrap();
+        for flag in SERVE_FLAGS.iter().filter(|f| f.flag != HELP_FLAG.flag) {
+            let name = flag_name(flag);
+            assert!(serve_doc.contains(name), "docs/serving/openai_compatible_server.md (serve section) missing flag {name}");
+        }
+        for flag in SERVE_QWEN4_FLAGS.iter().filter(|f| f.flag != HELP_FLAG.flag) {
+            let name = flag_name(flag);
+            assert!(qwen4_doc.contains(name), "docs/serving/openai_compatible_server.md (Qwen4 section) missing flag {name}");
+        }
+    }
 }

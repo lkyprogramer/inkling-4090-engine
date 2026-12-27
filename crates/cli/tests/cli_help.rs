@@ -202,3 +202,28 @@ fn version_flags_and_subcommand_exit_zero() {
         assert!(stdout(&out).contains("astral "));
     }
 }
+
+#[test]
+fn serve_and_serve_qwen4_fail_fast_with_exit_two_on_invalid_numeric_flags() {
+    for (args, expected_hint, expected_err) in [
+        (&["serve", "model_dir", "--ctx", "0"][..], "astral serve --help", "--ctx"),
+        (&["serve", "--ctx=0", "model_dir"][..], "astral serve --help", "--ctx"),
+        (&["serve", "model_dir", "--k", "0"][..], "astral serve --help", "--k"),
+        (&["serve", "model_dir", "--k", "8"][..], "astral serve --help", "--k"),
+        (&["serve", "model_dir", "--queue", "0"][..], "astral serve --help", "--queue"),
+        (&["serve", "model_dir", "--alt-from", "4096"][..], "astral serve --help", "--draft-alt"),
+        (&["serve", "--port=8080"][..], "astral serve --help", "missing model"),
+        (&["serve", "model_dir", "extra_dir"][..], "astral serve --help", "unexpected argument"),
+        (&["serve-qwen4", "qwen_dir", "--no-draft", "--queue", "0"][..], "astral serve-qwen4 --help", "--queue"),
+        (&["serve-qwen4", "--no-draft", "--queue=0", "qwen_dir"][..], "astral serve-qwen4 --help", "--queue"),
+        (&["serve-qwen4", "--no-draft", "--tmax=9000", "qwen_dir"][..], "astral serve-qwen4 --help", "--tmax"),
+        (&["serve-qwen4", "--no-draft"][..], "astral serve-qwen4 --help", "missing checkpoint directory"),
+    ] {
+        let out = run_astral(args);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}, stdout={}, stderr={}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).is_empty(), "args={args:?} should not write stdout");
+        let err = stderr(&out);
+        assert!(err.contains(expected_err), "args={args:?} stderr missing '{expected_err}':\n{err}");
+        assert!(err.contains(expected_hint), "args={args:?} stderr missing '{expected_hint}':\n{err}");
+    }
+}

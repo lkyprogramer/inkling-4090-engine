@@ -41,7 +41,7 @@ use sampling::*;
 use stats::*;
 use turns::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4Config {
     /// Release directory (weights and `tokenizer-compat/`).
     pub dir: PathBuf,

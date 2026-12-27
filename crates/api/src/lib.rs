@@ -32,14 +32,14 @@ use hosts::Hosts;
 use limits::{Cap, Limits};
 use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub engine: EngineConfig,
     /// Directory with `tokenizer.json` (the native checkpoint).
@@ -216,7 +216,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen4ServerConfig {
     pub engine: qwen4engine::Qwen4Config,
     /// The release's `tokenizer-compat/tokenizer.json`.
@@ -378,13 +378,23 @@ fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, co
     }
 }
 
-fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
-    let app = Arc::new(app);
+fn bind_listener(host: &str, port: u16) -> Result<(TcpListener, SocketAddr)> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
-    eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
-    if listener.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
-        eprintln!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key");
+    let bound = listener.local_addr().map_err(|e| AstralError::Invalid(format!("local_addr {addr}: {e}")))?;
+    Ok((listener, bound))
+}
+
+fn startup_url(bound: SocketAddr) -> String {
+    format!("http://{bound}")
+}
+
+fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
+    let app = Arc::new(app);
+    let (listener, bound) = bind_listener(host, port)?;
+    eprintln!("astral: serving {} on {} (context {}, {what})", app.model, startup_url(bound), app.engine.capacity);
+    if !bound.ip().is_loopback() {
+        eprintln!("astral: warning: {bound} can be reached from other machines, and this server asks no one for a password or key");
     }
     let counters = ListenCounters::default();
     serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
@@ -2722,5 +2732,20 @@ mod tests {
                 assert_eq!(text, "hello", "{chunks:?}");
             }
         }
+    }
+
+    #[test]
+    fn bind_listener_ephemeral_port_zero_reports_actual_bound_port() {
+        let (listener, bound) = super::bind_listener("127.0.0.1", 0).unwrap();
+        assert_ne!(bound.port(), 0, "ephemeral bind must report an OS-assigned non-zero port");
+        assert_eq!(bound, listener.local_addr().unwrap());
+        let url = super::startup_url(bound);
+        assert_eq!(url, format!("http://127.0.0.1:{}", bound.port()));
+        assert!(!url.ends_with(":0"), "startup URL must not log port 0: {url}");
+
+        // Verify the reported socket address is actually accepting connections.
+        let client = std::net::TcpStream::connect(bound).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
     }
 }

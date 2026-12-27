@@ -13,6 +13,9 @@ astral serve <model> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
+| `--draft <dir>` | checkpoint dir | Override DSpark draft directory |
+| `--draft-alt <dir>` | none | Alternate draft directory for long contexts |
+| `--alt-from <n>` | `4096` | Context length threshold (prompt tokens) to switch to `--draft-alt` (requires `--draft-alt`) |
 | `--no-draft` | off | Serve without speculative decoding |
 | `--k <n>` | `6` | Most drafted tokens verified per round (1–7) |
 | `--host <addr>` | `127.0.0.1` | Listen address. `0.0.0.0` serves other machines too; there is no authentication, so put a gateway in front of it |
@@ -112,10 +115,10 @@ Common HTTP statuses and string `error.code` values:
 ## Qwen4-35B-A3B
 
 ```bash
-astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--preset P] [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N]
+astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [--preset P] [--ctx N] [--tmax N] [--host H] [--port P] [--name S] [--queue N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]
 ```
 
-The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts the production settings, the preset `qwen4-rtx4090` ([presets](../configuration/environment_variables.md#presets)). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; host, port and queue as above.
+The same HTTP server for Qwen4-35B-A3B. `<dir>` is the release checkpoint (configuration, `tokenizer-compat/tokenizer.json`, weights) and `--draft` a DFlash2 draft. Weight formats, kernels and session features are set with environment variables; [examples/qwen4_rtx4090_serve.sh](../../examples/qwen4_rtx4090_serve.sh) starts the production settings, the preset `qwen4-rtx4090` ([presets](../configuration/environment_variables.md#presets)). Defaults: `--ctx 8192`, `--tmax 128` (largest prefill launch, 1–8,192), `--name qwen4-35b-a3b`; `--host`, `--port`, `--queue`, `--cors-allow-origin` and `--allowed-host` behave as above. `--loop <dir>` serves a Looped-Qwen4 checkpoint (requires `--no-draft`), and `--passes <T>` overrides the checkpoint's default `num_passes` (requires `--loop`).
 
 What differs from the Inkling 2 Mini server:
 
