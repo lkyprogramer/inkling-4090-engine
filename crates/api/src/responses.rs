@@ -88,6 +88,11 @@ impl Responses {
         let catalog = astral_core::settings::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
         Ok(Some(Self { max_output, catalog }))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self { max_output: DEFAULT_MAX_OUTPUT, catalog: None }
+    }
 }
 
 /// A catalog file, checked: a non-empty `models` list with an entry for the served model.

@@ -175,12 +175,21 @@ For concurrent sessions, `own_ms[1]` includes each full merged decode round expe
 
 `ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.
 
-### Draining before maintenance
+### Graceful shutdown and draining
 
-Set `ASTRAL_DRAIN_FILE` to an absolute path in an existing local directory writable only by the operator. Leave the file absent during normal service. With this option unset the endpoint is disabled. Keep `/drained` private and exclude it from reverse proxies. It accepts loopback connections with an allowed Host header.
+Both `astral serve` and `astral serve-qwen4` intercept `SIGINT` and `SIGTERM` for automatic graceful shutdown without requiring `ASTRAL_DRAIN_FILE`.
+
+1. **First `SIGINT` or `SIGTERM`:** The server logs that graceful shutdown has started, marks the engine draining in memory immediately, stops accepting new TCP connections, and waits for active HTTP handlers and dispatched engine jobs to finish within the configured grace period. Even when `ASTRAL_DRAIN_FILE` is unset, `GET /ready` and new `POST` requests to `/v1/completions`, `/v1/chat/completions`, `/v1/responses`, and `/tokenize` immediately receive HTTP 503 with `engine draining`.
+2. **Timeout configuration:** Configure the drain grace period in whole seconds with `--shutdown-timeout <secs>` (CLI flag, takes precedence) or `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` (environment variable). The default is `30` seconds.
+3. **Timeout expiry and worker teardown:** When all active handlers finish within the grace period, the server closes the job queue, joins the `astral-engine` worker thread so CUDA contexts and `ASTRAL_REQUEST_LOG` flush cleanly, and exits with status `0`. If the grace period expires while requests or GPU work remain active, the server logs a warning to stderr, cancels remaining queued and dispatched jobs, gives the worker a brief bounded unwind window to join cleanly, and exits without hanging.
+4. **Second `SIGINT` or `SIGTERM`:** Sending a second shutdown signal while draining logs a force-exit message to stderr and terminates the process immediately (`128 + signal`).
+
+#### Operator marker-file draining (`ASTRAL_DRAIN_FILE`)
+
+`ASTRAL_DRAIN_FILE` remains supported for operators who want to drain traffic and verify quiescence before sending `SIGTERM` (for example, behind a load balancer that polls `/ready` before removing an instance). Set `ASTRAL_DRAIN_FILE` to an absolute path in an existing local directory writable only by the operator. Leave the file absent during normal service. With this option unset the `/drained` endpoint is disabled. Keep `/drained` private and exclude it from reverse proxies. It accepts loopback connections with an allowed Host header.
 
 1. Remove the instance from routing and create an empty regular file at the configured path. Keep it present until shutdown. New generation and tokenization requests get HTTP 503. Previously admitted jobs can finish, including requests that yield and resume. Health can remain green while readiness is false.
-2. Poll `GET /drained` locally. Proceed only on HTTP 200 with `requested` and `drained` both true. The live queue (`queued`), dispatched jobs still held by a worker or handler (`dispatched`) and admitted HTTP handlers (`handlers`) must all be zero. Counters can overlap. A marker lookup error blocks admission and cannot authorize shutdown.
-3. To cancel maintenance or allow service again, remove the marker and check `/ready`. A stale marker keeps a restarted instance draining.
+2. Poll `GET /drained` locally. Proceed only on HTTP 200 with `requested` and `drained` both true. The live queue (`queued`), dispatched jobs still held by a worker or handler (`dispatched`) and admitted HTTP handlers (`handlers`) must all be zero. Counters can overlap. A marker lookup error blocks admission and cannot authorize shutdown. If a shutdown signal arrives while `ASTRAL_DRAIN_FILE` is configured, in-memory signal draining activates alongside the marker check and `GET /drained` reports `requested: true` (unless marker lookup failed).
+3. To cancel maintenance or allow service again before sending a shutdown signal, remove the marker and check `/ready`. A stale marker keeps a restarted instance draining.
 
 `recording` reports request-log availability independently of activity. It is null when logging is unconfigured and false after exhaustion or a write failure. File timestamps and missing events never establish idleness. On older builds without the drain endpoint, confirm quiescence independently before stopping the service.

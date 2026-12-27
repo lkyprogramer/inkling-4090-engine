@@ -22,3 +22,4 @@ astral-model.workspace = true
 astral-api.workspace = true
 astral-obs.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true

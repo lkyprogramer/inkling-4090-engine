@@ -32,12 +32,104 @@ use hosts::Hosts;
 use limits::{Cap, Limits};
 use qwen4chat::{Qwen4Chat, Qwen4Parser};
 use serde_json::{json, Value};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default graceful-shutdown drain budget when neither `--shutdown-timeout` nor
+/// `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` is set.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Resolves the graceful shutdown timeout: CLI flag override, then
+/// `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS`, then [`DEFAULT_SHUTDOWN_TIMEOUT`].
+pub fn resolve_shutdown_timeout(cli_override: Option<Duration>) -> Result<Duration> {
+    if let Some(d) = cli_override {
+        return Ok(d);
+    }
+    match astral_core::settings::var("ASTRAL_SHUTDOWN_TIMEOUT_SECONDS") {
+        Ok(v) => v.parse::<u64>().ok().filter(|&n| n >= 1).map(Duration::from_secs).ok_or_else(|| AstralError::Invalid(format!("ASTRAL_SHUTDOWN_TIMEOUT_SECONDS={v}: a positive integer"))),
+        Err(_) => Ok(DEFAULT_SHUTDOWN_TIMEOUT),
+    }
+}
+
+struct ShutdownTarget {
+    engine: Option<Arc<Engine>>,
+    wake: Option<SocketAddr>,
+}
+
+/// Coordinates signal-driven graceful shutdown between the process signal handler,
+/// the blocking TCP accept loop, and the engine drain state.
+pub struct Shutdown {
+    stop: Arc<AtomicBool>,
+    target: Mutex<ShutdownTarget>,
+}
+
+impl std::fmt::Debug for Shutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shutdown").field("requested", &self.is_requested()).finish()
+    }
+}
+
+impl Shutdown {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { stop: Arc::new(AtomicBool::new(false)), target: Mutex::new(ShutdownTarget { engine: None, wake: None }) })
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// Triggers graceful shutdown. Returns `true` on the first call and `false` on
+    /// subsequent calls so a second signal can force an immediate exit.
+    pub fn trigger(&self) -> bool {
+        let first = !self.stop.swap(true, Ordering::SeqCst);
+        if first {
+            let (engine, wake) = {
+                let target = self.target.lock().unwrap();
+                (target.engine.clone(), target.wake)
+            };
+            if let Some(engine) = engine {
+                engine.begin_drain();
+            }
+            if let Some(addr) = wake {
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+            }
+        }
+        first
+    }
+
+    fn attach(&self, engine: Arc<Engine>, wake: SocketAddr) {
+        let mut target = self.target.lock().unwrap();
+        target.engine = Some(engine.clone());
+        target.wake = Some(wake);
+        let already = self.stop.load(Ordering::Acquire);
+        drop(target);
+        if already {
+            engine.begin_drain();
+        }
+    }
+
+    fn detach(&self) {
+        let mut target = self.target.lock().unwrap();
+        target.engine = None;
+        target.wake = None;
+    }
+}
+
+fn wake_addr(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
+        _ => addr,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -51,6 +143,10 @@ pub struct ServerConfig {
     pub cors_allowed_origins: Vec<String>,
     /// Names this server is addressed by beside addresses, `localhost` and `host` (`*`: any).
     pub allowed_hosts: Vec<String>,
+    /// Optional external shutdown handle (wired to `SIGINT`/`SIGTERM` by the CLI).
+    pub shutdown: Option<Arc<Shutdown>>,
+    /// Optional graceful-shutdown drain budget (overrides `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS`).
+    pub shutdown_timeout: Option<Duration>,
 }
 
 /// Q4-15: a model's chat protocol.
@@ -194,6 +290,8 @@ fn boot_id() -> u64 {
 
 /// Loads the model and serves until the process is stopped.
 pub fn serve(cfg: ServerConfig) -> Result<()> {
+    let shutdown_timeout = resolve_shutdown_timeout(cfg.shutdown_timeout)?;
+    let shutdown = cfg.shutdown.unwrap_or_else(Shutdown::new);
     let mut ic = InklingChat::from_file(&cfg.tokenizer_dir.join("tokenizer.json")).map_err(AstralError::Invalid)?;
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
@@ -213,7 +311,7 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
         keepalive: http::SSE_KEEPALIVE,
         limits,
     };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what, shutdown, shutdown_timeout)
 }
 
 #[derive(Debug, Clone)]
@@ -228,10 +326,16 @@ pub struct Qwen4ServerConfig {
     pub cors_allowed_origins: Vec<String>,
     /// Names this server is addressed by beside addresses, `localhost` and `host` (`*`: any).
     pub allowed_hosts: Vec<String>,
+    /// Optional external shutdown handle (wired to `SIGINT`/`SIGTERM` by the CLI).
+    pub shutdown: Option<Arc<Shutdown>>,
+    /// Optional graceful-shutdown drain budget (overrides `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS`).
+    pub shutdown_timeout: Option<Duration>,
 }
 
 /// Q4-15: loads Qwen4 and serves until the process is stopped.
 pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
+    let shutdown_timeout = resolve_shutdown_timeout(cfg.shutdown_timeout)?;
+    let shutdown = cfg.shutdown.unwrap_or_else(Shutdown::new);
     let mut q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = qwen4engine::start(cfg.engine.clone())?;
@@ -264,7 +368,7 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         keepalive: http::SSE_KEEPALIVE,
         limits,
     };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
+    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what, shutdown, shutdown_timeout)
 }
 
 /// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
@@ -344,50 +448,122 @@ fn reject_busy(stream: &mut TcpStream) {
     let _ = http::respond_error(stream, 503, "server busy: too many connections");
 }
 
-fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, counters: &ListenCounters, stop: Option<Arc<AtomicBool>>) {
-    for conn in listener.incoming() {
-        if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            break;
+#[derive(Default)]
+struct HttpTracker {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+struct HttpGuard(Arc<HttpTracker>);
+
+impl Drop for HttpGuard {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.0.idle.notify_all();
         }
-        let Ok(mut stream) = conn else { continue };
-        let reads = match stream.peer_addr() {
-            Ok(a) => match app.limits.client_reads.take(a.ip()) {
-                Some(r) => r,
-                None => {
-                    reject_busy(&mut stream);
-                    continue;
-                }
-            },
-            Err(_) => continue,
-        };
-        let normal = Slot::try_acquire(&counters.open, limits.open).and_then(|open| Some((open, Slot::try_acquire(&counters.reading, limits.reading)?)));
-        let (open_slot, lane) = if let Some((open, head)) = normal {
-            let bodies = Some((counters.bodies.clone(), limits.bodies));
-            (Some(open), Lane { head: Some(head), bodies, head_time: limits.head_time, body_time: limits.body_time, fast: None })
-        } else if let Some(fast) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
-            (None, Lane { head: None, bodies: None, head_time: limits.fast_head_time, body_time: limits.fast_head_time, fast: Some(fast) })
-        } else {
-            reject_busy(&mut stream);
-            continue;
-        };
-        let app = app.clone();
-        let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
-            let _open_slot = open_slot;
-            let _ = handle_connection(&app, stream, lane, Some(reads));
-        });
     }
 }
 
-fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<()> {
+impl HttpTracker {
+    fn enter(self: &Arc<Self>) -> HttpGuard {
+        *self.active.lock().unwrap() += 1;
+        HttpGuard(self.clone())
+    }
+
+    fn wait_until(&self, deadline: Instant) -> usize {
+        let mut active = self.active.lock().unwrap();
+        while *active > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return *active;
+            }
+            active = self.idle.wait_timeout(active, deadline - now).unwrap().0;
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, counters: &ListenCounters, stop: Option<Arc<AtomicBool>>) {
+    let _ = serve_listener_with_timeout(app, listener, limits, counters, stop, DEFAULT_SHUTDOWN_TIMEOUT);
+}
+
+fn serve_listener_with_timeout(app: Arc<App>, listener: TcpListener, limits: ListenLimits, counters: &ListenCounters, stop: Option<Arc<AtomicBool>>, shutdown_timeout: Duration) -> Instant {
+    let tracker = Arc::new(HttpTracker::default());
+    if !stop.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        for conn in listener.incoming() {
+            if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                break;
+            }
+            let Ok(mut stream) = conn else { continue };
+            let reads = match stream.peer_addr() {
+                Ok(a) => match app.limits.client_reads.take(a.ip()) {
+                    Some(r) => r,
+                    None => {
+                        reject_busy(&mut stream);
+                        continue;
+                    }
+                },
+                Err(_) => continue,
+            };
+            let normal = Slot::try_acquire(&counters.open, limits.open).and_then(|open| Some((open, Slot::try_acquire(&counters.reading, limits.reading)?)));
+            let (open_slot, lane) = if let Some((open, head)) = normal {
+                let bodies = Some((counters.bodies.clone(), limits.bodies));
+                (Some(open), Lane { head: Some(head), bodies, head_time: limits.head_time, body_time: limits.body_time, fast: None })
+            } else if let Some(fast) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
+                (None, Lane { head: None, bodies: None, head_time: limits.fast_head_time, body_time: limits.fast_head_time, fast: Some(fast) })
+            } else {
+                reject_busy(&mut stream);
+                continue;
+            };
+            let app = app.clone();
+            let guard = tracker.enter();
+            let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
+                let _guard = guard;
+                let _open_slot = open_slot;
+                let _ = handle_connection(&app, stream, lane, Some(reads));
+            });
+        }
+    }
+    drop(listener);
+    let deadline = Instant::now() + shutdown_timeout;
+    app.engine.begin_drain();
+    app.engine.set_shutdown_deadline(deadline);
+    let remaining = tracker.wait_until(deadline);
+    if remaining > 0 {
+        eprintln!("astral: shutdown timeout ({:.1}s) expired with {remaining} active HTTP handler(s); cancelling remaining work", shutdown_timeout.as_secs_f64());
+        app.engine.cancel_all();
+        let unwind = Duration::from_millis(200).min(shutdown_timeout.max(Duration::from_millis(20)));
+        let _ = tracker.wait_until(Instant::now() + unwind);
+    }
+    deadline
+}
+
+fn listen(app: App, host: &str, port: u16, queue: usize, what: &str, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
     let app = Arc::new(app);
+    if shutdown.is_requested() {
+        app.engine.begin_drain();
+        let deadline = Instant::now() + shutdown_timeout;
+        app.engine.set_shutdown_deadline(deadline);
+        app.engine.shutdown(deadline);
+        return Ok(());
+    }
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
     eprintln!("astral: serving {} on http://{addr} (context {}, {what})", app.model, app.engine.capacity);
     if listener.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
         eprintln!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key");
     }
+    if let Ok(local) = listener.local_addr() {
+        shutdown.attach(app.engine.clone(), wake_addr(local));
+    }
     let counters = ListenCounters::default();
-    serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
+    let deadline = serve_listener_with_timeout(app.clone(), listener, ListenLimits::for_queue(queue), &counters, Some(shutdown.stop_flag()), shutdown_timeout);
+    shutdown.detach();
+    app.engine.shutdown(deadline);
+    drop(app);
     Ok(())
 }
 
@@ -2420,6 +2596,27 @@ mod tests {
         (status, serde_json::from_str(data).unwrap())
     }
 
+    fn http_get(app: &super::App, path: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut writer = client.try_clone().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = writer.write_all(req.as_bytes());
+        });
+        let (server, _) = listener.accept().unwrap();
+        super::handle(app, server).unwrap();
+        sender.join().unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, data.to_string())
+    }
+
     #[test]
     fn model_validation_and_error_schema() {
         let tok = fixture_tokenizer();
@@ -2722,5 +2919,239 @@ mod tests {
                 assert_eq!(text, "hello", "{chunks:?}");
             }
         }
+    }
+
+    #[test]
+    fn signal_drain_returns_503_on_ready_and_all_inference_routes_without_drain_file() {
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: Some(super::responses::Responses::for_test()),
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+        };
+
+        let (status, _) = http_get(&app, "/ready");
+        assert_eq!(status, 200);
+
+        app.engine.begin_drain();
+
+        let (status, body) = http_get(&app, "/ready");
+        assert_eq!(status, 503);
+        assert!(body.contains("engine draining"), "{body}");
+
+        let (status, body) = http_get(&app, "/health");
+        assert_eq!(status, 200);
+        assert_eq!(body, "ok");
+
+        for (path, payload) in [
+            ("/v1/completions", json!({ "model": "fixture", "prompt": [1] })),
+            ("/v1/chat/completions", json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] })),
+            ("/v1/responses", json!({ "model": "fixture", "input": "hello" })),
+            ("/tokenize", json!({ "prompt": "hello" })),
+        ] {
+            let (status, resp) = http_post(&app, path, &payload);
+            assert_eq!(status, 503, "{path}: {resp}");
+            assert_eq!(resp["error"]["message"], "engine draining", "{path}: {resp}");
+        }
+    }
+
+    #[test]
+    fn shutdown_wakes_listener_drains_in_flight_request_and_joins_engine() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::Ordering;
+
+        struct DropFlag(super::Arc<super::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let hello_id = tok.token_to_id("hello").unwrap();
+        let backend_dropped = super::Arc::new(super::AtomicBool::new(false));
+        let flag = backend_dropped.clone();
+        let (in_flight_tx, in_flight_rx) = super::mpsc::channel();
+        let (release_tx, release_rx) = super::mpsc::channel();
+        let sp_worker = sp.clone();
+
+        let engine = super::Engine::start_with(
+            4,
+            move || Ok((DropFlag(flag), 8192, false, 0)),
+            move |_backend, rx| {
+                while let Ok(job) = rx.recv() {
+                    let _ = in_flight_tx.send(());
+                    let _ = release_rx.recv();
+                    for t in [sp_worker.message_model, sp_worker.content_text, hello_id, sp_worker.end_message] {
+                        let _ = job.tx.send(super::Event::Token(t));
+                    }
+                    let _ = job.tx.send(super::Event::Done { finish: "stop", cached: 0 });
+                }
+            },
+        )
+        .unwrap();
+
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = super::Shutdown::new();
+        shutdown.attach(app.engine.clone(), super::wake_addr(addr));
+
+        let server = {
+            let app = app.clone();
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                let counters = super::ListenCounters::default();
+                let deadline = super::serve_listener_with_timeout(app.clone(), listener, super::ListenLimits::for_queue(4), &counters, Some(shutdown.stop_flag()), super::Duration::from_secs(5));
+                shutdown.detach();
+                app.engine.shutdown(deadline);
+            })
+        };
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(5))).unwrap();
+        let body = json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }], "stream": true }).to_string();
+        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+
+        // Wait until the request is actively running on the engine thread.
+        in_flight_rx.recv_timeout(super::Duration::from_secs(2)).unwrap();
+
+        // First signal triggers draining and wakes the accept loop; second signal reports false.
+        assert!(shutdown.trigger());
+        assert!(!shutdown.trigger());
+        assert!(app.engine.draining());
+        assert!(!app.engine.ready());
+
+        // Let the server wait briefly on the active HTTP handler, then finish the stream.
+        std::thread::sleep(super::Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(data.contains("hello") && data.ends_with("data: [DONE]\n\n"), "{data}");
+
+        server.join().unwrap();
+        drop(app);
+        assert!(backend_dropped.load(Ordering::SeqCst), "astral-engine worker should be joined on shutdown");
+    }
+
+    #[test]
+    fn shutdown_timeout_cancels_stalled_handler_and_exits_bounded() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::Ordering;
+
+        struct DropFlag(super::Arc<super::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let backend_dropped = super::Arc::new(super::AtomicBool::new(false));
+        let flag = backend_dropped.clone();
+        let saw_cancel = super::Arc::new(super::AtomicBool::new(false));
+        let worker_cancel = saw_cancel.clone();
+        let (in_flight_tx, in_flight_rx) = super::mpsc::channel();
+
+        let engine = super::Engine::start_with(
+            4,
+            move || Ok((DropFlag(flag), 8192, false, 0)),
+            move |_backend, rx| {
+                if let Ok(job) = rx.recv() {
+                    let _ = in_flight_tx.send(());
+                    while !job.cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(super::Duration::from_millis(5));
+                    }
+                    worker_cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = super::Shutdown::new();
+        shutdown.attach(app.engine.clone(), super::wake_addr(addr));
+
+        let server = {
+            let app = app.clone();
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                let counters = super::ListenCounters::default();
+                let deadline = super::serve_listener_with_timeout(app.clone(), listener, super::ListenLimits::for_queue(4), &counters, Some(shutdown.stop_flag()), super::Duration::from_millis(80));
+                shutdown.detach();
+                app.engine.shutdown(deadline);
+            })
+        };
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let body = json!({ "model": "fixture", "prompt": [1] }).to_string();
+        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+
+        in_flight_rx.recv_timeout(super::Duration::from_secs(2)).unwrap();
+
+        let t0 = super::Instant::now();
+        assert!(shutdown.trigger());
+        server.join().unwrap();
+        drop(app);
+        drop(client);
+
+        assert!(saw_cancel.load(Ordering::SeqCst), "stalled job should be cancelled after timeout");
+        assert!(backend_dropped.load(Ordering::SeqCst), "worker should exit and be joined after cancellation");
+        assert!(t0.elapsed() < super::Duration::from_secs(2), "timeout exit took too long: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn wake_addr_normalizes_unspecified_bind_addresses() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        assert_eq!(super::wake_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8000)), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000));
+        assert_eq!(super::wake_addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8000)), SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8000));
+        let specific = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090);
+        assert_eq!(super::wake_addr(specific), specific);
     }
 }

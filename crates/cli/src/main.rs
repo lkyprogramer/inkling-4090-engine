@@ -390,8 +390,51 @@ fn cmd_verify_embd(path: &str, log_path: &str) -> Result<bool> {
     Ok(ok)
 }
 
+struct SignalGuard {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        signal_hook::consts::signal::SIGINT => "SIGINT",
+        signal_hook::consts::signal::SIGTERM => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+fn install_shutdown_handler(shutdown: std::sync::Arc<astral_api::Shutdown>, timeout: std::time::Duration) -> Result<SignalGuard> {
+    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::signal::SIGINT, signal_hook::consts::signal::SIGTERM])
+        .map_err(|e| astral_core::AstralError::Invalid(format!("signal handler: {e}")))?;
+    let handle = signals.handle();
+    let thread = std::thread::Builder::new()
+        .name("astral-signal".into())
+        .spawn(move || {
+            for sig in signals.forever() {
+                let name = signal_name(sig);
+                if shutdown.trigger() {
+                    eprintln!("astral: received {name}, starting graceful shutdown (timeout {}s); send again to force exit", timeout.as_secs());
+                } else {
+                    eprintln!("astral: received second signal ({name}), forcing immediate exit");
+                    std::process::exit(128 + sig);
+                }
+            }
+        })
+        .map_err(|e| astral_core::AstralError::Invalid(format!("signal thread: {e}")))?;
+    Ok(SignalGuard { handle, thread: Some(thread) })
+}
+
 /// `serve <model> [--checkpoint <dir>] [--no-draft] [--k N] [--host H] [--port P] [--ctx N]
-/// [--name S] [--queue N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
+/// [--name S] [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
 /// DSpark draft (used unless `--no-draft`); it defaults to `<model>` when that is a directory.
 fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
@@ -405,6 +448,7 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
     let (mut alt_dir, mut alt_from) = (None::<String>, 4096usize);
     let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) =
         (None::<String>, true, 6usize, "127.0.0.1".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
+    let mut shutdown_timeout = None::<std::time::Duration>;
     let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
     let mut i = 1;
     while i < a.len() {
@@ -451,6 +495,12 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
                 queue = val(i)?.parse().map_err(|_| bad("serve: --queue must be a number".into()))?;
                 i += 1;
             }
+            "--shutdown-timeout" => {
+                let v = val(i)?;
+                let secs = v.parse::<u64>().ok().filter(|&n| n >= 1).ok_or_else(|| bad(format!("serve: --shutdown-timeout {v} (positive integer seconds)")))?;
+                shutdown_timeout = Some(std::time::Duration::from_secs(secs));
+                i += 1;
+            }
             "--cors-allow-origin" => {
                 cors_allowed_origins.push(val(i)?);
                 i += 1;
@@ -465,6 +515,9 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
     }
     let ckpt = ckpt.or_else(|| std::path::Path::new(&gguf).is_dir().then(|| gguf.clone()));
     let ckpt = std::path::PathBuf::from(ckpt.ok_or_else(|| bad("serve: --checkpoint <dir> (tokenizer and draft) is required with a .gguf model".into()))?);
+    let shutdown_timeout = astral_api::resolve_shutdown_timeout(shutdown_timeout)?;
+    let shutdown = astral_api::Shutdown::new();
+    let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
     let engine = astral_api::engine::EngineConfig {
         gguf: gguf.into(),
         draft: draft.then(|| draft_dir.map_or_else(|| ckpt.clone(), std::path::PathBuf::from)),
@@ -473,12 +526,22 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
         ctx,
         queue,
     };
-    astral_api::serve(astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
+    astral_api::serve(astral_api::ServerConfig {
+        engine,
+        tokenizer_dir: ckpt,
+        host,
+        port,
+        model_name: name,
+        cors_allowed_origins,
+        allowed_hosts,
+        shutdown: Some(shutdown),
+        shutdown_timeout: Some(shutdown_timeout),
+    })?;
     Ok(true)
 }
 
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
-/// [--queue N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
+/// [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H] [--loop <dir> [--passes T]]`: the OpenAI-compatible server for Qwen4 (tokenizer `<dir>/tokenizer-compat/tokenizer.json`).
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
 fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     if a.iter().any(|arg| help::is_help_flag(arg)) {
@@ -489,6 +552,7 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
     let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
     let (mut host, mut port, mut name, mut queue) = ("127.0.0.1".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
+    let mut shutdown_timeout = None::<std::time::Duration>;
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
     let mut i = 1;
@@ -520,6 +584,11 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
                 let v = val(i)?;
                 queue = v.parse().map_err(|_| bad(format!("queue {v}")))?;
             }
+            "--shutdown-timeout" => {
+                let v = val(i)?;
+                let secs = v.parse::<u64>().ok().filter(|&n| n >= 1).ok_or_else(|| bad(format!("shutdown-timeout {v} (positive integer seconds)")))?;
+                shutdown_timeout = Some(std::time::Duration::from_secs(secs));
+            }
             "--cors-allow-origin" => cors_allowed_origins.push(val(i)?.clone()),
             "--allowed-host" => allowed_hosts.push(val(i)?.clone()),
             "--loop" => loop_dir = Some(val(i)?.clone()),
@@ -547,9 +616,22 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     }
     eprintln!("astral: {}", settings::check()?);
     let (ctx, tmax) = (ctx.unwrap_or(preset.map_or(8192, |p| p.ctx)), tmax.unwrap_or(preset.map_or(128, |p| p.tmax)));
+    let shutdown_timeout = astral_api::resolve_shutdown_timeout(shutdown_timeout)?;
+    let shutdown = astral_api::Shutdown::new();
+    let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
+    astral_api::serve_qwen4(astral_api::Qwen4ServerConfig {
+        engine,
+        tokenizer,
+        host,
+        port,
+        model_name: name,
+        cors_allowed_origins,
+        allowed_hosts,
+        shutdown: Some(shutdown),
+        shutdown_timeout: Some(shutdown_timeout),
+    })?;
     Ok(true)
 }
 
@@ -564,4 +646,27 @@ fn read_ids(ids: &[String]) -> Result<Vec<u32>> {
         return Err(astral_core::AstralError::Invalid("no token ids".into()));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn serve_and_serve_qwen4_reject_invalid_shutdown_timeout() {
+        for bad in ["0", "-1", "abc"] {
+            let err = cmd_serve(&["model.gguf".into(), "--checkpoint".into(), "ckpt".into(), "--shutdown-timeout".into(), bad.into()]);
+            assert!(matches!(err, Err(CliError::Usage { cmd: Some("serve"), .. })), "serve {bad}");
+
+            let err = cmd_serve_qwen4(&["ckpt".into(), "--no-draft".into(), "--shutdown-timeout".into(), bad.into()]);
+            assert!(matches!(err, Err(CliError::Usage { cmd: Some("serve-qwen4"), .. })), "serve-qwen4 {bad}");
+        }
+    }
+
+    #[test]
+    fn signal_guard_installs_and_drops_cleanly() {
+        let shutdown = astral_api::Shutdown::new();
+        let guard = install_shutdown_handler(shutdown, std::time::Duration::from_secs(5)).unwrap();
+        drop(guard);
+    }
 }

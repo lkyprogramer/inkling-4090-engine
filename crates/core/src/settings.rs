@@ -277,6 +277,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_SELFTEST_ONLY", Text),
     ("ASTRAL_SGEMM2", Flag),
     ("ASTRAL_SHARED_ROWS", Set),
+    ("ASTRAL_SHUTDOWN_TIMEOUT_SECONDS", Num(1, ANY)),
     ("ASTRAL_SIDE_BF16", Set),
     ("ASTRAL_SIM_SEEDS", Num(1, ANY)),
     ("ASTRAL_SMALL_DP4A", Set),

@@ -51,6 +51,7 @@ Run `astral settings qwen4-rtx4090@1` for the full sorted key-value list. By sub
 | `ASTRAL_ALLOWED_HOSTS` | none | Comma-separated names taken in the `Host` header beside addresses, `localhost` and `--host`, as `--allowed-host`; `*` takes any |
 | `ASTRAL_CACHE_PER_CLIENT` | off | `1`: a request reuses only prefixes kept from its own client (its `Authorization` header, else its address) |
 | `ASTRAL_DRAIN_FILE` | unset | Absolute operator-owned marker path. Create the file to block new work, check `GET /drained` locally, remove it to resume. |
+| `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Graceful shutdown drain timeout in seconds after `SIGINT` or `SIGTERM` (overridden by `--shutdown-timeout`) |
 | `ASTRAL_REQUEST_LOG_MIB` | `1024` | Size at which the request log ends |
 | `ASTRAL_PDL` | on (cc ≥ 9.0) | `0` disables programmatic dependent launch |
 | `ASTRAL_NO_GRAPH` | off | Run decode steps eagerly instead of as CUDA graphs |
