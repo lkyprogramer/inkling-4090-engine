@@ -31,12 +31,18 @@ pub(crate) struct ApiErr {
     pub(crate) code: &'static str,
     pub(crate) param: Option<String>,
     pub(crate) message: String,
+    pub(crate) retry_after: Option<u32>,
 }
 
 impl ApiErr {
     pub(crate) fn new(status: u16, code: &'static str, param: Option<&str>, message: impl Into<String>) -> Self {
         // Messages repeat values of the request: cut, so that an error is never as large as what it is about.
-        Self { status, code, param: param.map(|p| short(p.to_string(), 200)), message: short(message.into(), 1000) }
+        Self { status, code, param: param.map(|p| short(p.to_string(), 200)), message: short(message.into(), 1000), retry_after: None }
+    }
+
+    pub(crate) fn with_retry_after(mut self, secs: u32) -> Self {
+        self.retry_after = Some(secs);
+        self
     }
 
     /// A request this server does not take (400 `invalid_request_error`).
@@ -50,7 +56,7 @@ impl ApiErr {
     }
 
     pub(crate) fn respond(&self, stream: &mut TcpStream, cors: Option<&str>) -> io::Result<()> {
-        http::respond_json_with_cors(stream, self.status, &self.body(), cors)
+        http::respond_json_with_headers(stream, self.status, &self.body(), cors, self.retry_after)
     }
 
     pub(crate) fn respond_pending(&self, pending: &http::PendingResponse, stream: &mut TcpStream) -> io::Result<()> {

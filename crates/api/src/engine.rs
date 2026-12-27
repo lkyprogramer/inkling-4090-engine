@@ -10,7 +10,7 @@ use astral_model::request_log::{RequestLog, RequestTrace};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -164,6 +164,55 @@ pub struct ThinkBudget {
     pub end: Vec<u32>,
 }
 
+/// Readiness state of the engine worker and its request queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    QueueFull,
+    Draining,
+    Stopped,
+}
+
+/// Typed failure returned by [`Engine::submit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitError {
+    QueueFull,
+    Draining,
+    Stopped,
+}
+
+impl SubmitError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::QueueFull => "server busy: request queue is full",
+            Self::Draining => "engine draining",
+            Self::Stopped => "engine unavailable: worker stopped",
+        }
+    }
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Drop guard tracking a job currently dispatched to the engine worker.
+pub(crate) struct ActiveJob(Arc<AtomicUsize>);
+
+impl ActiveJob {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Job {
     pub prompt: Vec<u32>,
     pub max_tokens: usize,
@@ -192,6 +241,8 @@ pub struct Job {
     pub anchors: Vec<usize>,
     /// v3.0.465: the thinking budget (Qwen4).
     pub think: Option<ThinkBudget>,
+    /// Tracks this job while it is dispatched to the engine worker.
+    pub(crate) active: Option<ActiveJob>,
 }
 
 impl Job {
@@ -221,6 +272,7 @@ impl Job {
             yields,
             anchors: Vec::new(),
             think: None,
+            active: None,
         }
     }
 
@@ -291,12 +343,12 @@ impl Pending {
     }
 
     /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
-    fn take(&mut self) -> Option<Job> {
-        self.take_if(|_| true)
+    fn take(&mut self, running: &Arc<AtomicUsize>) -> Option<Job> {
+        self.take_if(|_| true, running)
     }
 
     /// [`Pending::take`] among the jobs `ok` allows.
-    fn take_if(&mut self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
+    fn take_if(&mut self, ok: impl Fn(&Job) -> bool, running: &Arc<AtomicUsize>) -> Option<Job> {
         self.jobs.retain(|j| !j.cancelled_in_queue());
         let at: Vec<usize> = (0..self.jobs.len()).filter(|&i| ok(&self.jobs[i])).collect();
         let i = if self.sched {
@@ -306,7 +358,8 @@ impl Pending {
         } else {
             0
         };
-        let job = self.jobs.remove(*at.get(i)?)?;
+        let mut job = self.jobs.remove(*at.get(i)?)?;
+        job.active = Some(ActiveJob::new(running));
         if let Some(d) = &mut self.drain {
             d.dispatched.retain(|weak| weak.strong_count() != 0);
             d.dispatched.push(Arc::downgrade(&job.cancel));
@@ -319,6 +372,7 @@ struct JobQueue {
     capacity: usize,
     pending: Mutex<Pending>,
     ready: Condvar,
+    running: Arc<AtomicUsize>,
 }
 
 pub(super) struct JobReceiver(Arc<JobQueue>);
@@ -327,23 +381,23 @@ impl JobQueue {
     fn bounded(capacity: usize) -> (Arc<Self>, JobReceiver) {
         let sched = astral_core::settings::var_os("ASTRAL_SCHED").is_some_and(|v| v == "1");
         let pending = Mutex::new(Pending { sched, ..Pending::default() });
-        let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new() });
+        let queue = Arc::new(Self { capacity: capacity.max(1), pending, ready: Condvar::new(), running: Arc::new(AtomicUsize::new(0)) });
         (queue.clone(), JobReceiver(queue))
     }
 
-    fn submit(&self, job: Job) -> std::result::Result<(), String> {
+    fn submit(&self, job: Job) -> std::result::Result<(), SubmitError> {
         let mut p = self.pending.lock().unwrap();
         if p.closed {
-            return Err("engine stopped".into());
+            return Err(SubmitError::Stopped);
         }
         if p.draining() {
-            return Err("engine draining".into());
+            return Err(SubmitError::Draining);
         }
         // A job that gave way comes back whatever the length ([`JobReceiver::requeue`]), so it can be past the capacity.
         if p.jobs.len() >= self.capacity {
             p.jobs.retain(|j| !j.cancelled_in_queue());
             if !p.has_room(self.capacity) {
-                return Err("server busy: request queue is full".into());
+                return Err(SubmitError::QueueFull);
             }
         }
         if let Some(trace) = &job.trace {
@@ -365,7 +419,7 @@ impl JobReceiver {
     pub(super) fn recv(&self) -> std::result::Result<Job, mpsc::RecvError> {
         let mut p = self.0.pending.lock().unwrap();
         loop {
-            if let Some(job) = p.take() {
+            if let Some(job) = p.take(&self.0.running) {
                 return Ok(job);
             } else if p.closed {
                 return Err(mpsc::RecvError);
@@ -377,7 +431,7 @@ impl JobReceiver {
 
     /// KV-2: the next job among those `ok` allows, if one waits now.
     pub(super) fn try_recv(&self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
-        self.0.pending.lock().unwrap().take_if(ok)
+        self.0.pending.lock().unwrap().take_if(ok, &self.0.running)
     }
 
     /// Q4-25: the prefix marks of the recent conversations, for the waiting jobs' costs.
@@ -404,7 +458,8 @@ impl JobReceiver {
     }
 
     /// A capacity estimate proved optimistic. The job has not run or yielded.
-    pub(super) fn put_back(&self, job: Job) {
+    pub(super) fn put_back(&self, mut job: Job) {
+        job.active = None;
         let mut p = self.0.pending.lock().unwrap();
         if !p.closed {
             if let Some(d) = &mut p.drain {
@@ -423,7 +478,7 @@ impl JobReceiver {
         let deadline = Instant::now() + d;
         let mut p = self.0.pending.lock().unwrap();
         loop {
-            if let Some(job) = p.take() {
+            if let Some(job) = p.take(&self.0.running) {
                 return Ok(Some(job));
             } else if p.closed {
                 return Err(mpsc::RecvError);
@@ -529,10 +584,35 @@ impl Engine {
         self.tx.pending.lock().is_ok_and(|p| !p.closed)
     }
 
+    /// Detailed readiness state distinguishing a stopped worker, draining, and a full queue.
+    pub fn readiness(&self) -> Readiness {
+        let Ok(p) = self.tx.pending.lock() else {
+            return Readiness::Stopped;
+        };
+        if p.closed {
+            Readiness::Stopped
+        } else if p.draining() {
+            Readiness::Draining
+        } else if p.has_room(self.tx.capacity) {
+            Readiness::Ready
+        } else {
+            Readiness::QueueFull
+        }
+    }
+
     /// Whether a new request would be queued now: the engine runs and its queue has room.
     pub fn ready(&self) -> bool {
-        let p = self.tx.pending.lock().unwrap();
-        !p.closed && p.has_room(self.tx.capacity) && !p.draining()
+        self.readiness() == Readiness::Ready
+    }
+
+    /// Number of requests currently dispatched to the engine worker.
+    pub(crate) fn running_requests(&self) -> usize {
+        self.tx.running.load(Ordering::Relaxed)
+    }
+
+    /// Number of live requests currently waiting in the queue.
+    pub(crate) fn waiting_requests(&self) -> usize {
+        self.tx.pending.lock().map_or(0, |p| p.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).count())
     }
 
     pub(super) fn draining(&self) -> bool {
@@ -559,8 +639,8 @@ impl Engine {
         ))
     }
 
-    /// Queues a request; `Err` when the queue is full (the caller answers 503).
-    pub fn submit(&self, job: Job) -> std::result::Result<(), String> {
+    /// Queues a request; `Err` when the queue is full, draining, or stopped (the caller answers 503).
+    pub fn submit(&self, job: Job) -> std::result::Result<(), SubmitError> {
         self.tx.submit(job)
     }
 
@@ -760,6 +840,7 @@ mod queue_tests {
             yields: 0,
             anchors: Vec::new(),
             think: None,
+            active: None,
         }
     }
 

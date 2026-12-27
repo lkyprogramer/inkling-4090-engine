@@ -19,6 +19,8 @@ pub struct Request {
     pub subagent: Option<String>,
     /// A hash of the `Authorization` header, to tell clients apart; the header itself is not kept.
     pub client: Option<u64>,
+    /// Optional client-supplied `x-request-id` header (sanitized and capped at 64 chars).
+    pub request_id: Option<String>,
 }
 
 /// Limits of a request's head: the bytes of one line, the header lines and the bytes of all lines.
@@ -117,7 +119,7 @@ pub(crate) fn read_request_admitted<G>(
     let path = target.split('?').next().unwrap_or("").to_string();
     let mut len: Option<usize> = None;
     let (mut origin, mut content_type, mut host) = (None, None, None);
-    let (mut priority, mut subagent, mut client) = (None, None, None);
+    let (mut priority, mut subagent, mut client, mut request_id) = (None, None, None, None);
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
     loop {
@@ -158,6 +160,11 @@ pub(crate) fn read_request_admitted<G>(
             subagent = Some(keep(v));
         } else if k.eq_ignore_ascii_case("authorization") {
             client = Some(client_key(v));
+        } else if k.eq_ignore_ascii_case("x-request-id") {
+            let cleaned: String = v.chars().filter(|c| !c.is_control()).take(64).collect();
+            if !cleaned.is_empty() {
+                request_id = Some(cleaned);
+            }
         }
     }
     let len = len.unwrap_or(0);
@@ -184,7 +191,7 @@ pub(crate) fn read_request_admitted<G>(
         r.consume(n);
     }
     stream.set_read_timeout(None)?;
-    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, priority, subagent, client }, held)))
+    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, priority, subagent, client, request_id }, held)))
 }
 
 /// The longest the first `got` bytes of a body may have taken when the next ones come.
@@ -394,6 +401,15 @@ fn cors_headers(cors_origin: Option<&str>) -> String {
     }
 }
 
+fn extra_headers(cors_origin: Option<&str>, retry_after: Option<u32>) -> String {
+    let mut extra = cors_headers(cors_origin);
+    if let Some(secs) = retry_after {
+        use std::fmt::Write;
+        let _ = write!(extra, "Retry-After: {secs}\r\n");
+    }
+    extra
+}
+
 pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
     write_response(stream, status, content_type, body, false, "")
 }
@@ -421,16 +437,20 @@ pub fn respond_json(stream: &mut TcpStream, status: u16, v: &serde_json::Value) 
 }
 
 pub(crate) fn respond_json_with_cors(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>) -> io::Result<()> {
-    respond_with_cors(stream, status, "application/json", v.to_string().as_bytes(), cors_origin)
+    respond_json_with_headers(stream, status, v, cors_origin, None)
+}
+
+pub(crate) fn respond_json_with_headers(stream: &mut TcpStream, status: u16, v: &serde_json::Value, cors_origin: Option<&str>, retry_after: Option<u32>) -> io::Result<()> {
+    let extra = extra_headers(cors_origin, retry_after);
+    write_response(stream, status, "application/json", v.to_string().as_bytes(), false, &extra)
 }
 
 /// SSE keepalive interval for long prefills and queued waits.
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
-/// OpenAI-style error body.
-fn error_body(status: u16, msg: &str) -> serde_json::Value {
-    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
-    let code = match status {
+/// Default OpenAI-style error code for an HTTP status.
+pub(crate) fn error_code_for_status(status: u16) -> &'static str {
+    match status {
         400 => "invalid_request",
         404 => "not_found",
         405 => "method_not_allowed",
@@ -440,8 +460,18 @@ fn error_body(status: u16, msg: &str) -> serde_json::Value {
         503 => "server_is_overloaded",
         _ if status >= 500 => "server_error",
         _ => "invalid_request",
-    };
+    }
+}
+
+/// OpenAI-style error body with an explicit error code.
+fn error_body_with_code(status: u16, code: &str, msg: &str) -> serde_json::Value {
+    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
     serde_json::json!({ "error": { "message": msg, "type": kind, "param": serde_json::Value::Null, "code": code } })
+}
+
+/// OpenAI-style error body.
+fn error_body(status: u16, msg: &str) -> serde_json::Value {
+    error_body_with_code(status, error_code_for_status(status), msg)
 }
 
 pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
@@ -450,6 +480,31 @@ pub fn respond_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Resu
 
 pub(crate) fn respond_error_with_cors(stream: &mut TcpStream, status: u16, msg: &str, cors_origin: Option<&str>) -> io::Result<()> {
     respond_json_with_cors(stream, status, &error_body(status, msg), cors_origin)
+}
+
+pub(crate) fn respond_error_typed(stream: &mut TcpStream, status: u16, code: &str, msg: &str, cors_origin: Option<&str>, retry_after: Option<u32>) -> io::Result<()> {
+    respond_json_with_headers(stream, status, &error_body_with_code(status, code, msg), cors_origin, retry_after)
+}
+
+/// Best-effort non-blocking 503 overload response with `Retry-After`, safe to call on the accepting thread.
+pub(crate) fn write_busy_nonblocking(stream: &mut TcpStream, retry_after: u32, msg: &str) {
+    let body = error_body_with_code(503, "server_is_overloaded", msg).to_string();
+    let wire = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n{body}", body.len());
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut rest = wire.as_bytes();
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => break,
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut drain = [0u8; 4096];
+    let _ = stream.read(&mut drain);
 }
 
 pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {

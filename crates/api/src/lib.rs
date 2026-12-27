@@ -3,7 +3,7 @@
 //! `astral-api`: OpenAI-compatible HTTP server for Inkling 2 Mini and (Q4-15) Qwen4.
 //!
 //! Endpoints: `GET /health` (the engine runs; 503 once it stopped), `GET /ready` (a request would be queued now),
-//! `GET /v1/models`, `POST /v1/completions`,
+//! `GET /metrics` (Prometheus exposition format), `GET /v1/models`, `POST /v1/completions`,
 //! `POST /v1/chat/completions` (streaming with `"stream": true`, as Server-Sent Events) and
 //! `POST /tokenize`; with ASTRAL_RESPONSES=1 (Qwen4) also `POST /v1/responses` and `GET /v1/codex/models` ([`responses`]). One engine thread owns the GPU and runs requests one at a time from a
 //! bounded queue; with a draft (`--draft`), every request uses DSpark speculative decoding.
@@ -20,13 +20,14 @@ mod error;
 mod hosts;
 pub mod http;
 mod limits;
+mod obs;
 pub mod qwen4chat;
 pub mod qwen4engine;
 mod responses;
 
 use astral_core::{AstralError, Result};
 use chat::{InklingChat, OutputParser, Part};
-use engine::{Engine, EngineConfig, Event, Job};
+use engine::{Engine, EngineConfig, Event, Job, Readiness, SubmitError};
 use error::ApiErr;
 use hosts::Hosts;
 use limits::{Cap, Limits};
@@ -149,6 +150,39 @@ struct App {
     /// SSE keepalive interval for streaming endpoints.
     keepalive: Duration,
     limits: Limits,
+    metrics: Arc<obs::Metrics>,
+    logger: obs::HttpLogger,
+}
+
+/// Retry-After delay (seconds) advertised on transient 503 overload responses.
+pub(crate) const OVERLOAD_RETRY_AFTER_SECS: u32 = 1;
+
+/// Outcome of a handled HTTP request for access logging and metrics.
+pub(crate) struct RequestOutcome {
+    pub(crate) status: u16,
+    pub(crate) error_code: Option<&'static str>,
+    pub(crate) request_id: Option<String>,
+}
+
+impl RequestOutcome {
+    pub(crate) fn ok(status: u16, request_id: Option<String>) -> Self {
+        Self { status, error_code: None, request_id }
+    }
+
+    pub(crate) fn error(status: u16, code: &'static str, request_id: Option<String>) -> Self {
+        Self { status, error_code: Some(code), request_id }
+    }
+
+    pub(crate) fn from_api_err(err: &ApiErr, request_id: Option<String>) -> Self {
+        Self { status: err.status, error_code: Some(err.code), request_id }
+    }
+}
+
+pub(crate) fn submit_error_to_api_err(err: SubmitError) -> ApiErr {
+    match err {
+        SubmitError::QueueFull => ApiErr::new(503, "server_is_overloaded", None, err.message()).with_retry_after(OVERLOAD_RETRY_AFTER_SECS),
+        SubmitError::Draining | SubmitError::Stopped => ApiErr::new(503, "engine_unavailable", None, err.message()),
+    }
 }
 
 impl App {
@@ -212,6 +246,8 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
         hosts: Hosts::new(&cfg.host, &cfg.allowed_hosts),
         keepalive: http::SSE_KEEPALIVE,
         limits,
+        metrics: Arc::new(obs::Metrics::new()),
+        logger: obs::HttpLogger::default(),
     };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
@@ -263,13 +299,15 @@ pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
         hosts: Hosts::new(&cfg.host, &cfg.allowed_hosts),
         keepalive: http::SSE_KEEPALIVE,
         limits,
+        metrics: Arc::new(obs::Metrics::new()),
+        logger: obs::HttpLogger::default(),
     };
     listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what)
 }
 
 /// Connections served at once beyond the queued requests (the running one, health checks, tokenize).
 const SPARE_CONNECTIONS: usize = 32;
-/// Slots beside all others for fast `/health` and `/ready` probes when the open or the pre-request reading connections are at their limit.
+/// Slots beside all others for fast `/health`, `/ready`, and `/metrics` probes when the open or the pre-request reading connections are at their limit.
 const FAST_PROBE_CONNECTIONS: usize = 8;
 /// Maximum concurrent connections in the normal pre-request reading phase (strictly below the global connection limit).
 const MAX_HEAD_READERS: usize = SPARE_CONNECTIONS - FAST_PROBE_CONNECTIONS;
@@ -326,6 +364,12 @@ struct ListenCounters {
     fast_reading: Arc<AtomicUsize>,
 }
 
+impl ListenCounters {
+    fn for_app(app: &App) -> Self {
+        Self { open: app.metrics.open_connections.clone(), reading: Arc::default(), bodies: Arc::default(), fast_reading: app.metrics.fast_connections.clone() }
+    }
+}
+
 /// What a connection holds while its request is read, and how long that may take.
 struct Lane {
     /// The slot among the head readers, until the head is in.
@@ -338,10 +382,12 @@ struct Lane {
     fast: Option<Slot>,
 }
 
-fn reject_busy(stream: &mut TcpStream) {
-    // Answered on the accepting thread: a client that does not read must not hold it up.
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-    let _ = http::respond_error(stream, 503, "server busy: too many connections");
+fn reject_busy(app: &App, stream: &mut TcpStream) {
+    let started = Instant::now();
+    // Answered non-blockingly on the accepting thread so stalled clients or slow stderr never block accept().
+    http::write_busy_nonblocking(stream, OVERLOAD_RETRY_AFTER_SECS, "server busy: too many connections");
+    app.metrics.record_http_request(obs::Route::Unknown, 503);
+    app.logger.log(obs::HttpLogEntry::new("-", "-", 503, started.elapsed(), Some("server_is_overloaded"), None));
 }
 
 fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, counters: &ListenCounters, stop: Option<Arc<AtomicBool>>) {
@@ -354,7 +400,7 @@ fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, co
             Ok(a) => match app.limits.client_reads.take(a.ip()) {
                 Some(r) => r,
                 None => {
-                    reject_busy(&mut stream);
+                    reject_busy(&app, &mut stream);
                     continue;
                 }
             },
@@ -367,7 +413,7 @@ fn serve_listener(app: Arc<App>, listener: TcpListener, limits: ListenLimits, co
         } else if let Some(fast) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
             (None, Lane { head: None, bodies: None, head_time: limits.fast_head_time, body_time: limits.fast_head_time, fast: Some(fast) })
         } else {
-            reject_busy(&mut stream);
+            reject_busy(&app, &mut stream);
             continue;
         };
         let app = app.clone();
@@ -386,7 +432,7 @@ fn listen(app: App, host: &str, port: u16, queue: usize, what: &str) -> Result<(
     if listener.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
         eprintln!("astral: warning: {addr} can be reached from other machines, and this server asks no one for a password or key");
     }
-    let counters = ListenCounters::default();
+    let counters = ListenCounters::for_app(&app);
     serve_listener(app, listener, ListenLimits::for_queue(queue), &counters, None);
     Ok(())
 }
@@ -404,7 +450,44 @@ fn handle(app: &App, stream: TcpStream) -> std::io::Result<()> {
     handle_connection(app, stream, lane, None)
 }
 
+fn respond_health(app: &App, stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<RequestOutcome> {
+    if !app.engine.running() {
+        http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
+        return Ok(RequestOutcome::error(503, "engine_unavailable", None));
+    }
+    http::respond_with_cors(stream, 200, "text/plain", b"ok", cors)?;
+    Ok(RequestOutcome::ok(200, None))
+}
+
+fn respond_ready(app: &App, stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<RequestOutcome> {
+    match app.engine.readiness() {
+        Readiness::Ready => {
+            http::respond_with_cors(stream, 200, "text/plain", b"ready", cors)?;
+            Ok(RequestOutcome::ok(200, None))
+        }
+        Readiness::QueueFull => {
+            http::respond_error_typed(stream, 503, "server_is_overloaded", "server busy: request queue is full", cors, Some(OVERLOAD_RETRY_AFTER_SECS))?;
+            Ok(RequestOutcome::error(503, "server_is_overloaded", None))
+        }
+        Readiness::Draining => {
+            http::respond_error_typed(stream, 503, "engine_unavailable", "engine draining", cors, None)?;
+            Ok(RequestOutcome::error(503, "engine_unavailable", None))
+        }
+        Readiness::Stopped => {
+            http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
+            Ok(RequestOutcome::error(503, "engine_unavailable", None))
+        }
+    }
+}
+
+fn respond_metrics(app: &App, stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<RequestOutcome> {
+    let body = app.metrics.render(app.engine.running_requests(), app.engine.waiting_requests());
+    http::respond_with_cors(stream, 200, obs::PROMETHEUS_CONTENT_TYPE, body.as_bytes(), cors)?;
+    Ok(RequestOutcome::ok(200, None))
+}
+
 fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option<limits::Counted<std::net::IpAddr>>) -> std::io::Result<()> {
+    let started = Instant::now();
     let Lane { head, bodies, head_time, body_time, fast } = lane;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(if fast.is_some() { FAST_WRITE_TIME } else { WRITE_TIME }));
@@ -433,87 +516,145 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, reads: Option
     let (mut req, room) = match read {
         Ok(Some((r, (_slot, room)))) => (r, room),
         Ok(None) => return Ok(()),
-        Err(http::ReadError::Refused(status, msg)) => return http::respond_error(&mut stream, status, msg),
+        Err(http::ReadError::Refused(status, msg)) => {
+            let code = http::error_code_for_status(status);
+            let retry_after = (status == 503).then_some(OVERLOAD_RETRY_AFTER_SECS);
+            let res = http::respond_error_typed(&mut stream, status, code, msg, None, retry_after);
+            app.metrics.record_http_request(obs::Route::Unknown, status);
+            app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), None));
+            return res;
+        }
         Err(http::ReadError::Io(e)) => return Err(e),
     };
+    let method = req.method.clone();
+    let path = req.path.clone();
+    let client_request_id = req.request_id.clone();
+    let route = obs::Route::from_path(&path);
+    let outcome = dispatch_request(app, &mut stream, &mut req, room, fast.is_some(), started)?;
+    app.metrics.record_http_request(route, outcome.status);
+    app.logger.log(obs::HttpLogEntry::new(&method, &path, outcome.status, started.elapsed(), outcome.error_code, outcome.request_id.or(client_request_id)));
+    Ok(())
+}
+
+fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http::Request, room: Option<limits::Taken>, fast_only: bool, started: Instant) -> std::io::Result<RequestOutcome> {
     let raw = std::mem::take(&mut req.body);
-    let cors = app.cors_origin(&req);
-    if fast.is_some() {
+    let cors = app.cors_origin(req);
+    if fast_only {
         return match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
-            ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
-            ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
-            ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
-            ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
-            _ => http::respond_error_with_cors(&mut stream, 503, "server busy: too many connections", cors),
+            ("GET", "/health") => respond_health(app, stream, cors),
+            ("GET", "/ready") => respond_ready(app, stream, cors),
+            ("GET", "/metrics") => respond_metrics(app, stream, cors),
+            _ => {
+                http::respond_error_typed(stream, 503, "server_is_overloaded", "server busy: too many connections", cors, Some(OVERLOAD_RETRY_AFTER_SECS))?;
+                Ok(RequestOutcome::error(503, "server_is_overloaded", None))
+            }
         };
     }
-    if !matches!(req.path.as_str(), "/health" | "/ready") && !app.hosts.takes(req.host.as_deref()) {
-        return http::respond_error(&mut stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)");
+    if !matches!(req.path.as_str(), "/health" | "/ready" | "/metrics") && !app.hosts.takes(req.host.as_deref()) {
+        http::respond_error(stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)")?;
+        return Ok(RequestOutcome::error(403, http::error_code_for_status(403), None));
     }
     if req.method == "OPTIONS" {
         return match cors {
-            Some(origin) => http::respond_preflight(&mut stream, origin),
-            None => http::respond_error(&mut stream, 403, "CORS origin not allowed"),
+            Some(origin) => {
+                http::respond_preflight(stream, origin)?;
+                Ok(RequestOutcome::ok(200, None))
+            }
+            None => {
+                http::respond_error(stream, 403, "CORS origin not allowed")?;
+                Ok(RequestOutcome::error(403, http::error_code_for_status(403), None))
+            }
         };
     }
-    let caller = Caller::of(&stream, &req);
+    let caller = Caller::of(stream, req);
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") if !app.engine.running() => http::respond_error_with_cors(&mut stream, 503, "engine stopped", cors),
-        ("GET", "/health") => http::respond_with_cors(&mut stream, 200, "text/plain", b"ok", cors),
-        ("GET", "/ready") if app.engine.ready() => http::respond_with_cors(&mut stream, 200, "text/plain", b"ready", cors),
-        ("GET", "/ready") if app.engine.draining() => http::respond_error_with_cors(&mut stream, 503, "engine draining", cors),
-        ("GET", "/ready") => http::respond_error_with_cors(&mut stream, 503, "server busy: request queue is full", cors),
+        ("GET", "/health") => respond_health(app, stream, cors),
+        ("GET", "/ready") => respond_ready(app, stream, cors),
+        ("GET", "/metrics") => respond_metrics(app, stream, cors),
         ("GET", "/drained") if stream.peer_addr()?.ip().is_loopback() => match app.engine.drain_status(|| app.limits.client_requests.held()) {
-            Some((status, state)) => http::respond_json(&mut stream, status, &state),
-            None => http::respond_error(&mut stream, 404, "not found"),
+            Some((status, state)) => {
+                http::respond_json(stream, status, &state)?;
+                Ok(if status == 200 { RequestOutcome::ok(status, None) } else { RequestOutcome::error(status, "engine_unavailable", None) })
+            }
+            None => {
+                http::respond_error(stream, 404, "not found")?;
+                Ok(RequestOutcome::error(404, "not_found", None))
+            }
         },
-        ("GET", "/v1/models") => http::respond_json_with_cors(
-            &mut stream,
-            200,
-            &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
-            cors,
-        ),
+        ("GET", "/v1/models") => {
+            http::respond_json_with_cors(
+                stream,
+                200,
+                &json!({ "object": "list", "data": [{ "id": app.model, "object": "model", "created": now(), "owned_by": "astral", "max_model_len": app.engine.capacity }] }),
+                cors,
+            )?;
+            Ok(RequestOutcome::ok(200, None))
+        }
         ("GET", "/v1/codex/models") if app.responses.as_ref().is_some_and(|r| r.catalog.is_some()) => {
-            http::respond_with_cors(&mut stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)
+            http::respond_with_cors(stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)?;
+            Ok(RequestOutcome::ok(200, None))
         }
         ("POST", "/v1/responses") if app.responses.is_some() => {
             if !is_json_content_type(req.content_type.as_deref()) {
-                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
+                http::respond_error_with_cors(stream, 415, "Content-Type must be application/json", cors)?;
+                return Ok(RequestOutcome::error(415, http::error_code_for_status(415), None));
             }
-            let Some(_turn) = client_turn(app, &stream, &req) else {
-                return too_many(&mut stream, cors);
+            let Some(_turn) = client_turn(app, stream, req) else {
+                return too_many(stream, cors);
             };
+            if !app.engine.running() {
+                http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
+                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
+            }
             if app.engine.draining() {
-                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
+                http::respond_error_typed(stream, 503, "engine_unavailable", "engine draining", cors, None)?;
+                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
             }
             match parse(raw) {
-                Ok(body) => responses::handle(app, &mut stream, Body { json: body, _room: room }, caller, cors),
-                Err(e) => http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
+                Ok(body) => responses::handle(app, stream, Body { json: body, _room: room }, caller, cors, started),
+                Err(e) => {
+                    http::respond_error_with_cors(stream, 400, &format!("invalid JSON: {e}"), cors)?;
+                    Ok(RequestOutcome::error(400, "invalid_request", None))
+                }
             }
         }
         ("POST", p @ ("/v1/completions" | "/v1/chat/completions" | "/tokenize")) => {
             if !is_json_content_type(req.content_type.as_deref()) {
-                return http::respond_error_with_cors(&mut stream, 415, "Content-Type must be application/json", cors);
+                http::respond_error_with_cors(stream, 415, "Content-Type must be application/json", cors)?;
+                return Ok(RequestOutcome::error(415, http::error_code_for_status(415), None));
             }
-            let Some(_turn) = client_turn(app, &stream, &req) else {
-                return too_many(&mut stream, cors);
+            let Some(_turn) = client_turn(app, stream, req) else {
+                return too_many(stream, cors);
             };
+            if p != "/tokenize" && !app.engine.running() {
+                http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
+                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
+            }
             if app.engine.draining() {
-                return http::respond_error_with_cors(&mut stream, 503, "engine draining", cors);
+                http::respond_error_typed(stream, 503, "engine_unavailable", "engine draining", cors, None)?;
+                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
             }
             let body = match parse(raw) {
                 Ok(json) => Body { json, _room: room },
-                Err(e) => return http::respond_error_with_cors(&mut stream, 400, &format!("invalid JSON: {e}"), cors),
+                Err(e) => {
+                    http::respond_error_with_cors(stream, 400, &format!("invalid JSON: {e}"), cors)?;
+                    return Ok(RequestOutcome::error(400, "invalid_request", None));
+                }
             };
             match p {
-                "/tokenize" => tokenize(app, &mut stream, body, cors),
-                "/v1/completions" => generate(app, &mut stream, body, false, caller, cors),
-                _ => generate(app, &mut stream, body, true, caller, cors),
+                "/tokenize" => tokenize(app, stream, body, cors),
+                "/v1/completions" => generate(app, stream, body, false, caller, cors, started),
+                _ => generate(app, stream, body, true, caller, cors, started),
             }
         }
-        (_, "/health" | "/ready" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => http::respond_error_with_cors(&mut stream, 405, "method not allowed", cors),
-        _ => http::respond_error_with_cors(&mut stream, 404, "not found", cors),
+        (_, "/health" | "/ready" | "/metrics" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/tokenize") => {
+            http::respond_error_with_cors(stream, 405, "method not allowed", cors)?;
+            Ok(RequestOutcome::error(405, "method_not_allowed", None))
+        }
+        _ => {
+            http::respond_error_with_cors(stream, 404, "not found", cors)?;
+            Ok(RequestOutcome::error(404, "not_found", None))
+        }
     }
 }
 
@@ -538,15 +679,17 @@ fn client_of(stream: &TcpStream, req: &http::Request) -> u64 {
     req.client.unwrap_or_else(|| http::client_key(stream.peer_addr().ok().map(|a| a.ip())))
 }
 
-fn too_many(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<()> {
-    ApiErr::new(429, "rate_limit_exceeded", None, "too many requests of this client at once").respond(stream, cors)
+fn too_many(stream: &mut TcpStream, cors: Option<&str>) -> std::io::Result<RequestOutcome> {
+    let err = ApiErr::new(429, "rate_limit_exceeded", None, "too many requests of this client at once");
+    err.respond(stream, cors)?;
+    Ok(RequestOutcome::from_api_err(&err, None))
 }
 
 /// Runs `f`, which renders and tokenises a prompt, in one of the turns to do so ([`Limits::tokenizers`]); `param` names the field
 /// its errors are about. Every endpoint tokenises here.
 fn tokenized<T>(app: &App, param: &str, f: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, ApiErr> {
     let Some(_turn) = app.limits.tokenizers.take(limits::TURN_TIME) else {
-        return Err(ApiErr::new(503, "server_is_overloaded", None, "server busy: too many prompts are being tokenized"));
+        return Err(ApiErr::new(503, "server_is_overloaded", None, "server busy: too many prompts are being tokenized").with_retry_after(OVERLOAD_RETRY_AFTER_SECS));
     };
     f().map_err(|e| {
         if e != limits::TOO_LONG {
@@ -713,7 +856,7 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
     Ok((ids, Vec::new()))
 }
 
-fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<()> {
+fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<RequestOutcome> {
     let ids = qwen4chat::without_cache(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
     drop(body);
     match ids {
@@ -726,9 +869,13 @@ fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -
                 let _ = write!(out, "{}{id}", if i == 0 { "" } else { "," });
             }
             let _ = write!(out, "],\"count\":{},\"max_model_len\":{}}}", ids.len(), app.engine.capacity);
-            http::respond_with_cors(stream, 200, "application/json", out.as_bytes(), cors)
+            http::respond_with_cors(stream, 200, "application/json", out.as_bytes(), cors)?;
+            Ok(RequestOutcome::ok(200, None))
         }
-        Err(e) => e.respond(stream, cors),
+        Err(e) => {
+            e.respond(stream, cors)?;
+            Ok(RequestOutcome::from_api_err(&e, None))
+        }
     }
 }
 
@@ -881,49 +1028,53 @@ fn halted(rx: &mpsc::Receiver<Event>, clock: &OutputClock, mut gone: impl FnMut(
 }
 
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
-fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, caller: Caller, cors: Option<&str>) -> std::io::Result<()> {
+fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, caller: Caller, cors: Option<&str>, started: Instant) -> std::io::Result<RequestOutcome> {
     let t_prompt = std::time::Instant::now();
+    let fail_api = |stream: &mut TcpStream, err: ApiErr, req_id: Option<String>| -> std::io::Result<RequestOutcome> {
+        err.respond(stream, cors)?;
+        Ok(RequestOutcome::from_api_err(&err, req_id))
+    };
     let body = &whole.json;
     let Some(o) = body.as_object() else {
-        return ApiErr::bad("body", "the request body must be a JSON object").respond(stream, cors);
+        return fail_api(stream, ApiErr::bad("body", "the request body must be a JSON object"), None);
     };
     // One model is served: a request that names none, or another, is answered by it (the answer carries the served id).
     if let Some(v) = o.get("model").filter(|v| !v.is_null() && !v.is_string()) {
-        return ApiErr::bad("model", format!("model must be a string, got {v}")).respond(stream, cors);
+        return fail_api(stream, ApiErr::bad("model", format!("model must be a string, got {v}")), None);
     }
     if let Err(e) = error::validate_openai_params(o, chat_req) {
-        return e.respond(stream, cors);
+        return fail_api(stream, e, None);
     }
     let salt = match caller.salt(o) {
         Ok(s) => s,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     let speculative_flag = match error::opt_bool(o, "speculative", "speculative", true) {
         Ok(b) => b,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     let ignore_eos = match error::opt_bool(o, "ignore_eos", "ignore_eos", false) {
         Ok(b) => b,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     if ignore_eos && !app.limits.ignore_eos {
-        return ApiErr::unsupported("ignore_eos", "ignore_eos is turned off on this server").respond(stream, cors);
+        return fail_api(stream, ApiErr::unsupported("ignore_eos", "ignore_eos is turned off on this server"), None);
     }
     let streaming = match error::opt_bool(o, "stream", "stream", false) {
         Ok(b) => b,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     let include_usage = match o.get("stream_options") {
         None | Some(Value::Null) => false,
         Some(Value::Object(so)) => match error::opt_bool(so, "include_usage", "stream_options.include_usage", false) {
             Ok(b) => b,
-            Err(e) => return e.respond(stream, cors),
+            Err(e) => return fail_api(stream, e, None),
         },
-        Some(v) => return ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")).respond(stream, cors),
+        Some(v) => return fail_api(stream, ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")), None),
     };
     let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req) {
         Ok(p) => p,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     let cap = app.engine.capacity as usize;
     // v3.0.464 (ASTRAL_Q4_DEFAULT_SAMPLING=1): a Qwen4 chat request's absent sampling fields take the release's values, as in
@@ -946,15 +1097,15 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
             } else {
                 "temperature"
             };
-            return ApiErr::bad(param, e).respond(stream, cors);
+            return fail_api(stream, ApiErr::bad(param, e), None);
         }
     };
     let top_k = match top_k(sbody) {
         Ok(k) if k > 0 && sampling.is_some() && matches!(app.proto, Proto::Inkling(_)) => {
-            return ApiErr::bad("top_k", "Inkling does not support top_k sampling".to_string()).respond(stream, cors);
+            return fail_api(stream, ApiErr::bad("top_k", "Inkling does not support top_k sampling".to_string()), None);
         }
         Ok(k) => k,
-        Err(e) => return ApiErr::bad("top_k", e).respond(stream, cors),
+        Err(e) => return fail_api(stream, ApiErr::bad("top_k", e), None),
     };
     // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
     // ASTRAL_Q4_SPEC_SAMPLE=1.
@@ -963,27 +1114,27 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let (use_draft, room) = app.engine.request_room(prompt.len(), speculative);
     if room == 0 {
         let param = if chat_req { "messages" } else { "prompt" };
-        return ApiErr::new(400, "context_length_exceeded", Some(param), format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len())).respond(stream, cors);
+        return fail_api(stream, ApiErr::new(400, "context_length_exceeded", Some(param), format!("prompt of {} tokens exceeds the context window of {cap} tokens", prompt.len())), None);
     }
     let asked = match budget_param(body) {
         Ok(m) => m,
-        Err(e) => return e.respond(stream, cors),
+        Err(e) => return fail_api(stream, e, None),
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
     let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
         Ok(m) => m.min(app.limits.max_output),
-        Err(e) => return ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e).respond(stream, cors),
+        Err(e) => return fail_api(stream, ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e), None),
     };
     let stops = match stop_strings(body) {
         Ok(s) => s,
-        Err(e) => return ApiErr::bad("stop", e).respond(stream, cors),
+        Err(e) => return fail_api(stream, ApiErr::bad("stop", e), None),
     };
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
         Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
             Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages"))),
-            Err(e) => return ApiErr::bad("reasoning_effort", e).respond(stream, cors),
+            Err(e) => return fail_api(stream, ApiErr::bad("reasoning_effort", e), None),
         },
     };
     let (tx, rx) = mpsc::channel();
@@ -1000,7 +1151,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
             Ok(t) => t,
             Err(e) => {
                 let param = if e.starts_with("thinking_token_budget") { "thinking_token_budget" } else { "thinking_budget" };
-                return ApiErr::bad(param, e).respond(stream, cors);
+                return fail_api(stream, ApiErr::bad(param, e), Some(id));
             }
         },
         _ => None,
@@ -1026,10 +1177,12 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         yields,
         anchors,
         think,
+        active: None,
     };
     if let Err(e) = app.engine.submit(job) {
-        return ApiErr::new(503, "server_is_overloaded", None, e).respond(stream, cors);
+        return fail_api(stream, submit_error_to_api_err(e), Some(id));
     }
+    app.metrics.add_prompt_tokens(prompt.len() as u64);
     if let Some(t) = &trace {
         t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent, "sampling_filled": filled }));
     }
@@ -1053,6 +1206,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let mut sent = 0usize;
     let mut checked = Instant::now();
     let mut last_sent = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let mut last_token_at: Option<Instant> = None;
     let mut live = http::EventStream::new(stream, streaming, app.limits.time, &halt)?;
     let mut error: Option<String> = None;
     let send_delta = |live: &mut http::EventStream, last_sent: &mut Instant, part: Part, text: &str| {
@@ -1075,7 +1230,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         let ev = live.clock.receive(&rx, &halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if live.disconnected(&mut pending) {
-                return Ok(());
+                return Ok(RequestOutcome::ok(200, Some(id)));
             }
             checked = Instant::now();
         }
@@ -1087,13 +1242,22 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 live.keepalive()
             };
             if res.is_err() {
-                return Ok(());
+                return Ok(RequestOutcome::ok(200, Some(id)));
             }
             last_sent = Instant::now();
         }
         let token = match ev {
             Ok(Event::Token(t)) => {
                 completion_tokens += 1;
+                app.metrics.add_generation_tokens(1);
+                let now = Instant::now();
+                if first_token_at.is_none() {
+                    first_token_at = Some(now);
+                    app.metrics.observe_ttft(now.saturating_duration_since(started));
+                } else if let Some(prev) = last_token_at {
+                    app.metrics.observe_tpot(now.saturating_duration_since(prev));
+                }
+                last_token_at = Some(now);
                 if chat_req && parser.in_reasoning(t) {
                     reasoning_tokens += 1;
                 }
@@ -1140,7 +1304,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 let (size, stopped) = shown(&full[sent..], &stops);
                 let end = sent + size;
                 if send_delta(&mut live, &mut last_sent, part, &full[sent..end]).is_err() {
-                    return Ok(()); // client gone: dropping rx cancels the request
+                    return Ok(RequestOutcome::ok(200, Some(id))); // client gone: dropping rx cancels the request
                 }
                 sent = end;
                 if stopped {
@@ -1148,12 +1312,12 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                     finish = "stop";
                     halt.store(true, Ordering::Relaxed);
                     let clock = live.clock;
-                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(()) };
+                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::ok(200, Some(id))) };
                     cached = c.min(prompt.len());
                     break;
                 }
             } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
-                return Ok(());
+                return Ok(RequestOutcome::ok(200, Some(id)));
             }
         }
         if token.is_none() {
@@ -1164,9 +1328,11 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         let err = ApiErr::new(500, "server_error", None, e);
         if streaming {
             let _ = live.data(&err.body().to_string());
-            return live.data("[DONE]");
+            live.data("[DONE]")?;
+            return Ok(RequestOutcome::error(200, "server_error", Some(id)));
         }
-        return err.respond_pending(&pending, live.raw);
+        err.respond_pending(&pending, live.raw)?;
+        return Ok(RequestOutcome::from_api_err(&err, Some(id)));
     }
     let tool_calls = if chat_req && finish == "stop" {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
@@ -1175,9 +1341,11 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 let error = ApiErr::new(500, "invalid_tool_call", None, message).body();
                 if streaming {
                     live.data(&error.to_string())?;
-                    return live.data("[DONE]");
+                    live.data("[DONE]")?;
+                    return Ok(RequestOutcome::error(200, "invalid_tool_call", Some(id)));
                 }
-                return pending.respond_json(live.raw, 500, &error);
+                pending.respond_json(live.raw, 500, &error)?;
+                return Ok(RequestOutcome::error(500, "invalid_tool_call", Some(id)));
             }
         }
     } else {
@@ -1196,6 +1364,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     if chat_req {
         usage["completion_tokens_details"] = json!({ "reasoning_tokens": reasoning_tokens });
     }
+    app.metrics.observe_e2e(started.elapsed());
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
@@ -1222,7 +1391,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         if include_usage {
             live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [], "usage": usage }).to_string())?;
         }
-        return live.data("[DONE]");
+        live.data("[DONE]")?;
+        return Ok(RequestOutcome::ok(200, Some(id)));
     }
     let resp = if chat_req {
         let mut msg = json!({ "role": "assistant", "content": parser.content() });
@@ -1236,7 +1406,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     } else {
         json!({ "id": id, "object": object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": completion, "logprobs": Value::Null, "finish_reason": finish }], "usage": usage })
     };
-    pending.respond_json(live.raw, 200, &resp)
+    pending.respond_json(live.raw, 200, &resp)?;
+    Ok(RequestOutcome::ok(200, Some(id)))
 }
 
 #[cfg(test)]
@@ -1291,6 +1462,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1578,6 +1751,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1813,6 +1988,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         });
         (app, jobs)
     }
@@ -2208,6 +2385,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
         let post_tokenize = |body: Value| -> Vec<u32> {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2265,6 +2444,8 @@ mod tests {
             hosts: super::Hosts::default(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2437,6 +2618,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
 
         for path in ["/v1/chat/completions", "/v1/completions"] {
@@ -2479,6 +2662,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
 
         // Prompt overflow on /v1/completions -> 400 context_length_exceeded, param "prompt"
@@ -2527,6 +2712,7 @@ mod tests {
                 yields,
                 anchors: vec![],
                 think: None,
+                active: None,
             })
             .unwrap();
         for (path, body) in
@@ -2557,6 +2743,8 @@ mod tests {
             hosts: crate::Hosts::any(),
             keepalive: super::http::SSE_KEEPALIVE,
             limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
         };
 
         let chat_base = json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] });
@@ -2680,6 +2868,8 @@ mod tests {
                 hosts: crate::Hosts::any(),
                 keepalive: super::Duration::from_millis(30),
                 limits: Limits::default(),
+                metrics: Default::default(),
+                logger: Default::default(),
             };
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2721,6 +2911,310 @@ mod tests {
                 let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
                 assert_eq!(text, "hello", "{chunks:?}");
             }
+        }
+    }
+
+    fn send_one(app: &super::App, raw: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        client.write_all(raw.as_bytes()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        super::handle(app, server).unwrap();
+        let mut wire = String::new();
+        let _ = client.read_to_string(&mut wire);
+        wire
+    }
+
+    #[test]
+    fn metrics_endpoint_exposes_prometheus_metrics_and_handles_fast_probe_lane() {
+        use std::sync::atomic::Ordering;
+
+        let (app, jobs) = test_app();
+
+        // Non-GET on /metrics returns 405.
+        let method_err = send_one(&app, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(method_err.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{method_err}");
+        assert!(method_err.contains(r#""code":"method_not_allowed""#), "{method_err}");
+
+        // Queue and run an inference request producing multiple tokens so running/waiting/tokens/histograms populate.
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt":[1, 2, 3],"max_tokens":4}"#));
+            wait_for(super::Duration::from_secs(2), || app.engine.waiting_requests() == 1);
+            let queued_metrics = send_one(&app, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(queued_metrics.contains("vllm:num_requests_waiting 1\n"), "{queued_metrics}");
+
+            let job = jobs.recv().unwrap();
+            assert_eq!((app.engine.running_requests(), app.engine.waiting_requests()), (1, 0));
+            let running_metrics = send_one(&app, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(running_metrics.contains("vllm:num_requests_running 1\n"), "{running_metrics}");
+            assert!(running_metrics.contains("vllm:num_requests_waiting 0\n"), "{running_metrics}");
+
+            job.tx.send(super::Event::Token(1)).unwrap();
+            std::thread::sleep(super::Duration::from_millis(5));
+            job.tx.send(super::Event::Token(2)).unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+        });
+
+        let metrics_resp = send_one(&app, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (head, body) = metrics_resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "{head}");
+        assert!(body.contains("vllm:num_requests_running 0\n"), "{body}");
+        assert!(body.contains("vllm:num_requests_waiting 0\n"), "{body}");
+        assert!(body.contains("vllm:prompt_tokens_total 3\n"), "{body}");
+        assert!(body.contains("vllm:generation_tokens_total 2\n"), "{body}");
+        assert!(body.contains("vllm:e2e_request_latency_seconds_count 1\n"), "{body}");
+        assert!(body.contains("vllm:time_to_first_token_seconds_count 1\n"), "{body}");
+        assert!(body.contains("vllm:time_per_output_token_seconds_count 1\n"), "{body}");
+        assert!(body.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"2xx\"} 1\n"), "{body}");
+        assert!(body.contains("astral_http_requests_total{route=\"/metrics\",status_class=\"4xx\"} 1\n"), "{body}");
+        assert!(body.contains("astral_http_open_connections "), "{body}");
+
+        // GET /metrics must also remain reachable on the reserved fast-probe lane when normal readers are saturated.
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 4,
+            reading: 1,
+            bodies: 1,
+            fast_reading: 2,
+            head_time: super::Duration::from_millis(250),
+            body_time: super::Duration::from_secs(2),
+            fast_head_time: super::Duration::from_millis(120),
+        };
+        let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+        let idle = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 1);
+        let fast_metrics = send_raw(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(fast_metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{fast_metrics}");
+        assert!(fast_metrics.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"), "{fast_metrics}");
+        assert!(fast_metrics.contains("astral_http_open_connections 2\n"), "{fast_metrics}");
+        drop(idle);
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_logging_hook_records_all_routes_and_redacts_secrets() {
+        let entries = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, jobs) = super::Engine::test_engine();
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: super::obs::HttpLogger::with_hook(super::Arc::new(move |e| {
+                sink.lock().unwrap().push(e);
+            })),
+        };
+
+        let _ = send_one(&app, "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: req-health-1\r\n\r\n");
+        let _ = send_one(&app, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = send_one(&app, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = send_one(&app, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = send_one(&app, "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = send_one(&app, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        let tok_body = r#"{"prompt":"secret-prompt-text"}"#;
+        let _ = send_one(
+            &app,
+            &format!(
+                "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{tok_body}",
+                tok_body.len()
+            ),
+        );
+
+        let cmpl_body = r#"{"prompt":[1],"max_tokens":2}"#;
+        let raw_cmpl = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cmpl_body}",
+            cmpl_body.len()
+        );
+        let chat_body = r#"{"messages":[{"role":"user","content":"top-secret-chat-message"}]}"#;
+        let raw_chat = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{chat_body}",
+            chat_body.len()
+        );
+        std::thread::scope(|s| {
+            let h = s.spawn(|| send_one(&app, &raw_cmpl));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            assert!(h.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+
+            let h = s.spawn(|| send_one(&app, &raw_chat));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            assert!(h.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        });
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 9, "expected 9 logged requests, got {logged:?}");
+        let paths: Vec<(&str, &str, u16)> = logged.iter().map(|e| (e.method.as_str(), e.path.as_str(), e.status)).collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("GET", "/health", 200),
+                ("GET", "/ready", 200),
+                ("GET", "/metrics", 200),
+                ("GET", "/v1/models", 200),
+                ("GET", "/does-not-exist", 404),
+                ("POST", "/metrics", 405),
+                ("POST", "/tokenize", 200),
+                ("POST", "/v1/completions", 200),
+                ("POST", "/v1/chat/completions", 200),
+            ]
+        );
+        assert_eq!(logged[0].request_id.as_deref(), Some("req-health-1"));
+        assert_eq!(logged[4].error_code, Some("not_found"));
+        assert_eq!(logged[5].error_code, Some("method_not_allowed"));
+        assert!(logged[7].request_id.as_deref().is_some_and(|id| id.starts_with("cmpl-")));
+        assert!(logged[8].request_id.as_deref().is_some_and(|id| id.starts_with("chatcmpl-")));
+        for entry in logged.iter() {
+            assert!(!entry.timestamp.is_empty());
+            assert!(entry.duration_ms >= 0.0);
+            let line = entry.to_json_line();
+            assert!(!line.contains("super-secret-token"), "auth header leaked: {line}");
+            assert!(!line.contains("secret-prompt-text"), "prompt leaked: {line}");
+            assert!(!line.contains("top-secret-chat-message"), "chat content leaked: {line}");
+        }
+    }
+
+    #[test]
+    fn connection_limit_rejection_emits_retry_after_and_log_entry() {
+        use std::sync::atomic::Ordering;
+
+        let entries = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let (mut app, _jobs) = test_app();
+        super::Arc::get_mut(&mut app).unwrap().logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        }));
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 1,
+            reading: 1,
+            bodies: 1,
+            fast_reading: 1,
+            head_time: super::Duration::from_secs(2),
+            body_time: super::Duration::from_secs(2),
+            fast_head_time: super::Duration::from_secs(2),
+        };
+        let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        // Hold both the single normal slot and the single fast-probe slot.
+        let hold_normal = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 1);
+        let hold_fast = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || counters.fast_reading.load(Ordering::Relaxed) == 1);
+
+        let rejected = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (head, body) = rejected.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Retry-After: 1"), "expected Retry-After header: {head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "{v}");
+
+        wait_for(super::Duration::from_secs(2), || entries.lock().unwrap().iter().any(|e| e.status == 503 && e.error_code == Some("server_is_overloaded")));
+
+        drop((hold_normal, hold_fast));
+        stop.store(true, Ordering::Relaxed);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn overload_and_stopped_worker_503_responses_are_distinct() {
+        let tok = fixture_tokenizer();
+        let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+        let (engine, jobs) = super::Engine::test_engine();
+        let app = super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
+        };
+
+        // Fill the single-slot queue so readiness is QueueFull.
+        app.engine.submit(super::Job::new_for_test(vec![1])).unwrap();
+        assert_eq!(app.engine.readiness(), super::Readiness::QueueFull);
+
+        let ready_full = send_one(&app, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (head, body) = ready_full.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Retry-After: 1"), "expected Retry-After on queue-full /ready: {head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "{v}");
+
+        for (path, payload) in [("/v1/completions", r#"{"prompt":[1]}"#), ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}]}"#)] {
+            let wire = post(&app, path, payload);
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{path}: {head}");
+            assert!(head.lines().any(|l| l == "Retry-After: 1"), "{path}: expected Retry-After: {head}");
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["error"]["code"], "server_is_overloaded", "{path}: {v}");
+        }
+
+        // Stop the worker by dropping the job receiver.
+        drop(jobs);
+        assert_eq!(app.engine.readiness(), super::Readiness::Stopped);
+
+        for path in ["/health", "/ready"] {
+            let wire = send_one(&app, &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{path}: {head}");
+            assert!(!head.contains("Retry-After:"), "{path}: stopped worker must omit Retry-After: {head}");
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["error"]["code"], "engine_unavailable", "{path}: {v}");
+            assert!(v["error"]["message"].as_str().is_some_and(|m| m.contains("stopped")), "{path}: {v}");
+        }
+
+        for (path, payload) in [("/v1/completions", r#"{"prompt":[1]}"#), ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}]}"#)] {
+            let wire = post(&app, path, payload);
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{path}: {head}");
+            assert!(!head.contains("Retry-After:"), "{path}: stopped worker must omit Retry-After: {head}");
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["error"]["code"], "engine_unavailable", "{path}: {v}");
+            assert!(v["error"]["message"].as_str().is_some_and(|m| m.contains("stopped")), "{path}: {v}");
         }
     }
 }

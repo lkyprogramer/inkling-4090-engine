@@ -224,6 +224,7 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
             yields,
             anchors: Vec::new(),
             think,
+            active: None,
         };
         let mut st = Stats { think_left: Some(budget), ..Stats::default() };
         let limit = target_limit(&job, &st, acc);
@@ -286,6 +287,7 @@ fn a_round_keeps_only_the_tokens_it_sent() {
             yields,
             anchors: Vec::new(),
             think: None,
+            active: None,
         };
         let (mut st, mut fin) = (Stats::default(), None);
         let kept = emit_round(&job, &mut st, acc, next, &mut fin);
