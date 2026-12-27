@@ -19,10 +19,16 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 若要运行经实测验证的生产级 RTX 4090 配置（`--preset qwen4-rtx4090@1`：`206,848` 上下文、`5,120 MiB` CUDA VMM 虚拟内存块池支撑 `4` 个活跃会话、6-bit 稠密层与 DFlash2 草稿、`IQ3_S` 路由专家、`FP8` K/V、零快照 `Lazy` 跨会话合并 Verify、`30,720 MiB` 主机锁页驻留池及 `/v1/responses` 接口），直接使用 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh)：
 
-用模型分词器将代表性多语种语料编码为以空白分隔的十进制 token ID，保存为 tokens.txt。以下命令按频次生成草稿词表，至少需要 16 个有效且不同的 ID。
+首次启动只需指定 `MODELS`（未设置 `DRAFT_VOCAB` 时，脚本会自动回退到 `ASTRAL_Q4_HEAD=nvfp4`）：
 
 ```bash
-tr -s '[:space:]' '\n' < tokens.txt | awk 'NF' | sort -n | uniq -c | sort -k1,1nr -k2,2n | awk 'NR <= 65536 {print $2}' > ids.txt
+MODELS=/path/to/models ./examples/qwen4_rtx4090_serve.sh
+```
+
+若要升级至实测最优的 `ASTRAL_Q4_HEAD=hybrid` 混合输出头（找回约 3%–4% 的草稿接受率收益），可使用内置命令从代表性 UTF-8 语料生成草稿词表（`ids.txt`，至少 16 个、默认最多 65,536 个有效且不同的 token ID），再通过 `DRAFT_VOCAB` 启动：
+
+```bash
+./target/release/astral build-draft-vocab /path/to/models/qwen4-nvfp4 --input corpus.txt --out ids.txt
 MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve.sh
 ```
 

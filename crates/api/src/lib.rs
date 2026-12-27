@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chat;
+pub mod draft_vocab;
 pub mod engine;
 mod error;
 mod hosts;

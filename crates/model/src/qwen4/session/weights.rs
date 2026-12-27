@@ -144,7 +144,7 @@ fn check_head_vocab(head: HeadKind, packed_head: bool, ids: Option<&[u32]>, voca
     }
     let Some(ids) = ids else {
         if head == HeadKind::Hybrid {
-            return Err(bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB".into()));
+            return Err(bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (build one with `astral build-draft-vocab`, or set ASTRAL_Q4_HEAD=nvfp4)".into()));
         }
         return Ok(());
     };
@@ -981,7 +981,7 @@ impl Weights {
             HeadKind::Dense => l.dense("lm_head", &["lm_head.weight".to_string()])?,
             HeadKind::Nvfp4 => l.head_nvfp4("lm_head.weight")?,
             HeadKind::Hybrid => {
-                let ids = ids.as_deref().ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (its rows stay Q8_0)".into()))?;
+                let ids = ids.as_deref().ok_or_else(|| bad("ASTRAL_Q4_HEAD=hybrid needs ASTRAL_Q4_DRAFT_VOCAB (build one with `astral build-draft-vocab`, or set ASTRAL_Q4_HEAD=nvfp4)".into()))?;
                 l.head_hybrid("lm_head.weight", ids)?
             }
         };
@@ -1025,7 +1025,8 @@ mod head_tests {
         assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&[]), 17, false).is_err());
         assert!(check_head_vocab(HeadKind::Dense, true, Some(&[0]), 17, false).is_ok());
         assert_eq!(parse_vocab("2 1 2").unwrap(), [1, 2]);
-        assert!(check_head_vocab(HeadKind::Hybrid, false, None, 17, true).is_err());
+        let err = check_head_vocab(HeadKind::Hybrid, false, None, 17, true).unwrap_err().to_string();
+        assert!(err.contains("astral build-draft-vocab") && err.contains("ASTRAL_Q4_HEAD=nvfp4"), "{err}");
         assert!(check_head_vocab(HeadKind::Hybrid, false, Some(&ids), 16, true).is_err());
         assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids[..15]), 17, true).is_err());
         assert!(check_head_vocab(HeadKind::Dense, false, Some(&ids), 15, true).is_err());

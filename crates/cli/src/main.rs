@@ -22,6 +22,7 @@
 //!   astral xm-score <model> <jobs.jsonl> <out.jsonl>   XM-01 byte-window loss and timing with run receipts
 //!   astral serve <model> [--checkpoint <dir>] [options]   the OpenAI-compatible server
 //!   astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [options]   the same server for Qwen4 (Q4-15)
+//!   astral build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]   build a frequency-ranked draft vocabulary for Qwen4 hybrid LM head
 //!
 //! `<model>` is a `.gguf` file or a safetensors checkpoint directory.
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
@@ -106,6 +107,10 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
         CommandId::ServeQwen4 => {
             need_args(spec, rest, 1)?;
             cmd_serve_qwen4(rest)
+        }
+        CommandId::BuildDraftVocab => {
+            need_args(spec, rest, 1)?;
+            cmd_build_draft_vocab(rest)
         }
         CommandId::GgufInfo => {
             need_args(spec, rest, 1)?;
@@ -216,7 +221,7 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
                 let p = settings::preset(which)?;
                 p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
                 if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
-                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid");
+                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid (build with `astral build-draft-vocab`, or override ASTRAL_Q4_HEAD=nvfp4)");
                 }
                 p.given.iter().for_each(|n| println!("# {n}: from the environment"));
             } else {
@@ -550,6 +555,66 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
     astral_api::serve_qwen4(astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts })?;
+    Ok(true)
+}
+
+/// `build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]`: tokenize UTF-8 corpus
+/// text with `<dir>/tokenizer-compat/tokenizer.json` and write up to `--limit` (default 65536)
+/// distinct valid token IDs in descending frequency order for `ASTRAL_Q4_DRAFT_VOCAB`.
+fn cmd_build_draft_vocab(a: &[String]) -> std::result::Result<bool, CliError> {
+    use astral_api::draft_vocab::{DraftVocabBuilder, DEFAULT_LIMIT, MIN_DISTINCT_IDS};
+    use std::io::{BufReader, BufWriter};
+
+    let bad = |m: String| usage_err("build-draft-vocab", format!("build-draft-vocab: {m}"));
+    let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
+    let mut inputs: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut limit = DEFAULT_LIMIT;
+    let mut i = 1;
+    while i < a.len() {
+        let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
+        match a[i].as_str() {
+            "--input" => inputs.push(val(i)?.clone()),
+            "--out" => out_path = Some(val(i)?.clone()),
+            "--limit" => {
+                let v = val(i)?;
+                limit = v.parse().ok().filter(|&n| n >= MIN_DISTINCT_IDS).ok_or_else(|| bad(format!("--limit {v} (integer >= {MIN_DISTINCT_IDS})")))?;
+            }
+            o => return Err(bad(format!("unknown option {o}"))),
+        }
+        i += 2;
+    }
+
+    let mut builder = DraftVocabBuilder::from_checkpoint(&dir)?;
+    if inputs.is_empty() {
+        let stdin = std::io::stdin();
+        builder.feed_reader(stdin.lock())?;
+    } else {
+        for path in &inputs {
+            if path == "-" {
+                let stdin = std::io::stdin();
+                builder.feed_reader(stdin.lock())?;
+            } else {
+                let f = std::fs::File::open(path).map_err(|e| astral_core::AstralError::Invalid(format!("open input {path}: {e}")))?;
+                builder.feed_reader(BufReader::new(f))?;
+            }
+        }
+    }
+
+    match out_path.as_deref() {
+        None | Some("-") => {
+            let stdout = std::io::stdout();
+            let stats = builder.write_to(limit, BufWriter::new(stdout.lock()))?;
+            eprintln!("astral: wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {})", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
+        }
+        Some(path) => {
+            let f = std::fs::File::create(path).map_err(|e| astral_core::AstralError::Invalid(format!("create output {path}: {e}")))?;
+            let stats = builder.write_to(limit, BufWriter::new(f))?;
+            let models_dir = dir.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| "/path/to/models".to_string(), |p| p.display().to_string());
+            println!("wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {}) to {path}", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
+            println!("Launch with hybrid head:\n  MODELS={models_dir} DRAFT_VOCAB={path} ./examples/qwen4_rtx4090_serve.sh");
+        }
+    }
     Ok(true)
 }
 

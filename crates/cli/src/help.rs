@@ -13,6 +13,7 @@ pub enum CommandId {
     // Core commands
     Serve,
     ServeQwen4,
+    BuildDraftVocab,
     Hw,
     Selftest,
     Version,
@@ -143,6 +144,13 @@ const SERVE_QWEN4_FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: "--allowed-host <name>", description: "Name clients may address this server by, beside addresses and localhost (repeatable; * for any)", default: None },
     FlagSpec { flag: "--loop <dir>", description: "Looped-Qwen4 checkpoint directory (requires --no-draft)", default: None },
     FlagSpec { flag: "--passes <T>", description: "Number of loop passes with --loop", default: Some("checkpoint num_passes") },
+    HELP_FLAG,
+];
+
+const BUILD_DRAFT_VOCAB_FLAGS: &[FlagSpec] = &[
+    FlagSpec { flag: "--input <file>", description: "UTF-8 corpus text file to tokenize (repeatable; '-' or omitted reads stdin)", default: Some("stdin") },
+    FlagSpec { flag: "--out <file>", description: "Output file for newline-separated token IDs ('-' or omitted writes stdout)", default: Some("stdout") },
+    FlagSpec { flag: "--limit <n>", description: "Maximum number of distinct token IDs to emit (at least 16)", default: Some("65536") },
     HELP_FLAG,
 ];
 
@@ -289,6 +297,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "astral serve-qwen4 <dir> (--draft <dir> | --no-draft) [options]",
         notes: "<dir> is a Qwen4 checkpoint directory containing tokenizer-compat/tokenizer.json. Pass exactly one of --draft <dir> or --no-draft.",
         flags: SERVE_QWEN4_FLAGS,
+        submodes: &[],
+    },
+    CommandSpec {
+        id: CommandId::BuildDraftVocab,
+        name: "build-draft-vocab",
+        category: Category::Core,
+        group: Group::Serving,
+        summary: "Build a frequency-ranked draft vocabulary file for Qwen4 hybrid LM head",
+        usage: "astral build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]",
+        notes: "<dir> is a Qwen4 checkpoint directory containing tokenizer-compat/tokenizer.json. Reads UTF-8 text from --input file(s) or stdin and writes at least 16 and at most --limit distinct valid token IDs.",
+        flags: BUILD_DRAFT_VOCAB_FLAGS,
         submodes: &[],
     },
     CommandSpec {
@@ -736,6 +755,7 @@ mod tests {
     const ALL_COMMAND_IDS: &[CommandId] = &[
         CommandId::Serve,
         CommandId::ServeQwen4,
+        CommandId::BuildDraftVocab,
         CommandId::Hw,
         CommandId::Selftest,
         CommandId::Version,
@@ -771,7 +791,7 @@ mod tests {
 
     #[test]
     fn registry_and_dispatch_ids_stay_synchronized() {
-        assert_eq!(COMMANDS.len(), 33, "expected 33 dispatched commands");
+        assert_eq!(COMMANDS.len(), 34, "expected 34 dispatched commands");
         assert_eq!(ALL_COMMAND_IDS.len(), COMMANDS.len());
 
         let mut seen_ids = HashSet::new();
@@ -793,7 +813,7 @@ mod tests {
     fn core_and_dev_counts_match_spec() {
         let core: Vec<&str> = COMMANDS.iter().filter(|c| c.category == Category::Core).map(|c| c.name).collect();
         let dev_count = COMMANDS.iter().filter(|c| c.category == Category::Dev).count();
-        assert_eq!(core, vec!["serve", "serve-qwen4", "hw", "selftest", "version"]);
+        assert_eq!(core, vec!["serve", "serve-qwen4", "build-draft-vocab", "hw", "selftest", "version"]);
         assert_eq!(dev_count, 28);
     }
 
@@ -802,7 +822,7 @@ mod tests {
         let out = render_root_help();
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines.len() < 25, "root help must be under 25 lines, got {}:\n{out}", lines.len());
-        for core in ["serve", "serve-qwen4", "hw", "selftest", "version"] {
+        for core in ["serve", "serve-qwen4", "build-draft-vocab", "hw", "selftest", "version"] {
             assert!(out.contains(core), "root help missing core command {core}");
         }
         assert!(out.contains("astral help --all"), "root help must hint astral help --all");

@@ -11,7 +11,7 @@
 `astral serve-qwen4 <dir> --draft <dir> --preset qwen4-rtx4090` 一键启用单张 RTX 4090 生产环境的完整配置集；运行 `astral settings qwen4-rtx4090` 可打印全部键值。带版本号的 `qwen4-rtx4090@1` 锁定该版共 `114` 项参数永不改变——若未来构建移除了该版本会直接拒绝启动，杜绝静默漂移。在命令行未显式传入 `--ctx` 与 `--tmax` 时，预设也会自动将其设为 `206,848` 与 `4,096`。
 
 - **覆盖与取消：** 进程环境变量优先级高于预设值；将某变量设为空串（`NAME=`）即可显式取消预设中的对应项。
-- **本机文件路径由环境变量提供：** 启动预设时必须设置 `ASTRAL_Q4_EXPERTS_GGUF` 与 `ASTRAL_Q4_OVERLAY`。混合输出头还需要 `ASTRAL_Q4_DRAFT_VOCAB`。`ASTRAL_REQUEST_LOG` 与 `ASTRAL_CODEX_CATALOG` 按需可选。
+- **本机文件路径由环境变量提供：** 启动预设时必须设置 `ASTRAL_Q4_EXPERTS_GGUF` 与 `ASTRAL_Q4_OVERLAY`。预设的 `ASTRAL_Q4_HEAD=hybrid` 需要 `ASTRAL_Q4_DRAFT_VOCAB`（可用 `astral build-draft-vocab <dir> --input corpus.txt --out ids.txt` 生成），也可覆盖 `ASTRAL_Q4_HEAD=nvfp4` 跳过词表直接启动（未设置 `DRAFT_VOCAB` 时 `examples/qwen4_rtx4090_serve.sh` 会自动应用该回退）。`ASTRAL_REQUEST_LOG` 与 `ASTRAL_CODEX_CATALOG` 按需可选。
 - `CUDA_MODULE_LOADING=EAGER` 由 NVIDIA CUDA 驱动直接读取，保留在外部环境中设置。
 
 无论是否使用预设，`serve-qwen4` 在加载任何权重文件之前都会一次性静态检查全部环境变量，并汇总输出所有错误后中止启动：不存在的变量名（附带最近似拼写提示）、超出范围的数值、缺少前置依赖开关的孤立变量、以及不存在的文件路径。启动日志首行会记录当前生效的预设版本及被外部环境变量覆盖的差集。
