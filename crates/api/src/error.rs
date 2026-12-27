@@ -91,6 +91,67 @@ pub(crate) fn validate_tool_choice(o: &Map<String, Value>) -> Result<(), ApiErr>
     }
 }
 
+/// Validates `parallel_tool_calls`: absent, `null`, or `true` only (`false` returns 400 `unsupported_value`;
+/// non-booleans return 400 `invalid_value`).
+pub(crate) fn validate_parallel_tool_calls(o: &Map<String, Value>) -> Result<(), ApiErr> {
+    if !opt_bool(o, "parallel_tool_calls", "parallel_tool_calls", true)? {
+        return Err(ApiErr::unsupported("parallel_tool_calls", "parallel_tool_calls false is not supported"));
+    }
+    Ok(())
+}
+
+/// `(temperature, top_p, seed)` of a request, None for greedy decoding (no temperature, or 0).
+pub(crate) fn parse_sampling(body: &Value, default_seed: impl Fn() -> u64) -> Result<Option<(f32, f32, u64)>, ApiErr> {
+    let num = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a number"))),
+    };
+    let (t, top_p) = (num("temperature")?.unwrap_or(0.0), num("top_p")?.unwrap_or(1.0));
+    let seed = match body.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().or_else(|| v.as_i64().map(|s| s as u64)).ok_or_else(|| ApiErr::bad("seed", "seed must be an integer"))?),
+    };
+    if !(0.0..=2.0).contains(&t) {
+        return Err(ApiErr::bad("temperature", format!("temperature must be between 0 and 2, got {t}")));
+    }
+    if !(0.0..=1.0).contains(&top_p) {
+        return Err(ApiErr::bad("top_p", format!("top_p must be between 0 and 1, got {top_p}")));
+    }
+    // Too small to sample from in f32: greedy, the limit of both.
+    if t < 1e-3 || top_p < 1e-6 {
+        return Ok(None);
+    }
+    Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
+}
+
+/// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
+/// number (20 or 20.0), refused otherwise.
+pub(crate) fn parse_top_k(body: &Value) -> Result<u32, ApiErr> {
+    let v = match body.get("top_k") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(v) => v,
+    };
+    match v.as_f64() {
+        Some(k) if k == -1.0 || k == 0.0 => Ok(0),
+        Some(k) if k >= 1.0 && k.fract() == 0.0 => Ok(if k >= f64::from(u32::MAX) { u32::MAX } else { k as u32 }),
+        _ => Err(ApiErr::bad("top_k", format!("top_k must be a positive integer or -1, got {v}"))),
+    }
+}
+
+/// Parses a request's thinking budget (`thinking_token_budget` or `thinking_budget`), returning `None` if absent or null.
+pub(crate) fn parse_think_budget(body: &Value) -> Result<Option<usize>, ApiErr> {
+    for k in ["thinking_token_budget", "thinking_budget"] {
+        match body.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                let n = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a positive integer, got {v}")))?;
+                return Ok(Some(n as usize));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Rejects unsupported non-default OpenAI parameters on `/v1/chat/completions` and `/v1/completions`
 /// while accepting explicit no-op defaults and benign hint fields (such as `user` and `metadata`).
 pub(crate) fn validate_openai_params(o: &Map<String, Value>, chat_req: bool) -> Result<(), ApiErr> {
@@ -122,11 +183,76 @@ pub(crate) fn validate_openai_params(o: &Map<String, Value>, chat_req: bool) -> 
     if o.get("top_logprobs").is_some_and(|v| !v.is_null() && v.as_u64() != Some(0)) {
         return Err(ApiErr::unsupported("top_logprobs", "logprobs are not supported"));
     }
-    if !opt_bool(o, "parallel_tool_calls", "parallel_tool_calls", true)? {
-        return Err(ApiErr::unsupported("parallel_tool_calls", "parallel_tool_calls false is not supported"));
-    }
+    validate_parallel_tool_calls(o)?;
     if chat_req {
         validate_tool_choice(o)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_parallel_tool_calls_enforces_bool_and_true() {
+        for v in [json!({}), json!({"parallel_tool_calls": null}), json!({"parallel_tool_calls": true})] {
+            assert_eq!(validate_parallel_tool_calls(v.as_object().unwrap()), Ok(()), "{v}");
+        }
+        let err = validate_parallel_tool_calls(json!({"parallel_tool_calls": false}).as_object().unwrap()).unwrap_err();
+        assert_eq!((err.status, err.code, err.param.as_deref()), (400, "unsupported_value", Some("parallel_tool_calls")));
+        for bad in [json!("false"), json!(0), json!(1), json!({})] {
+            let err = validate_parallel_tool_calls(json!({"parallel_tool_calls": bad}).as_object().unwrap()).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("parallel_tool_calls")));
+        }
+    }
+
+    #[test]
+    fn parse_sampling_reports_exact_param() {
+        assert_eq!(parse_sampling(&json!({}), || 7), Ok(None));
+        assert_eq!(parse_sampling(&json!({"temperature": 0.7, "top_p": 0.9, "seed": 42}), || 7), Ok(Some((0.7, 0.9, 42))));
+        for (body, param) in [
+            (json!({"temperature": -0.1}), "temperature"),
+            (json!({"temperature": 2.1}), "temperature"),
+            (json!({"temperature": "1"}), "temperature"),
+            (json!({"top_p": -0.1}), "top_p"),
+            (json!({"top_p": 1.1}), "top_p"),
+            (json!({"top_p": "0.5"}), "top_p"),
+            (json!({"seed": 1.5}), "seed"),
+            (json!({"seed": "42"}), "seed"),
+        ] {
+            let err = parse_sampling(&body, || 7).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some(param)), "{body}");
+        }
+    }
+
+    #[test]
+    fn parse_top_k_reports_exact_param() {
+        assert_eq!(parse_top_k(&json!({})), Ok(0));
+        assert_eq!(parse_top_k(&json!({"top_k": null})), Ok(0));
+        assert_eq!(parse_top_k(&json!({"top_k": 0})), Ok(0));
+        assert_eq!(parse_top_k(&json!({"top_k": -1})), Ok(0));
+        assert_eq!(parse_top_k(&json!({"top_k": 20})), Ok(20));
+        assert_eq!(parse_top_k(&json!({"top_k": 20.0})), Ok(20));
+        for body in [json!({"top_k": 2.5}), json!({"top_k": -3}), json!({"top_k": "20"})] {
+            let err = parse_top_k(&body).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("top_k")), "{body}");
+        }
+    }
+
+    #[test]
+    fn parse_think_budget_validates_both_keys() {
+        assert_eq!(parse_think_budget(&json!({})), Ok(None));
+        assert_eq!(parse_think_budget(&json!({"thinking_token_budget": null, "thinking_budget": null})), Ok(None));
+        assert_eq!(parse_think_budget(&json!({"thinking_token_budget": 12})), Ok(Some(12)));
+        assert_eq!(parse_think_budget(&json!({"thinking_budget": 9})), Ok(Some(9)));
+        assert_eq!(parse_think_budget(&json!({"thinking_token_budget": 3, "thinking_budget": 9})), Ok(Some(3)));
+        assert_eq!(parse_think_budget(&json!({"thinking_token_budget": null, "thinking_budget": 9})), Ok(Some(9)));
+        for key in ["thinking_token_budget", "thinking_budget"] {
+            for bad in [json!(0), json!(-1), json!(2.5), json!("8"), json!(true)] {
+                let err = parse_think_budget(&json!({ key: bad })).unwrap_err();
+                assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some(key)), "{key}={bad}");
+            }
+        }
+    }
 }

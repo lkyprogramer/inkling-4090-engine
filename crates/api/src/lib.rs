@@ -599,30 +599,6 @@ fn thinking_alias(body: &Value, effort: Option<&Value>) -> std::result::Result<O
     }
 }
 
-/// `(temperature, top_p, seed)` of a request, None for greedy decoding (no temperature, or 0).
-fn sampling(body: &Value, default_seed: impl Fn() -> u64) -> std::result::Result<Option<(f32, f32, u64)>, String> {
-    let num = |k: &str| match body.get(k) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_f64().map(Some).ok_or(format!("{k} must be a number")),
-    };
-    let (t, top_p) = (num("temperature")?.unwrap_or(0.0), num("top_p")?.unwrap_or(1.0));
-    let seed = match body.get("seed") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().or_else(|| v.as_i64().map(|s| s as u64)).ok_or("seed must be an integer")?),
-    };
-    if !(0.0..=2.0).contains(&t) {
-        return Err(format!("temperature must be between 0 and 2, got {t}"));
-    }
-    if !(0.0..=1.0).contains(&top_p) {
-        return Err(format!("top_p must be between 0 and 1, got {top_p}"));
-    }
-    // Too small to sample from in f32: greedy, the limit of both.
-    if t < 1e-3 || top_p < 1e-6 {
-        return Ok(None);
-    }
-    Ok(Some((t as f32, (top_p as f32).min(1.0), seed.unwrap_or_else(default_seed))))
-}
-
 /// v3.0.464: `ASTRAL_Q4_DEFAULT_SAMPLING=1` (default off): Qwen4 chat requests without sampling fields use the release's.
 fn default_sampling() -> bool {
     astral_core::settings::var_os("ASTRAL_Q4_DEFAULT_SAMPLING").is_some_and(|v| v == "1")
@@ -633,36 +609,12 @@ fn default_think_budget() -> Option<usize> {
     astral_core::settings::var("ASTRAL_Q4_THINKING_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1)
 }
 
-/// v3.0.465: a Qwen4 request's thinking budget: `thinking_token_budget` (pi's and vLLM's name) or `thinking_budget`, else the
+/// v3.0.465: a Qwen4 request's thinking budget: `asked` (parsed from `thinking_token_budget` or `thinking_budget`), else the
 /// server's default; none when the prompt does not leave the reasoning open (it ends with `<think>`: an effort other than off).
-fn think_budget(q: &Qwen4Chat, body: &Value, prompt: &[u32]) -> std::result::Result<Option<engine::ThinkBudget>, String> {
-    let mut asked = None;
-    for k in ["thinking_token_budget", "thinking_budget"] {
-        match body.get(k) {
-            None | Some(Value::Null) => {}
-            Some(v) => {
-                asked = Some(v.as_u64().filter(|&n| n >= 1).ok_or(format!("{k} must be a positive integer, got {v}"))? as usize);
-                break;
-            }
-        }
-    }
+fn think_budget(q: &Qwen4Chat, asked: Option<usize>, prompt: &[u32]) -> std::result::Result<Option<engine::ThinkBudget>, String> {
     match asked.or_else(default_think_budget) {
         Some(budget) if prompt.last() == Some(&q.c.think_open) => Ok(Some(engine::ThinkBudget { budget, close: q.c.think_close, tool_open: q.c.tool_open, end: q.budget_end()? })),
         _ => Ok(None),
-    }
-}
-
-/// Q4-21 (audit F4): a request's `top_k` (absent, null, 0 or -1: off), applied before top_p when sampling; an integral
-/// number (20 or 20.0), refused otherwise.
-fn top_k(body: &Value) -> std::result::Result<u32, String> {
-    let v = match body.get("top_k") {
-        None | Some(Value::Null) => return Ok(0),
-        Some(v) => v,
-    };
-    match v.as_f64() {
-        Some(k) if k == -1.0 || k == 0.0 => Ok(0),
-        Some(k) if k >= 1.0 && k.fract() == 0.0 => Ok(if k >= f64::from(u32::MAX) { u32::MAX } else { k as u32 }),
-        _ => Err(format!("top_k must be a positive integer or -1, got {v}")),
     }
 }
 
@@ -936,25 +888,16 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     };
     let sbody = filled_body.as_ref().unwrap_or(body);
     let n = app.reserve_id();
-    let sampling = match sampling(sbody, || app.default_seed(n)) {
+    let sampling = match error::parse_sampling(sbody, || app.default_seed(n)) {
         Ok(s) => s,
-        Err(e) => {
-            let param = if e.starts_with("top_p") {
-                "top_p"
-            } else if e.starts_with("seed") {
-                "seed"
-            } else {
-                "temperature"
-            };
-            return ApiErr::bad(param, e).respond(stream, cors);
-        }
+        Err(e) => return e.respond(stream, cors),
     };
-    let top_k = match top_k(sbody) {
+    let top_k = match error::parse_top_k(sbody) {
         Ok(k) if k > 0 && sampling.is_some() && matches!(app.proto, Proto::Inkling(_)) => {
             return ApiErr::bad("top_k", "Inkling does not support top_k sampling".to_string()).respond(stream, cors);
         }
         Ok(k) => k,
-        Err(e) => return ApiErr::bad("top_k", e).respond(stream, cors),
+        Err(e) => return e.respond(stream, cors),
     };
     // Q4-21 (audit F6): a sampled Qwen4 request runs plain (no speculative rounds, so no room for them) unless
     // ASTRAL_Q4_SPEC_SAMPLE=1.
@@ -996,13 +939,16 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     // v3.0.465: the thinking budget of a Qwen4 chat request.
     let think = match &app.proto {
-        Proto::Qwen4(q) if chat_req => match think_budget(q, body, &prompt) {
-            Ok(t) => t,
-            Err(e) => {
-                let param = if e.starts_with("thinking_token_budget") { "thinking_token_budget" } else { "thinking_budget" };
-                return ApiErr::bad(param, e).respond(stream, cors);
+        Proto::Qwen4(q) if chat_req => {
+            let asked = match error::parse_think_budget(body) {
+                Ok(b) => b,
+                Err(e) => return e.respond(stream, cors),
+            };
+            match think_budget(q, asked, &prompt) {
+                Ok(t) => t,
+                Err(e) => return ApiErr::new(500, "server_error", None, e).respond(stream, cors),
             }
-        },
+        }
         _ => None,
     };
     // The request is read: nothing of it is held while it waits and runs.
@@ -1246,13 +1192,13 @@ mod tests {
     #[test]
     fn top_k_parses_integers_and_off() {
         // Q4-21 (audit F4): the model card's top_k 20 reaches the engine; -1 / 0 / absent are off; others are refused.
-        assert_eq!(super::top_k(&json!({"top_k": 20})), Ok(20));
-        assert_eq!(super::top_k(&json!({"top_k": 20.0})), Ok(20));
+        assert_eq!(crate::error::parse_top_k(&json!({"top_k": 20})), Ok(20));
+        assert_eq!(crate::error::parse_top_k(&json!({"top_k": 20.0})), Ok(20));
         for b in [json!({}), json!({"top_k": null}), json!({"top_k": 0}), json!({"top_k": -1})] {
-            assert_eq!(super::top_k(&b), Ok(0), "{b}");
+            assert_eq!(crate::error::parse_top_k(&b), Ok(0), "{b}");
         }
         for b in [json!({"top_k": 2.5}), json!({"top_k": -3}), json!({"top_k": "20"})] {
-            assert!(super::top_k(&b).is_err(), "{b}");
+            assert!(crate::error::parse_top_k(&b).is_err(), "{b}");
         }
     }
 
@@ -1263,7 +1209,8 @@ mod tests {
         assert!(super::token_ids(&[serde_json::json!(4294967297u64)]).is_err());
     }
 
-    use super::{budget, fit_budget, sampling, shown, stop_strings, thinking_alias};
+    use super::{budget, fit_budget, shown, stop_strings, thinking_alias};
+    use crate::error::{parse_sampling as sampling, parse_think_budget, parse_top_k};
     use serde_json::{json, Value};
 
     type JobInput = (Vec<u32>, usize);
@@ -1761,7 +1708,7 @@ mod tests {
     fn thinking_budget_from_the_request() {
         let q = crate::qwen4chat::toy();
         let open = [1, q.c.think_open];
-        let b = |body: Value, prompt: &[u32]| super::think_budget(&q, &body, prompt);
+        let b = |body: Value, prompt: &[u32]| parse_think_budget(&body).map_err(|e| e.message).and_then(|asked| super::think_budget(&q, asked, prompt));
         assert_eq!(b(json!({"thinking_token_budget": 8}), &open).unwrap().map(|t| t.budget), Some(8));
         assert_eq!(b(json!({"thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(5));
         assert_eq!(b(json!({"thinking_token_budget": 3, "thinking_budget": 5}), &open).unwrap().map(|t| t.budget), Some(3));
@@ -1781,7 +1728,7 @@ mod tests {
     fn release_sampling_fills_only_absent_fields() {
         let r = |b: Value| {
             let (f, n) = crate::responses::release_sampling(|k| b.get(k));
-            (sampling(&f, || 7).unwrap(), super::top_k(&f).unwrap(), n)
+            (sampling(&f, || 7).unwrap(), parse_top_k(&f).unwrap(), n)
         };
         // Nothing sent: the release's sampling (temperature 1.0, top_p 0.95, top_k 20).
         assert_eq!(r(json!({})), (Some((1.0, 0.95, 7)), 20, 3));

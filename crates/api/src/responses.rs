@@ -23,7 +23,7 @@
 
 use crate::chat::Part;
 use crate::engine::{Event, Job};
-use crate::error::{opt_bool, validate_model, validate_tool_choice, ApiErr, HINTS};
+use crate::error::{opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
@@ -152,8 +152,8 @@ struct Request {
     sampling: Option<(f32, f32, u64)>,
     top_k: u32,
     max_output: Option<usize>,
+    think_budget: Option<usize>,
     stream: bool,
-    parallel: bool,
     /// Echoed in the response object.
     instructions: Value,
 }
@@ -176,6 +176,8 @@ const READ: &[&str] = &[
     "seed",
     "cache_salt",
     "max_output_tokens",
+    "thinking_token_budget",
+    "thinking_budget",
     "previous_response_id",
     "background",
     "conversation",
@@ -250,20 +252,32 @@ impl Request {
             }
         }
         let stream = opt_bool(o, "stream", "stream", false)?;
-        let parallel = opt_bool(o, "parallel_tool_calls", "parallel_tool_calls", true)?;
+        validate_parallel_tool_calls(o)?;
         let effort = match o.get("reasoning").filter(|v| !v.is_null()) {
             None => None,
-            Some(r) => match r.get("effort") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(e)) => Some(e.clone()),
-                Some(v) => return Err(ApiErr::bad("reasoning.effort", format!("reasoning.effort must be a string, got {v}"))),
-            },
+            Some(r) => {
+                let r = r.as_object().ok_or_else(|| ApiErr::bad("reasoning", "reasoning must be an object"))?;
+                match r.get("summary") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) if s == "auto" => {}
+                    Some(Value::String(s)) => {
+                        return Err(ApiErr::unsupported("reasoning.summary", format!("reasoning.summary {s:?} is not supported (auto or null only)")));
+                    }
+                    Some(v) => return Err(ApiErr::bad("reasoning.summary", format!("reasoning.summary must be a string, got {v}"))),
+                }
+                match r.get("effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(e)) => Some(e.clone()),
+                    Some(v) => return Err(ApiErr::bad("reasoning.effort", format!("reasoning.effort must be a string, got {v}"))),
+                }
+            }
         };
         let opt = Options::from_body(&json!({ "reasoning_effort": effort })).map_err(|e| ApiErr::unsupported("reasoning.effort", e))?;
         // Sampling: the request's fields, else the release's.
         let (s, _) = release_sampling(|k| o.get(k));
-        let sampling = crate::sampling(&s, default_seed).map_err(|e| ApiErr::bad("temperature", e))?;
-        let top_k = crate::top_k(&s).map_err(|e| ApiErr::bad("top_k", e))?;
+        let sampling = parse_sampling(&s, default_seed)?;
+        let top_k = parse_top_k(&s)?;
+        let think_budget = parse_think_budget(body)?;
         let max_output = match o.get("max_output_tokens") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().filter(|&m| m >= 1).ok_or_else(|| ApiErr::bad("max_output_tokens", format!("max_output_tokens must be a positive integer, got {v}")))? as usize),
@@ -284,8 +298,8 @@ impl Request {
             sampling,
             top_k,
             max_output,
+            think_budget,
             stream,
-            parallel,
             instructions: instructions.map_or(Value::Null, |s| json!(s)),
         })
     }
@@ -327,7 +341,7 @@ fn echo_tools(tools: Option<&Value>) -> Value {
         Value::Object(o.iter().filter_map(keep).collect())
     }
     match tools {
-        None => json!([]),
+        None | Some(Value::Null) => json!([]),
         Some(Value::Array(a)) => Value::Array(a.iter().map(echo).collect()),
         Some(_) => Value::Null,
     }
@@ -798,10 +812,10 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let trace = app.engine.request_trace(app.boot, &id);
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
-    // v3.0.465: the server's default thinking budget (ASTRAL_Q4_THINKING_BUDGET).
-    let think = match crate::think_budget(q, &Value::Null, &prompt) {
+    // v3.0.465: the request's thinking budget, else the server's default (ASTRAL_Q4_THINKING_BUDGET).
+    let think = match crate::think_budget(q, req.think_budget, &prompt) {
         Ok(t) => t,
-        Err(e) => return ApiErr::bad("input", e).respond(stream, cors),
+        Err(e) => return ApiErr::new(500, "server_error", None, e).respond(stream, cors),
     };
     let job = Job {
         prompt: prompt.clone(),
@@ -833,7 +847,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     let base = json!({
         "id": id, "object": "response", "created_at": created, "status": "in_progress", "background": false, "error": null,
         "incomplete_details": null, "instructions": req.instructions, "max_output_tokens": max_tokens, "model": app.model,
-        "output": [], "parallel_tool_calls": req.parallel, "previous_response_id": null,
+        "output": [], "parallel_tool_calls": true, "previous_response_id": null,
         "reasoning": { "effort": req.effort, "summary": null }, "store": false, "temperature": t, "top_p": p,
         "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echoed, "truncation": "disabled",
         "usage": null, "metadata": {},
@@ -958,9 +972,6 @@ fn run(app: &App, out: &mut Output<'_>, req: &Request, rx: mpsc::Receiver<Event>
             return fail(out, &pending, "invalid_tool_call", format!("the answer calls {model_name:?}, which is not one of the request's tools"));
         };
         named.push((c["id"].as_str().unwrap_or_default().to_string(), ns.clone(), name.clone(), f["arguments"].as_str().unwrap_or("{}").to_string()));
-    }
-    if !req.parallel && named.len() > 1 {
-        return fail(out, &pending, "invalid_tool_call", format!("the answer makes {} tool calls but parallel_tool_calls is false", named.len()));
     }
     out.close_reasoning("completed");
     out.close_message("completed");
@@ -1126,7 +1137,7 @@ mod tests {
         let opt = Options { effort: Effort::XHigh, preserve_thinking: true };
         assert_eq!(q.render(&req.messages, Some(&req.tools), req.opt).unwrap(), q.render(&chat_messages, Some(&chat_tools), opt).unwrap());
         assert_eq!(req.sampling.map(|(t, p, _)| (t, p)), Some((1.0, 0.95)));
-        assert_eq!((req.top_k, req.stream, req.parallel, req.max_output), (20, true, true, None));
+        assert_eq!((req.top_k, req.stream, req.max_output, req.think_budget), (20, true, None, None));
         assert_eq!(req.names.by_model["goals__create_goal"], (Some("goals".to_string()), "create_goal".to_string()));
         assert_eq!(req.names.by_model["plain"], (None, "plain".to_string()));
     }
@@ -1147,9 +1158,21 @@ mod tests {
             (with("previous_response_id", json!("resp_1")), 400, "previous_response_id"),
             (with("background", json!(true)), 400, "background"),
             (with("tool_choice", json!("required")), 400, "tool_choice"),
+            (with("parallel_tool_calls", json!(false)), 400, "parallel_tool_calls"),
+            (with("parallel_tool_calls", json!("false")), 400, "parallel_tool_calls"),
             (with("text", json!({"format": {"type": "json_schema"}})), 400, "text.format"),
             (with("include", json!(["message.output_text.logprobs"])), 400, "include"),
+            (with("reasoning", json!("high")), 400, "reasoning"),
+            (with("reasoning", json!(123)), 400, "reasoning"),
             (with("reasoning", json!({"effort": "medium"})), 400, "reasoning.effort"),
+            (with("reasoning", json!({"summary": 123})), 400, "reasoning.summary"),
+            (with("reasoning", json!({"summary": "detailed"})), 400, "reasoning.summary"),
+            (with("temperature", json!(3)), 400, "temperature"),
+            (with("top_p", json!(1.5)), 400, "top_p"),
+            (with("seed", json!("abc")), 400, "seed"),
+            (with("top_k", json!(2.5)), 400, "top_k"),
+            (with("thinking_token_budget", json!(0)), 400, "thinking_token_budget"),
+            (with("thinking_budget", json!("8")), 400, "thinking_budget"),
             (with("tools", json!([{"type": "web_search"}])), 400, "tools[0].type"),
             (with("tools", json!([{"type": "function", "name": "a__b"}, {"type": "namespace", "name": "a", "tools": [{"type": "function", "name": "b"}]}])), 400, "tools[1].tools[0]"),
             (with("tools", json!([{"type": "function", "name": "bad name"}])), 400, "tools[0]"),
@@ -1166,9 +1189,17 @@ mod tests {
             let e = Request::parse(&body, "qwen4", || 1).err().unwrap_or_else(|| panic!("accepted {body}"));
             assert_eq!((e.status, e.param.as_deref()), (status, Some(param)), "{body}: {e:?}");
         }
+        // Check exact error codes for reasoning.summary and parallel_tool_calls.
+        assert_eq!(Request::parse(&with("parallel_tool_calls", json!(false)), "qwen4", || 1).err().unwrap().code, "unsupported_value");
+        assert_eq!(Request::parse(&with("parallel_tool_calls", json!("false")), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!("high")), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!({"summary": 123})), "qwen4", || 1).err().unwrap().code, "invalid_value");
+        assert_eq!(Request::parse(&with("reasoning", json!({"summary": "detailed"})), "qwen4", || 1).err().unwrap().code, "unsupported_value");
+        assert!(Request::parse(&with("reasoning", json!({"summary": "auto"})), "qwen4", || 1).is_ok());
+        assert!(Request::parse(&with("reasoning", json!({"summary": null})), "qwen4", || 1).is_ok());
         // The request's own settings win over the release's sampling and the cap.
-        let r = Request::parse(&json!({"model": "qwen4", "input": "hi", "temperature": 0, "max_output_tokens": 9, "parallel_tool_calls": false}), "qwen4", || 1).unwrap();
-        assert_eq!((r.sampling, r.max_output, r.parallel), (None, Some(9), false));
+        let r = Request::parse(&json!({"model": "qwen4", "input": "hi", "temperature": 0, "max_output_tokens": 9, "thinking_token_budget": 12}), "qwen4", || 1).unwrap();
+        assert_eq!((r.sampling, r.max_output, r.think_budget), (None, Some(9), Some(12)));
     }
 
     #[test]
@@ -1233,7 +1264,7 @@ mod tests {
         junk["tools"] = json!(["junk"]);
         let ns = json!([{"type": "namespace", "name": "n", "description": "e", "tools": [junk], "parameters": "junk", "strict": "junk"}, junk]);
         assert_eq!(echo_tools(Some(&ns)), json!([{"type": "namespace", "name": "n", "description": "e", "tools": [f]}, f]));
-        assert_eq!((echo_tools(None), echo_tools(Some(&Value::Null))), (json!([]), Value::Null));
+        assert_eq!((echo_tools(None), echo_tools(Some(&Value::Null))), (json!([]), json!([])));
     }
 
     #[test]
@@ -1464,7 +1495,6 @@ mod tests {
         for (name, tokens, extra) in [
             ("unknown tool", [text("p"), vec![c.think_close], call("g")].concat(), json!({})),
             ("no function name", [text("p"), vec![c.think_close, c.tool_open], text("\nplain\n"), vec![c.tool_close]].concat(), json!({})),
-            ("two calls, not parallel", [text("p"), vec![c.think_close], call("f"), call("f")].concat(), json!({"parallel_tool_calls": false})),
         ] {
             let mut body = json!({"model": "qwen4", "input": "go", "tools": tools, "stream": true});
             body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1583,5 +1613,57 @@ mod tests {
         assert!(in_progress >= 2, "expected initial + keepalive response.in_progress events: {evs:?}");
         assert_eq!(deltas(&evs, "response.output_text.delta"), "ok");
         assert_eq!(evs.last().unwrap()["type"], "response.completed");
+    }
+
+    #[test]
+    fn parallel_tool_calls_false_is_rejected_before_generation() {
+        for stream in [false, true] {
+            let body = json!({"model": "qwen4", "input": "hi", "stream": stream, "parallel_tool_calls": false});
+            let (a, jobs) = app(None);
+            let (status, wire, job) = exchange(a, jobs, &post(&body), vec![], "stop");
+            assert!(status.contains(" 400 ") && job.is_none(), "{status} {wire}");
+            let error = &serde_json::from_str::<Value>(&wire).unwrap()["error"];
+            assert_eq!(error["code"], "unsupported_value");
+            assert_eq!(error["param"], "parallel_tool_calls");
+        }
+    }
+
+    #[test]
+    fn null_tools_echoes_empty_array_in_response() {
+        let c = toy().c;
+        let tokens = [vec![c.think_close], text("ok")].concat();
+        let (a, jobs) = app(None);
+        let (status, wire, _) = exchange(a, jobs, &post(&json!({"model": "qwen4", "input": "hi", "tools": null})), tokens, "stop");
+        assert!(status.ends_with("200 OK"), "{status} {wire}");
+        let resp: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(resp["tools"], json!([]));
+        assert_eq!(resp["parallel_tool_calls"], json!(true));
+    }
+
+    #[test]
+    fn responses_honors_and_validates_thinking_budget() {
+        for key in ["thinking_token_budget", "thinking_budget"] {
+            assert_eq!(unknown_fields(json!({"model": "qwen4", "input": "hi", key: 7}).as_object().unwrap()), None);
+
+            // Valid per-request budget reaches Job.think.
+            let (a, jobs) = app(None);
+            let body = json!({"model": "qwen4", "input": "hi", key: 7}).to_string();
+            std::thread::scope(|scope| {
+                let req = scope.spawn(|| crate::tests::post(&a, "/v1/responses", &body));
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+                assert_eq!(job.think.as_ref().map(|t| t.budget), Some(7));
+                job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+                let wire = req.join().unwrap();
+                assert!(wire.starts_with("HTTP/1.1 200 OK"), "{wire}");
+            });
+
+            // Invalid per-request budget returns 400 invalid_value with exact param and submits no job.
+            let (a, jobs) = app(None);
+            let (status, wire, job) = exchange(a, jobs, &post(&json!({"model": "qwen4", "input": "hi", key: 0})), vec![], "stop");
+            assert!(status.contains(" 400 ") && job.is_none(), "{status} {wire}");
+            let error = &serde_json::from_str::<Value>(&wire).unwrap()["error"];
+            assert_eq!(error["code"], "invalid_value");
+            assert_eq!(error["param"], key);
+        }
     }
 }
