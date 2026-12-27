@@ -1271,7 +1271,7 @@ impl Session {
         self.ops.gemv.moe_group()
     }
 
-    /// Q4-14c: whether launches of more than 8 tokens (prefill) sort the routed slots by expert ([`Gemv::set_moe_sort`];
+    /// Q4-14c: whether launches of more than 8 tokens (prefill) sort the routed slots by expert ([`Gemv::moe_sort`];
     /// `ASTRAL_MOE_SORT`, default on). Only the time changes.
     pub fn moe_sort(&self) -> bool {
         self.ops.gemv.moe_sort()

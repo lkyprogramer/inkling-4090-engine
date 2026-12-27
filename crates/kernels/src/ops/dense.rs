@@ -374,19 +374,6 @@ impl Gemv {
         Ok(())
     }
 
-    /// Q4-21 diagnostic: `blocks` blocks of 8 warps, each running 8 chains of `iters` mma.sync of `mode` (0 s8 m16n8k32, 1 f16
-    /// m16n8k16 f32 sums, 2 f16 sums, 3 e4m3 m16n8k32 f32 sums); `out` holds `blocks` x 256 floats.
-    pub fn bench_mma(&self, stream: &Stream, mode: u32, iters: u32, blocks: u32, out: &mut impl DevMut<f32>) -> Result<()> {
-        if mode > 3 || out.dlen() < blocks as usize * 256 {
-            return Err(invalid(format!("bench mma: mode {mode}, out {} for {blocks} blocks", out.dlen())));
-        }
-        let (mut md, mut it, mut po) = (mode, iters, out.dptr());
-        let mut p = [param(&mut md), param(&mut it), param(&mut po)];
-        let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match astral_bench_mma; out holds one float per thread.
-        unsafe { self.bench_mma_fn.launch(cfg, stream, &mut p) }
-    }
-
     /// L4 (v3.0.435): the bytes each stream's six-bit unpack workspace starts with (the largest six-bit matrix's n k), so that a
     /// first prefill does not grow it (a growth waits for the stream to drain).
     pub fn reserve_q6_workspace(&self, bytes: usize) {

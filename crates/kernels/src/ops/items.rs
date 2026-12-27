@@ -488,14 +488,10 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
-    /// K22-N2: whether any of [`Gemv::launch_mma4`], [`Gemv::launch_mma4_situ`] (NVFP4) and [`Gemv::launch_q8_mma4`]
+    /// K22-N2: switches whether [`Gemv::launch_mma4`], [`Gemv::launch_mma4_situ`] (NVFP4) and [`Gemv::launch_q8_mma4`]
     /// (Q8_0) accumulate each 64-wide K stage in f16 (added to the f32 accumulator once per stage). Lossy; set from
-    /// `ASTRAL_F16ACC` when the `Gemv` is made (`1` both families, `fp4` or `q8` one, K22-N2b), off by default.
-    pub fn f16acc(&self) -> bool {
-        self.f16acc || self.f16acc_q8 || self.f16acc_fp4_32
-    }
-
-    /// K22-N2: switches [`Gemv::f16acc`] (the self-test runs both forms on the same inputs).
+    /// `ASTRAL_F16ACC` when the `Gemv` is made (`1` both families, `fp4` or `q8` one, K22-N2b), off by default (the
+    /// self-test runs both forms on the same inputs).
     pub fn set_f16acc(&mut self, on: bool) {
         self.f16acc = on;
         self.f16acc_q8 = on;
