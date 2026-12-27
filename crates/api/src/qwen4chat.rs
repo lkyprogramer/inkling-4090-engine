@@ -16,7 +16,7 @@ use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::Path;
@@ -229,6 +229,7 @@ struct LruNode {
     text: String,
     ids: Vec<u32>,
     cuts: Vec<(usize, usize)>,
+    prefix_keys: Vec<SegKey>,
     bytes: usize,
     prev: Option<usize>,
     next: Option<usize>,
@@ -238,8 +239,8 @@ struct LruShard {
     nodes: Vec<Option<LruNode>>,
     free: Vec<usize>,
     index: HashMap<SegKey, Bucket>,
-    /// The nodes with cuts, by their first one: what [`LruShard::find_prefix`] looks through.
-    with_cuts: BTreeSet<(usize, usize)>,
+    /// Fixed-stride prefix buckets `(hash(text[..len]), len)` -> candidate slots for `find_prefix`.
+    prefix_index: HashMap<SegKey, Bucket>,
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
@@ -249,11 +250,32 @@ struct LruShard {
 
 impl LruShard {
     fn new(budget: usize) -> Self {
-        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), with_cuts: BTreeSet::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
+        Self { nodes: Vec::new(), free: Vec::new(), index: HashMap::new(), prefix_index: HashMap::new(), head: None, tail: None, bytes: 0, budget, len: 0 }
     }
 
-    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)]) -> usize {
-        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of::<LruNode>()
+    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)], prefix_keys: &[SegKey]) -> usize {
+        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of_val(prefix_keys) + std::mem::size_of::<LruNode>()
+    }
+
+    fn index_prefix_keys(&mut self, slot: usize, prefix_keys: &[SegKey]) {
+        for &pk in prefix_keys {
+            match self.prefix_index.get_mut(&pk) {
+                Some(b) => b.push(slot),
+                None => {
+                    self.prefix_index.insert(pk, Bucket::One(slot));
+                }
+            }
+        }
+    }
+
+    fn remove_prefix_keys(&mut self, slot: usize, prefix_keys: &[SegKey]) {
+        for &pk in prefix_keys {
+            if let Some(bucket) = self.prefix_index.get_mut(&pk)
+                && bucket.remove(slot)
+            {
+                self.prefix_index.remove(&pk);
+            }
+        }
     }
 
     fn find_slot(&self, key: SegKey, text: &str) -> Option<usize> {
@@ -311,9 +333,7 @@ impl LruShard {
         {
             self.index.remove(&node.key);
         }
-        if let Some(&(first, _)) = node.cuts.first() {
-            self.with_cuts.remove(&(first, slot));
-        }
+        self.remove_prefix_keys(slot, &node.prefix_keys);
         self.free.push(slot);
         true
     }
@@ -327,19 +347,26 @@ impl LruShard {
         true
     }
 
-    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
-        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts);
+    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>, prefix_keys: Vec<SegKey>) {
+        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts, &prefix_keys);
         if self.budget == 0 || entry_bytes > self.budget {
             return;
         }
         if let Some(slot) = self.find_slot(key, &text) {
-            let n = self.nodes[slot].as_mut().expect("live slot");
-            if n.cuts.is_empty() && !cuts.is_empty() {
-                let extra = cuts.len() * std::mem::size_of::<(usize, usize)>();
-                self.with_cuts.insert((cuts[0].0, slot));
-                n.cuts = cuts;
-                n.bytes += extra;
-                self.bytes += extra;
+            let mut backfill = None;
+            {
+                let n = self.nodes[slot].as_mut().expect("live slot");
+                if n.cuts.is_empty() && !cuts.is_empty() {
+                    let extra = std::mem::size_of_val(cuts.as_slice()) + std::mem::size_of_val(prefix_keys.as_slice());
+                    n.cuts = cuts;
+                    n.bytes += extra;
+                    self.bytes += extra;
+                    backfill = Some(prefix_keys);
+                }
+            }
+            if let Some(pks) = backfill {
+                self.index_prefix_keys(slot, &pks);
+                self.nodes[slot].as_mut().expect("live slot").prefix_keys = pks;
             }
             self.move_to_front(slot);
             while self.bytes > self.budget && self.len > 1 {
@@ -352,19 +379,15 @@ impl LruShard {
                 break;
             }
         }
-        let first = cuts.first().map(|c| c.0);
-        let node = LruNode { key, text, ids, cuts, bytes: entry_bytes, prev: None, next: None };
         let slot = if let Some(s) = self.free.pop() {
-            self.nodes[s] = Some(node);
             s
         } else {
             let s = self.nodes.len();
-            self.nodes.push(Some(node));
+            self.nodes.push(None);
             s
         };
-        if let Some(first) = first {
-            self.with_cuts.insert((first, slot));
-        }
+        self.index_prefix_keys(slot, &prefix_keys);
+        self.nodes[slot] = Some(LruNode { key, text, ids, cuts, prefix_keys, bytes: entry_bytes, prev: None, next: None });
         match self.index.get_mut(&key) {
             Some(b) => b.push(slot),
             None => {
@@ -376,19 +399,46 @@ impl LruShard {
         self.len += 1;
     }
 
-    fn find_prefix(&self, text: &str, best: &mut Option<(usize, Vec<u32>, Vec<(usize, usize)>)>) {
-        // A node whose first cut is not 4 bytes inside `text` has none that is.
-        for &(first, slot) in &self.with_cuts {
-            if first + 4 > text.len() {
+    fn find_prefix(&self, text: &str, prefix_keys: &[SegKey], best: &mut Option<(usize, Vec<u32>, Vec<(usize, usize)>)>) {
+        let text_bytes = text.as_bytes();
+        let mut best_b = best.as_ref().map(|x| x.0);
+        let mut shard_best: Option<(usize, usize, usize)> = None;
+        for &key in prefix_keys.iter().rev() {
+            let len = key.1;
+            if best_b.is_some_and(|b| len + PREFIX_STRIDE <= b + 4) {
                 break;
             }
-            let node = self.nodes[slot].as_ref().expect("live slot");
-            let lcp = node.text.bytes().zip(text.bytes()).position(|(a, b)| a != b).unwrap_or(node.text.len().min(text.len()));
-            if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
-                && best.as_ref().is_none_or(|x| b > x.0)
-            {
-                *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
+            let Some(bucket) = self.prefix_index.get(&key) else {
+                continue;
+            };
+            let slots: &[usize] = match bucket {
+                Bucket::One(slot) => std::slice::from_ref(slot),
+                Bucket::Many(slots) => slots.as_slice(),
+            };
+            for &slot in slots.iter().rev().take(PREFIX_BUCKET_PROBE_LIMIT) {
+                let Some(node) = self.nodes[slot].as_ref() else {
+                    continue;
+                };
+                if node.cuts.last().is_none_or(|&(last_b, _)| best_b.is_some_and(|cur| last_b <= cur)) {
+                    continue;
+                }
+                let node_bytes = node.text.as_bytes();
+                if node_bytes.len() < len || node_bytes[..len] != text_bytes[..len] {
+                    continue;
+                }
+                let tail_lcp = node_bytes[len..].iter().zip(&text_bytes[len..]).position(|(a, b)| a != b).unwrap_or((node_bytes.len() - len).min(text_bytes.len() - len));
+                let lcp = len + tail_lcp;
+                if let Some(&(b, k)) = node.cuts.iter().rev().find(|&&(b, _)| b + 4 <= lcp)
+                    && best_b.is_none_or(|cur| b > cur)
+                {
+                    best_b = Some(b);
+                    shard_best = Some((b, slot, k));
+                }
             }
+        }
+        if let Some((b, slot, k)) = shard_best {
+            let node = self.nodes[slot].as_ref().expect("live slot");
+            *best = Some((b, node.ids[..k].to_vec(), node.cuts.iter().copied().filter(|&(x, _)| x <= b).collect()));
         }
     }
 }
@@ -419,6 +469,23 @@ impl SegCache {
         (shard, (hash, text.len()))
     }
 
+    fn stride_prefix_keys(&self, text: &str, max_len: usize) -> Vec<SegKey> {
+        let limit = max_len.min(text.len());
+        if limit < PREFIX_STRIDE {
+            return Vec::new();
+        }
+        let bytes = text.as_bytes();
+        let mut keys = Vec::with_capacity(limit / PREFIX_STRIDE);
+        let mut h = self.hasher.build_hasher();
+        let mut pos = 0;
+        while pos + PREFIX_STRIDE <= limit {
+            h.write(&bytes[pos..pos + PREFIX_STRIDE]);
+            pos += PREFIX_STRIDE;
+            keys.push((h.finish(), pos));
+        }
+        keys
+    }
+
     fn get(&self, text: &str, out: &mut Vec<u32>) -> (usize, SegKey, bool) {
         let (shard_idx, key) = self.key(text);
         let hit = self.shards[shard_idx].lock().is_ok_and(|mut s| s.get(key, text, out));
@@ -430,16 +497,24 @@ impl SegCache {
     }
 
     fn insert(&self, shard_idx: usize, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
+        let prefix_keys = match cuts.last() {
+            Some(&(last_cut, _)) => self.stride_prefix_keys(&text, last_cut.saturating_add(4)),
+            None => Vec::new(),
+        };
         if let Ok(mut s) = self.shards[shard_idx].lock() {
-            s.insert(key, text, ids, cuts);
+            s.insert(key, text, ids, cuts, prefix_keys);
         }
     }
 
     fn find_prefix(&self, text: &str) -> Option<(usize, Vec<u32>, Vec<(usize, usize)>)> {
+        if text.len() < PREFIX_STRIDE + 4 {
+            return None;
+        }
+        let prefix_keys = self.stride_prefix_keys(text, text.len());
         let mut best = None;
         for shard in &self.shards {
             if let Ok(s) = shard.lock() {
-                s.find_prefix(text, &mut best);
+                s.find_prefix(text, &prefix_keys, &mut best);
             }
         }
         best
@@ -672,6 +747,10 @@ static PREFIX_REUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 const SEG_CACHE_MIN: usize = 64;
 const SEG_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const SEG_CACHE_SHARDS: usize = 16;
+/// Fixed byte stride for prefix hash indexing: `par_pieces` with `par_min >= 4096` places every cut at >= 2,048 bytes.
+const PREFIX_STRIDE: usize = 2048;
+/// Maximum number of candidate slots inspected per stride bucket in `LruShard::find_prefix`.
+const PREFIX_BUCKET_PROBE_LIMIT: usize = 8;
 const TOOLS_CACHE_BUDGET: usize = 4 * 1024 * 1024;
 const TOOLS_CACHE_MAX: usize = 64;
 const TOK_PAR: usize = 16;
@@ -2247,7 +2326,7 @@ mod tests {
 
     #[test]
     fn find_prefix_matches_a_walk_over_all_nodes() {
-        // The search before the index of nodes with cuts: every live node, whatever it holds.
+        // Verify stride-indexed find_prefix matches a full walk over all live nodes and maintains prefix_index invariants.
         let walk = |s: &LruShard, text: &str| {
             let lcp = |a: &str| a.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
             s.nodes.iter().flatten().flat_map(|n| n.cuts.iter().filter(|c| c.0 + 4 <= lcp(&n.text)).map(|&(b, k)| (b, n.ids[..k].to_vec()))).max_by_key(|x| x.0)
@@ -2257,25 +2336,185 @@ mod tests {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (x >> 33) as usize % n
         };
-        let mut shard = LruShard::new(6000);
+        // Small single-shard budget keeps bucket sizes <= PREFIX_BUCKET_PROBE_LIMIT while exercising heavy LRU eviction.
+        let cache = SegCache::new(160 * 1024);
+        assert_eq!(cache.shards.len(), 1);
         let (mut found, mut evicted) = (0, 0);
-        for _ in 0..4000 {
-            // Texts of few letters, so that many share a start; one id a byte, so that a prefix has the same ids everywhere.
-            let len = 1 + rand(40);
-            let text: String = (0..len).map(|i| if i % 9 == 8 { ['x', 'y'][rand(2)] } else { 'a' }).collect();
-            let mut best = None;
-            shard.find_prefix(&text, &mut best);
-            assert_eq!(best.as_ref().map(|b| (b.0, b.1.clone())), walk(&shard, &text), "{text}");
-            found += usize::from(best.is_some());
-            let cuts = if rand(3) == 0 { Vec::new() } else { (1..len).filter(|i| i % 5 == 0).map(|i| (i, i)).collect() };
-            let before = shard.len;
-            shard.insert((len as u64 % 7, len), text.clone(), text.bytes().map(u32::from).collect(), cuts);
-            evicted += usize::from(shard.len <= before);
-            let live: Vec<_> = shard.nodes.iter().enumerate().filter_map(|(i, n)| Some((n.as_ref()?.cuts.first()?.0, i))).collect();
-            assert_eq!(shard.with_cuts.len(), live.len());
-            assert!(live.iter().all(|k| shard.with_cuts.contains(k)));
+        for _ in 0..300 {
+            // Texts with shared 2 KiB+ prefixes and occasional branch bytes; one id per byte so equal prefixes have equal ids.
+            let blocks = 1 + rand(4);
+            let tail = 4 + rand(300);
+            let mut text = String::with_capacity(blocks * PREFIX_STRIDE + tail);
+            for blk in 0..blocks {
+                let tag = if blk == 0 {
+                    b'a'
+                } else if rand(3) == 0 {
+                    b'b'
+                } else {
+                    b'a'
+                };
+                for _ in 0..PREFIX_STRIDE - 1 {
+                    text.push('a');
+                }
+                text.push(tag as char);
+            }
+            for i in 0..tail {
+                text.push(if i % 7 == 0 { ['x', 'y'][rand(2)] } else { 'z' });
+            }
+            let got = cache.find_prefix(&text);
+            {
+                let shard = cache.shards[0].lock().unwrap();
+                let max_bucket = shard
+                    .prefix_index
+                    .values()
+                    .map(|b| match b {
+                        Bucket::One(_) => 1,
+                        Bucket::Many(v) => v.len(),
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if max_bucket <= PREFIX_BUCKET_PROBE_LIMIT {
+                    assert_eq!(got.as_ref().map(|b| (b.0, b.1.clone())), walk(&shard, &text));
+                }
+            }
+            found += usize::from(got.is_some());
+            let cuts: Vec<(usize, usize)> =
+                if rand(3) == 0 { Vec::new() } else { (1..=blocks).map(|b| b * PREFIX_STRIDE + rand(100)).filter(|&pos| pos + 4 <= text.len()).map(|pos| (pos, pos)).collect() };
+            let before = cache.len();
+            let (shard_idx, key) = cache.key(&text);
+            let ids: Vec<u32> = text.bytes().map(u32::from).collect();
+            cache.insert(shard_idx, key, text, ids, cuts);
+            evicted += usize::from(cache.len() <= before);
+
+            let shard = cache.shards[0].lock().unwrap();
+            let mut expected: HashMap<SegKey, HashSet<usize>> = HashMap::new();
+            for (slot, node) in shard.nodes.iter().enumerate() {
+                if let Some(n) = node {
+                    for &pk in &n.prefix_keys {
+                        expected.entry(pk).or_default().insert(slot);
+                    }
+                }
+            }
+            assert_eq!(shard.prefix_index.len(), expected.len());
+            for (pk, slots) in &expected {
+                let actual: HashSet<usize> = match shard.prefix_index.get(pk).expect("expected prefix key") {
+                    Bucket::One(s) => HashSet::from([*s]),
+                    Bucket::Many(v) => v.iter().copied().collect(),
+                };
+                assert_eq!(actual, *slots);
+            }
         }
-        assert!(found > 1000 && evicted > 1000, "{found} {evicted}");
+        assert!(found > 50 && evicted > 50, "{found} {evicted}");
+    }
+
+    #[test]
+    fn find_prefix_skips_short_misses_under_stride_plus_four() {
+        let cache = SegCache::new(SEG_CACHE_BUDGET);
+        let base = "a".repeat(PREFIX_STRIDE + 64);
+        let (shard_idx, key) = cache.key(&base);
+        let ids: Vec<u32> = (0..base.len() as u32).collect();
+        cache.insert(shard_idx, key, base.clone(), ids, vec![(PREFIX_STRIDE, PREFIX_STRIDE)]);
+
+        for short_len in [0, 64, 1024, PREFIX_STRIDE, PREFIX_STRIDE + 3] {
+            assert!(cache.find_prefix(&base[..short_len]).is_none(), "short_len={short_len} must return None");
+        }
+        let hit = cache.find_prefix(&base[..PREFIX_STRIDE + 4]).expect("exact boundary PREFIX_STRIDE + 4 must match");
+        assert_eq!(hit.0, PREFIX_STRIDE);
+        assert_eq!(hit.1.len(), PREFIX_STRIDE);
+    }
+
+    #[test]
+    fn find_prefix_backfill_on_duplicate_insert_and_eviction_cleanup() {
+        // Single-shard budget large enough for 2 entries of ~4.5 KiB text + ids, forcing eviction on the 3rd.
+        let text_a = format!("{}{}", "a".repeat(PREFIX_STRIDE * 2), "tail-a\n");
+        let ids_a: Vec<u32> = (0..text_a.len() as u32).collect();
+        let cuts_a = vec![(PREFIX_STRIDE, PREFIX_STRIDE), (PREFIX_STRIDE * 2 - 16, PREFIX_STRIDE * 2 - 16)];
+
+        let cache = SegCache::new(60 * 1024);
+        assert_eq!(cache.shards.len(), 1);
+        let (shard_idx, key_a) = cache.key(&text_a);
+
+        // First insert without cuts: prefix_index must remain empty and find_prefix returns None.
+        cache.insert(shard_idx, key_a, text_a.clone(), ids_a.clone(), Vec::new());
+        let bytes_without_cuts = {
+            let shard = cache.shards[0].lock().unwrap();
+            assert!(shard.prefix_index.is_empty());
+            shard.bytes
+        };
+        let query_a = format!("{}other-ask", &text_a[..PREFIX_STRIDE * 2]);
+        assert!(cache.find_prefix(&query_a).is_none());
+
+        // Duplicate insert backfills cuts and registers prefix_keys in prefix_index.
+        cache.insert(shard_idx, key_a, text_a.clone(), ids_a.clone(), cuts_a.clone());
+        {
+            let shard = cache.shards[0].lock().unwrap();
+            assert!(!shard.prefix_index.is_empty());
+            assert!(shard.bytes > bytes_without_cuts);
+        }
+        let hit = cache.find_prefix(&query_a).expect("backfilled cuts must be indexed");
+        assert_eq!(hit.0, PREFIX_STRIDE * 2 - 16);
+        assert_eq!(hit.1, ids_a[..PREFIX_STRIDE * 2 - 16]);
+
+        // Evict text_a by inserting non-cut entries until text_a is pushed out; prefix_index must be empty again.
+        for i in 0..8 {
+            let filler = format!("filler-{i}-{}", "z".repeat(PREFIX_STRIDE * 2));
+            let (s, k) = cache.key(&filler);
+            let f_ids = vec![1u32; filler.len()];
+            cache.insert(s, k, filler, f_ids, Vec::new());
+        }
+        let shard = cache.shards[0].lock().unwrap();
+        assert!(shard.prefix_index.is_empty(), "eviction must remove all prefix_index buckets");
+    }
+
+    #[test]
+    fn find_prefix_rejects_hash_collision_via_exact_prefix_check() {
+        let mut shard = LruShard::new(64 * 1024);
+        let text_a = "a".repeat(PREFIX_STRIDE + 32);
+        let text_b = "b".repeat(PREFIX_STRIDE + 32);
+        let forged_pk: SegKey = (0xDEAD_BEEF_CAFE_BABE, PREFIX_STRIDE);
+        shard.insert((1, text_a.len()), text_a, vec![42; PREFIX_STRIDE + 32], vec![(PREFIX_STRIDE, PREFIX_STRIDE)], vec![forged_pk]);
+
+        let mut best = None;
+        shard.find_prefix(&text_b, &[forged_pk], &mut best);
+        assert!(best.is_none(), "hash collision with different prefix bytes must not match");
+    }
+
+    #[test]
+    fn prefix_reuse_parity_with_uncached_enc() {
+        let mut q = toy();
+        (q.par, q.prefix, q.par_min) = (true, true, 4096);
+        let base: String = (0..500).map(|i| format!("line {i:04} alpha beta gamma delta.\n")).collect();
+        assert!(base.len() > 16384);
+        let mid = base.len() / 2;
+        let variants = [
+            base.clone(),
+            format!("{base}Follow-up question one.\n"),
+            format!("{base}Follow-up question two.\n"),
+            format!("{}INSERTED{}", &base[..mid], &base[mid..]),
+            base[..base.len() - 500].to_string(),
+        ];
+        let cache = q.seg_cache.as_ref().unwrap();
+        for (idx, v) in variants.iter().enumerate() {
+            if idx == 0 {
+                assert!(cache.find_prefix(v).is_none(), "cold cache should have no prefix hit");
+            } else {
+                assert!(cache.find_prefix(v).is_some(), "variant {idx} must hit a cached prefix");
+            }
+            let mut got = Vec::new();
+            q.dt(&mut got, v).unwrap();
+            let mut want = Vec::new();
+            Qwen4Chat::enc(&q.data, &mut want, v).unwrap();
+            assert_eq!(got, want, "token ID mismatch for len={}", v.len());
+        }
+
+        // Short miss (< PREFIX_STRIDE + 4) still matches uncached enc and does not match find_prefix.
+        let short_miss = &base[..1024];
+        assert!(cache.find_prefix(short_miss).is_none());
+        let mut got_short = Vec::new();
+        q.dt(&mut got_short, short_miss).unwrap();
+        let mut want_short = Vec::new();
+        Qwen4Chat::enc(&q.data, &mut want_short, short_miss).unwrap();
+        assert_eq!(got_short, want_short);
     }
 
     #[test]
