@@ -29,6 +29,13 @@ fn bad(m: String) -> AstralError {
     AstralError::Invalid(format!("inkling checkpoint: {}", astral_core::printable_error(&m)))
 }
 
+fn non_finite_error(name: &str, index: usize, width: Option<u64>) -> AstralError {
+    match width.and_then(|w| usize::try_from(w).ok()).filter(|&w| w > 0) {
+        Some(w) => bad(format!("{name}: non-finite input at row {}, column {}", index / w, index % w)),
+        None => bad(format!("{name}: non-finite input at element {index}")),
+    }
+}
+
 /// Layout change applied to an F32 tensor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Xf {
@@ -123,8 +130,7 @@ impl Source {
         let (st, t) = self.get(name)?;
         let values = st.read_f32(t)?;
         if let Some(i) = values.iter().position(|x| !x.is_finite()) {
-            let width = t.shape.last().copied().unwrap_or(1) as usize;
-            return Err(bad(format!("{name}: non-finite input at row {}, column {}", i / width, i % width)));
+            return Err(non_finite_error(name, i, t.shape.last().copied()));
         }
         Ok(values)
     }
@@ -286,7 +292,8 @@ fn plan(src: &Source, cfg: &Json) -> Result<Plan> {
             let [e, n, kb] = shape[..] else { return Err(bad(format!("{base}: shape {shape:?}"))) };
             match src.dtype(&base)?.as_str() {
                 "U8" => {
-                    p.push((g(&format!("{gg}.weight")), vec![kb * 2, n, e], GgmlType::Nvfp4, Recipe::Nvfp4(base.clone(), split)));
+                    let k = kb.checked_mul(2).ok_or_else(|| bad(format!("{base}: expert width {kb} overflows")))?;
+                    p.push((g(&format!("{gg}.weight")), vec![k, n, e], GgmlType::Nvfp4, Recipe::Nvfp4(base.clone(), split)));
                     p.push((g(&format!("{gg}.scale")), vec![e], GgmlType::F32, Recipe::ExpertScale(base)));
                 }
                 "F8_E4M3" => p.push((g(&format!("{gg}.weight")), vec![kb, n, e], GgmlType::Q8_0, Recipe::Mxfp8ToQ8(base, split))),
@@ -367,16 +374,33 @@ const BF16_CHUNK_BYTES: usize = 1 << 20;
 
 /// Read BF16 rows into bounded, reusable worker buffers and encode into the final Q8_0 bytes.
 fn bf16_to_q8(st: &Safetensors, t: &StTensor, k: usize, out: &mut [u8], chunk_bytes: usize) -> Result<()> {
-    let src_row_bytes = k * 2;
-    let dst_row_bytes = k / 32 * 34;
+    if k == 0 || !k.is_multiple_of(32) {
+        return Err(bad(format!("{}: invalid Q8 row width {k}", t.name)));
+    }
+    let src_row_bytes = k.checked_mul(2).ok_or_else(|| bad(format!("{}: BF16 row size overflows for width {k}", t.name)))?;
+    let dst_row_bytes = (k / 32).checked_mul(34).ok_or_else(|| bad(format!("{}: Q8 row size overflows for width {k}", t.name)))?;
+    if !out.len().is_multiple_of(dst_row_bytes) {
+        return Err(bad(format!("{}: invalid Q8 output length {} for row size {dst_row_bytes}", t.name, out.len())));
+    }
+    let total_rows = out.len() / dst_row_bytes;
+    let expected_src_bytes = u64::try_from(total_rows).ok().and_then(|r| u64::try_from(src_row_bytes).ok().and_then(|b| r.checked_mul(b)));
+    if expected_src_bytes != Some(t.len) {
+        return Err(bad(format!("{}: BF16 source length {} does not match {total_rows} x {k}", t.name, t.len)));
+    }
     par_row_ranges(out, dst_row_bytes, |first, dst| {
         let rows = (chunk_bytes / src_row_bytes).clamp(1, dst.len() / dst_row_bytes);
-        let mut raw = vec![0; rows * src_row_bytes];
+        let raw_len = rows.checked_mul(src_row_bytes).ok_or_else(|| bad(format!("{}: BF16 chunk buffer size overflows", t.name)))?;
+        let chunk_dst_bytes = rows.checked_mul(dst_row_bytes).ok_or_else(|| bad(format!("{}: Q8 chunk size overflows", t.name)))?;
+        let mut raw = vec![0; raw_len];
         let mut values = vec![0.0; k];
-        for (chunk, q) in dst.chunks_mut(rows * dst_row_bytes).enumerate() {
-            let first = first + chunk * rows;
-            let input = &mut raw[..q.len() / dst_row_bytes * src_row_bytes];
-            st.read_range_into(t, (first * src_row_bytes) as u64, input)?;
+        for (chunk, q) in dst.chunks_mut(chunk_dst_bytes).enumerate() {
+            let first = first.checked_add(chunk.checked_mul(rows).ok_or_else(|| bad(format!("{}: row index overflows", t.name)))?).ok_or_else(|| bad(format!("{}: row index overflows", t.name)))?;
+            let q_rows = q.len() / dst_row_bytes;
+            let input_len = q_rows.checked_mul(src_row_bytes).ok_or_else(|| bad(format!("{}: BF16 input slice length overflows", t.name)))?;
+            let input = &mut raw[..input_len];
+            let byte_offset =
+                u64::try_from(first).ok().and_then(|f| u64::try_from(src_row_bytes).ok().and_then(|b| f.checked_mul(b))).ok_or_else(|| bad(format!("{}: BF16 byte offset overflows", t.name)))?;
+            st.read_range_into(t, byte_offset, input)?;
             for (i, (b, qrow)) in input.chunks_exact(src_row_bytes).zip(q.chunks_exact_mut(dst_row_bytes)).enumerate() {
                 for (v, b) in values.iter_mut().zip(b.as_chunks::<2>().0) {
                     *v = astral_quant::bf16_to_f32(u16::from_le_bytes(*b));
@@ -399,6 +423,25 @@ fn src_row(r: usize, n: usize, split: bool) -> usize {
     }
 }
 
+fn transpose_f32(name: &str, v: &[f32], shape: &[u64], flip: bool) -> Result<Vec<f32>> {
+    let s = squeeze(shape);
+    let [a, b] = s[..] else { return Err(bad(format!("{name}: cannot transpose shape {s:?}"))) };
+    let a = usize::try_from(a).map_err(|_| bad(format!("{name}: transpose dimension {a} overflows")))?;
+    let b = usize::try_from(b).map_err(|_| bad(format!("{name}: transpose dimension {b} overflows")))?;
+    let total = a.checked_mul(b).ok_or_else(|| bad(format!("{name}: transpose shape {s:?} overflows")))?;
+    if v.len() != total {
+        return Err(bad(format!("{name}: transpose shape {s:?} expects {total} elements, got {}", v.len())));
+    }
+    let mut out = vec![0f32; total];
+    for i in 0..a {
+        let si = if flip { a - 1 - i } else { i };
+        for j in 0..b {
+            out[j * a + i] = v[si * b + j];
+        }
+    }
+    Ok(out)
+}
+
 fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result<Vec<u8>> {
     Ok(match recipe {
         Recipe::F32(name, xf) => {
@@ -406,16 +449,7 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             match xf {
                 Xf::Id => f32_bytes(&v),
                 Xf::Transpose | Xf::FlipTranspose => {
-                    let s = squeeze(&src.shape(name)?);
-                    let [a, b] = s[..] else { return Err(bad(format!("{name}: cannot transpose shape {s:?}"))) };
-                    let (a, b) = (a as usize, b as usize);
-                    let mut out = vec![0f32; a * b];
-                    for i in 0..a {
-                        let si = if *xf == Xf::FlipTranspose { a - 1 - i } else { i };
-                        for j in 0..b {
-                            out[j * a + i] = v[si * b + j];
-                        }
-                    }
+                    let out = transpose_f32(name, &v, &src.shape(name)?, *xf == Xf::FlipTranspose)?;
                     f32_bytes(&out)
                 }
             }
@@ -426,30 +460,74 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             }
             let raw = src.raw(name)?;
             if let Some(i) = raw.as_chunks::<2>().0.iter().position(|b| !astral_quant::bf16_to_f32(u16::from_le_bytes(*b)).is_finite()) {
-                let width = info.dims[0] as usize;
-                return Err(bad(format!("{name}: non-finite input at row {}, column {}", i / width, i % width)));
+                return Err(non_finite_error(name, i, info.dims.first().copied()));
             }
             raw
         }
         Recipe::Q8(name) => {
-            let k = info.dims[0] as usize;
-            let (st, t) = src.get(name)?;
-            let mut out = vec![0u8; info.n_bytes as usize];
-            if t.dtype == "BF16" {
-                bf16_to_q8(st, t, k, &mut out, BF16_CHUNK_BYTES)?;
-            } else {
-                let v = st.read_f32(t)?;
-                par_rows(&mut out, k / 32 * 34, |r, dst| astral_quant::quantize_q8_0_into(&v[r * k..(r + 1) * k], dst).map_err(|e| bad(format!("{name}: row {r}: {e}"))))?;
+            let Some(&k) = info.dims.first() else {
+                return Err(bad(format!("{name}: empty Q8 dimensions")));
+            };
+            let k = usize::try_from(k).map_err(|_| bad(format!("{name}: Q8 row width {k} overflows")))?;
+            if k == 0 || !k.is_multiple_of(32) {
+                return Err(bad(format!("{name}: invalid Q8 row width {k}")));
             }
-            out
+            let n_bytes = usize::try_from(info.n_bytes).map_err(|_| bad(format!("{name}: Q8 byte length {} overflows", info.n_bytes)))?;
+            let dst_row_bytes = (k / 32).checked_mul(34).ok_or_else(|| bad(format!("{name}: Q8 row size overflows for width {k}")))?;
+            let rows = info.dims[1..]
+                .iter()
+                .try_fold(1usize, |acc, &d| usize::try_from(d).ok().and_then(|d| acc.checked_mul(d)))
+                .ok_or_else(|| bad(format!("{name}: Q8 dimensions {:?} overflow", info.dims)))?;
+            let expected_bytes = rows.checked_mul(dst_row_bytes).ok_or_else(|| bad(format!("{name}: Q8 byte length overflows")))?;
+            if n_bytes != expected_bytes {
+                return Err(bad(format!("{name}: Q8 byte length {n_bytes} does not match dims {:?} (expected {expected_bytes})", info.dims)));
+            }
+            let (st, t) = src.get(name)?;
+            if t.dtype == "BF16" {
+                let src_row_bytes = k.checked_mul(2).ok_or_else(|| bad(format!("{name}: BF16 row size overflows for width {k}")))?;
+                let expected_src_bytes = u64::try_from(rows).ok().and_then(|r| u64::try_from(src_row_bytes).ok().and_then(|b| r.checked_mul(b)));
+                if expected_src_bytes != Some(t.len) {
+                    return Err(bad(format!("{name}: BF16 source length {} does not match {rows} x {k}", t.len)));
+                }
+                let mut out = vec![0u8; n_bytes];
+                bf16_to_q8(st, t, k, &mut out, BF16_CHUNK_BYTES)?;
+                out
+            } else {
+                let expected_elems = rows.checked_mul(k).ok_or_else(|| bad(format!("{name}: Q8 element count overflows")))?;
+                if t.n_elements() != u64::try_from(expected_elems).ok() {
+                    return Err(bad(format!("{name}: source element count {:?} does not match {expected_elems}", t.n_elements())));
+                }
+                let v = st.read_f32(t)?;
+                if v.len() != expected_elems {
+                    return Err(bad(format!("{name}: decoded {} elements, expected {expected_elems}", v.len())));
+                }
+                let mut out = vec![0u8; n_bytes];
+                par_rows(&mut out, dst_row_bytes, |r, dst| astral_quant::quantize_q8_0_into(&v[r * k..(r + 1) * k], dst).map_err(|e| bad(format!("{name}: row {r}: {e}"))))?;
+                out
+            }
         }
         Recipe::MsgQuery(i) => {
+            let [d0, d1] = info.dims[..] else {
+                return Err(bad(format!("{}: expected 2D MsgQuery dims, got {:?}", info.name, info.dims)));
+            };
+            let d0 = usize::try_from(d0).map_err(|_| bad(format!("{}: MsgQuery dim {d0} overflows", info.name)))?;
+            if d0 != dim || d1 != 4 {
+                return Err(bad(format!("{}: MsgQuery dims {:?} do not match [{dim}, 4]", info.name, info.dims)));
+            }
+            let r0 = i.checked_mul(2).ok_or_else(|| bad(format!("cross-pass queries: row index {i} overflows")))?;
+            let r1 = r0.checked_add(1).ok_or_else(|| bad(format!("cross-pass queries: row index {i} overflows")))?;
+            let cap = dim.checked_mul(4).ok_or_else(|| bad(format!("cross-pass queries: output size for dim {dim} overflows")))?;
             let q = src.f32("model.llm.middle_cycle_cross_pass_queries")?;
             let kv = src.f32("model.llm.middle_cycle_cross_pass_kv_queries")?;
-            let row = |v: &[f32], r: usize| v.get(r * dim..(r + 1) * dim).map(<[f32]>::to_vec).ok_or_else(|| bad(format!("cross-pass queries: no row {r}")));
-            let mut out = Vec::with_capacity(4 * dim);
-            for part in [row(&q, 2 * i)?, row(&kv, 2 * i)?, row(&kv, 2 * i + 1)?, row(&q, 2 * i + 1)?] {
-                out.extend(part);
+            fn row(v: &[f32], r: usize, dim: usize) -> Result<&[f32]> {
+                let start = r.checked_mul(dim).ok_or_else(|| bad(format!("cross-pass queries: row {r} offset overflows")))?;
+                let end = start.checked_add(dim).ok_or_else(|| bad(format!("cross-pass queries: row {r} end overflows")))?;
+                v.get(start..end).ok_or_else(|| bad(format!("cross-pass queries: no row {r}")))
+            }
+            let parts = [row(&q, r0, dim)?, row(&kv, r0, dim)?, row(&kv, r1, dim)?, row(&q, r1, dim)?];
+            let mut out = Vec::with_capacity(cap);
+            for part in parts {
+                out.extend_from_slice(part);
             }
             f32_bytes(&out)
         }
@@ -468,19 +546,37 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             f32_bytes(&amax)
         }
         Recipe::Nvfp4(base, split) => {
-            let (k, n, e) = (info.dims[0] as usize, info.dims[1] as usize, info.dims[2] as usize);
+            let [k, n, e] = info.dims[..] else {
+                return Err(bad(format!("{base}: expected 3D NVFP4 dims, got {:?}", info.dims)));
+            };
+            let k = usize::try_from(k).map_err(|_| bad(format!("{base}: NVFP4 dimension {k} overflows")))?;
+            let n = usize::try_from(n).map_err(|_| bad(format!("{base}: NVFP4 dimension {n} overflows")))?;
+            let e = usize::try_from(e).map_err(|_| bad(format!("{base}: NVFP4 dimension {e} overflows")))?;
+            if k == 0 || !k.is_multiple_of(64) {
+                return Err(bad(format!("{base}: NVFP4 width {k} must be a positive multiple of 64")));
+            }
+            if *split && !n.is_multiple_of(2) {
+                return Err(bad(format!("{base}: NVFP4 split row count {n} must be even")));
+            }
+            let rows = e.checked_mul(n).ok_or_else(|| bad(format!("{base}: NVFP4 dimensions ({k}, {n}, {e}) overflow")))?;
+            let nb = k / 64;
+            let w_row_bytes = k / 2;
+            let sc_row_bytes = k / 16;
+            let out_row_bytes = nb.checked_mul(36).ok_or_else(|| bad(format!("{base}: NVFP4 row size overflows")))?;
+            let expected_w = rows.checked_mul(w_row_bytes).ok_or_else(|| bad(format!("{base}: NVFP4 weight size overflows")))?;
+            let expected_sc = rows.checked_mul(sc_row_bytes).ok_or_else(|| bad(format!("{base}: NVFP4 scale size overflows")))?;
+            let expected_out = rows.checked_mul(out_row_bytes).ok_or_else(|| bad(format!("{base}: NVFP4 output size overflows")))?;
             let w = src.raw(base)?;
             let sc = src.raw(&format!("{base}_scale"))?;
-            if w.len() != e * n * k / 2 || sc.len() != e * n * k / 16 {
+            if w.len() != expected_w || sc.len() != expected_sc {
                 return Err(bad(format!("{base}: unexpected NVFP4 sizes")));
             }
-            let nb = k / 64;
-            let mut out = vec![0u8; e * n * nb * 36];
-            par_rows(&mut out, nb * 36, |row, dst| {
+            let mut out = vec![0u8; expected_out];
+            par_rows(&mut out, out_row_bytes, |row, dst| {
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
-                let qs = &w[sr * k / 2..(sr + 1) * k / 2];
-                let ds = &sc[sr * k / 16..(sr + 1) * k / 16];
+                let qs = &w[sr * w_row_bytes..(sr + 1) * w_row_bytes];
+                let ds = &sc[sr * sc_row_bytes..(sr + 1) * sc_row_bytes];
                 if let Some(block) = ds.iter().position(|&b| b & 0x7f == 0x7f) {
                     return Err(bad(format!("{base}: non-finite NVFP4 scale for expert {ex} row {r} (source row {}), block {block}", sr % n)));
                 }
@@ -504,18 +600,35 @@ fn build(src: &Source, recipe: &Recipe, info: &TensorInfo, dim: usize) -> Result
             out
         }
         Recipe::Mxfp8ToQ8(base, split) => {
-            let (k, n, e) = (info.dims[0] as usize, info.dims[1] as usize, info.dims[2] as usize);
+            let [k, n, e] = info.dims[..] else {
+                return Err(bad(format!("{base}: expected 3D MXFP8 dims, got {:?}", info.dims)));
+            };
+            let k = usize::try_from(k).map_err(|_| bad(format!("{base}: MXFP8 dimension {k} overflows")))?;
+            let n = usize::try_from(n).map_err(|_| bad(format!("{base}: MXFP8 dimension {n} overflows")))?;
+            let e = usize::try_from(e).map_err(|_| bad(format!("{base}: MXFP8 dimension {e} overflows")))?;
+            if k == 0 || !k.is_multiple_of(32) {
+                return Err(bad(format!("{base}: MXFP8 width {k} must be a positive multiple of 32")));
+            }
+            if *split && !n.is_multiple_of(2) {
+                return Err(bad(format!("{base}: MXFP8 split row count {n} must be even")));
+            }
+            let rows = e.checked_mul(n).ok_or_else(|| bad(format!("{base}: MXFP8 dimensions ({k}, {n}, {e}) overflow")))?;
+            let nb = k / 32;
+            let out_row_bytes = nb.checked_mul(34).ok_or_else(|| bad(format!("{base}: MXFP8 row size overflows")))?;
+            let expected_w = rows.checked_mul(k).ok_or_else(|| bad(format!("{base}: MXFP8 weight size overflows")))?;
+            let expected_sc = rows.checked_mul(nb).ok_or_else(|| bad(format!("{base}: MXFP8 scale size overflows")))?;
+            let expected_out = rows.checked_mul(out_row_bytes).ok_or_else(|| bad(format!("{base}: MXFP8 output size overflows")))?;
             let w = src.raw(base)?;
             let sc = src.raw(&format!("{base}_scale"))?;
-            if w.len() != e * n * k || sc.len() != e * n * k / 32 {
+            if w.len() != expected_w || sc.len() != expected_sc {
                 return Err(bad(format!("{base}: unexpected MXFP8 sizes")));
             }
             let lut: Vec<f32> = (0..=255u8).map(e4m3).collect();
-            let mut out = vec![0u8; e * n * k / 32 * 34];
-            par_rows(&mut out, k / 32 * 34, |row, dst| {
+            let mut out = vec![0u8; expected_out];
+            par_rows(&mut out, out_row_bytes, |row, dst| {
                 let (ex, r) = (row / n, row % n);
                 let sr = ex * n + src_row(r, n, *split);
-                let x: Vec<f32> = (0..k).map(|j| lut[w[sr * k + j] as usize] * e8m0(sc[sr * k / 32 + j / 32])).collect();
+                let x: Vec<f32> = (0..k).map(|j| lut[w[sr * k + j] as usize] * e8m0(sc[sr * nb + j / 32])).collect();
                 astral_quant::quantize_q8_0_into(&x, dst).map_err(|e| bad(format!("{base}: expert {ex} row {r} (source row {}): {e}", sr % n)))
             })?;
             out
@@ -848,6 +961,145 @@ mod tests {
 
             let open_err = open(&ckpt).err().expect("open must reject non-string shard").to_string();
             assert!(open_err.contains("shard is not a string"), "val={val} err={open_err}");
+        }
+    }
+
+    fn assert_invalid(err: AstralError) -> String {
+        assert!(matches!(err, AstralError::Invalid(_)), "expected AstralError::Invalid, got {err:?}");
+        err.to_string()
+    }
+
+    #[test]
+    fn non_finite_bf16_and_f32_guard_zero_and_missing_width() {
+        let nf_bf16 = 0x7f80u16.to_le_bytes();
+        let nf_f32 = f32::NAN.to_le_bytes();
+        let (_dir, src) = fixture("zero-width-nf", &[("projection", "BF16", &[1, 1], &nf_bf16), ("scalar", "F32", &[], &nf_f32)]);
+
+        for dims in [vec![0, 1], vec![]] {
+            let info = TensorInfo { name: "projection".into(), dims, ty: GgmlType::Bf16, offset: 0, n_elements: 1, n_bytes: 2 };
+            let err = assert_invalid(build(&src, &Recipe::Bf16("projection".into()), &info, 0).unwrap_err());
+            assert!(err.contains("projection: non-finite input at element 0"), "{err}");
+        }
+
+        let err = assert_invalid(src.f32("scalar").unwrap_err());
+        assert!(err.contains("scalar: non-finite input at element 0"), "{err}");
+    }
+
+    #[test]
+    fn plan_rejects_overflowing_nvfp4_expert_width() {
+        let z4 = [0u8; 4];
+        let z2 = [0u8; 2];
+        let tensors: Vec<TensorFixture<'_>> = vec![
+            ("model.llm.embed.weight", "F32", &[1], &z4),
+            ("model.llm.embed_norm.weight", "F32", &[1], &z4),
+            ("model.llm.unembed.weight", "F32", &[1], &z4),
+            ("model.llm.norm.weight", "F32", &[1], &z4),
+            ("model.llm.attn_res.output_query", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.wq_du.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.wk_dv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.wv_dv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.wo_ud.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.gate_attn.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.wr_du.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.q_l2_clip.scale", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.rel_l2_clip.scale", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.rel_logits_proj.proj", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.attn_sink_proj.weight", "BF16", &[1], &z2),
+            ("model.llm.layers.0.attn.k_sconv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn.v_sconv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.attn_sconv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.mlp_sconv.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.mlp.gate.weight", "F32", &[1], &z4),
+            ("model.llm.layers.0.mlp.gate.bias", "F32", &[1], &z4),
+            ("model.llm.attn_res.mlp_queries.0", "F32", &[1], &z4),
+            ("model.llm.layers.0.mlp.experts.w13_weight", "U8", &[0, 1, (u64::MAX / 2) + 1], &[]),
+        ];
+        let (_dir, src) = fixture("plan-kb-overflow", &tensors);
+        let cfg = serde_json::json!({
+            "text_config": {
+                "num_hidden_layers": 1,
+                "loop_config": { "core_start": 0, "core_end": 0 }
+            }
+        });
+        let err = assert_invalid(plan(&src, &cfg).unwrap_err());
+        assert!(err.contains("expert width") && err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn transpose_rejects_overflowing_and_mismatched_dimensions() {
+        let err = assert_invalid(transpose_f32("t", &[], &[1u64 << 33, 1u64 << 32], false).unwrap_err());
+        assert!(err.contains("overflows"), "{err}");
+
+        let err = assert_invalid(transpose_f32("t", &[1.0, 2.0], &[2, 2], false).unwrap_err());
+        assert!(err.contains("expects 4 elements, got 2"), "{err}");
+
+        assert_eq!(transpose_f32("t", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], false).unwrap(), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(transpose_f32("t", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], true).unwrap(), vec![4.0, 1.0, 5.0, 2.0, 6.0, 3.0]);
+    }
+
+    #[test]
+    fn q8_rejects_oversized_bytes_bad_width_and_source_mismatch() {
+        let bf16_row = [0u8; 64];
+        let f32_row = [0u8; 128];
+        let (_dir, src) = fixture("q8-checked", &[("w_bf16", "BF16", &[1, 32], &bf16_row), ("w_f32", "F32", &[1, 32], &f32_row)]);
+
+        for name in ["w_bf16", "w_f32"] {
+            for (dims, n_bytes) in
+                [(vec![], 34), (vec![0, 1], 0), (vec![30, 1], 34), (vec![32, 1], u64::MAX), (vec![32, 1], 68), (vec![32, 1_000_000_000], 1_000_000_000 * 34), (vec![32, 1u64 << 60], 34)]
+            {
+                let info = TensorInfo { name: name.into(), dims, ty: GgmlType::Q8_0, offset: 0, n_elements: 32, n_bytes };
+                assert_invalid(build(&src, &Recipe::Q8(name.into()), &info, 0).unwrap_err());
+            }
+        }
+
+        let (st, t) = src.get("w_bf16").unwrap();
+        let mut out = [0u8; 34];
+        assert_invalid(bf16_to_q8(st, t, 0, &mut out, BF16_CHUNK_BYTES).unwrap_err());
+        assert_invalid(bf16_to_q8(st, t, 30, &mut out, BF16_CHUNK_BYTES).unwrap_err());
+        assert_invalid(bf16_to_q8(st, t, 32, &mut out[..33], BF16_CHUNK_BYTES).unwrap_err());
+        let mut oversized = [0u8; 68];
+        assert_invalid(bf16_to_q8(st, t, 32, &mut oversized, BF16_CHUNK_BYTES).unwrap_err());
+    }
+
+    #[test]
+    fn msg_query_rejects_overflowing_indices_and_bad_dims() {
+        let zeros = [0u8; 32];
+        let (_dir, src) =
+            fixture("msg-query-checked", &[("model.llm.middle_cycle_cross_pass_queries", "F32", &[2, 4], &zeros), ("model.llm.middle_cycle_cross_pass_kv_queries", "F32", &[2, 4], &zeros)]);
+
+        let bad_rank = TensorInfo { name: "blk.0.loop_msg_query.weight".into(), dims: vec![4], ty: GgmlType::F32, offset: 0, n_elements: 4, n_bytes: 16 };
+        assert_invalid(build(&src, &Recipe::MsgQuery(0), &bad_rank, 4).unwrap_err());
+
+        let bad_cols = TensorInfo { name: "blk.0.loop_msg_query.weight".into(), dims: vec![4, 3], ty: GgmlType::F32, offset: 0, n_elements: 12, n_bytes: 48 };
+        assert_invalid(build(&src, &Recipe::MsgQuery(0), &bad_cols, 4).unwrap_err());
+
+        let ok_info = TensorInfo { name: "blk.0.loop_msg_query.weight".into(), dims: vec![4, 4], ty: GgmlType::F32, offset: 0, n_elements: 16, n_bytes: 64 };
+        assert_invalid(build(&src, &Recipe::MsgQuery(usize::MAX), &ok_info, 4).unwrap_err());
+
+        let huge_dim = usize::MAX / 2;
+        let huge_info = TensorInfo { name: "blk.0.loop_msg_query.weight".into(), dims: vec![huge_dim as u64, 4], ty: GgmlType::F32, offset: 0, n_elements: 0, n_bytes: 0 };
+        assert_invalid(build(&src, &Recipe::MsgQuery(1), &huge_info, huge_dim).unwrap_err());
+    }
+
+    #[test]
+    fn expert_recipes_reject_overflow_alignment_rank_and_odd_split() {
+        let (_dir, src) = fixture(
+            "expert-checked",
+            &[("nv", "U8", &[1, 2, 32], &[0u8; 64]), ("nv_scale", "F8_E4M3", &[1, 2, 4], &[0x38u8; 8]), ("mx", "F8_E4M3", &[1, 2, 32], &[0x38u8; 64]), ("mx_scale", "U8", &[1, 2, 1], &[127u8; 2])],
+        );
+
+        for (dims, split) in
+            [(vec![64, 2], false), (vec![0, 2, 1], false), (vec![32, 2, 1], false), (vec![64, 3, 1], true), (vec![64, 1u64 << 33, 1u64 << 33], false), (vec![64, 1u64 << 30, 1u64 << 30], false)]
+        {
+            let info = TensorInfo { name: "nv".into(), dims, ty: GgmlType::Nvfp4, offset: 0, n_elements: 0, n_bytes: 0 };
+            assert_invalid(build(&src, &Recipe::Nvfp4("nv".into(), split), &info, 0).unwrap_err());
+        }
+
+        for (dims, split) in
+            [(vec![32, 2], false), (vec![0, 2, 1], false), (vec![16, 2, 1], false), (vec![32, 3, 1], true), (vec![32, 1u64 << 33, 1u64 << 33], false), (vec![32, 1u64 << 30, 1u64 << 30], false)]
+        {
+            let info = TensorInfo { name: "mx".into(), dims, ty: GgmlType::Q8_0, offset: 0, n_elements: 0, n_bytes: 0 };
+            assert_invalid(build(&src, &Recipe::Mxfp8ToQ8("mx".into(), split), &info, 0).unwrap_err());
         }
     }
 
