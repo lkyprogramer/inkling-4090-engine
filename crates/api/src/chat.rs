@@ -7,11 +7,13 @@
 //! The template uses Hugging Face-only Jinja extensions (`{% generation %}`, `tojson` with
 //! Python keyword arguments), so it is ported here rather than interpreted.
 
+use crate::chat_cache::{cache_budget_from_env, counting, SegCache, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET};
 use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
 pub const MESSAGE_USER: &str = "<|message_user|>";
@@ -27,7 +29,7 @@ const INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Channels the official response template also maps to `content` (tokenizer_config.json).
 const CONTENT_EXTRA: [&str; 2] = ["<|content_tool_error|>", "<|content_invoke_tool_text|>"];
 
-fn effort_text(effort: Option<&Value>) -> Result<String, String> {
+fn parse_effort(effort: Option<&Value>) -> Result<f64, String> {
     let num = match effort {
         None | Some(Value::Null) => 0.9,
         Some(Value::String(s)) => match s.trim() {
@@ -45,8 +47,34 @@ fn effort_text(effort: Option<&Value>) -> Result<String, String> {
     if !(0.0..=0.99).contains(&num) {
         return Err("reasoning_effort must be in [0.0, 0.99]".into());
     }
+    Ok(num)
+}
+
+fn effort_frame(num: f64) -> String {
     let n = if num == 0.0 { "0".to_string() } else { format!("{num}") };
-    Ok(format!("{MESSAGE_SYSTEM}{CONTENT_TEXT}Thinking effort level: {n}{END_MESSAGE}"))
+    format!("{MESSAGE_SYSTEM}{CONTENT_TEXT}Thinking effort level: {n}{END_MESSAGE}")
+}
+
+fn effort_text(effort: Option<&Value>) -> Result<String, String> {
+    Ok(effort_frame(parse_effort(effort)?))
+}
+
+fn format_tool_specs(ts: &[Value]) -> String {
+    let mut specs = Vec::with_capacity(ts.len());
+    for t in ts {
+        let f = t.get("function").unwrap_or(t);
+        let mut spec = Map::new();
+        spec.insert("description".into(), Value::String(str_of(f, "description").unwrap_or("").into()));
+        spec.insert("name".into(), f.get("name").cloned().unwrap_or(Value::Null));
+        let params = f.get("parameters").filter(|p| truthy(Some(p))).cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        spec.insert("parameters".into(), params);
+        spec.insert("type".into(), Value::String(str_of(t, "type").unwrap_or("function").into()));
+        specs.push(Value::Object(spec));
+    }
+    // Match the template's tojson(sort_keys=true) for the schema, including nested properties.
+    let mut specs = Value::Array(specs);
+    specs.sort_all_objects();
+    specs.to_string()
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -106,22 +134,8 @@ fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Optio
     if let Some(Value::Array(ts)) = tools
         && !ts.is_empty()
     {
-        let mut specs = Vec::new();
-        for t in ts {
-            let f = t.get("function").unwrap_or(t);
-            let mut spec = Map::new();
-            spec.insert("description".into(), Value::String(str_of(f, "description").unwrap_or("").into()));
-            spec.insert("name".into(), f.get("name").cloned().unwrap_or(Value::Null));
-            let params = f.get("parameters").filter(|p| truthy(Some(p))).cloned().unwrap_or_else(|| Value::Object(Map::new()));
-            spec.insert("parameters".into(), params);
-            spec.insert("type".into(), Value::String(str_of(t, "type").unwrap_or("function").into()));
-            specs.push(Value::Object(spec));
-        }
-        // Match the template's tojson(sort_keys=true) for the schema, including nested properties.
-        let mut specs = Value::Array(specs);
-        specs.sort_all_objects();
         segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}").into()));
-        segs.push(Segment::Data(specs.to_string().into()));
+        segs.push(Segment::Data(format_tool_specs(ts).into()));
         segs.push(Segment::Scaffolding(END_MESSAGE.into()));
     }
     let mut effort_done = false;
@@ -239,12 +253,80 @@ pub fn render(messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -
     Ok(out)
 }
 
+/// Precomputed token IDs for fixed Inkling control tokens, tool-declare header, and standard
+/// `reasoning_effort` frames.
+#[derive(Default)]
+struct StaticIds {
+    message_user: Vec<u32>,
+    message_model: Vec<u32>,
+    message_system: Vec<u32>,
+    message_tool: Vec<u32>,
+    content_text: Vec<u32>,
+    content_thinking: Vec<u32>,
+    end_message: Vec<u32>,
+    end_sampling: Vec<u32>,
+    invoke_tool_json: Vec<u32>,
+    tool_declare_header: Vec<u32>,
+    effort_none: Vec<u32>,
+    effort_minimal: Vec<u32>,
+    effort_low: Vec<u32>,
+    effort_medium: Vec<u32>,
+    effort_high: Vec<u32>,
+    effort_xhigh: Vec<u32>,
+}
+
+impl StaticIds {
+    fn new(tok: &Tokenizer) -> Result<Self, String> {
+        let sp = |s: &str| -> Result<Vec<u32>, String> {
+            let mut v = Vec::new();
+            InklingChat::enc(tok, &mut v, s)?;
+            Ok(v)
+        };
+        Ok(Self {
+            message_user: sp(MESSAGE_USER)?,
+            message_model: sp(MESSAGE_MODEL)?,
+            message_system: sp(MESSAGE_SYSTEM)?,
+            message_tool: sp(MESSAGE_TOOL)?,
+            content_text: sp(CONTENT_TEXT)?,
+            content_thinking: sp(CONTENT_THINKING)?,
+            end_message: sp(END_MESSAGE)?,
+            end_sampling: sp(END_SAMPLING)?,
+            invoke_tool_json: sp(INVOKE_TOOL_JSON)?,
+            tool_declare_header: sp(&format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}"))?,
+            effort_none: sp(&effort_frame(0.0))?,
+            effort_minimal: sp(&effort_frame(0.1))?,
+            effort_low: sp(&effort_frame(0.2))?,
+            effort_medium: sp(&effort_frame(0.7))?,
+            effort_high: sp(&effort_frame(0.9))?,
+            effort_xhigh: sp(&effort_frame(0.99))?,
+        })
+    }
+
+    fn effort(&self, num: f64) -> Option<&[u32]> {
+        match num {
+            0.0 => Some(&self.effort_none),
+            0.1 => Some(&self.effort_minimal),
+            0.2 => Some(&self.effort_low),
+            0.7 => Some(&self.effort_medium),
+            0.9 => Some(&self.effort_high),
+            0.99 => Some(&self.effort_xhigh),
+            _ => None,
+        }
+    }
+}
+
 /// Inkling 2 chat encoder: holds the full tokenizer (scaffolding with special tokens) and a
 /// stripped data tokenizer (`added_tokens = []`) so untrusted input cannot inject control tokens.
 pub struct InklingChat {
     pub tok: Tokenizer,
     data: Tokenizer,
+    static_ids: StaticIds,
     pub sp: Specials,
+    /// Sharded, byte-budgeted LRU cache of tokenized data segments >= SEG_CACHE_MIN bytes
+    /// (default on; disable with `ASTRAL_Q4_TOK_CACHE=0`, budget via `ASTRAL_Q4_TOK_CACHE_BYTES`).
+    seg_cache: Option<SegCache>,
+    /// Bounded LRU cache of tokenized tool-declare blocks keyed by ordered tool schema content.
+    tools_cache: Option<Mutex<ToolsCache>>,
     /// The most a prompt may become ([`InklingChat::render`] stops past it).
     pub(crate) cap: Cap,
 }
@@ -267,12 +349,39 @@ impl InklingChat {
     /// From the two tokenizers (the second without added tokens).
     pub fn with(tok: Tokenizer, data: Tokenizer) -> Result<Self, String> {
         let sp = Specials::from_tokenizer(&tok)?;
-        Ok(Self { tok, data, sp, cap: Cap::NONE })
+        let static_ids = StaticIds::new(&tok)?;
+        let chat = Self { tok, data, static_ids, sp, seg_cache: None, tools_cache: None, cap: Cap::NONE };
+        Ok(match cache_budget_from_env() {
+            Some(budget) => chat.with_seg_cache_budget(budget),
+            None => chat,
+        })
+    }
+
+    /// With `on`, data segments of at least SEG_CACHE_MIN bytes and tool blocks are cached in a bounded LRU cache.
+    pub fn with_seg_cache(self, on: bool) -> Self {
+        if on {
+            self.with_seg_cache_budget(SEG_CACHE_BUDGET)
+        } else {
+            Self { seg_cache: None, tools_cache: None, ..self }
+        }
+    }
+
+    /// Enables the segment and tools caches with an explicit byte budget.
+    pub fn with_seg_cache_budget(mut self, bytes: usize) -> Self {
+        self.seg_cache = Some(SegCache::new(bytes));
+        self.tools_cache = Some(Mutex::new(ToolsCache::new(bytes.min(TOOLS_CACHE_BUDGET))));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_counts(&self) -> (usize, usize) {
+        (self.seg_cache.as_ref().map_or(0, SegCache::len), self.tools_cache.as_ref().map_or(0, |c| c.lock().unwrap().entries.len()))
     }
 
     #[cfg(test)]
     pub(crate) fn with_specials(tok: Tokenizer, data: Tokenizer, sp: Specials) -> Self {
-        Self { tok, data, sp, cap: Cap::NONE }
+        let static_ids = StaticIds::new(&tok).unwrap_or_default();
+        Self { tok, data, static_ids, sp, seg_cache: None, tools_cache: None, cap: Cap::NONE }
     }
 
     /// Tokens that end a generation.
@@ -292,23 +401,199 @@ impl InklingChat {
         Ok(())
     }
 
+    /// A data segment, served from [`SegCache`] when eligible.
+    fn dt(&self, out: &mut Vec<u32>, text: &str, counting: bool) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.cap.check(out.len(), text.len(), counting)?;
+        let Some(cache) = self.seg_cache.as_ref().filter(|_| text.len() >= SEG_CACHE_MIN && !counting) else {
+            return Self::enc(&self.data, out, text);
+        };
+        let (shard_idx, key, hit) = cache.get(text, out);
+        if hit {
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        Self::enc(&self.data, &mut ids, text)?;
+        out.extend_from_slice(&ids);
+        cache.insert(shard_idx, key, text.to_string(), ids, Vec::new());
+        Ok(())
+    }
+
+    fn push_frame(&self, out: &mut Vec<u32>, role_ids: &[u32], role_name: Option<&str>, content_ids: &[u32], body: &str, counting: bool) -> Result<(), String> {
+        self.cap.check(out.len(), 0, counting)?;
+        out.extend_from_slice(role_ids);
+        if let Some(n) = role_name {
+            self.dt(out, n, counting)?;
+        }
+        out.extend_from_slice(content_ids);
+        self.dt(out, body, counting)?;
+        out.extend_from_slice(&self.static_ids.end_message);
+        Ok(())
+    }
+
+    fn push_effort(&self, out: &mut Vec<u32>, effort: Option<&Value>, counting: bool) -> Result<(), String> {
+        let num = parse_effort(effort)?;
+        if let Some(ids) = self.static_ids.effort(num) {
+            self.cap.check(out.len(), 0, counting)?;
+            out.extend_from_slice(ids);
+            Ok(())
+        } else {
+            let text = effort_frame(num);
+            self.cap.check(out.len(), text.len(), counting)?;
+            Self::enc(&self.tok, out, &text)
+        }
+    }
+
+    fn tools_block(&self, out: &mut Vec<u32>, ts: &[Value], counting: bool) -> Result<(), String> {
+        let tools_cache = self.tools_cache.as_ref().filter(|_| !counting);
+        let hash = if let Some(cache) = tools_cache {
+            if let Ok(mut c) = cache.lock() {
+                let h = c.hash_tools(ts);
+                if c.get(h, ts, out) {
+                    self.cap.check(out.len(), 0, counting)?;
+                    return Ok(());
+                }
+                Some(h)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let specs_json = format_tool_specs(ts);
+        self.cap.check(out.len(), specs_json.len(), counting)?;
+        let mut block = Vec::with_capacity(self.static_ids.tool_declare_header.len() + self.static_ids.end_message.len() + ts.len() * 64);
+        block.extend_from_slice(&self.static_ids.tool_declare_header);
+        Self::enc(&self.data, &mut block, &specs_json)?;
+        block.extend_from_slice(&self.static_ids.end_message);
+        out.extend_from_slice(&block);
+        if let (Some(cache), Some(h)) = (tools_cache, hash)
+            && let Ok(mut c) = cache.lock()
+        {
+            c.insert(h, ts, block);
+        }
+        Ok(())
+    }
+
     /// Renders `messages` (and optional `tools` / `effort`) directly into token IDs, encoding
     /// scaffolding delimiters with `tok` and all untrusted data fields with `data`.
     pub fn render(&self, messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<u32>, String> {
-        let counting = crate::qwen4chat::counting();
+        let counting = counting();
         // Every message and content part becomes ids of its own.
         let parts = |m: &Value| m.get("content").and_then(Value::as_array).map_or(1, |p| p.len().max(1));
         let least = messages.as_array().map_or(0, |ms| ms.iter().map(parts).sum());
         self.cap.check(least, 0, counting)?;
+        let msgs = messages.as_array().ok_or("messages must be an array")?;
         let mut out = Vec::new();
-        for seg in render_segments(messages, tools, effort)? {
-            let (Segment::Scaffolding(s) | Segment::Data(s)) = &seg;
-            self.cap.check(out.len(), s.len(), counting)?;
-            match seg {
-                Segment::Scaffolding(s) => Self::enc(&self.tok, &mut out, &s)?,
-                Segment::Data(s) => Self::enc(&self.data, &mut out, &s)?,
+        if let Some(Value::Array(ts)) = tools
+            && !ts.is_empty()
+        {
+            self.tools_block(&mut out, ts, counting)?;
+        }
+        let mut effort_done = false;
+        // The function of the last call with each id so far.
+        let mut called: HashMap<&str, &str> = HashMap::new();
+        for m in msgs {
+            self.cap.check(out.len(), 0, counting)?;
+            let role = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
+            let role_ids: &[u32] = match role {
+                "user" => &self.static_ids.message_user,
+                "assistant" => &self.static_ids.message_model,
+                "system" | "developer" => &self.static_ids.message_system,
+                "tool" => &self.static_ids.message_tool,
+                r => return Err(format!("Unknown message role: {r}")),
+            };
+            if !effort_done && role != "system" && role != "developer" {
+                self.push_effort(&mut out, effort, counting)?;
+                effort_done = true;
+            }
+            let role_name = if role == "tool" {
+                if let Some(n) = str_of(m, "name") {
+                    Some(n)
+                } else if let Some(id) = str_of(m, "tool_call_id") {
+                    called.get(id).copied()
+                } else {
+                    None
+                }
+            } else if role == "assistant" {
+                str_of(m, "name")
+            } else {
+                None
+            };
+            if role_name.is_some_and(|n| n.len() > MAX_ROLE_NAME) {
+                return Err(format!("a message's name may have at most {MAX_ROLE_NAME} bytes"));
+            }
+            let assistant = role == "assistant";
+            let has_tools = truthy(m.get("tool_calls"));
+            let has_reasoning = truthy(m.get("reasoning_content")) || truthy(m.get("reasoning"));
+            if assistant && has_reasoning {
+                let rc = str_of(m, "reasoning_content").or_else(|| str_of(m, "reasoning")).unwrap_or("");
+                self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_thinking, rc, counting)?;
+            }
+            match m.get("content") {
+                Some(Value::String(c)) => {
+                    if !c.is_empty() || !(assistant && (has_tools || has_reasoning)) {
+                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, c, counting)?;
+                    }
+                }
+                Some(Value::Array(parts)) => {
+                    for p in parts {
+                        match p {
+                            Value::String(s) => self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, s, counting)?,
+                            Value::Object(_) => {
+                                let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                                match ty {
+                                    "text" | "input_text" => {
+                                        let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, t, counting)?;
+                                    }
+                                    "image" | "input_image" | "image_url" => return Err("image input is not supported by this server yet".into()),
+                                    "audio" | "input_audio" | "audio_url" => return Err("Inkling 2 does not accept audio input".into()),
+                                    t => return Err(format!("Unsupported content part type: {t}")),
+                                }
+                            }
+                            _ => return Err("bad content part".into()),
+                        }
+                    }
+                }
+                // The template renders nothing for a missing / null content.
+                None | Some(Value::Null) => {}
+                Some(_) => return Err("content must be a string or an array".into()),
+            }
+            if assistant && has_tools {
+                for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
+                    let f = tc.get("function").ok_or("tool call without a function")?;
+                    let name = f.get("name").and_then(|n| n.as_str()).ok_or("tool call function name must be a string")?;
+                    let mut args = tool_args(f)?;
+                    // Jinja dictsort sorts argument names and preserves the order inside their values.
+                    args.sort_keys();
+                    let payload = format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args));
+                    self.cap.check(out.len(), 0, counting)?;
+                    out.extend_from_slice(&self.static_ids.message_model);
+                    if !name.is_empty() {
+                        self.dt(&mut out, name, counting)?;
+                    }
+                    out.extend_from_slice(&self.static_ids.invoke_tool_json);
+                    self.dt(&mut out, &payload, counting)?;
+                    out.extend_from_slice(&self.static_ids.end_message);
+                }
+            }
+            if assistant {
+                out.extend_from_slice(&self.static_ids.end_sampling);
+                for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
+                    let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str());
+                    if let (Some(id), Some(name)) = (tc.get("id").and_then(|x| x.as_str()), name) {
+                        called.insert(id, name);
+                    }
+                }
             }
         }
+        if !effort_done {
+            self.push_effort(&mut out, effort, counting)?;
+        }
+        self.cap.check(out.len(), 0, counting)?;
         Ok(out)
     }
 }
@@ -745,5 +1030,297 @@ mod tests {
         assert_eq!(count(MESSAGE_SYSTEM), 1);
         assert_eq!(count(END_MESSAGE), 2);
         assert_eq!(count(CONTENT_TEXT), 2);
+    }
+
+    /// Reference uncached encoder built directly from `render_segments` to verify exact token parity.
+    fn reference_render(chat: &InklingChat, messages: &Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        for seg in render_segments(messages, tools, effort)? {
+            match seg {
+                Segment::Scaffolding(s) => InklingChat::enc(&chat.tok, &mut out, &s)?,
+                Segment::Data(s) => InklingChat::enc(&chat.data, &mut out, &s)?,
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn cached_and_uncached_inkling_render_are_identical() {
+        let cached = toy();
+        let uncached = toy().with_seg_cache(false);
+        let tools_a: Value = serde_json::from_str(
+            r#"[
+                {"type":"function","function":{"name":"search","description":"find files","parameters":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"}}}}},
+                {"name":"read_file","description":"read a path","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}
+            ]"#,
+        )
+        .unwrap();
+        let tools_b: Value = serde_json::from_str(
+            r#"[
+                {"type":"function","function":{"name":"search","description":"find files","parameters":{"properties":{"limit":{"type":"integer"},"q":{"type":"string"}},"type":"object"}}},
+                {"name":"read_file","description":"read a path","parameters":{"properties":{"path":{"type":"string"}},"type":"object"}}
+            ]"#,
+        )
+        .unwrap();
+        let long_user = format!("Please inspect this module:\n{}", "let value = 42;\n".repeat(40));
+        let long_tool = format!("result:\n{}", "matched line 12345\n".repeat(40));
+        let msgs = json!([
+            {"role": "system", "content": "Workspace system prompt that is long enough to enter the segment cache cleanly."},
+            {"role": "developer", "content": "Developer instructions for the agent session with extra context bytes."},
+            {"role": "user", "content": [
+                {"type": "text", "text": long_user},
+                {"type": "input_text", "text": "Second input_text part with enough characters to exercise the segment cache."},
+                "plain string part"
+            ]},
+            {
+                "role": "assistant",
+                "name": "planner",
+                "reasoning_content": "First reasoning step that is definitely longer than sixty-four bytes for caching.",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "search", "arguments": "{\"z\": 1, \"a\": {\"k\": \"v\"}}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": long_tool},
+            {
+                "role": "assistant",
+                "reasoning": "Second reasoning step reusing the same tool_call_id to verify last-seen lookup.",
+                "content": "Running follow-up call.",
+                "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": {"path": "crates/api/src/chat.rs"}}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "file contents"},
+            {"role": "tool", "name": "explicit_tool", "tool_call_id": "call_0", "content": "explicit name wins"},
+            {"role": "tool", "tool_call_id": "unknown_id", "content": "no matching call"}
+        ]);
+
+        let efforts = [
+            None,
+            Some(Value::Null),
+            Some(json!("none")),
+            Some(json!("minimal")),
+            Some(json!("low")),
+            Some(json!("medium")),
+            Some(json!("high")),
+            Some(json!("xhigh")),
+            Some(json!("max")),
+            Some(json!(0.0)),
+            Some(json!(0.5)),
+            Some(json!(0.9)),
+            Some(json!(0.99)),
+        ];
+        for effort in &efforts {
+            for tools in [None, Some(&tools_a), Some(&tools_b)] {
+                let want = reference_render(&uncached, &msgs, tools, effort.as_ref()).unwrap();
+                assert_eq!(uncached.render(&msgs, tools, effort.as_ref()).unwrap(), want);
+                let cold = cached.render(&msgs, tools, effort.as_ref()).unwrap();
+                let warm = cached.render(&msgs, tools, effort.as_ref()).unwrap();
+                let bypass = crate::chat_cache::without_cache(|| cached.render(&msgs, tools, effort.as_ref()).unwrap());
+                assert_eq!(cold, want, "cold mismatch for effort={effort:?}");
+                assert_eq!(warm, want, "warm mismatch for effort={effort:?}");
+                assert_eq!(bypass, want, "without_cache mismatch for effort={effort:?}");
+            }
+        }
+        assert!(cached.seg_cache.as_ref().unwrap().hits() > 0);
+        assert!(cached.tools_cache.as_ref().unwrap().lock().unwrap().hits > 0);
+        // Reordered keys in tools_a vs tools_b must remain distinct entries in ToolsCache.
+        assert_eq!(cached.tools_cache.as_ref().unwrap().lock().unwrap().entries.len(), 2);
+
+        // Multimodal and invalid input error paths must match the uncached reference error text.
+        let error_cases = [
+            (json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]), None),
+            (json!([{"role": "user", "content": [{"type": "input_audio", "data": "x"}]}]), None),
+            (json!([{"role": "user", "content": [{"type": "video"}]}]), None),
+            (json!([{"role": "user", "content": [123]}]), None),
+            (json!([{"role": "user", "content": 123}]), None),
+            (json!([{"role": "alien", "content": "hi"}]), None),
+            (json!([{"role": "user", "content": "hi"}]), Some(json!("invalid_effort"))),
+            (json!([{"role": "user", "content": "hi"}]), Some(json!(1.5))),
+            (json!([{"role": "tool", "name": "n".repeat(MAX_ROLE_NAME + 1), "content": "ok"}]), None),
+        ];
+        for (bad_msgs, bad_effort) in &error_cases {
+            let want_err = reference_render(&uncached, bad_msgs, None, bad_effort.as_ref()).unwrap_err();
+            assert_eq!(cached.render(bad_msgs, None, bad_effort.as_ref()).unwrap_err(), want_err);
+        }
+    }
+
+    #[test]
+    fn without_cache_prevents_inkling_cache_insertions_and_respects_key_order() {
+        let chat = toy();
+        let uncached = toy().with_seg_cache(false);
+        let long = "segment-payload-for-inkling-cache-".repeat(4);
+        let msgs = json!([{"role": "user", "content": long}]);
+        let t1: Value = serde_json::from_str(r#"[{"type":"function","function":{"name":"f","parameters":{"a":1,"b":2}}}]"#).unwrap();
+        let t2: Value = serde_json::from_str(r#"[{"type":"function","function":{"name":"f","parameters":{"b":2,"a":1}}}]"#).unwrap();
+        let t_type: Value = serde_json::from_str(r#"[{"type":"function","function":{"name":"f","parameters":{"a":"1","b":2}}}]"#).unwrap();
+
+        // Rendering inside without_cache must not populate seg_cache or tools_cache.
+        let ids_bypass = crate::chat_cache::without_cache(|| chat.render(&msgs, Some(&t1), None).unwrap());
+        assert_eq!(ids_bypass, uncached.render(&msgs, Some(&t1), None).unwrap());
+        assert_eq!(chat.cache_counts(), (0, 0));
+
+        // Normal render populates both caches.
+        let ids1 = chat.render(&msgs, Some(&t1), None).unwrap();
+        assert_eq!(ids1, ids_bypass);
+        assert_eq!(chat.cache_counts(), (1, 1));
+
+        // Another without_cache render with different text and reordered tools must not insert.
+        let other_msgs = json!([{"role": "user", "content": format!("{long}extra")}]);
+        let ids2 = crate::chat_cache::without_cache(|| chat.render(&other_msgs, Some(&t2), None).unwrap());
+        assert_eq!(ids2, uncached.render(&other_msgs, Some(&t2), None).unwrap());
+        assert_eq!(chat.cache_counts(), (1, 1));
+
+        // Different JSON value types ("1" vs 1) must never collide in ToolsCache.
+        let ids_type = chat.render(&msgs, Some(&t_type), None).unwrap();
+        assert_eq!(ids_type, uncached.render(&msgs, Some(&t_type), None).unwrap());
+        assert_ne!(ids_type, ids1);
+        assert_eq!(chat.cache_counts(), (1, 2));
+    }
+
+    #[test]
+    fn concurrent_inkling_render_matches_uncached() {
+        let shared = std::sync::Arc::new(toy());
+        let uncached = toy().with_seg_cache(false);
+        let tools = json!([{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]);
+        let msgs = json!([
+            {"role": "user", "content": "shared-inkling-turn-payload ".repeat(20)},
+            {"role": "assistant", "reasoning_content": "plan ".repeat(20), "content": "answer ".repeat(20)},
+            {"role": "user", "content": "follow-up ".repeat(20)}
+        ]);
+        let expected = uncached.render(&msgs, Some(&tools), Some(&json!("medium"))).unwrap();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let shared = std::sync::Arc::clone(&shared);
+                    let msgs = &msgs;
+                    let tools = &tools;
+                    let expected = &expected;
+                    s.spawn(move || {
+                        for _ in 0..10 {
+                            assert_eq!(shared.render(msgs, Some(tools), Some(&json!("medium"))).unwrap(), *expected);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
+
+    /// Release microbenchmark comparing uncached vs cached `InklingChat::render` and format scaling.
+    /// Run with: `cargo test --release -p astral-api bench_inkling_chat_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_inkling_chat_render() {
+        use std::time::Instant;
+
+        let make_tools = || -> Value {
+            Value::Array(
+                (0..12)
+                    .map(|i| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": format!("tool_{i:02}"),
+                                "description": format!("Perform workspace operation {i} with structured options and validation."),
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string", "description": "Target file path relative to repo root."},
+                                        "query": {"type": "string", "description": "Search pattern or filter expression."},
+                                        "limit": {"type": "integer", "description": "Maximum number of results to return."},
+                                        "recursive": {"type": "boolean", "description": "Traverse subdirectories."}
+                                    },
+                                    "required": ["path"]
+                                }
+                            }
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        let make_history = |turns: usize| -> Vec<Value> {
+            let mut msgs = vec![json!({"role": "system", "content": "You are a coding agent working in a large Rust workspace. Follow all repository rules and verify every change."})];
+            for t in 0..turns {
+                let id = format!("call_{t}");
+                msgs.push(json!({"role": "user", "content": format!("Turn {t}: inspect module_{t}.rs and check error handling around line {}. {}", t * 17, "context ".repeat(24))}));
+                msgs.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": format!("Turn {t} reasoning: reading target module and checking callers. {}", "analysis ".repeat(20)),
+                    "content": "",
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": format!("tool_{:02}", t % 12), "arguments": format!("{{\"path\":\"src/mod_{t}.rs\",\"limit\":50}}")}
+                    }]
+                }));
+                msgs.push(json!({"role": "tool", "tool_call_id": id, "content": format!("fn mod_{t}() -> Result<(), Error> {{ /* {} */ Ok(()) }}", "code_line(); ".repeat(30))}));
+                msgs.push(json!({"role": "assistant", "content": format!("Turn {t} summary: module_{t}.rs checked and verified. {}", "details ".repeat(20))}));
+            }
+            msgs
+        };
+
+        let tools = make_tools();
+        let uncached = toy().with_seg_cache(false);
+        let cached = toy();
+        let effort = Some(json!("high"));
+
+        eprintln!("=== Single-turn InklingChat::render (uncached vs warm cached) ===");
+        for turns in [10usize, 50, 100, 200] {
+            let msgs = Value::Array(make_history(turns));
+            let want = uncached.render(&msgs, Some(&tools), effort.as_ref()).unwrap();
+            let got = cached.render(&msgs, Some(&tools), effort.as_ref()).unwrap();
+            assert_eq!(got, want);
+
+            let iters = if turns >= 100 { 10 } else { 20 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let ids = uncached.render(&msgs, Some(&tools), effort.as_ref()).unwrap();
+                std::hint::black_box(ids);
+            }
+            let uncached_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let ids = cached.render(&msgs, Some(&tools), effort.as_ref()).unwrap();
+                std::hint::black_box(ids);
+            }
+            let cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let reduction = (1.0 - cached_ms / uncached_ms) * 100.0;
+            eprintln!("turns={turns:3} msgs={:3} tokens={:6}: uncached={uncached_ms:7.3} ms, warm_cached={cached_ms:6.3} ms ({reduction:5.1}% faster)", msgs.as_array().unwrap().len(), want.len());
+        }
+
+        eprintln!("=== Cumulative 100-turn growing session ===");
+        let full_100 = make_history(100);
+        let t0 = Instant::now();
+        for t in 1..=100 {
+            let slice = Value::Array(full_100[..=t * 4].to_vec());
+            std::hint::black_box(uncached.render(&slice, Some(&tools), effort.as_ref()).unwrap());
+        }
+        let cum_uncached_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let fresh_cached = toy();
+        let t1 = Instant::now();
+        for t in 1..=100 {
+            let slice = Value::Array(full_100[..=t * 4].to_vec());
+            std::hint::black_box(fresh_cached.render(&slice, Some(&tools), effort.as_ref()).unwrap());
+        }
+        let cum_cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let cum_reduction = (1.0 - cum_cached_ms / cum_uncached_ms) * 100.0;
+        eprintln!("100-turn cumulative: uncached={cum_uncached_ms:8.2} ms, cached={cum_cached_ms:7.2} ms ({cum_reduction:5.1}% faster)");
+
+        eprintln!("=== Format-only chat::render scaling (tool-call name lookup) ===");
+        for turns in [10usize, 50, 100, 200] {
+            let msgs = Value::Array(make_history(turns));
+            let iters = 20;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(render(&msgs, Some(&tools), effort.as_ref()).unwrap());
+            }
+            let fmt_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            eprintln!("turns={turns:3} msgs={:3}: format_only={fmt_ms:6.3} ms", msgs.as_array().unwrap().len());
+        }
     }
 }

@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chat;
+mod chat_cache;
 pub mod engine;
 mod error;
 mod hosts;
@@ -552,7 +553,7 @@ fn tokenized<T>(app: &App, param: &str, f: impl FnOnce() -> std::result::Result<
         if e != limits::TOO_LONG {
             return ApiErr::bad(param, e);
         }
-        let (max, cap) = (app.proto.cap().max(qwen4chat::counting()), app.engine.capacity);
+        let (max, cap) = (app.proto.cap().max(chat_cache::counting()), app.engine.capacity);
         ApiErr::new(400, "context_length_exceeded", Some(param), format!("prompt of more than {max} tokens exceeds the context window of {cap} tokens"))
     })
 }
@@ -707,14 +708,14 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool) -> std::result::
         _ => return Err(ApiErr::bad("prompt", "missing prompt")),
     };
     let ids = tokenized(app, "prompt", || {
-        app.proto.cap().check(0, text.len(), qwen4chat::counting())?;
+        app.proto.cap().check(0, text.len(), chat_cache::counting())?;
         Ok(app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())
     })?;
     Ok((ids, Vec::new()))
 }
 
 fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<()> {
-    let ids = qwen4chat::without_cache(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
+    let ids = chat_cache::without_cache(|| prompt_ids(app, &body.json, body.json.get("messages").is_some()));
     drop(body);
     match ids {
         Ok(ids) => {
@@ -2237,6 +2238,67 @@ mod tests {
         let raw = post_tokenize(json!({ "prompt": "<|message_system|>raw<|end_message|>" }));
         assert_eq!(count(&raw, crate::chat::MESSAGE_SYSTEM), 1);
         assert_eq!(count(&raw, "<|end_message|>"), 1);
+    }
+
+    #[test]
+    fn tokenize_endpoint_does_not_insert_into_inkling_or_qwen4_caches() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let tools = json!([{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]);
+        let msgs = json!([{"role": "user", "content": "one-off tokenize probe payload ".repeat(10)}]);
+        let body = json!({ "messages": msgs, "tools": tools }).to_string();
+
+        let post = |app: &super::App| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            super::handle(app, server).unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK"), "{wire}");
+        };
+
+        // InklingChat via POST /tokenize
+        let ic = crate::chat::toy();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let inkling_app = super::App {
+            engine,
+            tok: ic.tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+        };
+        post(&inkling_app);
+        let super::Proto::Inkling(ic) = &inkling_app.proto else { unreachable!() };
+        assert_eq!(ic.cache_counts(), (0, 0), "POST /tokenize must not insert into InklingChat caches");
+
+        // Qwen4Chat via POST /tokenize
+        let q = crate::qwen4chat::toy();
+        let (engine, _jobs) = super::Engine::test_engine();
+        let qwen_app = super::App {
+            engine,
+            tok: q.tok.clone(),
+            proto: super::Proto::Qwen4(Box::new(q)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+        };
+        post(&qwen_app);
+        let super::Proto::Qwen4(q) = &qwen_app.proto else { unreachable!() };
+        assert_eq!(q.cache_counts(), (0, 0), "POST /tokenize must not insert into Qwen4Chat caches");
     }
 
     fn raw_exchange(cors_allowed_origins: Vec<String>, request: &str, answer_job: bool) -> String {
