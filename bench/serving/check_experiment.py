@@ -10,6 +10,10 @@ import re
 
 BLOCKS = ("1.A", "2.B", "3.B", "4.A")
 INPUTS = ("source_sha256", "tasks_sha256", "initial_state_sha256", "grader_sha256", "hardware_sha256")
+DIFFERENCES = ("source", "settings", "none")
+BUILD = ("schema", "engine_commit", "source_sha256", "lock_sha256", "profile", "args", "rustc", "nvcc", "cuda_archs",
+         "empty_target", "units", "stale_units", "binary_sha256")
+TOOLCHAIN = ("lock_sha256", "profile", "args", "rustc", "nvcc", "cuda_archs")
 
 
 class Invalid(ValueError):
@@ -79,10 +83,51 @@ def validate_arm(arm):
     require(runtime["draft_sha256"] is None or sha(runtime["draft_sha256"]), "invalid draft_sha256")
 
 
+def validate_build(name, arm):
+    """The record of record_build.py. None: an existing binary, known by its digest only."""
+    build = arm["build"]
+    if build is None:
+        return
+    require(set(build) == set(BUILD) and build["schema"] == "astral.build.v1", f"{name}: invalid build record")
+    for field in ("source_sha256", "lock_sha256", "binary_sha256"):
+        require(sha(build[field]), f"{name}: invalid build {field}")
+    require(build["empty_target"] is True and type(build["units"]) is int and build["units"] > 0
+            and type(build["stale_units"]) is int and build["stale_units"] == 0,
+            f"{name}: build reused an earlier target")
+    require(build["binary_sha256"] == arm["identity"]["binary_sha256"], f"{name}: binary is not the one that was built")
+    require(build["engine_commit"] == arm["identity"]["engine_commit"], f"{name}: build of another commit")
+
+
+def validate_difference(plan):
+    """What the plan says differs between A and B must differ, and nothing it does not name."""
+    kind, (a, b) = plan["difference"], (plan["arms"][x] for x in "AB")
+    require(kind in DIFFERENCES, "invalid difference")
+    for name, arm in zip("AB", (a, b)):
+        validate_build(name, arm)
+    same_binary = a["identity"]["binary_sha256"] == b["identity"]["binary_sha256"]
+    same_runtime = a["runtime"] == b["runtime"]
+    if kind == "source":
+        require(not same_binary, "A and B are the same binary: the candidate was not run")
+        require(b["build"], "B: no build record, the candidate cannot be shown to have run")
+        require(same_runtime, "A and B differ in settings too")
+        if a["build"]:
+            require(a["build"]["source_sha256"] != b["build"]["source_sha256"], "A and B were built from the same source")
+            for field in TOOLCHAIN:
+                require(a["build"][field] == b["build"][field], f"A and B were built with another {field}")
+    else:
+        require(same_binary, "A and B are different binaries")
+        require(same_runtime == (kind == "none"), "A and B run with the same settings" if same_runtime
+                else "A and B differ in settings")
+    shared = {k: v for k, v in a["identity"].items() if k not in ("binary_sha256", "engine_commit")}
+    match({k: v for k, v in b["identity"].items() if k in shared}, shared, "B against A")
+    unproven = ["running process image", "kernels and paths taken"]
+    return unproven + [f"{x}: build of the binary" for x, arm in zip("AB", (a, b)) if arm["build"] is None]
+
+
 def freeze(plan_path, source):
     data = plan_path.read_bytes()
     plan = parse(data)
-    require(plan["schema"] == "astral.experiment.v1" and plan["mode"] in ("replay", "real"), "invalid plan")
+    require(plan["schema"] == "astral.experiment.v2" and plan["mode"] in ("replay", "real"), "invalid plan")
     require(nonempty(plan["suite"]) and nonempty(plan["experiment_id"]), "missing suite or experiment_id")
     runs = plan["run_ids"]
     require(set(runs) == set(BLOCKS) and all(map(nonempty, runs.values())) and len(set(runs.values())) == 4,
@@ -90,6 +135,7 @@ def freeze(plan_path, source):
     require(set(plan["arms"]) == {"A", "B"}, "expected A and B")
     for arm in plan["arms"].values():
         validate_arm(arm)
+    validate_difference(plan)
     inputs = plan["inputs"]
     require(set(inputs) == set(INPUTS) and all(map(sha, inputs.values())), "invalid input digests")
     require(digest(source) == inputs["source_sha256"], "source digest mismatch")
@@ -226,7 +272,8 @@ def check(plan_path, source, root, pin):
             match(run.get("sha256"), hashes, "sha256")
         except Invalid as error:
             raise Invalid(f"{block}: {error}") from error
-    return {"status": "PASS", "experiment_sha256": pin, "requests": counts}
+    return {"status": "PASS", "experiment_sha256": pin, "requests": counts, "difference": plan["difference"],
+            "unproven": validate_difference(plan)}
 
 
 def main():

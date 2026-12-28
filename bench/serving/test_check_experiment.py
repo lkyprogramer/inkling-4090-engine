@@ -17,6 +17,12 @@ def write(path, obj):
     path.write_text(json.dumps(obj) + "\n", encoding="utf-8")
 
 
+def build(arm, binary, **changes):
+    return dict(dict(schema="astral.build.v1", engine_commit=arm.lower()*40, source_sha256=("5" if arm == "A" else "6")*64,
+                     lock_sha256="9"*64, profile="release", args=["-p", "astral-cli"], rustc="rustc 1.0", nvcc=None,
+                     cuda_archs="89", empty_target=True, units=3, stale_units=0, binary_sha256=gate.digest(binary)), **changes)
+
+
 def sample(root, mode="replay", *, no_draft=False):
     """Build both formats on disk. Never use generated observations for a real run."""
     root.mkdir(exist_ok=True)
@@ -42,10 +48,10 @@ def sample(root, mode="replay", *, no_draft=False):
         identity = dict(engine_commit=arm.lower()*40, binary_sha256=gate.digest(binary),
                         model_id="example", asset_manifest_sha256="7"*64, numerics_profile="P0",
                         tokenizer_sha256="8"*64, template_sha256=None, sampling="greedy", effort="high")
-        arms[arm] = dict(identity=identity, runtime=runtime)
+        arms[arm] = dict(identity=identity, runtime=runtime, build=build(arm, binary))
     run_ids = {block: "demo-" + block for block in gate.BLOCKS}
     plan = root / "plan.json"
-    write(plan, dict(schema="astral.experiment.v1", mode=mode, experiment_id="demo", suite="tb1",
+    write(plan, dict(schema="astral.experiment.v2", mode=mode, difference="source", experiment_id="demo", suite="tb1",
                      run_ids=run_ids, inputs=inputs, arms=arms))
     pin = gate.freeze(plan, source)[1]
     for n, block in enumerate(gate.BLOCKS, 1):
@@ -210,6 +216,79 @@ class ExperimentTest(unittest.TestCase):
         run["sha256"][server.name] = gate.digest(server)
         write(path, run)
         with self.assertRaisesRegex(gate.Invalid, "startup settings mismatch"):
+            gate.check(*args)
+
+    def variant(self, change):
+        """The sample's plan after `change`, frozen again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, source, _, _ = sample(Path(tmp))
+            p = json.loads(plan.read_bytes())
+            change(p, p["arms"]["A"], p["arms"]["B"])
+            write(plan, p)
+            return gate.freeze(plan, source)[0]
+
+    def same_binary(self, p, a, b, kind):
+        p["difference"] = kind
+        for field in ("binary_sha256", "engine_commit"):
+            b["identity"][field] = a["identity"][field]
+        b["build"] = a["build"]
+
+    def test_declared_difference_holds(self):
+        self.variant(lambda p, a, b: None)
+        self.variant(lambda p, a, b: self.same_binary(p, a, b, "none"))
+
+        def switch(p, a, b):
+            self.same_binary(p, a, b, "settings")
+            b["runtime"] = dict(b["runtime"], effective_settings_sha256="e"*64)
+        self.variant(switch)
+
+        def deployed(p, a, b):
+            a["build"] = None
+        self.assertIn("A: build of the binary", gate.validate_difference(self.variant(deployed)))
+
+    def test_candidate_that_was_never_built_is_refused(self):
+        def stale(p, a, b):
+            # The ABBA of 2026-12-27: other sources, a successful build of 0.1 s, the old binary.
+            b["identity"]["binary_sha256"] = b["build"]["binary_sha256"] = a["identity"]["binary_sha256"]
+            b["build"].update(stale_units=3)
+
+        def hidden(p, a, b):
+            b["identity"]["binary_sha256"] = b["build"]["binary_sha256"] = a["identity"]["binary_sha256"]
+        cases = {
+            "B: build reused": stale,
+            "same binary: the candidate was not run": hidden,
+            "B: build reused an": lambda p, a, b: b["build"].update(empty_target=False),
+            "B: no build record": lambda p, a, b: b.update(build=None),
+            "B: binary is not the one": lambda p, a, b: b["build"].update(binary_sha256="d"*64),
+            "B: build of another commit": lambda p, a, b: b["build"].update(engine_commit="d"*40),
+            "built from the same source": lambda p, a, b: b["build"].update(source_sha256=a["build"]["source_sha256"]),
+            "another lock_sha256": lambda p, a, b: b["build"].update(lock_sha256="d"*64),
+            "another rustc": lambda p, a, b: b["build"].update(rustc="rustc 2.0"),
+            "differ in settings too": lambda p, a, b: b.update(runtime=dict(b["runtime"], effective_settings_sha256="e"*64)),
+            "sampling missing or mismatched": lambda p, a, b: b["identity"].update(sampling="top_p"),
+            "are different binaries": lambda p, a, b: p.update(difference="none"),
+            "with the same settings": lambda p, a, b: self.same_binary(p, a, b, "settings"),
+            "invalid difference": lambda p, a, b: p.update(difference="binary"),
+            "invalid plan": lambda p, a, b: p.update(schema="astral.experiment.v1"),
+        }
+        for error, change in cases.items():
+            with self.subTest(error=error), self.assertRaisesRegex(gate.Invalid, error):
+                self.variant(change)
+
+    def test_binary_replaced_after_freeze(self):
+        plan, source, root, pin = sample(self.root)
+        (root / "2.B.identity.json").unlink()
+        (root / "B.bin").write_bytes(b"A")
+        with self.assertRaisesRegex(gate.Invalid, "receipt binary_sha256 mismatch"):
+            gate.observe(Namespace(plan=plan, source=source, root=root, sha256=pin, block="2.B",
+                                   receipt=root / "2.B.receipt.json", inputs=root / "inputs.json",
+                                   settings=root / "settings.json", binary=root / "B.bin", no_draft=False,
+                                   draft_manifest=root / "draft.manifest"))
+
+    def test_settings_preview_is_not_a_run(self):
+        args = sample(self.root)
+        (self.root / "2.B.requests.jsonl").write_text("")
+        with self.assertRaisesRegex(gate.Invalid, "2.B: empty or incomplete request log"):
             gate.check(*args)
 
 

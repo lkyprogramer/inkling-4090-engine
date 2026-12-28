@@ -7,6 +7,10 @@ checkout.
 
 ~~~sh
 python3 -IB bench/serving/test_check_experiment.py
+python3 -IB bench/serving/test_record_build.py
+
+# Build each source into its own empty target directory. The record goes into the plan as arms.X.build.
+python3 -IB bench/serving/record_build.py "$SRC_B" --target "$TARGET_B" --commit "$COMMIT_B" --out "$BUILD_B" || exit 1
 
 # Before the window. Keep the printed digest with the pre-registered criteria.
 PIN=$(python3 -IB bench/serving/check_experiment.py freeze "$PLAN" "$SOURCE") || exit 1
@@ -61,7 +65,15 @@ PY
 
 ## What the collector must supply
 
-* **Plan** (`astral.experiment.v1`). Pick a new `experiment_id`, `mode`, `suite`
+* **Plan** (`astral.experiment.v2`; v1 had no build records and is refused).
+  State the `difference` between the arms: `source` (two binaries, equal
+  runtime), `settings` (one binary, another runtime) or `none` (a repeated
+  baseline). Each arm has a `build`, the JSON of
+  [record_build.py](record_build.py), or null for a binary that is known by its
+  digest only. With `source`, B needs a record: a build that took units from an
+  earlier target, or two sources that gave the same binary, is refused. A
+  report lists what the files cannot show under `unproven`.
+  Pick a new `experiment_id`, `mode`, `suite`
   and distinct `run_ids` keyed by block. Freeze shared `inputs` and both
   `arms.A` and `arms.B`. Each arm has an `identity` in the exact
   [RunReceipt v1](../../crates/obs/src/lib.rs) format and a `runtime`.
