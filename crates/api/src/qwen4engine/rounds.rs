@@ -25,6 +25,8 @@ pub(super) struct Prefill {
     pub(super) run: Option<PrefillRun>,
     pub(super) rest: bool,
     pub(super) endp: Option<usize>,
+    /// The most rows of the next launch (`ASTRAL_Q4_SESSIONS_PF`; 0: as planned).
+    pub(super) rows: usize,
     pub(super) t0: Instant,
 }
 
@@ -36,7 +38,7 @@ impl Prefill {
             Some(p) => job.anchors.iter().copied().filter(|&a| a >= p.pool_min && a < job.prompt.len()).collect(),
             None => Vec::new(),
         };
-        Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() }
+        Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, rows: 0, t0: Instant::now() }
     }
 
     /// The exact prompt tokens left to prefill.
@@ -78,6 +80,7 @@ impl Prefill {
             Some(r) => r,
             None => self.plan(s, pc, job)?,
         };
+        run.split(self.rows);
         let mark = s.prefill_next(&mut run)?;
         if let (Some(o), Some(pc)) = (mark.filter(|_| self.rest), pc.as_mut()) {
             let at = self.start + o;

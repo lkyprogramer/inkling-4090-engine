@@ -58,7 +58,7 @@ fn interactive_requests_get_their_share_of_the_turns() {
         used.into_iter().map(|u| u / sum).collect::<Vec<_>>()
     };
     let (it, bg) = (Class::Interactive, Class::Background);
-    let new = || Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2 };
+    let new = || Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2, pf_rows: 0 };
     let u = run(4000, &[bg, it, bg, bg], None, &mut new());
     assert!((u[1] - 0.65).abs() < 0.01 && [0, 2, 3].iter().all(|&i: &usize| (u[i] - 0.35 / 3.0).abs() < 0.01), "{u:?}");
     // A background prefill does not take the interactive decode's share.
@@ -458,7 +458,7 @@ fn rows_of_a_merged_verify() {
 fn trace_prefill_left(prompt_len: usize, start: usize, anchors: Vec<usize>, pc: Option<PrefixCache>, tmax: usize) -> Vec<usize> {
     let mut job = Job::new_for_test(vec![1u32; prompt_len]);
     job.anchors = anchors.clone();
-    let mut pf = Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() };
+    let mut pf = Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, rows: 0, t0: Instant::now() };
     let mut seen = Vec::new();
     loop {
         seen.push(pf.left(job.prompt.len()));

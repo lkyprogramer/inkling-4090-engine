@@ -24,6 +24,8 @@ pub(super) struct Turns {
     /// KV-3: the rows of a merged verify (0: rounds are not merged), and the background requests in one beside an interactive one.
     pub(super) merge: usize,
     pub(super) side: usize,
+    /// The most rows of a prefill launch while another, interactive request decodes (`ASTRAL_Q4_SESSIONS_PF`; 0: no limit).
+    pub(super) pf_rows: usize,
 }
 
 /// KV-2: a running request to choose from: its class, the time it used over its weight, and in its prefill the prompt tokens left and how
@@ -190,7 +192,11 @@ fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
     }
     // KV-3: a launch of this one alone writes over the rows the others' states or draft contexts still lack.
     let r = settle_aside(b, run);
+    let rows = b.turns.as_ref().map_or(0, |x| if watched(run, id) { x.pf_rows } else { 0 });
     let Some(a) = run.iter_mut().find(|a| a.id == id) else { return 0.0 };
+    if let Phase::Prefill(p) = &mut a.ph {
+        p.rows = rows;
+    }
     a.st.now_moving = moving;
     let r = r.and_then(|()| advance(b, a, &|_, _| false));
     let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -211,6 +217,11 @@ fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
         Err(e) => end_turns(b, rx, run, id, Err(e)),
     }
     ms
+}
+
+/// Whether an interactive request other than `id` is decoding: its client waits out every launch of the others.
+fn watched(run: &[Active], id: u64) -> bool {
+    run.iter().any(|a| a.id != id && a.job.class == Class::Interactive && matches!(a.ph, Phase::Decode(_)))
 }
 
 /// KV-3: who shares the next decode round with the request whose turn it is.
@@ -622,7 +633,7 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
 fn mixed_rounds_leave_no_debt_when_a_prefill_splits_the_batch() {
     use super::Class::{Background, Interactive};
     for rows in [4, 5, 7, 1] {
-        let mut x = Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2 };
+        let mut x = Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2, pf_rows: 0 };
         let mut t = [Turn { class: Interactive, vt: 0.0, prefill: None }, Turn { class: Background, vt: 0.0, prefill: None }];
         for _ in 0..1000 {
             assert!(x.next(&t).is_some());
@@ -651,7 +662,7 @@ fn mixed_rounds_leave_no_debt_when_a_prefill_splits_the_batch() {
 fn mixed_pair_cannot_starve_a_third_unmergeable_decoder() {
     use super::Class::{Background, Interactive};
     for classes in [[Interactive, Background, Background], [Background, Interactive, Interactive]] {
-        let mut x = Turns { max: 3, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
+        let mut x = Turns { max: 3, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1, pf_rows: 0 };
         let mut t = classes.map(|class| Turn { class, vt: 0.0, prefill: None });
         let mut missed = [0; 3];
         let mut batches = 0;
@@ -679,7 +690,7 @@ fn mixed_pair_cannot_starve_a_third_unmergeable_decoder() {
 
 #[test]
 fn two_interactive_slots_cannot_displace_the_background_winner() {
-    let mut x = Turns { max: 3, share: 0.65, vt: [8.0, 0.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
+    let mut x = Turns { max: 3, share: 0.65, vt: [8.0, 0.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1, pf_rows: 0 };
     let t = [Class::Interactive, Class::Interactive, Class::Background].map(|class| Turn { class, vt: 0.0, prefill: None });
     let winner = x.next(&t).unwrap();
     assert_eq!(winner, 2);

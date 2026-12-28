@@ -452,6 +452,40 @@ fn prefill_run_done_tracks_exact_tokens_across_unaligned_marks() {
 }
 
 #[test]
+fn a_split_prefill_keeps_every_planned_end_and_mark() {
+    let tokens = vec![1u32; 22_000];
+    let marks = [8_192, 10_544];
+    let plan = || super::PrefillRun::plan(&tokens, &marks, 4_096, 3_200).unwrap();
+    let whole = plan().ends;
+    for rows in [256, 1_024, 2_048, 3_000, 4_096] {
+        // Split before each launch from the second on, as a scheduler does once someone else decodes; whole again near the end.
+        let (mut run, mut ends, mut seen) = (plan(), Vec::new(), Vec::new());
+        while !run.is_done() {
+            let small = run.at >= 1 && run.done() < 18_000;
+            let ahead = run.ends.get(run.at + 1).copied();
+            run.split(if small { rows } else { 0 });
+            let from = run.done();
+            assert!(!small || run.ends[run.at] - from <= rows, "{rows} rows at {from}");
+            assert!(small || run.ends.get(run.at + 1).copied() == ahead);
+            seen.extend(run.advance().unwrap());
+            ends.push(run.done());
+        }
+        assert_eq!(seen, marks, "{rows}");
+        assert_eq!(ends.last(), Some(&22_000));
+        assert!(ends.windows(2).all(|w| w[0] < w[1]) && whole.iter().all(|e| ends.contains(e)), "{rows}: {ends:?}");
+    }
+    let mut run = plan();
+    run.split(4_096);
+    assert_eq!(run.ends, whole, "pieces as long as the launches change nothing");
+    // The rows built ahead are those of the next launch: one split does not move the launch after this one again.
+    run.split(1_024);
+    let next = run.ends[1];
+    run.advance().unwrap();
+    run.split(1_024);
+    assert_eq!(run.ends[run.at], next);
+}
+
+#[test]
 fn same_shape_lens_validates_counts_and_lengths() {
     use super::{same_shape_lens, Extent, HostCk, HostPart};
 

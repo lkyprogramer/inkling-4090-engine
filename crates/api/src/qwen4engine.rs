@@ -227,6 +227,13 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     if merge > 0 && (sessions < 2 || !(2..=8).contains(&merge) || !(1..=3).contains(&side) || !astral_core::settings::var_os("ASTRAL_Q4_LAZY").is_some_and(|v| v == "1")) {
         return Err(AstralError::Invalid("ASTRAL_Q4_MERGE takes 2..=8 with ASTRAL_Q4_SESSIONS and ASTRAL_Q4_LAZY=1; _SIDE 1..=3".into()));
     }
+    // ASTRAL_Q4_SESSIONS_PF=<rows> (default 0: off, else 256..=4096, with SESSIONS): a prefill launch has at most that many rows while another,
+    // interactive request decodes. A launch of 4096 rows keeps the device for some 315 ms, the pause that request's client sees. Smaller
+    // launches cost more in all and need not give the same bits as whole ones.
+    let pf_rows = num("ASTRAL_Q4_SESSIONS_PF", 0)?;
+    if pf_rows > 0 && (sessions < 2 || !(256..=4096).contains(&pf_rows)) {
+        return Err(AstralError::Invalid("ASTRAL_Q4_SESSIONS_PF takes 256..=4096 rows with ASTRAL_Q4_SESSIONS".into()));
+    }
     if let Some(d) = &cfg.draft {
         let bytes = s.attach_draft_with(d, kvpool == 0)?;
         eprintln!("astral: DFlash2 draft attached ({} MiB, block {block})", bytes >> 20);
@@ -486,7 +493,11 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         last: None,
         merge: if s.merges() { merge } else { 0 },
         side,
+        pf_rows,
     });
+    if pf_rows > 0 {
+        eprintln!("astral: prefill launches of at most {pf_rows} rows while another, interactive request decodes");
+    }
     if merge > 0 {
         eprintln!(
             "astral: decode rounds of several requests in one verify: {}",

@@ -877,7 +877,7 @@ impl World {
             quarantined: Vec::new(),
             quarantined_back: Vec::new(),
         };
-        let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1 };
+        let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1, pf_rows: 0 };
         let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), ended: Vec::new(), how: Vec::new() };
         World { b, rx: JobReceiver(RefCell::default()), run: Vec::new(), rng, seen: Seen::default() }
     }

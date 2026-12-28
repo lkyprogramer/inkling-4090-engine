@@ -53,6 +53,25 @@ impl PrefillRun {
         }
     }
 
+    /// KV-2 (`ASTRAL_Q4_SESSIONS_PF`): the next launch and the one after it (its rows are built ahead of time) in pieces of at most
+    /// `rows`; every end already planned stays one.
+    pub fn split(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let (mut from, stop) = (self.done(), self.ends.len().min(self.at + 2));
+        let mut ends = Vec::new();
+        for &to in &self.ends[self.at..stop] {
+            while to - from > rows {
+                from += rows;
+                ends.push(from);
+            }
+            ends.push(to);
+            from = to;
+        }
+        self.ends.splice(self.at..stop, ends);
+    }
+
     /// Advances the run cursor by one launch and returns `Some(o)` when it ended at mark `o`.
     pub fn advance(&mut self) -> Result<Option<usize>> {
         let Some(&to) = self.ends.get(self.at) else { return Err(bad("a launch past the prefill's end".into())) };
