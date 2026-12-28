@@ -309,4 +309,35 @@ mod tests {
         assert_eq!(kept[26], vec![0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26]);
         assert_eq!(kept[3], vec![0, 1, 2, 3]);
     }
+
+    #[test]
+    fn keep_all_matches_scored_blocks_and_causal_tail_until_the_next_block_closes() {
+        use astral_kernels::qwen4::qsa_first_score;
+        let mut q = qsa(&fixture());
+        q.rotary_dim = 0;
+        q.index_k_norm.fill(0.0);
+        let qi = vec![1.0; q.index_dim * q.index_heads];
+        for (k, c) in [(1usize, 1usize), (2, 3), (512, 4)] {
+            q.compress = c;
+            q.budget = k * c;
+            let first = qsa_first_score(k as u32, c as u32) as usize;
+            // The (K+1)st block wins outright. The prior blocks tie, so the last of them must be dropped.
+            let mut st = QsaState { index_k: vec![0.0; (q.budget + 2 * c) * q.index_dim], ..Default::default() };
+            st.index_k[q.budget * q.index_dim..(q.budget + c) * q.index_dim].fill(1.0);
+            for n in (1..=c).chain(q.budget - c + 1..q.budget + 2 * c) {
+                let scored = q.kept(&st, &qi, n - 1);
+                let all: Vec<_> = (0..n).collect();
+                assert_eq!(n - 1 < first, scored == all, "K {k} c {c} visible {n}");
+                if n > q.budget && n < q.budget + c {
+                    assert_eq!(&scored[q.budget..], &all[q.budget..]);
+                }
+                if n >= q.budget + c {
+                    assert_eq!(scored, (0..q.budget - c).chain(q.budget..n).collect::<Vec<_>>());
+                }
+            }
+        }
+        assert_eq!(qsa_first_score(512, 4), 2051);
+        assert_eq!(qsa_first_score(u32::MAX, 4), 0);
+        assert_eq!(qsa_first_score(512, u32::MAX), 0);
+    }
 }

@@ -355,7 +355,8 @@ pub(super) fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, 
 pub(super) fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::ops::QAct;
     let reg = KernelRegistry::load(ctx)?;
-    let g = Gemv::new(&reg)?;
+    let mut g = Gemv::new(&reg)?;
+    g.set_iq_s8(false);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 8usize;
@@ -383,6 +384,22 @@ pub(super) fn q4_iq_mma_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> 
             g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
             stream.synchronize()?;
             let got = y.to_vec()?;
+            // Same valid work list and inputs, but no f16 copy for the non-S8 IQ kernel.
+            let mut qd = QAct::new(ctx, k as u32, slots as u32)?;
+            g.quantize(&stream, &dx, k as u32, slots as u32, &mut qd)?;
+            let rejected = match g.launch_mma(&stream, &m, &qd, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32) {
+                Err(AstralError::Invalid(msg)) if msg.contains("f16") => true,
+                Err(e) => return Err(e),
+                Ok(()) => false,
+            };
+            stream.synchronize()?;
+            let untouched = got.iter().zip(y.to_vec()?).all(|(a, b)| a.to_bits() == b.to_bits());
+            out.push(exact(
+                "astral_gemm_iq_mma",
+                format!("{ty:?} n{n} k{k}: reject missing f16 activations with IQ S8 off"),
+                rejected && untouched,
+                Some(format!("rejected {rejected}, output untouched {untouched}")),
+            ));
             let (mut want, mut l1) = (vec![0f32; slots * n], vec![0f64; slots * n]);
             for (s, &id) in ids.iter().enumerate() {
                 let e = (id as u32).min(mats as u32 - 1) as usize;

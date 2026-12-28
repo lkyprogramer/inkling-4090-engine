@@ -6,6 +6,7 @@
 //! empty variable takes the preset's value away.
 
 use crate::{AstralError, Result};
+use std::collections::BTreeMap;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::fmt;
@@ -192,6 +193,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_IQ_LB", Flag),
     ("ASTRAL_Q4_IQ_MMA", Flag),
     ("ASTRAL_Q4_IQ_MRX", Flag),
+    ("ASTRAL_Q4_IQ_NO_F16", One(&["off", "qa", "qx", "both"])),
     ("ASTRAL_Q4_IQ_RAW", Flag),
     ("ASTRAL_Q4_IQ_S8", Flag),
     ("ASTRAL_Q4_IQ_SWQ", Flag),
@@ -206,6 +208,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_LOOKUP", Num(2, 64)),
     ("ASTRAL_Q4_LOOKUP_MIN", Num(1, 64)),
     ("ASTRAL_Q4_MERGE", Num(0, 8)),
+    ("ASTRAL_Q4_MERGE_GREEDY_AHEAD", Flag),
     ("ASTRAL_Q4_MERGE_SIDE", Num(1, 3)),
     ("ASTRAL_Q4_MIX_Q", Flag),
     ("ASTRAL_Q4_MOE_NOREP", Flag),
@@ -215,6 +218,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_PARK", Num(0, MIB)),
     ("ASTRAL_Q4_PARK_MIN", Num(1, ANY)),
     ("ASTRAL_Q4_PF_F16S", Flag),
+    ("ASTRAL_Q4_PF_LAST_STATE", Flag),
     ("ASTRAL_Q4_PF_NL0", Flag),
     ("ASTRAL_Q4_PF_OVERLAP", Flag),
     ("ASTRAL_Q4_PLE_READERS", Num(1, 64)),
@@ -225,6 +229,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_PREQ", Flag),
     ("ASTRAL_Q4_PROFILE", Text),
     ("ASTRAL_Q4_Q6MMA_PIPE", Flag),
+    ("ASTRAL_Q4_QSA_KEEP_ALL", Flag),
     ("ASTRAL_Q4_QX_SHARE", Flag),
     ("ASTRAL_Q4_REC_DIRECT", Flag),
     ("ASTRAL_Q4_REUSE", Flag),
@@ -243,6 +248,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_SESSIONS", Num(1, 4)),
     ("ASTRAL_Q4_SESSIONS_MOVE", Num(1, 256)),
     ("ASTRAL_Q4_SESSIONS_SHARE", Num(50, 90)),
+    ("ASTRAL_Q4_SKIP_UNUSED_TAPS", Flag),
     ("ASTRAL_Q4_SNAP_BATCH", Flag),
     ("ASTRAL_Q4_SPARSE_G", Flag),
     ("ASTRAL_Q4_SPEC_SAMPLE", Flag),
@@ -326,6 +332,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("ASTRAL_Q4_AHEAD_V", "ASTRAL_Q4_AHEAD"),
     ("ASTRAL_Q4_AHEAD_VMAX", "ASTRAL_Q4_AHEAD"),
     ("ASTRAL_Q4_HC_FUSE", "ASTRAL_Q4_HC_MMA"),
+    ("ASTRAL_Q4_PF_LAST_STATE", "ASTRAL_Q4_PF_NL0"),
     ("ASTRAL_Q4_IQ_DQ3", "ASTRAL_Q4_IQ_DQ"),
     ("ASTRAL_Q4_LAZY_DRAFT", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_GDN_FUSE", "ASTRAL_Q4_LAZY"),
@@ -333,7 +340,9 @@ const NEEDS: &[(&str, &str)] = &[
     ("ASTRAL_Q4_ATTN_FUSE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_SESSIONS"),
+    ("ASTRAL_Q4_MERGE_GREEDY_AHEAD", "ASTRAL_Q4_MERGE"),
     ("ASTRAL_Q4_DRAFT_TEMP", "ASTRAL_Q4_LAZY_DRAFT"),
+    ("ASTRAL_Q4_SKIP_UNUSED_TAPS", "ASTRAL_Q4_DFEED_TAIL"),
     ("ASTRAL_Q4_SESSIONS", "ASTRAL_Q4_KVPOOL"),
     ("ASTRAL_Q4_SESSIONS", "ASTRAL_Q4_REUSE"),
     ("ASTRAL_Q4_KVPOOL", "ASTRAL_Q4_HOST_PARK"),
@@ -584,19 +593,24 @@ fn nearest(name: &str) -> Option<&'static str> {
 
 /// What is wrong with the variables `own` of the environment, alone or over `p`: names nothing reads, values they do not take, variables that do
 /// nothing without another one, paths the preset waits for.
-fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
+fn problems(own: &[(String, OsString)], p: Option<&Preset>, redact: bool) -> Vec<String> {
     let mut bad = Vec::new();
     let known = |n: &str| SETTINGS.binary_search_by_key(&n, |s| s.0).ok().map(|i| SETTINGS[i].1);
     let get = |n: &str| pick(own.iter().find(|o| o.0 == n).map(|o| o.1.clone()), n, p);
     for (n, _) in own {
         let Some(kind) = known(n) else {
-            bad.push(format!("{n}: nothing reads it{}", nearest(n).map_or(String::new(), |k| format!(" (did you mean {k}?)"))));
+            if redact {
+                bad.push("unknown ASTRAL_* setting".into());
+            } else {
+                bad.push(format!("{n}: nothing reads it{}", nearest(n).map_or(String::new(), |k| format!(" (did you mean {k}?)"))));
+            }
             continue;
         };
         // An empty one over a preset takes its value away; else its reader sees it.
         let Some(v) = get(n) else { continue };
         match v.to_str().map(|v| (v, takes(kind, v))) {
             Some((_, Ok(()))) => {}
+            Some((_, Err(want))) if redact => bad.push(format!("{n}: {want}")),
             Some((v, Err(want))) => bad.push(format!("{n}={v}: {want}")),
             None => bad.push(format!("{n}: not UTF-8")),
         }
@@ -627,8 +641,11 @@ fn own() -> Vec<(String, OsString)> {
 /// Checks the environment over the preset in use, all of it at once. What to report at the start: the preset, and what the environment
 /// changes in it.
 pub fn check() -> Result<String> {
-    let (own, p) = (own(), USED.get().copied());
-    let bad = problems(&own, p);
+    checked_startup(&own(), USED.get().copied(), false)
+}
+
+fn checked_startup(own: &[(String, OsString)], p: Option<&Preset>, redact: bool) -> Result<String> {
+    let bad = problems(own, p, redact);
     if !bad.is_empty() {
         return Err(AstralError::Invalid(format!("the environment's settings:\n  {}", bad.join("\n  "))));
     }
@@ -636,9 +653,49 @@ pub fn check() -> Result<String> {
     let changed: Vec<String> = own
         .iter()
         .filter(|(n, v)| !p.given.contains(&n.as_str()) && pick(None, n, Some(p)).as_ref() != Some(v))
-        .map(|(n, v)| if matches!(SETTINGS.binary_search_by_key(&n.as_str(), |s| s.0).map(|i| SETTINGS[i].1), Ok(File | Text)) { n.clone() } else { format!("{n}={}", v.to_string_lossy()) })
+        .map(|(n, v)| match SETTINGS.binary_search_by_key(&n.as_str(), |s| s.0).map(|i| SETTINGS[i].1) {
+            Ok(File | Text) => n.clone(),
+            Ok(Set) if redact => n.clone(),
+            _ => format!("{n}={}", v.to_string_lossy()),
+        })
         .collect();
     Ok(format!("preset {p}{}", if changed.is_empty() { String::new() } else { format!(", from the environment: {}", changed.join(" ")) }))
+}
+
+/// Validated inputs to the settings readers, before model- and device-dependent defaults.
+/// A removed preset value is null. Absent names have no value in either source.
+pub struct CheckedSettings {
+    pub startup: String,
+    pub values: BTreeMap<&'static str, Option<String>>,
+}
+
+/// Use the same environment snapshot, preset and validation as [`check`]. Only closed
+/// vocabularies and numbers may appear verbatim in an export or its diagnostics.
+pub fn check_for_export() -> Result<CheckedSettings> {
+    let (own, p) = (own(), USED.get().copied());
+    let startup = checked_startup(&own, p, true)?;
+    let mut values = BTreeMap::new();
+    for &(name, kind) in SETTINGS {
+        let supplied = own.iter().find(|o| o.0 == name).map(|o| o.1.clone());
+        let Some(v) = pick(supplied, name, p) else {
+            if pick(None, name, p).is_some() {
+                values.insert(name, None);
+            }
+            continue;
+        };
+        let v = v.to_str().expect("validated setting");
+        let safe = match kind {
+            Flag | Num(..) | Real(..) | One(_) => v,
+            Set => "1",
+            File => "<file>",
+            Text if v.is_empty() => "<empty>",
+            Text if matches!(name, "ASTRAL_Q4_DENSE_KEEP" | "ASTRAL_Q4_DENSE_LOW") && v.split(',').all(|s| matches!(s, "lm_head" | "gdn" | "qsa" | "shared" | "ple")) => v,
+            Text if name == "ASTRAL_Q4_DRAFT_NB" && v.parse::<usize>().is_ok() => v,
+            Text => "<redacted>",
+        };
+        values.insert(name, Some(safe.to_owned()));
+    }
+    Ok(CheckedSettings { startup, values })
 }
 
 #[cfg(test)]
@@ -649,6 +706,10 @@ mod tests {
 
     fn env(v: &[(&str, &str)]) -> Vec<(String, OsString)> {
         v.iter().map(|(n, v)| (n.to_string(), OsString::from(v))).collect()
+    }
+
+    fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
+        super::problems(own, p, false)
     }
 
     fn sources(dir: &Path, f: &mut dyn FnMut(&Path, &str)) {
@@ -724,6 +785,17 @@ mod tests {
     }
 
     #[test]
+    fn pf_last_state_is_opt_in_and_requires_no_intermediate_logits() {
+        let p = preset("qwen4-rtx4090@1").unwrap();
+        assert_eq!(pick(None, "ASTRAL_Q4_PF_LAST_STATE", Some(p)), None);
+        let enabled = ("ASTRAL_Q4_PF_LAST_STATE", "1");
+        let bad = problems(&env(&[enabled]), None);
+        assert_eq!(bad, ["ASTRAL_Q4_PF_LAST_STATE does nothing without ASTRAL_Q4_PF_NL0"]);
+        assert!(problems(&env(&[enabled, ("ASTRAL_Q4_PF_NL0", "1")]), None).is_empty());
+        assert!(problems(&env(&[("ASTRAL_Q4_PF_LAST_STATE", "0")]), None).is_empty());
+    }
+
+    #[test]
     fn head_and_stream_dependencies_follow_overrides() {
         let p = Some(preset("qwen4-rtx4090@1").unwrap());
         let mut vars = env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_OVERLAY", "/")]);
@@ -739,6 +811,20 @@ mod tests {
         assert!(problems(&vars, p).iter().any(|e| e.contains("PF_F16S")));
         vars.push(("ASTRAL_Q4_PF_F16S".into(), "0".into()));
         assert!(problems(&vars, p).is_empty());
+    }
+
+    #[test]
+    fn merged_greedy_ahead_is_opt_in_and_requires_merge() {
+        let key = "ASTRAL_Q4_MERGE_GREEDY_AHEAD";
+        let preset = preset("qwen4-rtx4090@1").unwrap();
+        assert!(pick(None, key, Some(preset)).is_none());
+        assert!(problems(&env(&[(key, "0")]), None).is_empty());
+        assert_eq!(problems(&env(&[(key, "1"), ("ASTRAL_Q4_MERGE", "0")]), None), [format!("{key} does nothing without ASTRAL_Q4_MERGE")]);
+        let mut vars = env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_OVERLAY", "/"), ("ASTRAL_Q4_DRAFT_VOCAB", "Cargo.toml"), (key, "1"), ("ASTRAL_GPU_GREEDY", "0")]);
+        assert!(problems(&vars, Some(preset)).is_empty());
+        vars.retain(|(name, _)| name != key);
+        vars.push((key.into(), "2".into()));
+        assert_eq!(problems(&vars, Some(preset)), [format!("{key}=2: 0 or 1")]);
     }
 
     #[test]

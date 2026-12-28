@@ -343,6 +343,16 @@ pub(super) fn preq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
     Ok(())
 }
 
+/// Only the current token rows of reusable MoE scratch belong to this launch.
+fn same_qx_without_f16(qx: &QAct, rows: usize, want_q: &[i8], want_d: &[f32]) -> Result<bool> {
+    let n = rows * qx.k as usize;
+    if qx.has_f16() || qx.slots as usize != rows || want_q.len() != n || want_d.len() != n / 32 {
+        return Ok(false);
+    }
+    let (q, d) = qx.to_host()?;
+    Ok(&q[..n] == want_q && d[..n / 32].iter().zip(want_d).all(|(a, b)| a.to_bits() == b.to_bits()))
+}
+
 /// Q4-21 ASTRAL_Q4_MIX_Q: `hc_mix_mma{,_norm}_into` bit for bit the mix then `quantize` (mix output, int8 values, scales and f16
 /// copy), and the int8 GEMM on its workspace fill (`s8_fill` + `launch_s8_filled`) bit for bit `launch_tf32` on the mix output.
 pub(super) fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -357,9 +367,12 @@ pub(super) fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resu
     let raw = random_ggml(&mut rng, GemvType::Q8_0, 1, n, h);
     let (qs, aux) = astral_quant::repack_q8_0(&raw)?;
     let m = GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, h as u32, 1, &qs, &aux, None)?;
+    // Reuse each tile's scratch across the full block and its 37-row tail, without seeding one tile with the other's result.
+    let (mut qx128, mut qx64) = (QAct::new(ctx, h as u32, 4096)?, QAct::new(ctx, h as u32, 4096)?);
     for &(nt, lazy, mix2) in &[(300usize, false, true), (4096, true, true), (37, true, false), (1000, false, false)] {
         let mut g = Gemv::new(&reg)?;
         g.set_hc_mix2(mix2);
+        g.set_hc_mix64(false);
         g.set_dense_s8(true);
         g.reserve_s8_workspace(ctx, h as u32, nt as u32)?;
         let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * s * h, 1.0))?;
@@ -401,8 +414,8 @@ pub(super) fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resu
         // The int8 GEMM on the workspace the mix filled vs launch_tf32 (quantising the stored mix output itself).
         let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * n)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
         let fits = g.s8_per32(&m, nt as u32);
+        g.launch_tf32(&stream, &m, &ia, h as u32, &mut ya, nt as u32)?;
         if fits {
-            g.launch_tf32(&stream, &m, &ia, h as u32, &mut ya, nt as u32)?;
             let mut ic = DeviceBuffer::<f32>::zeroed(ctx, nt * h)?;
             let f = g.s8_fill(h as u32, nt as u32, |q| match lazy {
                 true => g.hc_mix_mma_norm_into(&stream, &du, &da, &dx, &dinv, &dw, &mut ic, r as u32, nt as u32, q),
@@ -435,6 +448,31 @@ pub(super) fn mix_q_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resu
             nz && bits(&ia, &ib) && same_q && gemm,
             Some(format!("mix {}, q {same_q}, int8 GEMM ({fits}) {gemm}; mix+quantize {t_ref:.1} us vs fused {t_q:.1} us", bits(&ia, &ib))),
         ));
+        for (mix64, inp, q, d, qx) in [(false, &ib, &bq, &bd, &mut qx128), (true, &c64, &cq, &cd, &mut qx64)] {
+            g.set_hc_mix64(mix64);
+            let mut input = DeviceBuffer::<f32>::zeroed(ctx, nt * h)?;
+            match lazy {
+                true => g.hc_mix_mma_norm_into(&stream, &du, &da, &dx, &dinv, &dw, &mut input, r as u32, nt as u32, qx)?,
+                false => g.hc_mix_mma_into(&stream, &du, &da, &dx, &mut input, h as u32, r as u32, nt as u32, qx)?,
+            }
+            let mut shared = DeviceBuffer::<f32>::zeroed(ctx, nt * n)?;
+            if fits {
+                g.launch_q8_s8_l(&stream, &m, qx, nt as u32, &mut shared)?;
+            } else {
+                // A short tail's shared expert reads the mix output directly.
+                g.launch_tf32(&stream, &m, &input, h as u32, &mut shared, nt as u32)?;
+            }
+            stream.synchronize()?;
+            let same_inp = bits(inp, &input.to_vec()?);
+            let planes = same_qx_without_f16(qx, nt, q, d)?;
+            let same_shared = bits(&ya, &shared.to_vec()?) && ya.iter().any(|v| *v != 0.0);
+            out.push(exact(
+                "HC Mix qx",
+                format!("{nt} rows, lazy {lazy}, mix2 {mix2}, mix64 {mix64}: omit qx.h and reuse qx for the shared projection where eligible"),
+                nz && same_inp && planes && same_shared,
+                Some(format!("input {same_inp}, q/d {planes}, slots {}, shared eligible {fits}, shared check {same_shared}", qx.slots)),
+            ));
+        }
     }
     Ok(())
 }
@@ -513,11 +551,21 @@ pub(super) fn pf_f16s_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Re
             let (mut ja, mut jb) = (z(nt * h)?, z(nt * h)?);
             g.hc_mix_mma_norm_into(&stream, &du, &da, &dxf, &dinv, &dw, &mut ja, r as u32, nt as u32, &mut qa)?;
             g.hc_mix_mma_norm_into(&stream, &du, &da, &dxb, &dinv, &dw, &mut jb, r as u32, nt as u32, &mut qb)?;
+            let (mut input, mut qx) = (z(nt * h)?, QAct::new(ctx, h as u32, nt as u32)?);
+            g.hc_mix_mma_norm_into(&stream, &du, &da, &dxb, &dinv, &dw, &mut input, r as u32, nt as u32, &mut qx)?;
             stream.synchronize()?;
             let (ia, ib, ja, jb) = (ia.to_vec()?, ib.to_vec()?, ja.to_vec()?, jb.to_vec()?);
             let ((aq, ad), (bq, bd)) = (qa.to_host()?, qb.to_host()?);
             let same_q = aq == bq && bits(&ad, &bd) && qa.f16_to_host()? == qb.f16_to_host()?;
             mix_ok.push(bits(&ia, &ib) && bits(&ja, &jb) && same_q && ib.iter().filter(|v| **v != 0.0).count() > ib.len() / 2);
+            let same_inp = bits(&jb, &input.to_vec()?);
+            let planes = same_qx_without_f16(&qx, nt, &bq, &bd)?;
+            out.push(exact(
+                "HC Mix f16 streams",
+                format!("{nt} rows, lazy mix2 {mix2}, mix64 {mix64}: same input and q/d with and without qx.h"),
+                same_inp && planes && bq.iter().any(|v| *v != 0),
+                Some(format!("input {same_inp}, q/d {planes}, slots {}", qx.slots)),
+            ));
         }
         g.set_hc_mix2(false);
         g.set_hc_mix64(false);
@@ -593,6 +641,9 @@ pub(super) fn qx_share_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
         g.launch_tf32(&stream, &m, &dx, k as u32, &mut ya, nt as u32)?;
         g.quantize(&stream, &dx, k as u32, nt as u32, &mut qx)?;
         g.launch_q8_s8_l(&stream, &m, &qx, nt as u32, &mut yb)?;
+        let (mut qd, mut yc) = (QAct::new(ctx, k as u32, nt as u32)?, DeviceBuffer::<f32>::zeroed(ctx, nt * n)?);
+        g.quantize(&stream, &dx, k as u32, nt as u32, &mut qd)?;
+        g.launch_q8_s8_l(&stream, &m, &qd, nt as u32, &mut yc)?;
         stream.synchronize()?;
         let (a, b) = (ya.to_vec()?, yb.to_vec()?);
         let same = a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits());
@@ -602,6 +653,15 @@ pub(super) fn qx_share_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
             format!("Q8_0 n{n} k{k} t{nt}: the experts' activations (quantize with an f16 copy) bit for bit launch_tf32's own"),
             fits && same && nz,
             Some(format!("int8 path {fits}, equal {same}")),
+        ));
+        let (q, d) = qx.to_host()?;
+        let planes = same_qx_without_f16(&qd, nt, &q, &d)?;
+        let shared = b.iter().zip(yc.to_vec()?).all(|(x, y)| x.to_bits() == y.to_bits());
+        out.push(exact(
+            "astral_gemm_q8_0_s8_l",
+            format!("Q8_0 n{n} k{k} t{nt}: shared gate/up from explicit quantization with and without qx.h"),
+            fits && nz && planes && shared,
+            Some(format!("q/d {planes}, slots {}, shared gate/up {shared}", qd.slots)),
         ));
     }
     Ok(())

@@ -41,10 +41,9 @@
 //! session until [`Session::reset`]. [`Session::trace`] runs a prompt with every layer's output copied out, optionally
 //! replacing each layer's input with a teacher's (layer-isolated comparison with the reference).
 //!
-//! A DFlash2 draft (Q4-13, [`Session::attach_draft`]) makes every launch copy the draft's taps (the
-//! attention inputs of the visits [`TapStyle::NextAttnInput`] names) on the stream, and every
-//! committed token (a plain launch, or a step's kept tokens at [`Session::commit`]) enter the draft's
-//! context; [`Session::propose`] runs the draft at the committed boundary.
+//! A DFlash2 draft (Q4-13, [`Session::attach_draft`]) takes the attention inputs named by
+//! [`TapStyle::NextAttnInput`] for committed tokens. Prefill can restrict the feed to the tails
+//! before stops and omit unused tap copies. [`Session::propose`] runs the draft at the committed boundary.
 //!
 //! The native MTP draft (Q4-13M, [`Session::attach_mtp`]) works the same way: every launch keeps its final
 //! streams (before the final mixer), every committed token enters the MTP block as the pair (the trunk's streams
@@ -94,6 +93,7 @@ mod drafts;
 mod launch;
 mod lazy;
 mod looped;
+mod planes;
 mod prefill;
 mod state;
 mod weights;
@@ -101,6 +101,7 @@ pub use cands::*;
 use launch::*;
 pub use lazy::*;
 pub use looped::*;
+pub use planes::inspect_iq_planes;
 pub use prefill::*;
 pub use state::*;
 pub use weights::*;
@@ -184,7 +185,7 @@ impl QsaKv {
     }
 }
 
-/// Q4-14d: f16 copies of the routed slots' inputs (`Gemv::launch_mma`'s activations) and its work lists.
+/// Routed activations and work lists. The IQ S8 consumers can operate on q/d alone.
 struct P1Moe {
     qx: QAct,
     qa: QAct,
@@ -767,15 +768,17 @@ pub struct Session {
     /// Q4-21 (`ASTRAL_Q4_PF_OVERLAP=1`): the next prefill launch's tokens ([`Self::prefill_chunks`]) and their host rows, built
     /// while the current launch runs ([`Self::upload`]).
     pf_overlap: bool,
+    /// Set only around an unmarked, non-final [`Session::prefill_next`] launch. Other zero-logit
+    /// launches (including score and speculative replay) still run every layer in full.
+    pf_last_state: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
     share_reads: [(u64, f64, f64); SEGS_MAX],
     /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill feeds the DFlash2 draft only the window + block rows before each stop (a mark
     /// or its end): a proposal there or later reads no older row ([`Self::prefill_chunks`]).
     dfeed_tail: bool,
-    dfeed_skip: bool,
-    /// Q4-21: rows at the start of the launch the draft is not fed (DFEED_TAIL: only the window + block rows before a stop).
-    dfeed_first: usize,
+    /// Set only for the duration of a plain prefill launch, including its draft feed.
+    dfeed: DraftFeed,
     /// Reusable page-locked host staging buffers for stream-ordered async uploads and greedy readback.
     pin: SessionPin,
     s: Scratch,
@@ -787,7 +790,7 @@ pub struct Session {
     txn: StateTxn,
     /// Allocated by the first [`Session::verify`] (plain sessions do not pay for it).
     snap: Option<Snapshot>,
-    /// The open step's tokens (anchor, drafts).
+    /// A single verify's anchor and drafts. Merged verifies keep their tokens in each share.
     pending: Vec<u32>,
     /// Set while a launch or a restore runs; still set after one failed part-way.
     poisoned: bool,
@@ -831,6 +834,45 @@ pub struct Session {
     taps_nth: u64,
     dlazy: bool,
     row_maps: Option<RowMaps>,
+}
+
+/// Element counts shared by the initial allocation and the CPU pool inspection.
+struct StateSizes {
+    qkvw: usize,
+    conv: usize,
+    ssm: usize,
+    raw: usize,
+    bkeys: usize,
+    ple: usize,
+}
+
+impl StateSizes {
+    fn new(s: &Qwen4Spec, capacity: u32, tmax: usize) -> Result<Self> {
+        let overflow = || bad("state buffer size overflow".into());
+        let (g, q, p) = (&s.gdn, &s.qsa, &s.ple);
+        let qkvw = u32::try_from(g.conv_channels()).map_err(|_| overflow())? as usize;
+        let hist = (p.conv_kernel - 1).checked_mul(p.dilation).ok_or_else(overflow)?;
+        let tmax = u32::try_from(tmax).map_err(|_| overflow())?;
+        let ring = indexer_ring_rows(u64::from(capacity), u64::from(tmax), u64::from(q.compress)) as usize;
+        let product = |dims: &[usize]| dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).ok_or_else(overflow);
+        Ok(Self {
+            qkvw,
+            conv: product(&[(g.conv_kernel - 1) as usize, qkvw])?,
+            ssm: product(&[g.value_heads as usize, g.value_dim as usize, g.value_dim as usize])?,
+            raw: product(&[ring, q.index_head_dim as usize])?,
+            bkeys: product(&[(capacity / q.compress) as usize, q.index_head_dim as usize])?,
+            ple: product(&[hist as usize, s.hidden as usize, s.hc.streams as usize])?.max(1),
+        })
+    }
+}
+
+// Both single-verify paths save every row in pending before a step can be closed.
+// A merged step must stay open for commit_share, even on the session's own state.
+fn single_txn(txn: &mut StateTxn, pending_rows: usize) -> Result<&mut StateTxn> {
+    if txn.open_step().is_some_and(|step| step.rows != pending_rows as u64) {
+        return Err(bad("a merged step must be committed with commit_share".into()));
+    }
+    Ok(txn)
 }
 
 impl Session {
@@ -877,17 +919,16 @@ impl Session {
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
         let sh = st * h;
         let (vh, dv) = (s.gdn.value_heads as usize, s.gdn.value_dim as usize);
-        let qkvw = ((2 * s.gdn.key_heads + s.gdn.value_heads) * s.gdn.key_dim) as usize;
+        let sizes = StateSizes::new(&s, capacity, tmax)?;
+        let qkvw = sizes.qkvw;
         let q = &s.qsa;
         let (heads, kvh, hd, ih, idim) = (q.heads as usize, q.kv_heads as usize, q.head_dim as usize, q.index_heads as usize, q.index_head_dim as usize);
         let qrow = (2 * heads + 2 * kvh) * hd + (ih + 1) * idim;
         let (k, ex, inter, si) = (s.moe.top_k as usize, s.moe.experts as usize, s.moe.inter as usize, s.moe.shared_inter as usize);
         let e = s.ple.embed_dim as usize;
         let nbmax = (capacity / c) as usize;
-        let ring = indexer_ring_rows(u64::from(capacity), tmax as u64, u64::from(c)) as usize;
         let score_rows = indexer_score_rows(tmax as u64, nbmax as u64, score_bytes) as usize;
         let kb = q.block_topk() as usize;
-        let hist = ((s.ple.conv_kernel - 1) * s.ple.dilation) as usize;
         // Q4-17b (default f16): ASTRAL_Q4_KV=fp8 keeps the trunk's QSA K / V in FP8 E4M3 (see QsaKv).
         let kv8 = match astral_core::settings::var("ASTRAL_Q4_KV").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("f16") => false,
@@ -913,11 +954,11 @@ impl Session {
         let mut ple_conv = Vec::with_capacity(slots.ple);
         for v in &plan.visits {
             match v.kind {
-                LayerKind::Gdn => gdn[v.state_slot as usize] = Some(MixState::Gdn { conv: z(3 * qkvw)?, ssm: z(vh * dv * dv)? }),
-                LayerKind::Qsa => qsa[v.state_slot as usize] = Some(MixState::Qsa { kv: QsaKv::new(ctx, capacity as usize, kvh, hd, kv8)?, raw: z(ring * idim)?, bkeys: z(nbmax * idim)? }),
+                LayerKind::Gdn => gdn[v.state_slot as usize] = Some(MixState::Gdn { conv: z(sizes.conv)?, ssm: z(sizes.ssm)? }),
+                LayerKind::Qsa => qsa[v.state_slot as usize] = Some(MixState::Qsa { kv: QsaKv::new(ctx, capacity as usize, kvh, hd, kv8)?, raw: z(sizes.raw)?, bkeys: z(sizes.bkeys)? }),
             }
             if v.ple_inject {
-                ple_conv.push(z(hist * sh)?);
+                ple_conv.push(z(sizes.ple)?);
             }
         }
         // check() guarantees every slot has exactly one owner.
@@ -943,6 +984,7 @@ impl Session {
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
         let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
         let norep = p1_moe && astral_core::settings::var_os("ASTRAL_Q4_MOE_NOREP").is_some_and(|v| v == "1");
+        let planes = planes::for_session(&ops.gemv, &plan, &w, tmax, lw.is_some(), norep)?;
         // Q4-21 (ASTRAL_Q4_SCRATCH_ALIAS=1): the routed-MoE, PLE, GDN and QSA scratch groups are carved from one VMM range at
         // the same offset (the PLE group after the MoE's `y`, which the PLE step also uses), so they share device memory (about
         // 240 KB per token of tmax). Each group is written before it is read within its own phase of a layer (PLE, mixer,
@@ -970,8 +1012,8 @@ impl Session {
             DeviceBuffer::<i32>::zeroed(ctx, ex + 1)?,
             match ops.gemv.p1_prefill().1 {
                 true => Some(P1Moe {
-                    qx: QAct::with_f16(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
-                    qa: QAct::with_f16(ctx, inter as u32, (t * k) as u32)?,
+                    qx: planes.qx.allocate(ctx, h as u32, (if norep { t } else { t * k }) as u32)?,
+                    qa: planes.qa.allocate(ctx, inter as u32, (t * k) as u32)?,
                     items: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(astral_kernels::ops::MMA_TOKENS)))?,
                     // Q4-21 (ASTRAL_Q4_IQ_T128 / _T256): the same work list in items of up to 128 (or 256) slots, for the IQ int8 kernels.
                     items128: DeviceBuffer::zeroed(ctx, 3 * (ex + (t * k).div_ceil(128)))?,
@@ -1140,12 +1182,12 @@ impl Session {
             ple_conv,
             ple_history,
             pf_overlap,
+            pf_last_state: false,
             prefetch: None,
             staged: None,
             share_reads: [(0, 0.0, 0.0); SEGS_MAX],
             dfeed_tail: astral_core::settings::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
-            dfeed_skip: false,
-            dfeed_first: 0,
+            dfeed: DraftFeed::default(),
             pin,
             s: sc,
             capacity,
@@ -1421,11 +1463,11 @@ impl Session {
 
     /// Q4-13: the draft's context takes the last launch's first `rows` tokens, committed at `pos..`.
     fn feed_draft(&mut self, pos: u32, rows: usize) -> Result<()> {
-        if self.dfeed_skip || self.dfeed_first >= rows {
+        let f = self.dfeed.first;
+        if f >= rows {
             return Ok(());
         }
         if let (Some(d), Some(tp)) = (self.draft.as_mut(), self.taps.as_ref()) {
-            let f = self.dfeed_first;
             d.ingest_rows(&self.ops.gemv, &self.stream, &tp.cat, f, rows - f, pos + f as u32)?;
         }
         Ok(())
@@ -1494,11 +1536,12 @@ impl Session {
         Ok(t)
     }
 
-    /// Keeps the open step's anchor and its first `accepted` drafts: restores the snapshot and replays
+    /// Keeps a single verify's anchor and its first `accepted` drafts: restores the snapshot and replays
     /// them unless all were accepted. The boundary moves to `start + accepted + 1`.
+    /// A merged step stays open for [`Session::commit_share`].
     pub fn commit(&mut self, accepted: usize) -> Result<Commit> {
         self.usable()?;
-        let c = self.txn.commit(accepted as u64).map_err(txn_err)?;
+        let c = single_txn(&mut self.txn, self.pending.len())?.commit(accepted as u64).map_err(txn_err)?;
         let toks = std::mem::take(&mut self.pending);
         let n = (c.committed - c.committed_before) as usize;
         if self.lazy.as_ref().is_some_and(|z| z.open) {
@@ -1599,10 +1642,11 @@ impl Session {
         Ok(())
     }
 
-    /// Drops the open step: the state returns to the snapshot, the boundary stays.
+    /// Drops a single verify's step: the state returns to the snapshot, the boundary stays.
+    /// A merged step stays open for [`Session::commit_share`].
     pub fn rollback(&mut self) -> Result<()> {
         self.usable()?;
-        let s = self.txn.rollback().map_err(txn_err)?;
+        let s = single_txn(&mut self.txn, self.pending.len())?.rollback().map_err(txn_err)?;
         self.pending.clear();
         if self.lazy.as_ref().is_some_and(|z| z.open) {
             return self.keep_rows(s.start, &[]);

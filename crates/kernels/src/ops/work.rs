@@ -149,9 +149,38 @@ fn plane_len(k: u32, max_slots: u32) -> Result<usize> {
 }
 
 impl QAct {
+    /// Validate the same 32-bit shape for header inspection and device allocation.
+    pub fn elements(k: u32, max_slots: u32) -> Result<usize> {
+        if k == 0 || !k.is_multiple_of(32) || max_slots == 0 {
+            return Err(invalid(format!("qact: k {k} must be a positive multiple of 32")));
+        }
+        plane_len(k, max_slots)
+    }
+
     /// Whether these activations carry the f16 copy that the prefill f16 GEMMs read.
     pub fn has_f16(&self) -> bool {
         self.h.is_some()
+    }
+
+    /// A new consumer of the same scratch pair requires f16. Only between launches,
+    /// after dropping captured graphs. Both copies start empty and must be written
+    /// by the next producer. Leave the layout intact on allocation failure.
+    pub fn ensure_f16_pair(ctx: &std::sync::Arc<astral_gpu::Context>, a: &mut Self, b: &mut Self) -> Result<u64> {
+        let missing = |x: &Self| -> Result<Option<DeviceBuffer<u16>>> {
+            if x.has_f16() {
+                return Ok(None);
+            }
+            Ok(Some(DeviceBuffer::zeroed(ctx, plane_len(x.k, x.max_slots)?)?))
+        };
+        let planes = [missing(a)?, missing(b)?];
+        let mut bytes = 0;
+        for (x, h) in [a, b].into_iter().zip(planes) {
+            if let Some(h) = h {
+                bytes += h.bytes() as u64;
+                x.h = Some(h);
+            }
+        }
+        Ok(bytes)
     }
 
     /// Device planes for a kernel that writes `slots` quantised vectors of `k` values.
@@ -187,10 +216,7 @@ impl QAct {
     }
 
     pub fn new(ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, max_slots: u32) -> Result<Self> {
-        if k == 0 || !k.is_multiple_of(32) || max_slots == 0 {
-            return Err(invalid(format!("qact: k {k} must be a positive multiple of 32")));
-        }
-        let n = plane_len(k, max_slots)?;
+        let n = Self::elements(k, max_slots)?;
         Ok(Self { q: DeviceBuffer::zeroed(ctx, n)?, d: DeviceBuffer::zeroed(ctx, n / 32)?, h: None, k, max_slots, slots: 0 })
     }
 }

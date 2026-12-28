@@ -234,6 +234,91 @@ fn coming_shared(seed: u64) -> (World, u64) {
     (w, id)
 }
 
+// No parked lane is reclaimable in these sequences. A short request maps two
+// fixed blocks and five row blocks, then takes one block at the end of prefill.
+fn check_blocks(w: &World, mapped: usize, reserved: usize) {
+    w.check();
+    let free = w.b.s.total - mapped;
+    assert_eq!(w.b.s.pool_bytes().0, free * BLOCK);
+    assert_eq!(residency::room(&w.b, &w.run, Class::Background, true, None), (free - reserved) * BLOCK);
+}
+
+#[test]
+fn cancelling_a_return_before_or_after_the_last_piece_releases_it_once() {
+    for pace in [1, 4] {
+        let mut w = two_requests(6);
+        let id = w.run[0].id;
+        check_blocks(&w, 16, 8);
+        assert!(residency::leave(&mut w.b, &mut w.run, id).unwrap());
+        check_blocks(&w, 16, 4);
+        residency::go_out(&mut w.b, &mut w.run, usize::MAX).unwrap();
+        check_blocks(&w, 8, 4);
+        back_from_host(&mut w.b, &w.rx, &mut w.run);
+        check_blocks(&w, 16, 8);
+        w.b.turns.as_mut().unwrap().pace = pace;
+        move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+        let Place::Coming(c) = &w.run[0].place else { panic!("expected a return awaiting completion") };
+        assert_eq!(c.mv.left, (4 - pace) * BLOCK);
+        assert!(c.ck.is_some() && !runs(&w.run[0]));
+        check_blocks(&w, 16, 8);
+        for _ in 0..2 {
+            end_turns(&mut w.b, &w.rx, &mut w.run, id, Ok("cancelled"));
+            check_blocks(&w, 8, 4);
+            assert_eq!(w.b.park.as_ref().unwrap().host.as_ref().unwrap().hs.used(), 0);
+            assert_eq!(w.b.ended.len(), 1);
+            assert_eq!(w.b.ended[0].result, Ok("cancelled"));
+        }
+    }
+}
+
+#[test]
+fn cancelling_one_reader_keeps_the_other_pin_and_the_prefill_checkpoint_budget() {
+    let (mut w, first) = coming_shared(6);
+    let aside = w.run[0].id;
+    check_blocks(&w, 23, 13);
+    // Leave just one host block. Parking takes it, fails on the next one and
+    // must put it back without evicting the pinned prefix or losing the slot.
+    let hs = &mut w.b.park.as_mut().unwrap().host.as_mut().unwrap().hs;
+    let mut busy = Vec::new();
+    while let Some(e) = hs.alloc(true) {
+        busy.push(e);
+    }
+    hs.free(busy.pop().unwrap());
+    let before = hs.used();
+    assert!(!residency::set_aside(&mut w.b, &mut w.run, aside).unwrap());
+    let hs = &mut w.b.park.as_mut().unwrap().host.as_mut().unwrap().hs;
+    assert_eq!(hs.used(), before);
+    for e in busy {
+        hs.free(e);
+    }
+    check_blocks(&w, 23, 13);
+    assert!(residency::set_aside(&mut w.b, &mut w.run, aside).unwrap());
+    check_blocks(&w, 15, 9);
+
+    let job = Job::new_for_test(w.run.last().unwrap().job.prompt.clone());
+    let mut second = new_turn(&mut w.b, &w.run, job);
+    let id = second.id;
+    assert!(residency::begin_beside(&mut w.b, &mut w.run, &mut second).unwrap());
+    w.run.push(second);
+    check_blocks(&w, 22, 14);
+    assert_eq!(w.b.park.as_ref().unwrap().pool.values().next().unwrap().pins, 2);
+    w.b.turns.as_mut().unwrap().pace = 1;
+    move_along(&mut w.b, &w.rx, &mut w.run, 8.0);
+    assert!(matches!(&w.run[2].place, Place::Coming(c) if c.mv.left == 2 * BLOCK));
+    end_turns(&mut w.b, &w.rx, &mut w.run, first, Ok("cancelled"));
+    check_blocks(&w, 15, 9);
+    assert!(!w.b.park.as_mut().unwrap().drop_shared());
+    move_along(&mut w.b, &w.rx, &mut w.run, f64::INFINITY);
+    assert!(w.b.park.as_mut().unwrap().drop_shared());
+    check_blocks(&w, 15, 9);
+    assert!(prepare(&mut w.b, &w.rx, &mut w.run, id).unwrap().1);
+    check_blocks(&w, 15, 9);
+    let a = w.run.iter_mut().find(|a| a.id == id).unwrap();
+    assert_eq!(a.st.reused, 16);
+    World::advance(&mut w.b, a, &w.rng).unwrap();
+    check_blocks(&w, 16, 8);
+}
+
 #[test]
 fn failed_back_wait_quarantines_own_restore_until_back_stream_drains() {
     for path in ["cancel", "pump"] {

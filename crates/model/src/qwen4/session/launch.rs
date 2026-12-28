@@ -58,11 +58,31 @@ fn dense_tc_min() -> usize {
     *V.get_or_init(|| astral_core::settings::var("ASTRAL_Q4_DENSE_TC_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
-/// One gated-residual step: normalise the streams, mix them into `s.inp` (appended to `tap` when
-/// given: dumps only, it synchronises the stream), run `sub` (which leaves its output in `s.o`),
-/// inject it back.
+/// A short launch may fork the attention prep and read-ahead lanes. Keep those launches,
+/// every graph (nl == t), and every consumer of the last layer on the original path.
+fn prefill_state_visit(plan: &ExecutionPlan, t: usize, nl: usize, ordinary_prefill: bool, observed: bool) -> Option<usize> {
+    if !ordinary_prefill || observed || nl != 0 || t <= 8 {
+        return None;
+    }
+    let last = plan.visits.last()?;
+    (last.kind == LayerKind::Qsa && last.tap.is_none()).then_some(last.visit as usize)
+}
+
+/// One gated-residual step: normalise the streams, mix them into `s.inp`, copy any tap, run
+/// `sub`, and inject its output from `s.o`. A state-only QSA produces no output to inject.
 #[allow(clippy::too_many_arguments)]
-fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt: u32, tap: TapDst<'_>, next: Option<&Hc>, sub: impl FnOnce(&mut Scratch) -> Result<()>) -> Result<()> {
+fn hc_step(
+    ops: &Ops,
+    st: &Stream,
+    sp: &Qwen4Spec,
+    hc: &Hc,
+    s: &mut Scratch,
+    nt: u32,
+    tap: TapDst<'_>,
+    next: Option<&Hc>,
+    qsa_state_only: bool,
+    sub: impl FnOnce(&mut Scratch) -> Result<()>,
+) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
     // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the previous step's inject already left this step's normalised streams in `n`.
@@ -140,6 +160,9 @@ fn hc_step(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, s: &mut Scratch, nt:
         return Err(bad("qwen4 hc_step: lazy normalised streams without the fused mix".to_string()));
     }
     sub(s)?;
+    if qsa_state_only {
+        return Ok(());
+    }
     let nx = next.filter(|_| s.hc_irms);
     // Q4-21 (ASTRAL_Q4_HC_LAZY=1): only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
     let lazy_ok = nx.is_some_and(|nx| {
@@ -212,6 +235,7 @@ pub(super) fn layer_forward(
     gdn_rec: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
     ple_rec: Option<&mut DeviceBuffer<f32>>,
     mut lz: Option<LazyVisit<'_>>,
+    qsa_state_only: bool,
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let (shw, t) = ((h * stn) as usize, nt as usize);
@@ -260,7 +284,7 @@ pub(super) fn layer_forward(
         Mixer::Qsa { wqkvi, .. } => wqkvi,
     };
     s.mixq_want = (fused_mix && first.k == h && ops.gemv.s8_per32(first, nt)).then_some(MixQ::Ws);
-    hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), |s| match (&l.mixer, mix) {
+    hc_step(ops, st, sp, &l.attn_hc, s, nt, attn_in, Some(&l.mlp_hc), qsa_state_only, |s| match (&l.mixer, mix) {
         (Mixer::Gdn { wqkvz, wab, conv, neg_a, dt_bias, norm, out }, MixState::Gdn { conv: cst, ssm }) => {
             let g = &sp.gdn;
             let shape = GdnShape { k_heads: g.key_heads, v_heads: g.value_heads, head_dim: g.key_dim };
@@ -374,9 +398,16 @@ pub(super) fn layer_forward(
                 }
             }
             ops.q4.idx_prep(st, &s.qkvi, row, off_qk, iq_norm, ik_norm, &mut s.qi, raw, bkeys, &s.pos, q.index_heads, q.index_head_dim, q.compress, q.rotary_dim, theta, eps, capacity, nt)?;
-            ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
+            // The cache (including FP8 scales), raw indexer ring and completed block keys are
+            // persistent. Selection and the reader only produce this launch's attention output.
+            if !qsa_state_only {
+                ops.q4.idx_select(st, &s.qi, &*bkeys, &mut s.scores, &mut s.kept, &mut s.nkept, &s.pos, q.index_heads, q.index_head_dim, q.compress, kb, capacity / q.compress, nt)?;
+            }
             if let Some(p) = par {
                 p.join(st)?;
+            }
+            if qsa_state_only {
+                return Ok(());
             }
             // M4-A2: the reader in launches of at most SPARSE_ROWS rows, so its split workspace is sized for SPARSE_ROWS
             // rows. A row's work reads only its own query, kept blocks, count and position (pos + row), so the outputs
@@ -402,10 +433,16 @@ pub(super) fn layer_forward(
         }
         _ => Err(bad("layer and state kinds differ".into())),
     })?;
+    if qsa_state_only {
+        return Ok(());
+    }
     // Q4-21 (ASTRAL_Q4_MIX_Q=1): the MLP step's mix quantises into the P1 MoE's qx where the MoE would quantize(inp) (MOE_NOREP).
     let moe_p1 = nt > 8 && ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || (l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
+    if moe_p1 && let Some(q) = &s.p1 {
+        q.check_consumers(&ops.gemv, &l.moe, s.route_visit)?;
+    }
     s.mixq_want = (fused_mix && moe_p1 && s.p1.as_ref().is_some_and(|q| q.norep && q.qx.k == h)).then_some(MixQ::Qx);
-    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, next_attn, |s| {
+    hc_step(ops, st, sp, &l.mlp_hc, s, nt, TapDst::None, next_attn, false, |s| {
         let m = &sp.moe;
         let (k, ex, inter, si) = (m.top_k, m.experts, m.inter, m.shared_inter);
         let tk = t * k as usize;
@@ -456,8 +493,7 @@ pub(super) fn layer_forward(
         // Q4-14d (P1, opt-in): the sorted slots of a prefill run on tensor cores with f16 activations instead.
         // Q4-17Q H2a / H2b: IQ experts (GGUF blocks): grouped and sorted kernels keep the per-row GEMV's bits; under P1
         // a prefill takes their tensor-core kernel (step 2) unless ASTRAL_Q4_IQ_MMA=0.
-        let nv = l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4;
-        let p1 = t > 8 && ops.gemv.p1_prefill().1 && (nv || ops.gemv.iq_mma());
+        let p1 = moe_p1;
         let sorted = t > 8 && ops.gemv.moe_sort();
         let norep = p1 && s.p1.as_ref().is_some_and(|q| q.norep);
         // L1 (ASTRAL_Q4_IQ_DQ=1, B class): at most 8 tokens, IQ3_XXS / IQ3_S experts take int8 activations (dp4a): gate_up reads
@@ -815,14 +851,8 @@ impl Session {
         // Q4-20: a launch with logits and nothing traced replays the graph captured for its shape (ASTRAL_Q4_GRAPH=1: one
         // token; 2: also every launch of at most lmax and GRAPH_MAX_TOKENS tokens, as verify steps are).
         let key = (t, nl, self.recording);
-        let graphable = self.graph.level > 0
-            && (t == 1 || (self.graph.level > 1 && t <= self.s.lmax.min(GRAPH_MAX_TOKENS)))
-            && nl == t
-            && trace.is_none()
-            && teacher.is_none()
-            && dump.is_none()
-            && self.mtp.is_none()
-            && self.lw.is_none();
+        let plain_trunk = trace.is_none() && teacher.is_none() && dump.is_none() && self.mtp.is_none() && self.lw.is_none();
+        let graphable = self.graph.level > 0 && (t == 1 || (self.graph.level > 1 && t <= self.s.lmax.min(GRAPH_MAX_TOKENS))) && nl == t && plain_trunk;
         if graphable && !self.graph.execs.iter().any(|(k, _)| *k == key) {
             // Nothing runs during a capture: on failure the eager launch below does the work.
             self.capture(key)?;
@@ -832,7 +862,12 @@ impl Session {
                 g.launch(&self.stream)?;
                 self.graph.replays += 1;
             }
-            None => self.launch_kernels(t, nl, trace, teacher, dump)?,
+            None => {
+                // Tap presence isn't part of the graph key. Only an eager prefill may omit the
+                // copies, never a capture, a graph fallback, a verify or a diagnostic launch.
+                let skip_taps = self.dfeed.skip_taps(graphable, plain_trunk && self.draft.is_some() && !self.recording);
+                self.launch_kernels(t, nl, trace, teacher, dump, skip_taps)?;
+            }
         }
         // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): the next prefill launch's rows are built while this one runs (a failure is left to
         // its own upload to report).
@@ -856,7 +891,7 @@ impl Session {
     pub(super) fn capture(&mut self, key: (usize, usize, bool)) -> Result<()> {
         let recording = std::mem::replace(&mut self.recording, key.2);
         self.stream.begin_capture()?;
-        let body = self.launch_kernels(key.0, key.1, None, None, None);
+        let body = self.launch_kernels(key.0, key.1, None, None, None, false);
         let end = self.stream.end_capture();
         self.recording = recording;
         match body.and(end) {
@@ -916,8 +951,25 @@ impl Session {
     }
 
     /// The kernels of [`Self::launch`] after its uploads, on `self.stream` (captured by Q4-20 for one-token launches).
-    pub(super) fn launch_kernels(&mut self, t: usize, nl: usize, mut trace: Option<&mut Trace>, teacher: Option<&dyn Fn(usize) -> Vec<f32>>, mut dump: Option<&mut [LayerDump]>) -> Result<()> {
+    pub(super) fn launch_kernels(
+        &mut self,
+        t: usize,
+        nl: usize,
+        mut trace: Option<&mut Trace>,
+        teacher: Option<&dyn Fn(usize) -> Vec<f32>>,
+        mut dump: Option<&mut [LayerDump]>,
+        skip_taps: bool,
+    ) -> Result<()> {
         let base = self.state_base();
+        // A session with graph replay or lazy verification enabled still prefills eagerly. Only
+        // the current launch matters. The draft keeps all of its earlier attention-input taps.
+        let state_visit = if self.pf_last_state {
+            let ordinary = self.lw.is_none() && self.mtp.is_none() && !self.recording && self.lazy.as_ref().is_none_or(|z| z.run.is_none() && !z.open);
+            let observed = trace.is_some() || teacher.is_some() || dump.is_some() || self.s.route_log.is_some() || self.s.route_force.is_some() || self.fault != TxnFault::None;
+            prefill_state_visit(&self.plan, t, nl, ordinary, observed)
+        } else {
+            None
+        };
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, lazy, .. } = self;
         // KV-3: a lazy verify's kernels, tables and records (the one it writes, the one before).
         let mut lz = match lazy.as_mut() {
@@ -1020,7 +1072,7 @@ impl Session {
             let mut attn_in = entry.as_deref().is_some_and(|e| !e.kept_only).then(Vec::new);
             let tap = match (attn_in.as_mut(), v.tap.filter(|t| t.point == TapPoint::AttnInput), taps.as_mut()) {
                 (Some(a), _, _) => TapDst::Host(a),
-                (None, Some(t), Some(tp)) => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
+                (None, Some(t), Some(tp)) if !skip_taps => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
                 _ => TapDst::None,
             };
             // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the MLP inject also normalises the next visit's attention streams, unless that visit
@@ -1056,7 +1108,7 @@ impl Session {
                 }
             });
             s.route_visit = vi;
-            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst, visit)?;
+            layer_forward(ops, stream, sp, layer, mix, ple, s, *capacity, nt, tap, next_attn, gdn_dst, ple_dst, visit, state_visit == Some(vi))?;
             s.route_visit = ROUTE_LOG_VISITS;
             let is_qsa = matches!(layer.mixer, Mixer::Qsa { .. });
             if let Some(e) = entry {
@@ -1158,4 +1210,62 @@ pub(super) fn gather_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &Safe
         })?;
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod last_state_tests {
+    use super::*;
+    use crate::qwen4::{config::tests::release, model_ref, plan::DraftTaps};
+
+    #[test]
+    fn pf_last_state_only_for_unobserved_trunk_qsa_without_a_last_tap() {
+        let s = Qwen4Spec::from_value(&release()).unwrap();
+        let draft = DraftTaps { config_layer_ids: vec![19, 23, 27, 31, 35], style: TapStyle::NextAttnInput };
+        let plan = ExecutionPlan::trunk(&s, Some(&draft)).unwrap();
+        assert_eq!(plan.tap_writes(s.hidden as usize).iter().map(|t| t.visit).collect::<Vec<_>>(), [20, 24, 28, 32, 36]);
+        let selected = |plan: &ExecutionPlan| prefill_state_visit(plan, 4096, 0, true, false);
+        assert_eq!(selected(&plan), Some(39));
+        assert_eq!(selected(&ExecutionPlan::trunk(&s, None).unwrap()), Some(39));
+        assert_eq!(prefill_state_visit(&plan, 8, 0, true, false), None); // parallel lanes
+        assert_eq!(prefill_state_visit(&plan, 4096, 1, true, false), None); // logits
+        assert_eq!(prefill_state_visit(&plan, 16, 16, true, false), None); // graph shape
+        assert_eq!(prefill_state_visit(&plan, 4096, 0, false, false), None); // MTP, loop, lazy or recording
+        assert_eq!(prefill_state_visit(&plan, 4096, 0, true, true), None); // dumps, routes or diagnostics
+        let last = DraftTaps { config_layer_ids: vec![38], style: TapStyle::NextAttnInput };
+        assert_eq!(selected(&ExecutionPlan::trunk(&s, Some(&last)).unwrap()), None);
+        let mut gdn = plan;
+        gdn.visits.pop();
+        assert_eq!(selected(&gdn), None);
+    }
+
+    /// The CPU oracle keeps the full raw key history. Change the last layer's selection and
+    /// output on an unaligned prefix, then check both the saved state and its continuation.
+    #[test]
+    fn pf_last_state_keeps_the_next_block_and_logits_but_skipping_the_layer_does_not() {
+        let fx = model_ref::tests::Fx::load();
+        let model = fx.model();
+        let last = model.layers.len() - 1;
+        let mut changed = model.clone();
+        let model_ref::Mixer::Qsa(q) = &mut changed.layers[last].mixer else { panic!("expected final QSA") };
+        // Zero only the query rows of the index projection. The key rows must survive.
+        q.index_qk[..q.index_heads * q.index_dim * q.hidden].fill(0.0);
+        q.o_proj.fill(0.0);
+        let tokens = fx.tokens();
+        let (prefix, tail) = tokens.split_at(15);
+        assert_eq!(prefix.len() % q.compress, 3);
+        let (mut a, mut b) = (model.new_state(), model.new_state());
+        let (full, altered) = (model.forward(&mut a, prefix), changed.forward(&mut b, prefix));
+        assert_ne!(full.kept[last], altered.kept[last]);
+        assert_ne!(full.layer_out[last], altered.layer_out[last]);
+        assert_eq!(a, b);
+        let mut missing = b.clone();
+        missing.mixers[last] = None;
+        let (expected, actual) = (model.forward(&mut a, tail), model.forward(&mut b, tail));
+        assert_eq!(actual.kept, expected.kept);
+        assert_eq!(actual.logits, expected.logits);
+        assert_eq!(a, b);
+        let skipped = model.forward(&mut missing, tail);
+        assert_ne!(skipped.kept[last], expected.kept[last]);
+        assert_ne!(skipped.logits, expected.logits);
+    }
 }

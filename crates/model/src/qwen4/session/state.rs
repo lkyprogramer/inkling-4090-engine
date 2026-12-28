@@ -4,6 +4,9 @@
 
 use super::*;
 
+mod inspect;
+pub use inspect::{inspect_pool, PoolInput};
+
 /// Copies of the state a launch overwrites in place, taken by [`Session::verify`].
 pub(super) struct Snapshot {
     /// Per GDN slot: conv tail, recurrence.
@@ -150,40 +153,60 @@ impl StateSlot {
     }
 }
 
-/// KV-1: maps the K / V rows of `m` below `rows` (at most `cap`). False, with nothing changed, when the pool has too few free blocks.
-fn map_rows(p: &KvPool, m: &mut SlotMem, cap: u32, rows: usize) -> Result<bool> {
-    let rows = rows.min(cap as usize);
+/// KV-1: maps the K / V rows of `m` below `rows` (at most the capacity). False, with nothing changed, when the pool has too few free blocks.
+fn map_rows(p: &KvPool, m: &mut SlotMem, rows: usize) -> Result<bool> {
+    let layout = &p.layout;
+    let rows = rows.min(layout.capacity);
     if rows <= m.rows {
         m.range.ensure_usable()?;
         return Ok(true);
     }
-    let (sh, g) = (&p.shape, p.blocks.granule());
-    let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
-    let spans = (0..2 * sh.layers).map(|r| (r * sh.region + old, new - old));
-    if !m.range.map_spans(spans)? {
+    let (old, new) = (layout.blocks(m.rows), layout.blocks(rows));
+    if !m.range.map_spans(layout.spans(old, new))? {
         return Ok(false);
     }
-    m.rows = (new * g / sh.row).min(cap as usize);
+    m.rows = layout.mapped_rows(new);
     Ok(true)
 }
 
-/// KV-1: buffer lengths of one state and where its regions lie.
-pub(super) struct SlotShape {
-    /// Bytes of a K (or V) row of one layer, and blocks of one region at full capacity.
-    pub(super) row: usize,
-    region: usize,
-    pub(super) layers: usize,
-    pub(super) fp8: bool,
-    /// K / V elements and scales of one layer at full capacity.
-    pub(super) kv: usize,
+fn pool_overflow() -> AstralError {
+    bad("block pool size overflow".into())
+}
+
+/// K/V elements, bytes per row, full-capacity scales and checkpoint tail for one layer.
+struct QsaLengths {
+    kv: usize,
+    row: usize,
     scales: usize,
-    pub(super) raw: usize,
-    pub(super) bkeys: usize,
-    pub(super) gdn: Vec<(usize, usize)>,
-    pub(super) ple: Vec<usize>,
+    tail: usize,
+}
+
+impl QsaLengths {
+    fn new(q: &QsaSpec, capacity: usize, fp8: bool) -> Result<Self> {
+        let (kvh, hd) = (q.kv_heads as usize, q.head_dim as usize);
+        let scales = capacity.checked_mul(kvh).ok_or_else(pool_overflow)?;
+        let kv = scales.checked_mul(hd).ok_or_else(pool_overflow)?;
+        let row = kvh.checked_mul(hd).and_then(|n| n.checked_mul(if fp8 { 1 } else { 2 })).ok_or_else(pool_overflow)?;
+        let tail = (q.compress as usize - 1).checked_mul(q.index_head_dim as usize).ok_or_else(pool_overflow)?;
+        Ok(Self { kv, row, scales, tail })
+    }
+}
+
+/// KV-1: buffer lengths of one state, taken from the live session or its allocation sizes.
+struct SlotShape {
+    /// Bytes of a K (or V) row of one layer.
+    row: usize,
+    layers: usize,
+    fp8: bool,
+    /// K / V elements and scales of one layer at full capacity.
+    kv: usize,
+    scales: usize,
+    raw: usize,
+    bkeys: usize,
+    gdn: Vec<(usize, usize)>,
+    ple: Vec<usize>,
     /// The draft ring's buffers (K, then V) and their length.
-    pub(super) ring: (usize, usize),
-    fixed_blocks: usize,
+    ring: (usize, usize),
 }
 
 impl SlotShape {
@@ -202,26 +225,90 @@ impl SlotShape {
         v
     }
 
-    /// Blocks a region takes for `rows` rows.
-    pub(super) fn blocks(&self, rows: usize, granule: usize) -> usize {
-        (rows * self.row).div_ceil(granule)
+    /// The lengths of [`Checkpoint::parts`], in order. A QSA checkpoint only saves the raw tail.
+    fn checkpoint_lens(&self, tail: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = self.gdn.iter().flat_map(|&(c, s)| [c, s]).collect();
+        v.extend(std::iter::repeat_n(tail, self.layers));
+        v.extend(&self.ple);
+        v.extend(std::iter::repeat_n(self.ring.1, self.ring.0));
+        v
+    }
+}
+
+/// Immutable page counts shared by admission, mapping and checkpoint allocation.
+struct PoolLayout {
+    shape: SlotShape,
+    capacity: usize,
+    granule: usize,
+    /// Blocks in one full K or V region. Each layer has two independent regions.
+    region: usize,
+    fixed_blocks: usize,
+    checkpoint_lens: Vec<usize>,
+    checkpoint_blocks: usize,
+    startup_blocks: usize,
+}
+
+impl PoolLayout {
+    fn new(shape: SlotShape, capacity: usize, granule: usize, tail: usize) -> Result<Self> {
+        if granule == 0 || shape.layers == 0 || shape.row == 0 {
+            return Err(bad("the block pool needs a page size and QSA rows".into()));
+        }
+        let region = capacity.checked_mul(shape.row).ok_or_else(pool_overflow)?.div_ceil(granule);
+        let fixed_blocks = carved_bytes(&shape.fixed())?.div_ceil(granule);
+        let checkpoint_lens = shape.checkpoint_lens(tail);
+        let checkpoint_blocks = carved_bytes(&checkpoint_lens)?.div_ceil(granule);
+        // Bound all subsequent per-slot offsets and byte counts, including the second startup checkpoint.
+        let startup_blocks =
+            region.checked_mul(shape.layers).and_then(|n| n.checked_add(checkpoint_blocks)).and_then(|n| n.checked_mul(2)).and_then(|n| n.checked_add(fixed_blocks)).ok_or_else(pool_overflow)?;
+        startup_blocks.checked_mul(granule).ok_or_else(pool_overflow)?;
+        Ok(Self { shape, capacity, granule, region, fixed_blocks, checkpoint_lens, checkpoint_blocks, startup_blocks })
+    }
+
+    fn blocks(&self, rows: usize) -> usize {
+        (rows.min(self.capacity) * self.shape.row).div_ceil(self.granule)
+    }
+
+    fn mapped_rows(&self, blocks: usize) -> usize {
+        (blocks * self.granule / self.shape.row).min(self.capacity)
+    }
+
+    /// The same half-open block interval in every independent K and V region.
+    fn spans(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (0..2 * self.shape.layers).map(move |r| (r * self.region + start, end - start))
     }
 
     /// The first fixed block.
     fn fixed_at(&self) -> usize {
-        2 * self.layers * self.region
+        2 * self.shape.layers * self.region
+    }
+
+    /// Admission counts one prompt-end checkpoint. Startup reserves room for a second.
+    fn need(&self, rows: usize) -> usize {
+        (self.fixed_blocks + self.checkpoint_blocks + 2 * self.shape.layers * self.blocks(rows)) * self.granule
+    }
+
+    fn check_size(&self, bytes: usize) -> Result<()> {
+        let total = bytes / self.granule;
+        let full = self.startup_blocks;
+        if total < full {
+            return Err(bad(format!("a block pool of {total} blocks: one conversation at full context takes {full} of {} bytes", self.granule)));
+        }
+        Ok(())
     }
 }
 
 /// Bytes of f32 buffers of `lens` carved one after another at 256-byte steps.
-fn carved_bytes(lens: &[usize]) -> usize {
-    lens.iter().map(|n| (4 * n).next_multiple_of(256)).sum()
+fn carved_bytes(lens: &[usize]) -> Result<usize> {
+    lens.iter().try_fold(0usize, |sum, n| {
+        let aligned = n.checked_mul(4).and_then(|b| b.checked_next_multiple_of(256)).ok_or_else(pool_overflow)?;
+        sum.checked_add(aligned).ok_or_else(pool_overflow)
+    })
 }
 
 /// KV-1: the blocks every conversation's state shares.
 pub(super) struct KvPool {
     pub(super) blocks: Arc<BlockPool>,
-    pub(super) shape: SlotShape,
+    layout: PoolLayout,
     /// States of no conversation (nothing mapped), kept for their addresses and graphs.
     spare: std::sync::Mutex<Vec<StateSlot>>,
     alive: Arc<()>,
@@ -1061,16 +1148,15 @@ impl Session {
         }
         let granule = astral_gpu::VirtualRange::granularity(&self.ctx)?;
         let q = &self.w.spec.qsa;
-        let (kvh, hd, cap) = (q.kv_heads as usize, q.head_dim as usize, self.capacity as usize);
-        let row = kvh * hd * if self.kv8 { 1 } else { 2 };
+        let cap = self.capacity as usize;
+        let QsaLengths { kv, row, scales, tail } = QsaLengths::new(q, cap, self.kv8)?;
         let Some(MixState::Qsa { raw, bkeys, .. }) = self.qsa.first() else { return Err(bad("the block pool: a plan without QSA layers".into())) };
-        let mut shape = SlotShape {
+        let shape = SlotShape {
             row,
-            region: (cap * row).div_ceil(granule),
             layers: self.qsa.len(),
             fp8: self.kv8,
-            kv: cap * kvh * hd,
-            scales: cap * kvh,
+            kv,
+            scales,
             raw: raw.len(),
             bkeys: bkeys.len(),
             gdn: self
@@ -1083,20 +1169,16 @@ impl Session {
                 .collect::<Result<_>>()?,
             ple: self.ple_conv.iter().map(DeviceBuffer::len).collect(),
             ring: self.draft.as_ref().map_or((0, 0), GpuDraft::ring_shape),
-            fixed_blocks: 0,
         };
-        shape.fixed_blocks = carved_bytes(&shape.fixed()).div_ceil(granule);
+        let layout = PoolLayout::new(shape, cap, granule, tail)?;
+        // Reject an undersized pool while the original state is still intact.
+        layout.check_size(bytes)?;
         self.stream.synchronize()?;
         self.clear_graphs();
         self.snap = None;
         (self.gdn, self.qsa, self.ple_conv) = (Vec::new(), Vec::new(), Vec::new());
         let blocks = BlockPool::new(&self.ctx, bytes)?;
-        let ck = self.checkpoint_blocks(&shape, granule);
-        let full = shape.fixed_at() + shape.fixed_blocks + 2 * ck;
-        if blocks.total() < full {
-            return Err(bad(format!("a block pool of {} blocks: one conversation at full context takes {full} of {granule} bytes", blocks.total())));
-        }
-        self.kvp = Some(KvPool { blocks, shape, spare: Default::default(), alive: Arc::new(()), max });
+        self.kvp = Some(KvPool { blocks, layout, spare: Default::default(), alive: Arc::new(()), max });
         let sl = self.fresh_state()?.ok_or_else(|| bad("the block pool: no room for the first state".into()))?;
         let StateSlot { gdn, qsa, ple_conv, ple_history, mut ring, pos, txn, run, execs, mut draft_graph, mem, .. } = sl;
         (self.gdn, self.qsa, self.ple_conv, self.ple_history) = (gdn, qsa, ple_conv, ple_history);
@@ -1120,54 +1202,36 @@ impl Session {
     /// KV-1: device bytes of a checkpoint and of a state's fixed part.
     pub fn pool_fixed(&self) -> (usize, usize) {
         self.kvp.as_ref().map_or((0, 0), |p| {
-            let g = p.blocks.granule();
-            (self.checkpoint_blocks(&p.shape, g) * g, p.shape.fixed_blocks * g)
+            let layout = &p.layout;
+            (layout.checkpoint_blocks * layout.granule, layout.fixed_blocks * layout.granule)
         })
     }
 
     /// KV-2: pool bytes of a conversation that holds `rows` rows, its prompt-end checkpoint included.
     pub fn pool_need(&self, rows: usize) -> usize {
-        self.kvp.as_ref().map_or(0, |p| {
-            let (sh, g) = (&p.shape, p.blocks.granule());
-            (self.checkpoint_blocks(sh, g) + sh.fixed_blocks + 2 * sh.layers * sh.blocks(rows.min(self.capacity as usize), g)) * g
-        })
-    }
-
-    fn checkpoint_blocks(&self, sh: &SlotShape, granule: usize) -> usize {
-        carved_bytes(&self.checkpoint_lens(sh)).div_ceil(granule)
-    }
-
-    /// The lengths of [`Checkpoint::parts`], in order.
-    fn checkpoint_lens(&self, sh: &SlotShape) -> Vec<usize> {
-        let q = &self.w.spec.qsa;
-        let tail = (q.compress as usize - 1) * q.index_head_dim as usize;
-        let mut v: Vec<usize> = sh.gdn.iter().flat_map(|&(c, s)| [c, s]).collect();
-        v.extend(std::iter::repeat_n(tail, sh.layers));
-        v.extend(&sh.ple);
-        v.extend(std::iter::repeat_n(sh.ring.1, sh.ring.0));
-        v
+        self.kvp.as_ref().map_or(0, |p| p.layout.need(rows))
     }
 
     /// KV-1: an empty checkpoint in blocks of the pool; None without a pool or when it has too few free (the caller then allocates
     /// it on its own).
     fn pooled_checkpoint(&self) -> Result<Option<Checkpoint>> {
         let Some(p) = &self.kvp else { return Ok(None) };
-        let lens = self.checkpoint_lens(&p.shape);
-        let bytes = carved_bytes(&lens);
-        let range = p.blocks.range(bytes)?;
-        if !range.map(0, bytes.div_ceil(p.blocks.granule()))? {
+        let layout = &p.layout;
+        let lens = &layout.checkpoint_lens;
+        let range = p.blocks.range(layout.checkpoint_blocks * layout.granule)?;
+        if !range.map(0, layout.checkpoint_blocks)? {
             return Ok(None);
         }
         let mut off = 0;
         let mut b = Vec::with_capacity(lens.len());
-        for n in lens {
+        for &n in lens {
             b.push(DeviceBuffer::<f32>::in_range(&range, off, n)?);
             off += (4 * n).next_multiple_of(256);
         }
         let mut it = b.into_iter();
-        let gdn: Vec<_> = (0..p.shape.gdn.len()).filter_map(|_| Some((it.next()?, it.next()?))).collect();
-        let raw_tail: Vec<_> = it.by_ref().take(p.shape.layers).collect();
-        let ple_conv: Vec<_> = it.by_ref().take(p.shape.ple.len()).collect();
+        let gdn: Vec<_> = (0..layout.shape.gdn.len()).filter_map(|_| Some((it.next()?, it.next()?))).collect();
+        let raw_tail: Vec<_> = it.by_ref().take(layout.shape.layers).collect();
+        let ple_conv: Vec<_> = it.by_ref().take(layout.shape.ple.len()).collect();
         Ok(Some(Checkpoint { pos: 0, run: RunId::NONE, gdn, raw_tail, ple_conv, ple_history: Vec::new(), draft: it.collect() }))
     }
 
@@ -1175,8 +1239,9 @@ impl Session {
     /// or every state is in use.
     pub fn fresh_state(&mut self) -> Result<Option<StateSlot>> {
         let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
-        let sh = &p.shape;
-        if p.blocks.available() < sh.fixed_blocks {
+        let layout = &p.layout;
+        let sh = &layout.shape;
+        if p.blocks.available() < layout.fixed_blocks {
             return Ok(None);
         }
         let spare = p.spare.lock().map_err(|_| bad("spare states poisoned".into()))?.pop();
@@ -1184,9 +1249,9 @@ impl Session {
             Some(s) => s,
             None if Arc::strong_count(&p.alive) > p.max => return Ok(None),
             None => {
-                let g = p.blocks.granule();
-                let range = p.blocks.range((sh.fixed_at() + sh.fixed_blocks) * g)?;
-                let mut off = sh.fixed_at() * g;
+                let g = layout.granule;
+                let range = p.blocks.range((layout.fixed_at() + layout.fixed_blocks) * g)?;
+                let mut off = layout.fixed_at() * g;
                 let mut fixed = |n: usize| {
                     let b = DeviceBuffer::<f32>::in_range(&range, off, n);
                     off += (4 * n).next_multiple_of(256);
@@ -1194,7 +1259,7 @@ impl Session {
                 };
                 let mut qsa = Vec::with_capacity(sh.layers);
                 for l in 0..sh.layers {
-                    let (k, v) = (2 * l * sh.region * g, (2 * l + 1) * sh.region * g);
+                    let (k, v) = (2 * l * layout.region * g, (2 * l + 1) * layout.region * g);
                     let kv = if sh.fp8 {
                         QsaKv::Fp8 { kc: DeviceBuffer::in_range(&range, k, sh.kv)?, vc: DeviceBuffer::in_range(&range, v, sh.kv)?, ks: fixed(sh.scales)?, vs: fixed(sh.scales)? }
                     } else {
@@ -1225,7 +1290,7 @@ impl Session {
                 }
             }
         };
-        if !sl.mem.range.map(sh.fixed_at(), sh.fixed_blocks)? {
+        if !sl.mem.range.map(layout.fixed_at(), layout.fixed_blocks)? {
             return Ok(None);
         }
         sl.ple_history = vec![i64::from(self.w.spec.eos[0]); (self.w.spec.ple.ngram - 1) as usize];
@@ -1330,26 +1395,26 @@ impl Session {
     /// too few free blocks.
     pub fn reserve_rows(&mut self, rows: usize) -> Result<bool> {
         let (Some(p), Some(m)) = (&self.kvp, self.mem.as_mut()) else { return Ok(true) };
-        map_rows(p, m, self.capacity, rows)
+        map_rows(p, m, rows)
     }
 
     /// KV-2: [`Session::reserve_rows`] for a state the session does not run on.
     pub fn reserve_slot_rows(&self, sl: &mut StateSlot, rows: usize) -> Result<bool> {
         let Some(p) = &self.kvp else { return Err(bad("no block pool".into())) };
-        map_rows(p, &mut sl.mem, self.capacity, rows)
+        map_rows(p, &mut sl.mem, rows)
     }
 
     /// KV-1: gives back the current state's K / V blocks that hold no row below `rows`.
     fn trim_rows(&mut self, rows: usize) -> Result<()> {
         let (Some(p), Some(m)) = (&self.kvp, self.mem.as_mut()) else { return Ok(()) };
-        let (sh, g) = (&p.shape, p.blocks.granule());
-        let (old, new) = (sh.blocks(m.rows, g), sh.blocks(rows, g));
+        let layout = &p.layout;
+        let (old, new) = (layout.blocks(m.rows), layout.blocks(rows));
         if new >= old {
             return Ok(());
         }
-        m.rows = (new * g / sh.row).min(self.capacity as usize);
-        for r in 0..2 * sh.layers {
-            m.range.unmap(r * sh.region + new, old - new)?;
+        m.rows = layout.mapped_rows(new);
+        for (start, count) in layout.spans(new, old) {
+            m.range.unmap(start, count)?;
         }
         Ok(())
     }
@@ -1570,5 +1635,67 @@ impl Session {
         self.pending.clear();
         self.poisoned = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_and_checkpoint_buffers_are_carved_separately() {
+        for fp8 in [true, false] {
+            let shape = SlotShape { row: if fp8 { 256 } else { 512 }, layers: 2, fp8, kv: 11 * 256, scales: 11, raw: 65, bkeys: 1, gdn: vec![(1, 65)], ple: vec![64], ring: (2, 64) };
+            let layout = PoolLayout::new(shape, 11, 1024, 3).unwrap();
+            // 256-byte alignment per buffer, including the two scales per FP8 layer.
+            let fixed = if fp8 { 4 } else { 3 };
+            assert_eq!(layout.fixed_blocks, fixed);
+            assert_eq!(layout.checkpoint_lens, [1, 65, 3, 3, 64, 64, 64]);
+            assert_eq!(layout.checkpoint_blocks, 2);
+            let regions = if fp8 { 3 } else { 6 };
+            assert_eq!(layout.region, regions);
+            assert_eq!(layout.mapped_rows(regions), 11);
+            assert_eq!(layout.mapped_rows(1), if fp8 { 4 } else { 2 });
+            assert_eq!(layout.need(0), (fixed + 2) * 1024);
+            assert_eq!(layout.need(usize::MAX), (fixed + 2 + 4 * regions) * 1024);
+            // Enabling the pool needs space for a second checkpoint at full context.
+            let minimum = (fixed + 4 + 4 * regions) * 1024;
+            assert!(layout.check_size(minimum - 1).is_err());
+            assert!(layout.check_size(minimum).is_ok());
+        }
+    }
+
+    #[test]
+    fn each_key_and_value_region_rounds_up_before_summing() {
+        // KV-1 example: 4096 prefill rows, 30 GDN states, one PLE buffer and five draft layers.
+        let cap = 206848;
+        let shape = SlotShape {
+            row: 512,
+            layers: 10,
+            fp8: true,
+            kv: cap * 512,
+            scales: cap * 2,
+            raw: (4096 + 3) * 128,
+            bkeys: cap / 4 * 128,
+            gdn: vec![(3 * 8192, 32 * 128 * 128); 30],
+            ple: vec![9 * 8192],
+            ring: (2 * 5, 4096 * 2 * 128),
+        };
+        let layout = PoolLayout::new(shape, cap, 2 << 20, 384).unwrap();
+        assert_eq!((layout.fixed_blocks, layout.checkpoint_blocks), (204, 52));
+        // Growing across the first page boundary maps one block per region. Trimming releases the same spans.
+        let spans: Vec<_> = layout.spans(layout.blocks(4096), layout.blocks(4097)).collect();
+        assert_eq!(spans.len(), 20);
+        assert_eq!(&spans[..3], &[(1, 1), (52, 1), (103, 1)]);
+        assert_eq!(layout.spans(1, 51).last(), Some((970, 50)));
+        assert_eq!(layout.fixed_at(), 1020);
+        for (rows, mib) in [(0, 512), (1, 552), (4095, 552), (4096, 552), (4097, 592), (cap, 2552), (usize::MAX, 2552)] {
+            assert_eq!(layout.need(rows), mib << 20);
+        }
+        for (side, now, ahead) in [(8192, 3696, 3816), (32768, 4176, 4296), (92160, 5376, 5496)] {
+            let total = |extra: usize| layout.need(204800 + extra) + 2 * layout.need(side + extra);
+            assert_eq!(total(0), now << 20);
+            assert_eq!(total(4096), ahead << 20);
+        }
     }
 }

@@ -29,6 +29,27 @@ Run `astral settings qwen4-rtx4090@1` for the full sorted key-value list. By sub
 | **VMM pool, reuse & scheduling** | `KVPOOL=5120`, `SESSIONS=4`, `MERGE=8`, `PARK=3400`, `HOST_PARK=30720`, `DROP_LOAD_CACHE=1`, `REUSE=1`, `REUSE_CK=8192`, `REUSE_END=256`, `REUSE_END_IN=1`, `PREFIX_POOL=12`, `PREFIX_FIRST=1`, `TOK_CACHE=1`, `SCHED=1` | `2 MiB` VMM zero-copy slot switching (`0.6–0.9 ms`), `4`-session merged verify, `256 MiB` lazy pinned host arena, `4`-anchor GDN checkpoints (`53–108 ms` common edits), and launch-boundary prefill preemption |
 | **Serving defaults** | `CLAMP_MAX_TOKENS=1`, `DEFAULT_SAMPLING=1`, `THINKING_BUDGET=16384`, `RESPONSES=1` | Release sampling (`1.0 / 0.95 / 20`), runaway-thinking cap with closing-tag injection, and Codex `/v1/responses` |
 
+## Qwen4 IQ prefill experiment
+
+`ASTRAL_Q4_IQ_NO_F16` requests which extra FP16 activation copies to omit from the P1 routed experts. The published preset is unchanged. Use a fresh session per comparison.
+
+| Value | Candidate |
+|---|---|
+| `off` (default) | Keep both copies wherever P1 is allocated. |
+| `qa` | Omit the SwiGLU output copy only if every down projection takes IQ S8. Test this first. |
+| `both` | Also request omission of the input copy. Gate/up must take IQ S8 at every visit and input replication must be off (`ASTRAL_Q4_MOE_NOREP=1`). |
+| `qx` | Test the input copy independently, keeping the SwiGLU copy. |
+
+For CPU inspection, set the preset's usual `ASTRAL_Q4_EXPERTS_GGUF`, `ASTRAL_Q4_OVERLAY` and hybrid head's `ASTRAL_Q4_DRAFT_VOCAB` paths. The chunk defaults to the selected preset's maximum.
+
+```sh
+ASTRAL_Q4_IQ_NO_F16=both astral qwen4-inspect "$MODEL" --chunk 4096 --iq-planes qwen4-rtx4090@1
+```
+
+Use `--iq-planes env` for environment-only settings. The requested chunk represents the session maximum for this check. Inspect `iq_prefill.visits` for each matrix type, dimensions and S8 eligibility. The two decisions are independent. `Blocked` identifies the first weight layer, type, N and K. Logical bytes omitted describe one full visit. Scratch aliasing can reduce the actual memory saving to zero.
+
+The report covers the trunk before draft attachment. Looped sessions retain both copies, as do sessions limited to eight rows. Attaching native MTP restores missing copies for its NVFP4 experts and invalidates captured graphs. Compare the allocation log with the requested mode. GPU comparisons still need bitwise checks of all three SwiGLU paths, shared experts, HC Mix, ordinary and speculative decode, and long prefill. Unset the variable and rebuild the session and graphs to restore the default layout.
+
 ## Build
 
 | Variable | Default | Description |

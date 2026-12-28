@@ -28,10 +28,12 @@
 //! The tests check this structure on a small seeded draft, and the whole proposal step against
 //! SpecForge itself on a seeded two-layer draft (`testdata/draft_oracle.json`).
 
+use super::draft_weights::MAX_TENSOR_BYTES;
 use super::plan::{DraftTaps, TapStyle};
 use super::qsa_ref::rope;
 use super::reference::{matvec, silu, TableRows};
 use astral_core::{AstralError, Result};
+use astral_loader::safetensors::StTensor;
 use astral_loader::safetensors_set::SafetensorsSet;
 use astral_quant::bf16_to_f32;
 use serde_json::{json, Value};
@@ -66,6 +68,11 @@ pub struct DraftSpec {
 }
 
 impl DraftSpec {
+    pub(super) fn from_dir(dir: &Path) -> Result<Self> {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
+        Self::from_value(&v)
+    }
+
     /// The plan's view of this draft's taps: the config ids exactly as the checkpoint gives them
     /// (never pre-shifted) and the style that resolves them. The one place a style shifts an id is
     /// [`DraftTaps::tap_layer_ids`].
@@ -74,7 +81,9 @@ impl DraftSpec {
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
-        let u = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| bad(format!("{k} missing or not an unsigned integer")));
+        // Dimensions and tap ids reach kernels and the execution plan as u32.
+        let uint = |x: &Value| x.as_u64().and_then(|n| u32::try_from(n).ok()).map(|n| n as usize);
+        let u = |o: &Value, k: &str| o.get(k).and_then(uint).ok_or_else(|| bad(format!("{k} missing or not a u32")));
         let is = |o: &Value, k: &str, want: Value| -> Result<()> {
             let got = o.get(k).unwrap_or(&Value::Null);
             if *got == want {
@@ -114,9 +123,9 @@ impl DraftSpec {
             .and_then(Value::as_array)
             .ok_or_else(|| bad("no target_layer_ids".into()))?
             .iter()
-            .map(|x| x.as_u64().map(|x| x as usize))
+            .map(uint)
             .collect::<Option<_>>()
-            .ok_or_else(|| bad("target_layer_ids are not unsigned integers".into()))?;
+            .ok_or_else(|| bad("target_layer_ids must be unsigned 32-bit integers".into()))?;
         let s = DraftSpec {
             hidden: u(v, "hidden_size")?,
             layers: u(v, "num_hidden_layers")?,
@@ -129,7 +138,7 @@ impl DraftSpec {
             window: u(v, "sliding_window")?,
             block: u(d, "block_size")?,
             target_layer_ids: ids,
-            mask_token: u32::try_from(u(d, "mask_token_id")?).map_err(|_| bad("mask_token_id exceeds u32".into()))?,
+            mask_token: u(d, "mask_token_id")? as u32,
             conv_kernel: u(d, "conv_kernel_size")?,
             conv_group: u(d, "conv_group_size")?,
             selector_rank: u(d, "selector_rank")?,
@@ -143,7 +152,7 @@ impl DraftSpec {
             (types.len() == s.layers && types.iter().all(|t| t == "sliding_attention"), "every layer must be sliding_attention"),
             (!s.target_layer_ids.is_empty() && s.target_layer_ids.windows(2).all(|w| w[0] < w[1]), "target_layer_ids must be strictly ascending"),
             (s.layers > 0 && s.hidden > 0 && s.inter > 0, "empty model"),
-            (s.kv_heads > 0 && s.heads.is_multiple_of(s.kv_heads), "heads must be a multiple of kv_heads"),
+            (s.heads > 0 && s.kv_heads > 0 && s.heads.is_multiple_of(s.kv_heads), "heads must be a positive multiple of kv_heads"),
             (s.head_dim > 0 && s.head_dim.is_multiple_of(2), "head_dim must be even"),
             (s.conv_group > 0 && s.hidden.is_multiple_of(s.conv_group), "conv_group_size must divide hidden_size"),
             (s.conv_kernel > 0 && s.conv_kernel <= s.block, "conv_kernel_size must be in 1..=block_size"),
@@ -307,67 +316,40 @@ fn bf16s(b: &[u8]) -> Vec<f64> {
     b.as_chunks::<2>().0.iter().map(|c| f64::from(bf16_to_f32(u16::from_le_bytes(*c)))).collect()
 }
 
-fn tensor(set: &SafetensorsSet, name: &str, shape: &[usize]) -> Result<Vec<u8>> {
-    let t = set.tensor(name).ok_or_else(|| bad(format!("no tensor {name}")))?;
-    if t.dtype != "BF16" || t.shape.iter().map(|&x| x as usize).ne(shape.iter().copied()) {
-        return Err(bad(format!("{name}: {} {:?}, expected BF16 {shape:?}", t.dtype, t.shape)));
-    }
-    set.read(name, 1 << 30)
-}
-
 impl Draft {
     /// Reads a draft checkpoint directory (`config.json`, `model.safetensors`). Every tensor must be
     /// one this reference uses, BF16, with the shape the configuration implies.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
-        let s = DraftSpec::from_value(&v)?;
+        let s = DraftSpec::from_dir(dir)?;
         let set = SafetensorsSet::open(dir)?;
         let taps = s.target_layer_ids.len();
         let fc_in = set.tensor("fc.weight").and_then(|t| t.shape.get(1).copied()).ok_or_else(|| bad("no 2-D fc.weight".into()))? as usize;
         if fc_in == 0 || !fc_in.is_multiple_of(taps) {
             return Err(bad(format!("fc.weight input width {fc_in} is not a multiple of {taps} taps")));
         }
-        let (h, hd, k, g) = (s.hidden, s.head_dim, s.conv_kernel, s.hidden / s.conv_group);
-        let m = |name: &str, shape: &[usize]| -> Result<Vec<f64>> { Ok(bf16s(&tensor(&set, name, shape)?)) };
-        let conv = |p: &str| -> Result<Conv> { Ok(Conv { base: m(&format!("{p}.base_kernel"), &[2, k, h])?, proj: m(&format!("{p}.kernel_projection.weight"), &[2 * k * g, h])? }) };
+        let w = s.weights(&set, fc_in / taps)?;
+        let m = |t: &StTensor| -> Result<Vec<f64>> { Ok(bf16s(&set.read(&t.name, MAX_TENSOR_BYTES)?)) };
         let mut layers = Vec::with_capacity(s.layers);
-        for i in 0..s.layers {
-            let b = format!("layers.{i}");
-            let a = |n: &str, shape: &[usize]| m(&format!("{b}.{n}"), shape);
+        for l in &w.layers {
             layers.push(DraftLayer {
-                input_norm: a("input_layernorm.weight", &[h])?,
-                post_norm: a("post_attention_layernorm.weight", &[h])?,
-                q_proj: a("self_attn.q_proj.weight", &[s.heads * hd, h])?,
-                k_proj: a("self_attn.k_proj.weight", &[s.kv_heads * hd, h])?,
-                v_proj: a("self_attn.v_proj.weight", &[s.kv_heads * hd, h])?,
-                o_proj: a("self_attn.o_proj.weight", &[h, s.heads * hd])?,
-                q_norm: a("self_attn.q_norm.weight", &[hd])?,
-                k_norm: a("self_attn.k_norm.weight", &[hd])?,
-                gate: a("mlp.gate_proj.weight", &[s.inter, h])?,
-                up: a("mlp.up_proj.weight", &[s.inter, h])?,
-                down: a("mlp.down_proj.weight", &[h, s.inter])?,
-                attn_conv: conv(&format!("{b}.attention_conv"))?,
-                mlp_conv: conv(&format!("{b}.mlp_conv"))?,
+                input_norm: m(l.in_ln)?,
+                post_norm: m(l.post_ln)?,
+                q_proj: m(l.q)?,
+                k_proj: m(l.k)?,
+                v_proj: m(l.v)?,
+                o_proj: m(l.o)?,
+                q_norm: m(l.q_norm)?,
+                k_norm: m(l.k_norm)?,
+                gate: m(l.gate)?,
+                up: m(l.up)?,
+                down: m(l.down)?,
+                attn_conv: Conv { base: m(l.abase)?, proj: m(l.aproj)? },
+                mlp_conv: Conv { base: m(l.mbase)?, proj: m(l.mproj)? },
             });
         }
-        // 15 tensors per layer, fc, two norms and the selector's three: nothing else may be present.
-        let expected = 15 * s.layers + 6;
-        if set.len() != expected {
-            return Err(bad(format!("{} tensors, expected {expected}", set.len())));
-        }
-        let rows = |n: &str| -> Result<Box<dyn TableRows>> { Ok(Box::new(Bf16Rows { width: s.selector_rank, data: tensor(&set, n, &[s.vocab, s.selector_rank])? })) };
-        Ok(Draft {
-            target_hidden: fc_in / taps,
-            fc: m("fc.weight", &[h, fc_in])?,
-            hidden_norm: m("hidden_norm.weight", &[h])?,
-            norm: m("norm.weight", &[h])?,
-            sel_proj: m("candidate_selector.hidden_projection.weight", &[s.selector_rank, h])?,
-            pred: rows("candidate_selector.predecessor_codebook")?,
-            succ: rows("candidate_selector.successor_codebook")?,
-            layers,
-            spec: s,
-        })
+        let rows = |t: &StTensor| -> Result<Box<dyn TableRows>> { Ok(Box::new(Bf16Rows { width: s.selector_rank, data: set.read(&t.name, MAX_TENSOR_BYTES)? })) };
+        Ok(Draft { target_hidden: fc_in / taps, fc: m(w.fc)?, hidden_norm: m(w.hidden_norm)?, norm: m(w.norm)?, sel_proj: m(w.sel)?, pred: rows(w.pred)?, succ: rows(w.succ)?, layers, spec: s })
     }
 
     pub fn new_cache(&self) -> DraftCache {
@@ -509,7 +491,7 @@ impl Draft {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::qwen4::reference::DenseTable;
 
@@ -850,7 +832,7 @@ mod tests {
         assert_eq!(accepted(&[7; 7], &[7; 9]), 7);
     }
 
-    fn release_config() -> Value {
+    pub(crate) fn release_config() -> Value {
         json!({
             "architectures": ["DFlash2DraftModel"], "hidden_size": 2048, "num_hidden_layers": 5, "num_attention_heads": 16,
             "num_key_value_heads": 2, "head_dim": 128, "intermediate_size": 6144, "rms_norm_eps": 1e-6, "rope_theta": 10_000_000,
@@ -900,11 +882,13 @@ mod tests {
             ("/partial_rotary_factor", json!(0.5)),
             ("/layer_types/2", json!("full_attention")),
             ("/num_key_value_heads", json!(3)),
+            ("/num_attention_heads", json!(0)),
             ("/block_size", json!(16)),
             ("/dflash_config/final_logit_softcapping", json!(30.0)),
             ("/dflash_config/output_multiplier", json!(2.0)),
             ("/dflash_config/attention_sink_bias", json!(true)),
             ("/dflash_config/target_layer_ids", json!([23, 19, 27, 31, 35])),
+            ("/dflash_config/target_layer_ids", json!([19, 23, 27, 31, 4294967331u64])),
             ("/dflash_config/mask_token_id", json!(248_320)),
         ] {
             let mut v = release_config();

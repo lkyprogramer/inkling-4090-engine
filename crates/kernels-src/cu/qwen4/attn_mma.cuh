@@ -899,16 +899,18 @@ extern "C" __global__ void astral_q4_attn_sparse_merge_g(const float* __restrict
 // rounded to f16, f32 sums), relu, summed over the heads in order, then divided by sqrt(idim). idim 128. Each thread issues all
 // its loads of a tile before it stores any. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
 #define IDXM_LD 136
-extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const float* __restrict__ qi, const float* __restrict__ bkeys,
-                                                                          float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                          unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                          unsigned t0, unsigned rows) { PDL_WAIT();
+__device__ __forceinline__ void idx_score_mma_body(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                                   float* __restrict__ scores, const int* __restrict__ pos_p,
+                                                   unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
+                                                   unsigned t0, unsigned rows, unsigned first_score) {
     __shared__ __align__(16) __half qs[64 * IDXM_LD];
     __shared__ __align__(16) __half ksm[64 * IDXM_LD];
-    const unsigned r0 = blockIdx.y * 64u, b0 = blockIdx.x * 64u;
+    unsigned r0 = blockIdx.y * 64u;
+    const unsigned b0 = blockIdx.x * 64u;
     if (r0 >= rows) return;
-    const unsigned rn = min(64u, rows - r0);
+    unsigned rn = min(64u, rows - r0);
     const unsigned p0 = (unsigned)pos_p[0] + t0;
+    if (!idx_score_suffix(p0, first_score, r0, rn)) return;
     // The tile's last row sees the most blocks.
     if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
     {
@@ -975,6 +977,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const 
             const unsigned row = warp * 16u + gq + (e >> 1) * 8u, b = b0 + n * 8u + t4 * 2u + (e & 1u), t = r0 + row;
             if (row < rn && b < nbmax && b < (p0 + t + 1u) / c) scores[(u64)t * nbmax + b] = sum[n][e] / scale;
         }
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows) { PDL_WAIT();
+    idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, 0u);
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned first_score) { PDL_WAIT();
+    idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, first_score);
 }
 
 // grid = (heads, T), 256 threads.

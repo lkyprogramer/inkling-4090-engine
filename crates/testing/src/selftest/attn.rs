@@ -465,6 +465,7 @@ pub(super) fn q4_idx_g_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
 pub(super) fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     let reg = KernelRegistry::load(ctx)?;
     let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    q4.set_qsa_keep_all(false); // This group compares even the scores the selector does not need.
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x4B);
     // (heads, dim, c, K, nbmax, tokens, position, score rows)
@@ -502,5 +503,91 @@ pub(super) fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -
         out.push(exact("astral_q4_idx_score_rt", case, same && scored > 0, Some(format!("{scored} scores written"))));
     }
     q4.set_idx_rows(true);
+    Ok(())
+}
+
+/// Replay each graph at short, crossing and long positions, then return to a short history. Require the same kept
+/// blocks and counts, untouched short rows of score scratch, and bitwise equal scores wherever selection is needed.
+pub(super) fn q4_qsa_keep_all_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    use astral_kernels::qwen4_rows::{rows_table, IdxShape, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, TABLE_WORDS};
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x4A11);
+    let (k, c, nb) = (512u32, 4u32, 9217u32);
+    let keys = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nb as usize * 128, 1.0))?;
+    let other = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nb as usize * 128, 1.0))?;
+    let off = StateOff::of(&keys, keys.device_ptr())?;
+    // (kernel, query rows, score rows, heads). Non-aligned suffixes in a partial tile and in later groups.
+    for (mode, rows, srows, heads) in [("scalar", 8, 8, 4), ("rt", 8, 8, 4), ("rt", 37, 13, 1), ("mma", 73, 73, 4), ("mma", 137, 67, 4), ("rt_l", 8, 8, 2), ("sp_l", 8, 8, 4)] {
+        let x = IdxShape { heads, dim: 128, compress: c, rotary: 64, theta: 1e4, eps: 1e-6, capacity: nb * c };
+        let batched = matches!(mode, "rt_l" | "sp_l");
+        let mut q4 = Qwen4Ops::new(&reg)?;
+        q4.set_idx_rows(mode != "scalar");
+        q4.set_idx_mma(mode == "mma");
+        q4.set_topk3(true);
+        q4.set_topk5(true);
+        q4.set_topk_seg(true);
+        let mut batch = Qwen4Rows::new(&reg)?;
+        if mode == "sp_l" {
+            batch.set_idx_fuse(Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)))?;
+        }
+        let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32((rows * heads * 128) as usize, 1.0))?;
+        let mut pos = DeviceBuffer::<i32>::zeroed(ctx, 1)?;
+        let mut tab = DeviceBuffer::<u64>::zeroed(ctx, TABLE_WORDS)?;
+        let blank = vec![-7.0f32; (srows * nb) as usize];
+        let empty = vec![-1i32; Qwen4Rows::kept_rows(x, k, rows) * k as usize];
+        let counts = vec![-1i32; rows as usize];
+        let mut sc = DeviceBuffer::from_slice(ctx, &blank)?;
+        let mut kept = DeviceBuffer::from_slice(ctx, &empty)?;
+        let mut nk = DeviceBuffer::from_slice(ctx, &counts)?;
+        let mut capture = |on| {
+            q4.set_qsa_keep_all(on);
+            batch.set_qsa_keep_all(on);
+            stream.capture(|s| {
+                if batched {
+                    batch.idx_select(s, &qi, off, &mut sc, &mut kept, &mut nk, &tab, x, k, rows, 2)
+                } else {
+                    q4.idx_select(s, &qi, &keys, &mut sc, &mut kept, &mut nk, &pos, heads, 128, c, k, nb, rows)
+                }
+            })
+        };
+        let (full, skip) = (capture(false)?, capture(true)?);
+        for (p, other_p) in [(0, 0), (2048, 36000), (1982, 2049), (2051, 0), (36000, 2050), (2043, 3)] {
+            let positions: Vec<u32> = if batched {
+                let segs = [Seg { base: keys.device_ptr(), pos: p, n: 4, ..Seg::default() }, Seg { base: other.device_ptr(), pos: other_p, n: 4, ..Seg::default() }];
+                tab.copy_from_slice(&rows_table(&segs)?)?;
+                segs.iter().flat_map(|s| s.pos..s.pos + s.n).collect()
+            } else {
+                pos.copy_from_slice(&[p as i32])?;
+                (p..p + rows).collect()
+            };
+            let mut run = |graph: &astral_gpu::GraphExec| -> Result<(Vec<f32>, Vec<i32>, Vec<i32>)> {
+                sc.copy_from_slice(&blank)?;
+                kept.copy_from_slice(&empty)?;
+                nk.copy_from_slice(&counts)?;
+                graph.launch(&stream)?;
+                stream.synchronize()?;
+                Ok((sc.to_vec()?, kept.to_vec_range(0, (rows * k) as usize)?, nk.to_vec()?))
+            };
+            let (a, b) = (run(&full)?, run(&skip)?);
+            let kept_ok = a.1 == b.1
+                && a.2 == b.2
+                && positions.iter().enumerate().all(|(r, p)| {
+                    let n = (p + 1) / c;
+                    b.2[r] == n.min(k) as i32 && (n > k || b.1[r * k as usize..][..n as usize].iter().copied().eq(0..n as i32))
+                });
+            let scores_ok = (0..srows).all(|r| {
+                // Groups reuse scratch from row zero. Counts grow monotonically within a single conversation.
+                let last = r + (rows - 1 - r) / srows * srows;
+                let n = (positions[last as usize] + 1) / c;
+                let range = (r * nb) as usize..((r + 1) * nb) as usize;
+                let (old, new) = (&a.0[range.clone()], &b.0[range]);
+                old[..n as usize].iter().all(|v| *v >= 0.0) && if n <= k { new.iter().all(|v| *v == -7.0) } else { old.iter().zip(new).all(|(u, v)| u.to_bits() == v.to_bits()) }
+            });
+            let case = format!("{mode} rows {rows} scores {srows} heads {heads} at {p}/{other_p}: graph replay");
+            out.push(exact("q4_qsa_keep_all", case, kept_ok && scores_ok, Some(format!("kept={kept_ok} scores={scores_ok}"))));
+        }
+    }
     Ok(())
 }

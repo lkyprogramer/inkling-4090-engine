@@ -467,6 +467,34 @@ fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option
     Ok(d.fin)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergedGreedy {
+    Skip,
+    WithVerify,
+    AfterCandidates,
+}
+
+// Only nonempty shares are members. A sampled member still occupies its full span of logits and choices.
+fn merged_greedy(members: usize, sampled: usize, enabled: bool, gpu_greedy: bool) -> MergedGreedy {
+    if sampled == members {
+        MergedGreedy::Skip
+    } else if enabled && gpu_greedy && members > 1 {
+        MergedGreedy::WithVerify
+    } else {
+        MergedGreedy::AfterCandidates
+    }
+}
+
+fn share_outputs<T>(rows: &[T], at: usize, n: usize) -> Result<&[T]> {
+    rows.get(at..).and_then(|tail| tail.get(..n)).ok_or_else(|| AstralError::Invalid(format!("merged verify: {n} rows at {at} with {} outputs", rows.len())))
+}
+
+fn judge_merged_greedy(choices: &[u32], at: usize, drafts: &[u32]) -> Result<(usize, u32)> {
+    let c = share_outputs(choices, at, 1 + drafts.len())?;
+    let acc = drafts.iter().zip(c).take_while(|(d, c)| d == c).count();
+    Ok((acc, c[acc]))
+}
+
 /// KV-3: proposes, verifies all rows at once, then judges, sends and commits each request's.
 fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Result<()> {
     let most = b.turns.as_ref().map_or(0, |t| t.merge);
@@ -560,16 +588,22 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
     if gpu && !asked.is_empty() {
         s.expect_cands(span, top_k);
     }
+    let greedy = merged_greedy(members, asked.len(), b.merge_greedy_ahead, s.gpu_greedy());
     let tv = Instant::now();
     let mut shares: Vec<Share<'_>> = parts.iter_mut().map(|p| Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step }).collect();
-    let verified = s.verify_shares(&mut shares);
+    let verified = match greedy {
+        MergedGreedy::WithVerify => s.verify_shares_greedy(&mut shares).map(|ids| (ids.len(), ids)),
+        _ => s.verify_shares(&mut shares).map(|rows| (rows, Vec::new())),
+    };
     drop(shares);
     for (index, p) in parts.iter().enumerate() {
         add_host_rows(&mut run[p.i].st.host_rows, s.share_host_rows(index));
     }
-    let rows = verified?;
+    let (rows, mut choice) = verified?;
     let found = if gpu && !asked.is_empty() { Some(s.cand_rows(rows, span, top_k)?) } else { None };
-    let choice = if order.iter().any(|&j| sps(&run[parts[j].i]).is_none()) { s.choices(rows)? } else { Vec::new() };
+    if greedy == MergedGreedy::AfterCandidates {
+        choice = s.choices(rows)?;
+    }
     let mut r0 = 0;
     for (j, p) in parts.iter_mut().enumerate() {
         let (at, t) = (r0, p.step.len());
@@ -580,14 +614,11 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
         let Active { job, st, ph: Phase::Decode(d), .. } = &mut run[p.i] else { continue };
         let ds = &p.step[1..];
         let (acc, next) = match &d.sp {
-            None => {
-                let c = &choice[at..at + t];
-                let acc = ds.iter().zip(c).take_while(|(d, c)| d == c).count();
-                (acc, c[acc])
-            }
+            None => judge_merged_greedy(&choice, at, ds)?,
             Some(sp) => {
                 let round = Round { step: &p.step, dist: &p.dist, c0: p.c0, limit: target_limit(job, st, ds) };
-                let Some(pair) = judge_found(s, st, sp, found.as_deref().map(|f| &f[at..at + t]), at, &round, &mut b.sample_scratch)? else {
+                let candidates = found.as_deref().map(|f| share_outputs(f, at, t)).transpose()?;
+                let Some(pair) = judge_found(s, st, sp, candidates, at, &round, &mut b.sample_scratch)? else {
                     let mut share = Share { slot: p.kept.as_mut().map(|k| &mut k.slot), tokens: &p.step };
                     s.commit_share(j, &mut share, 0)?;
                     p.invalid_target = true;
@@ -616,6 +647,62 @@ fn merged_round(b: &mut Backend, run: &mut [Active], parts: &mut [Part]) -> Resu
         log_round(st, p.c0, ds.to_vec(), acc, kept, p.looked, tv.checked_sub(p.propose), Some(tv));
     }
     Ok(())
+}
+
+#[test]
+fn merged_greedy_readback_only_moves_a_needed_gpu_read() {
+    use MergedGreedy::{AfterCandidates, Skip, WithVerify};
+    for enabled in [false, true] {
+        for gpu in [false, true] {
+            assert_eq!(merged_greedy(0, 0, enabled, gpu), Skip);
+            assert_eq!(merged_greedy(1, 0, enabled, gpu), AfterCandidates);
+            for members in 1..=4 {
+                assert_eq!(merged_greedy(members, members, enabled, gpu), Skip);
+                for sampled in 0..members {
+                    let expected = if members > 1 && enabled && gpu { WithVerify } else { AfterCandidates };
+                    assert_eq!(merged_greedy(members, sampled, enabled, gpu), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn merged_greedy_readback_respects_share_offsets_and_needs_a_bonus_row() {
+    // Sampled rows 0..2 and 5..7, greedy rows 2..5 and 7. Empty shares consume no rows.
+    let ids = [101, 102, 21, 22, 23, 103, 104, 31];
+    assert_eq!(judge_merged_greedy(&ids, 2, &[21, 22]).unwrap(), (2, 23));
+    assert_eq!(judge_merged_greedy(&ids, 2, &[21, 40]).unwrap(), (1, 22));
+    assert_eq!(judge_merged_greedy(&ids, 2, &[40, 22]).unwrap(), (0, 21));
+    assert_eq!(judge_merged_greedy(&ids, 7, &[]).unwrap(), (0, 31));
+    assert!(judge_merged_greedy(&ids[..4], 2, &[21, 22]).is_err());
+    assert!(judge_merged_greedy(&ids, 8, &[]).is_err());
+    assert!(judge_merged_greedy(&[], 1, &[]).is_err());
+}
+
+#[test]
+fn merged_greedy_readback_keeps_sampled_candidates_and_full_row_fallback_separate() {
+    let mut st = Stats::default();
+    let mut scratch = SampleScratch::default();
+    let sp = Sampling { temp: 1.0, top_p: 1.0, top_k: 1, seed: 7 };
+    let round = Round { step: &[11, 2], dist: &[], c0: 5, limit: 2 };
+    // One greedy row, a sampled pair, another greedy row. The sampled pair alone needs candidates.
+    let ids = [9, 2, 1, 8];
+    let empty = (f32::NEG_INFINITY, Some(Vec::new()));
+    let mut found = [empty.clone(), (4.0, Some(vec![(2, 4.0)])), (2.0, Some(vec![(1, 2.0)])), empty];
+    let candidates = share_outputs(&found, 1, 2).unwrap();
+    assert_eq!(judge_targets(&mut st, &sp, Some(candidates), |_| panic!("duplicate read"), &round, &mut scratch).unwrap(), Some((1, 1)));
+    found[2].1 = None;
+    let candidates = share_outputs(&found, 1, 2).unwrap();
+    let read = |r| {
+        assert_eq!(r, 1);
+        Ok(vec![-1.0, 2.0])
+    };
+    assert_eq!(judge_targets(&mut st, &sp, Some(candidates), read, &round, &mut scratch).unwrap(), Some((1, 1)));
+    assert_eq!(st.sample_full_rows, 1);
+    assert_eq!(judge_merged_greedy(&ids, 0, &[]).unwrap(), (0, 9));
+    assert_eq!(judge_merged_greedy(&ids, 3, &[]).unwrap(), (0, 8));
+    assert!(share_outputs(&found[..2], 1, 2).is_err());
 }
 
 #[test]

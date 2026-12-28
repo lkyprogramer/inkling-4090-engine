@@ -29,6 +29,7 @@ mod prefix;
 
 mod park_tests;
 mod room_tests;
+mod start_tests;
 
 fn bad(m: String) -> AstralError {
     AstralError::Invalid(m)

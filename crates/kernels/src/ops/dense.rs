@@ -4,6 +4,43 @@
 
 use super::*;
 
+/// IQ int8 kernel selection for both GGUF metadata and uploaded expert matrices.
+#[derive(Clone, Copy, Debug)]
+pub struct IqS8Policy {
+    pub s8: bool,
+    pub t128: bool,
+    pub raw: bool,
+    /// IQ2_XS, IQ2_S and IQ1_M have only raw-block kernels (t128r / t128w / t128s).
+    pub lb: bool,
+}
+
+impl IqS8Policy {
+    pub fn from_settings() -> Self {
+        let enabled = |name| matches!(astral_core::settings::var(name).as_deref(), Ok("1"));
+        Self { s8: enabled("ASTRAL_Q4_IQ_S8"), t128: enabled("ASTRAL_Q4_IQ_T128"), raw: enabled("ASTRAL_Q4_IQ_RAW"), lb: enabled("ASTRAL_Q4_IQ_LB") }
+    }
+
+    pub fn eligible(self, ty: GemvType, n: u32, k: u32) -> bool {
+        self.index(ty, n, k).is_some()
+    }
+
+    fn index(self, ty: GemvType, n: u32, k: u32) -> Option<usize> {
+        if !self.s8 || !k.is_multiple_of(256) || !n.is_multiple_of(64) {
+            return None;
+        }
+        let raw_lb = self.lb && self.t128 && self.raw;
+        match ty {
+            GemvType::Iq2Xxs => Some(0),
+            GemvType::Iq3Xxs => Some(1),
+            GemvType::Iq3S => Some(2),
+            GemvType::Iq2Xs if raw_lb => Some(3),
+            GemvType::Iq2S if raw_lb => Some(4),
+            GemvType::Iq1M if raw_lb => Some(5),
+            _ => None,
+        }
+    }
+}
+
 impl Gemv {
     /// Q4-17Q H2b step 2: whether P1 prefill takes the tensor-core kernel for IQ experts (`ASTRAL_Q4_IQ_MMA`).
     /// Q4-21: with `on` [`Gemv::launch_mma`] runs IQ2_XXS / IQ3_XXS / IQ3_S matrices on the int8 kernels (`ASTRAL_Q4_IQ_S8=1`).
@@ -83,7 +120,7 @@ impl Gemv {
     }
 
     pub fn set_iq_t128(&mut self, on: bool) {
-        self.iq_t128 = on;
+        self.iq_s8_policy.t128 = on;
     }
 
     /// 0 = off, 1 = `astral_gemm_q8_0_s8_lw`, 2 = `_lw2`, 4 = `_lw4`, 5 / 6 = `_lwn` from n 2048 / for every n (else `_lw`); anything
@@ -102,38 +139,38 @@ impl Gemv {
 
     /// Q4-21: with `on` (and IQ_S8, IQ_T128, IQ_RAW) IQ2_XS, IQ2_S and IQ1_M take the raw-block int8 kernels.
     pub fn set_iq_lb(&mut self, on: bool) {
-        self.iq_lb = on;
+        self.iq_s8_policy.lb = on;
     }
 
     pub fn set_iq_raw(&mut self, on: bool) {
-        self.iq_raw = on;
+        self.iq_s8_policy.raw = on;
     }
 
     /// Q4-21: the work-item size [`Gemv::launch_mma`] expects for `m` (its items from [`Gemv::moe_mma_items_tok`]): 128 when
-    /// `m` takes the IQ int8 kernel and ASTRAL_Q4_IQ_T128 is on, else [`MMA_TOKENS`]. Activations must carry an f16 copy.
+    /// `m` takes the IQ int8 kernel and ASTRAL_Q4_IQ_T128 is on, else [`MMA_TOKENS`].
     pub fn iq_s8_tok(&self, m: &GemvMatrix) -> u32 {
         match self.iq_s8_index(m) {
-            Some(_) if self.iq_t128 => 128,
+            Some(_) if self.iq_s8_policy.t128 => 128,
             _ => MMA_TOKENS as u32,
         }
     }
 
+    /// The current IQ dispatch settings, including changes made by the kernel setters.
+    pub fn iq_s8_policy(&self) -> IqS8Policy {
+        self.iq_s8_policy
+    }
+
+    /// Whether [`Gemv::launch_mma`] takes an IQ int8 kernel for `m`, reading only the int8 values and their scales.
+    pub fn iq_s8_eligible(&self, m: &GemvMatrix) -> bool {
+        self.iq_s8_index(m).is_some()
+    }
+
     pub(super) fn iq_s8_index(&self, m: &GemvMatrix) -> Option<usize> {
-        let si = match m.ty {
-            GemvType::Iq2Xxs => 0,
-            GemvType::Iq3Xxs => 1,
-            GemvType::Iq3S => 2,
-            // Raw-block kernels only (t128r / t128w / t128s).
-            GemvType::Iq2Xs if self.iq_lb && self.iq_t128 && self.iq_raw => 3,
-            GemvType::Iq2S if self.iq_lb && self.iq_t128 && self.iq_raw => 4,
-            GemvType::Iq1M if self.iq_lb && self.iq_t128 && self.iq_raw => 5,
-            _ => return None,
-        };
-        (self.iq_s8 && m.k.is_multiple_of(256) && m.n.is_multiple_of(64)).then_some(si)
+        self.iq_s8_policy.index(m.ty, m.n, m.k)
     }
 
     pub fn set_iq_s8(&mut self, on: bool) {
-        self.iq_s8 = on;
+        self.iq_s8_policy.s8 = on;
     }
 
     pub fn iq_mma(&self) -> bool {
@@ -463,5 +500,29 @@ impl Gemv {
         // activations hold `rows` quantised vectors of k (int8 and k / 32 scales) and y rows x n; k % 32 == 0 keeps every 16-byte
         // cp.async inside a row, and rows past `rows` or n read clamped rows and are not stored.
         unsafe { f.launch(cfg, stream, &mut params) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GemvType::*, IqS8Policy};
+
+    #[test]
+    fn iq_s8_formats_and_shapes() {
+        let all = IqS8Policy { s8: true, t128: true, raw: true, lb: true };
+        let disabled = IqS8Policy { s8: false, ..all };
+        for (si, ty) in [Iq2Xxs, Iq3Xxs, Iq3S, Iq2Xs, Iq2S, Iq1M].into_iter().enumerate() {
+            assert_eq!(all.index(ty, 64, 256), Some(si));
+            for (lb, t128, raw) in [(false, true, true), (true, false, true), (true, true, false), (false, false, false)] {
+                let policy = IqS8Policy { lb, t128, raw, ..all };
+                assert_eq!(policy.eligible(ty, 1024, 2048), si < 3, "{ty:?} {policy:?}");
+            }
+            assert!(!disabled.eligible(ty, 64, 256));
+            assert!(!all.eligible(ty, 80, 256));
+            assert!(!all.eligible(ty, 64, 320));
+        }
+        for ty in [F32, Bf16, Q8_0, Nvfp4] {
+            assert!(!all.eligible(ty, 64, 256));
+        }
     }
 }

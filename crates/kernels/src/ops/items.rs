@@ -4,6 +4,12 @@
 
 use super::*;
 
+/// Activation plane for the 64-row kernels that share the split-K launch and reduction.
+enum Mma64Input {
+    IqS8(usize),
+    F16(DevicePtr),
+}
+
 impl Gemv {
     /// Q4-21: [`Gemv::launch_tf32`] of a BF16 plane held outside a [`GemvMatrix`] (`w`: `n` rows of `k`), the same kernels.
     #[allow(clippy::too_many_arguments)]
@@ -287,7 +293,7 @@ impl Gemv {
         let units = m.n / 2;
         let blocks = (m.n / 64) * n_items;
         let one_split = blocks >= 256 || astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_some();
-        if !(self.iq_t128 && self.iq_raw && self.iq_w8) || !one_split || x.h.is_none() || !m.n.is_multiple_of(64) || !units.is_multiple_of(32) || out.k != units {
+        if !(self.iq_s8_policy.t128 && self.iq_s8_policy.raw && self.iq_w8) || !one_split || !m.n.is_multiple_of(64) || !units.is_multiple_of(32) || out.k != units {
             return Ok(false);
         }
         let err = || format!("launch_mma_swq: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k);
@@ -317,6 +323,7 @@ impl Gemv {
         // SAFETY: params match GEMM_IQ_S8_ENTRY_S; the IQ plane was validated at upload (k / 256 blocks per row, padded for the raw
         // copies), the activations hold max_slots >= x_rows rows of k, the work lists cover n_items / idx_len, `out` holds y_rows
         // vectors of n / 2 (planes_for), and the kernel clamps every index; n % 64, (n / 2) % 32 and k % 256 checked.
+        // The kernel reads only x.q and x.d, and writes out.h only when its pointer is non-null.
         unsafe { self.iq_s8_t128s_fn[si].launch(cfg, stream, &mut params) }?;
         Ok(true)
     }
@@ -348,16 +355,18 @@ impl Gemv {
         if m.q6 || !m.plain_rows() {
             return Err(invalid("launch_mma: a six-bit matrix or an LM head in parts or tiles".into()));
         }
-        if fi >= 2 && (x.h.is_none() || !m.n.is_multiple_of(64)) {
-            return Err(invalid(format!("launch_mma: {:?} needs f16 activations and n % 64 == 0 (n {})", m.ty, m.n)));
-        }
+        // Select the input before split-K can zero y. Only Q8_0 and NVFP4 have a generic int8 fallback.
+        let input = match (self.iq_s8_index(m), x.h.as_ref()) {
+            (Some(si), _) => Some(Mma64Input::IqS8(si)),
+            (_, Some(h)) if m.n.is_multiple_of(64) && (fi >= 2 || (m.k.is_multiple_of(64) && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none())) => Some(Mma64Input::F16(h.device_ptr())),
+            _ if fi >= 2 => return Err(invalid(format!("launch_mma: {:?} outside IQ S8 needs f16 activations and n % 64 == 0 (n {} k {})", m.ty, m.n, m.k))),
+            _ => None,
+        };
         let err = || format!("launch_mma: {n_items} items, {x_rows} rows, n {} k {} (activations k {})", m.n, m.k, x.k);
         let mut w = Self::mma_work("launch_mma", m, x, x_rows, y_rows, items, n_items, xidx, yidx, idx_len, Some(y.dlen()), m.n.is_multiple_of(16), err, "work lists or y")?;
         let (mut pq, mut pa, mut px, mut pd, mut py) = (m.qs.device_ptr(), m.aux.device_ptr(), x.q.device_ptr(), x.d.device_ptr(), y.dptr());
         let (mut n, mut k) = (m.n, m.k);
-        // f16 path (dequantised weights, f16 activations) when the activations carry an f16 copy.
-        if let Some(h) = x.h.as_ref().filter(|_| fi >= 2 || (m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none())) {
-            let mut ph = h.device_ptr();
+        if let Some(input) = input {
             // Split K when the grid would be too small to fill the GPU (dense layers, short
             // prompts); partial sums are added atomically into a zeroed y.
             let kt = m.k / 64;
@@ -385,66 +394,69 @@ impl Gemv {
                 unsafe { self.zero.launch(zc, stream, &mut zp) }?;
             }
             let mut cfg = LaunchConfig { grid: (m.n / 64, n_items, splits), block: (128, 1, 1), shared_mem_bytes: 0 };
-            if let Some(si) = self.iq_s8_index(m) {
-                let w8 = self.iq_t128 && self.iq_raw && self.iq_w8;
-                if w8 {
-                    cfg.block = (256, 1, 1);
+            match input {
+                Mma64Input::IqS8(si) => {
+                    let w8 = self.iq_s8_policy.t128 && self.iq_s8_policy.raw && self.iq_w8;
+                    if w8 {
+                        cfg.block = (256, 1, 1);
+                    }
+                    let mut params = [
+                        param(&mut pq),
+                        param(&mut px),
+                        param(&mut pd),
+                        param(&mut py),
+                        param(&mut n),
+                        param(&mut k),
+                        param(&mut w.mq),
+                        param(&mut w.pi),
+                        param(&mut w.pxi),
+                        param(&mut w.pyi),
+                        param(&mut w.il),
+                        param(&mut w.xr),
+                        param(&mut w.yr),
+                        param(&mut w.psc),
+                        param(&mut w.nm),
+                        param(&mut ktps),
+                        param(&mut partial),
+                    ];
+                    let f = match (self.iq_s8_policy.t128, self.iq_s8_policy.raw) {
+                        _ if w8 => &self.iq_s8_t128w_fn[si],
+                        (true, true) => &self.iq_s8_t128r_fn[si],
+                        (true, false) => &self.iq_s8_t128_fn[si],
+                        _ => &self.iq_s8_fn[si],
+                    };
+                    // SAFETY: params match GEMM_IQ_S8_ENTRY; the IQ plane was validated at upload (k / 256 blocks per row), the int8 / scale planes hold max_slots >= x_rows rows of k, the work lists cover n_items /
+                    // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index (an item's count
+                    // to the kernel's token tile, which matches iq_s8_tok); n % 64 and k % 256 checked.
+                    unsafe { f.launch(cfg, stream, &mut params) }?;
                 }
-                let mut params = [
-                    param(&mut pq),
-                    param(&mut px),
-                    param(&mut pd),
-                    param(&mut py),
-                    param(&mut n),
-                    param(&mut k),
-                    param(&mut w.mq),
-                    param(&mut w.pi),
-                    param(&mut w.pxi),
-                    param(&mut w.pyi),
-                    param(&mut w.il),
-                    param(&mut w.xr),
-                    param(&mut w.yr),
-                    param(&mut w.psc),
-                    param(&mut w.nm),
-                    param(&mut ktps),
-                    param(&mut partial),
-                ];
-                let f = match (self.iq_t128, self.iq_raw) {
-                    _ if w8 => &self.iq_s8_t128w_fn[si],
-                    (true, true) => &self.iq_s8_t128r_fn[si],
-                    (true, false) => &self.iq_s8_t128_fn[si],
-                    _ => &self.iq_s8_fn[si],
-                };
-                // SAFETY: params match GEMM_IQ_S8_ENTRY; the IQ plane was validated at upload (k / 256 blocks per row), the int8 / scale planes hold max_slots >= x_rows rows of k, the work lists cover n_items /
-                // idx_len, y (or the split workspace) covers y_rows x n per split, the kernel clamps every index (an item's count
-                // to the kernel's token tile, which matches iq_s8_tok); n % 64 and k % 256 checked.
-                unsafe { f.launch(cfg, stream, &mut params) }?;
-            } else {
-                let mut params = [
-                    param(&mut pq),
-                    param(&mut pa),
-                    param(&mut ph),
-                    param(&mut py),
-                    param(&mut n),
-                    param(&mut k),
-                    param(&mut w.mq),
-                    param(&mut w.ma),
-                    param(&mut w.pi),
-                    param(&mut w.pxi),
-                    param(&mut w.pyi),
-                    param(&mut w.il),
-                    param(&mut w.xr),
-                    param(&mut w.yr),
-                    param(&mut w.psc),
-                    param(&mut w.nm),
-                    param(&mut ktps),
-                    param(&mut partial),
-                ];
-                let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
-                // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
-                // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
-                // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
-                unsafe { f3.launch(cfg, stream, &mut params) }?;
+                Mma64Input::F16(mut ph) => {
+                    let mut params = [
+                        param(&mut pq),
+                        param(&mut pa),
+                        param(&mut ph),
+                        param(&mut py),
+                        param(&mut n),
+                        param(&mut k),
+                        param(&mut w.mq),
+                        param(&mut w.ma),
+                        param(&mut w.pi),
+                        param(&mut w.pxi),
+                        param(&mut w.pyi),
+                        param(&mut w.il),
+                        param(&mut w.xr),
+                        param(&mut w.yr),
+                        param(&mut w.psc),
+                        param(&mut w.nm),
+                        param(&mut ktps),
+                        param(&mut partial),
+                    ];
+                    let f3 = if fi >= 2 { &self.mma_iq[fi - 2] } else { &self.mma3[fi] };
+                    // SAFETY: params match GEMM_MMA3_ENTRY (and GEMM_IQ_MMA_ENTRY, the same list) in gemv.cu; planes validated at upload, the
+                    // f16 plane holds max_slots >= x_rows rows of k, the work lists cover n_items /
+                    // idx_len, y covers y_rows, the kernel clamps every index; n, k % 64 checked above.
+                    unsafe { f3.launch(cfg, stream, &mut params) }?;
+                }
             }
             if let Some(ws) = ws {
                 let (mut pw, mut po, mut nn, mut ns) = (ws.device_ptr(), y.dptr(), y_len, splits);

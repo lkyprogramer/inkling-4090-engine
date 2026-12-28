@@ -15,6 +15,7 @@ mod matrix;
 mod mix;
 mod work;
 pub use basic::*;
+pub use dense::IqS8Policy;
 pub use matrix::*;
 pub use work::*;
 
@@ -67,22 +68,17 @@ pub struct Gemv {
     /// Q4-21: `astral_gemm_{iq2_xxs,iq3_xxs,iq3_s}_s8` and whether [`Gemv::launch_mma`] runs those IQ experts on them
     /// (`ASTRAL_Q4_IQ_S8=1`, opt-in: int8 activations).
     iq_s8_fn: [Function; 3],
-    iq_s8: bool,
+    iq_s8_policy: IqS8Policy,
     /// Q4-21 (ASTRAL_Q4_IQ_T128=1): the IQ int8 kernels over work items of up to 128 tokens ([`Gemv::iq_s8_tok`]).
     iq_s8_t128_fn: [Function; 3],
-    iq_t128: bool,
     /// Q4-21 (ASTRAL_Q4_IQ_RAW=1, with ASTRAL_Q4_IQ_T128): `astral_gemm_*_s8_t128r`, the raw blocks copied to shared memory by
     /// coalesced cp.async before decoding (the same bits).
     iq_s8_t128r_fn: [Function; 6],
-    iq_raw: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_W8=1`, with IQ_RAW): `astral_gemm_*_s8_t128w`, the t128r kernels on 8 warps (256 threads; the same bits).
     iq_s8_t128w_fn: [Function; 6],
     iq_w8: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ`): `astral_gemm_*_s8_t128s`, t128w on a gate_up matrix with SwiGLU + quantise in the epilogue.
     iq_s8_t128s_fn: [Function; 6],
-    /// Q4-21 (`ASTRAL_Q4_IQ_LB=1`, opt-in, P1; with IQ_S8, IQ_T128 and IQ_RAW): IQ2_XS, IQ2_S and IQ1_M also take the raw-block int8
-    /// kernels (indexes 3 - 5 of the t128r / t128w / t128s lists; a scale per 16 weights, two k16 mma per 32-group).
-    iq_lb: bool,
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -267,9 +263,8 @@ impl Gemv {
             mma2: [f("astral_gemm_q8_0_mma2")?, f("astral_gemm_nvfp4_mma2")?],
             mma3: [f("astral_gemm_q8_0_mma3")?, f("astral_gemm_nvfp4_mma3")?],
             iq_s8_fn: [f("astral_gemm_iq2_xxs_s8")?, f("astral_gemm_iq3_xxs_s8")?, f("astral_gemm_iq3_s_s8")?],
-            iq_s8: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_S8").as_deref(), Ok("1")),
+            iq_s8_policy: IqS8Policy::from_settings(),
             iq_s8_t128_fn: [f("astral_gemm_iq2_xxs_s8_t128")?, f("astral_gemm_iq3_xxs_s8_t128")?, f("astral_gemm_iq3_s_s8_t128")?],
-            iq_t128: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_T128").as_deref(), Ok("1")),
             iq_s8_t128r_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128r")?,
                 f("astral_gemm_iq3_xxs_s8_t128r")?,
@@ -278,7 +273,6 @@ impl Gemv {
                 f("astral_gemm_iq2_s_s8_t128r")?,
                 f("astral_gemm_iq1_m_s8_t128r")?,
             ],
-            iq_raw: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_RAW").as_deref(), Ok("1")),
             iq_s8_t128w_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128w")?,
                 f("astral_gemm_iq3_xxs_s8_t128w")?,
@@ -295,7 +289,6 @@ impl Gemv {
                 f("astral_gemm_iq2_s_s8_t128s")?,
                 f("astral_gemm_iq1_m_s8_t128s")?,
             ],
-            iq_lb: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_LB").as_deref(), Ok("1")),
             iq_w8: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
             mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
             mma4: f("astral_gemm_nvfp4_mma4")?,

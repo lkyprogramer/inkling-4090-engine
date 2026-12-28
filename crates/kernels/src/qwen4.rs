@@ -14,6 +14,52 @@ fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
 }
 
+pub(crate) fn qsa_keep_all() -> Result<bool> {
+    match astral_core::settings::var_os("ASTRAL_Q4_QSA_KEEP_ALL") {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(invalid(format!("ASTRAL_Q4_QSA_KEEP_ALL={}: want 0 or 1", v.to_string_lossy()))),
+    }
+}
+
+/// First zero-based position with more than `k` complete blocks. Only this shape constant may be captured in a graph.
+/// On overflow keep the ordinary score path.
+pub fn qsa_first_score(k: u32, c: u32) -> u32 {
+    k.checked_add(1).and_then(|n| n.checked_mul(c)).and_then(|n| n.checked_sub(1)).unwrap_or(0)
+}
+
+/// The ordinary entry point keeps its ABI and sees a compile-time zero cutoff. Only its opt-in sibling takes
+/// the extra trailing position argument, so no position test is added to the ordinary score tiles.
+pub(crate) struct IdxScore<const N: usize> {
+    all: Function,
+    suffix: Function,
+}
+
+impl<const N: usize> IdxScore<N> {
+    pub(crate) fn new(reg: &KernelRegistry, name: &str) -> Result<Self> {
+        Ok(Self { all: reg.function("qwen4", name)?, suffix: reg.function("qwen4", &format!("{name}_keep"))? })
+    }
+
+    /// Common CUDA ABI: four device pointers, then 5 (scalar), 6 (MMA) or 7 (row tile) unsigned arguments.
+    pub(crate) fn launch(&self, s: &Stream, cfg: LaunchConfig, mut buffers: [DevicePtr; 4], mut shape: [u32; N], mut cutoff: u32) -> Result<()> {
+        let mut args = [std::ptr::null_mut(); 4 + 7 + 1];
+        for (dst, value) in args[..4].iter_mut().zip(&mut buffers) {
+            *dst = param(value);
+        }
+        for (dst, value) in args[4..].iter_mut().zip(&mut shape) {
+            *dst = param(value);
+        }
+        let n = 4 + N;
+        if cutoff == 0 {
+            Qwen4Ops::go(&self.all, s, cfg, &mut args[..n])
+        } else {
+            args[n] = param(&mut cutoff);
+            Qwen4Ops::go(&self.suffix, s, cfg, &mut args[..=n])
+        }
+    }
+}
+
 /// L4 (`ASTRAL_Q4_PF_F16S`): whether residual-stream values of type `T` are f16 rather than f32.
 fn f16_streams<T>(what: &str) -> Result<bool> {
     match std::mem::size_of::<T>() {
@@ -113,12 +159,13 @@ pub struct Qwen4Ops {
     gated_norm: Function,
     idx_store: Function,
     idx_blocks: Function,
-    idx_score: Function,
+    idx_score: IdxScore<5>,
+    qsa_keep_all: bool,
     /// M4-B: `astral_q4_idx_score_rt` and whether `idx_select` uses it ([`Qwen4Ops::set_idx_rows`]).
-    idx_score_rt: Function,
+    idx_score_rt: IdxScore<7>,
     idx_rows: bool,
     /// Q4-21: `astral_q4_idx_score_mma` and whether launches of more than 16 tokens score through it (`ASTRAL_Q4_IDX_MMA=1`, opt-in).
-    idx_score_mma: Function,
+    idx_score_mma: IdxScore<6>,
     idx_mma: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
@@ -301,9 +348,10 @@ impl Qwen4Ops {
             gated_norm: f("astral_q4_gated_norm")?,
             idx_store: f("astral_q4_idx_store")?,
             idx_blocks: f("astral_q4_idx_blocks")?,
-            idx_score: f("astral_q4_idx_score")?,
-            idx_score_rt: f("astral_q4_idx_score_rt")?,
-            idx_score_mma: f("astral_q4_idx_score_mma")?,
+            idx_score: IdxScore::new(reg, "astral_q4_idx_score")?,
+            idx_score_rt: IdxScore::new(reg, "astral_q4_idx_score_rt")?,
+            idx_score_mma: IdxScore::new(reg, "astral_q4_idx_score_mma")?,
+            qsa_keep_all: qsa_keep_all()?,
             idx_mma: false,
             idx_rows: true,
             idx_topk: f("astral_q4_idx_topk")?,
@@ -531,6 +579,11 @@ impl Qwen4Ops {
     /// `astral_q4_idx_score_rt` (the same bits) for index keys of 128 and 1, 2 or 4 index heads.
     pub fn set_idx_rows(&mut self, on: bool) {
         self.idx_rows = on;
+    }
+
+    /// `ASTRAL_Q4_QSA_KEEP_ALL=1`: leave the score scratch untouched for queries whose complete blocks all fit.
+    pub fn set_qsa_keep_all(&mut self, on: bool) {
+        self.qsa_keep_all = on;
     }
 
     /// Q4-21: with `on` [`Qwen4Ops::idx_select`] selects through `astral_q4_idx_topk2` (the same kept blocks and counts).
@@ -1256,7 +1309,7 @@ impl Qwen4Ops {
     /// Block scores and the kept blocks of every query (`kept`: `[t][k]`, ascending; `nkept`:
     /// `[t]`). `nbmax` bounds the complete blocks of the last query (`capacity / c`). The queries are
     /// scored in groups of `scores.dlen() / nbmax` rows, so the score buffer's size is a byte cap
-    /// independent of the launch size; each query's scores and kept blocks are the same as in one pass.
+    /// independent of the launch size. With `set_qsa_keep_all(true)`, only scores needed for selection are written.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_select(
         &self,
@@ -1290,22 +1343,17 @@ impl Qwen4Ops {
         // M4-B: query rows per block of astral_q4_idx_score_rt (0: the row-per-block kernel).
         let row_bytes = 4 * ih * idim;
         let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
+        let cutoff = if self.qsa_keep_all { qsa_first_score(k, c) } else { 0 };
+        let buffers = [qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr()];
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
-            let (mut pq, mut pb, mut ps, mut pp, mut h, mut d, mut cc, mut nb, mut first) = (qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr(), ih, idim, c, nbmax, t0);
             if self.idx_mma && idim == 128 && ntok > 16 {
-                let mut gr = g;
-                let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr)];
-                Self::go(&self.idx_score_mma, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), &mut p)?;
+                self.idx_score_mma.launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), buffers, [ih, idim, c, nbmax, t0, g], cutoff)?;
             } else if rt > 0 {
-                let (mut gr, mut rr) = (g, rt);
-                let mut p =
-                    [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first), param(&mut gr), param(&mut rr)];
-                Self::go(&self.idx_score_rt, s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), &mut p)?;
+                self.idx_score_rt.launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), buffers, [ih, idim, c, nbmax, t0, g, rt], cutoff)?;
             } else {
-                let mut p = [param(&mut pq), param(&mut pb), param(&mut ps), param(&mut pp), param(&mut h), param(&mut d), param(&mut cc), param(&mut nb), param(&mut first)];
-                Self::go(&self.idx_score, s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), &mut p)?;
+                self.idx_score.launch(s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), buffers, [ih, idim, c, nbmax, t0], cutoff)?;
             }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];

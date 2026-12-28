@@ -78,7 +78,6 @@ impl Df2Config {
         let u = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).ok_or_else(|| bad(format!("DFlash2 config: {k} missing")));
         let f = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).ok_or_else(|| bad(format!("DFlash2 config: {k} missing")));
         let theta = v.get("rope_parameters").and_then(|r| r.get("rope_theta")).or_else(|| v.get("rope_theta")).and_then(|x| x.as_f64()).unwrap_or(10000.0) as f32;
-        let taps: Vec<usize> = m.get("target_layer_ids").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
         let c = Self {
             hidden: u(&v, "hidden_size")?,
             layers: u(&v, "num_hidden_layers")?,
@@ -92,10 +91,9 @@ impl Df2Config {
             mask_token: u(m, "mask_token_id")?.try_into().map_err(|_| bad("mask_token_id past 32 bits".into()))?,
             rank: u(m, "selector_rank")?,
             cap: f(m, "final_logit_softcapping").unwrap_or(0.0),
-            taps,
+            taps: crate::dspark::draft_taps(m)?,
         };
         let ok = u(&v, "head_dim")? == HEAD_DIM as usize
-            && c.taps.len() == 4
             && u(m, "conv_kernel_size")? == 2
             && u(m, "conv_group_size")? == 16
             && u(m, "selector_top_k")? == DF2_TOPK as usize

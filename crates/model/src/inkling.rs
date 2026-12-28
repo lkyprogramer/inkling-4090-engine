@@ -19,6 +19,7 @@ use astral_quant::GgmlType;
 use std::sync::Arc;
 
 mod probe;
+pub mod visits;
 mod weight_layout;
 
 fn bad(m: String) -> AstralError {
@@ -339,6 +340,7 @@ impl Weights {
     pub fn load(ctx: &Arc<Context>, g: &Gguf) -> Result<Self> {
         let cfg = Config::from_gguf(g)?;
         weight_layout::validate(g, &cfg)?;
+        cfg.visit_plan(None)?;
         let mut l = Loader { g, ctx, bytes: 0 };
         let tok_embd = l.mat("token_embd.weight")?;
         let tok_norm = l.vec("token_embd_norm.weight")?;
@@ -1081,6 +1083,9 @@ impl Session {
             }
             let ex = Exec { st: stream, gemv, ops, rms };
             if let Some(k) = astral_core::settings::var("ASTRAL_EAGER_DIAG").ok().and_then(|v| v.parse().ok()) {
+                if let Some(sp) = active_draft.as_deref() {
+                    w.cfg.check_diagnostic_taps(&sp.w.cfg.taps, k)?;
+                }
                 DIAG_LIMIT.store(k, std::sync::atomic::Ordering::Relaxed);
                 if let Some(obs) = obs.as_mut() {
                     obs.visit_slot_limit = Some(k);
@@ -1192,20 +1197,22 @@ impl Session {
         let dops = DsparkOps::new(&reg)?;
         // A DFlash2 checkpoint (`dflash_config`) or the native DSpark draft.
         let df2_cfg = crate::dflash2::Df2Config::from_dir(dir)?;
+        let c = &self.w.cfg;
         let dw = match &df2_cfg {
-            Some(c) => DraftWeights::shell(&ctx, c)?,
+            Some(cfg) => {
+                crate::dspark::check_draft_visits(&cfg.taps, c.n_slots())?;
+                DraftWeights::shell(&ctx, cfg)?
+            }
             None => DraftWeights::load(&ctx, dir, &self.w, &self.gemv, &dops)?,
         };
-        let c = &self.w.cfg;
-        if dw.cfg.taps[3] != c.n_slots() || dw.cfg.taps[..3].iter().any(|&v| v >= c.n_slots()) {
-            return Err(bad(format!("draft taps {:?} do not fit {} layer visits", dw.cfg.taps, c.n_slots())));
-        }
         let mut sp = Spec::new(&ctx, dw, dops, k, self.s.tmax, self.capacity, c.n_slots(), c.kv_width(), c.dim, self.w.output.n as usize)?;
         if let Some(cfg) = df2_cfg {
             let df = crate::dflash2::Df2::load(&ctx, dir, cfg, &self.w, &self.ops, &sp.ops, k, self.s.tmax, sp.capacity)?;
             eprintln!("dflash2 draft: {:.2} GB", df.bytes as f64 / 1e9);
             sp.df2 = Some(Box::new(df));
         }
+        // Check the target writes of this draft, including any separately installed alternative.
+        c.visit_plan(Some(&sp.w.cfg.taps))?;
         // The chance window reads the DFlash2 selector's chances; a DSpark draft keeps the burst rule.
         sp.policy.chance_on &= sp.df2.is_some();
         // Conv rollback table: (state, hist, channels) per slot and site.
@@ -1717,13 +1724,12 @@ fn forward(
 
     let mut blocks: Vec<u32> = Vec::new();
     let mut next_row = 0usize;
-    let mut visit = 0usize;
     // Probes (decode steps only; see docs/trace.md).
     let armed = ntok == 1 && s.probe.as_ref().is_some_and(|p| p.armed);
-    let (core_n, n_layer, core0, core1) = (cfg.core_end - cfg.core_start, cfg.n_layer, cfg.core_start, cfg.core_end);
-    let taps = io.taps;
+    let taps = io.feats.is_some().then_some(io.taps.as_slice());
     let hist_rows = io.hist_rows;
-    let mut run = |slot: usize, ip: usize, loop_i: Option<usize>, blocks: &mut Vec<u32>, next_row: &mut usize, s: &mut Scratch, shadow: bool| -> Result<()> {
+    let mut run = |v: visits::Visit, loop_i: Option<usize>, blocks: &mut Vec<u32>, next_row: &mut usize, s: &mut Scratch, shadow: bool| -> Result<()> {
+        let visits::Visit { visit, layer: ip, slot, core_pass: pass, input_plane } = v;
         if shadow {
             // Loop self-speculation draft (LsDiag): this coda layer leaves its conv state as found.
             let n = conv[slot].len();
@@ -1738,22 +1744,12 @@ fn forward(
         if pos0 != u32::MAX && ntok >= 1 && slot >= DIAG_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(f) = io.feats.as_deref_mut()
-            && let Some(t) = taps.iter().position(|&v| v == visit)
-        {
+        if let (Some(f), Some(t)) = (io.feats.as_deref_mut(), input_plane) {
             f.copy_range_from_async(t * s.tmax * d, &s.cur, 0, td, ex.st)?;
         }
         if armed && let Some(p) = s.probe.as_deref_mut() {
-            let pass = if loop_i.is_some() {
-                Some((slot - n_layer) / core_n + 1)
-            } else if (core0..core1).contains(&ip) {
-                Some(0)
-            } else {
-                None
-            };
             p.ctx = probe::Ctx { visit, slot, ip, pass };
         }
-        visit += 1;
         let mut hist = io.hist.as_deref_mut().map(|h| Hist { buf: &mut h[slot], rows: hist_rows });
         layer(ex, w, s, &mut kc[slot], &mut vc[slot], &mut conv[slot], ip, loop_i, blocks, next_row, capacity, pos0, ntok, dense, hist.as_mut())?;
         if armed && let Some(p) = s.probe.as_deref_mut() {
@@ -1769,10 +1765,8 @@ fn forward(
         Ok(())
     };
 
-    let (start, end) = (cfg.core_start, cfg.core_end);
-    let core = end - start;
-    for ip in 0..start {
-        run(ip, ip, None, &mut blocks, &mut next_row, s, false)?;
+    for v in cfg.prelude(taps) {
+        run(v, None, &mut blocks, &mut next_row, s, false)?;
     }
     // Every pass starts from the prelude output.
     s.prelude.copy_range_from_async(0, &s.cur, 0, td, ex.st)?;
@@ -1786,20 +1780,20 @@ fn forward(
             s.cur.copy_range_from_async(0, &s.prelude, 0, td, ex.st)?;
             blocks = prelude_blocks.clone();
         }
-        for ip in start..end {
+        for v in cfg.core_visits(pass, taps) {
             if pass == 0 {
-                run(ip, ip, None, &mut blocks, &mut next_row, s, false)?;
+                run(v, None, &mut blocks, &mut next_row, s, false)?;
                 continue;
             }
-            let li = ip - start;
+            let li = v.layer - cfg.core_start;
             let mq = &w.loops[li].msg_query;
             ex.ops.mix(ex.st, &s.bank, &bank, rs, &s.bank_out, mq, (mq.len() / d) as u32, &mut s.msgs, d as u32, ntok as u32)?;
             if armed && let Some(p) = s.probe.as_deref_mut() {
-                p.ctx = probe::Ctx { visit: start + pass * core + li, slot: cfg.n_layer + (pass - 1) * core + li, ip, pass: Some(pass) };
+                p.ctx = probe::Ctx { visit: v.visit, slot: v.slot, ip: v.layer, pass: v.core_pass };
                 p.states(ex.st, "msg_mix.states", &s.bank, &bank, rs, &s.bank_out, d)?;
                 p.f(ex.st, "msg_mix.out", &s.msgs, 0, mq.len(), Vec::new())?;
             }
-            run(cfg.n_layer + (pass - 1) * core + li, ip, Some(li), &mut blocks, &mut next_row, s, false)?;
+            run(v, Some(li), &mut blocks, &mut next_row, s, false)?;
         }
         // Loop self-speculation diagnosis: the coda and head on this pass's output (LsDiag).
         if ntok == 1 && pass + 1 < cfg.passes && s.ls.is_some() {
@@ -1808,8 +1802,8 @@ fn forward(
                 ls.as_mut().expect("checked").cur.copy_range_from_async(0, &*cur, 0, d, ex.st)?;
             }
             let (mut bc, mut nr) = (blocks.clone(), next_row);
-            for ip in end..cfg.n_layer {
-                run(ip, ip, None, &mut bc, &mut nr, s, true)?;
+            for v in cfg.coda(None) {
+                run(v, None, &mut bc, &mut nr, s, true)?;
             }
             ex.ops.mix(ex.st, &s.bank, &bc, rs, &s.cur, &w.output_res_query, 1, &mut s.m, d as u32, 1)?;
             ex.ops.rms_q8(ex.st, &s.m, d, Some(&w.output_norm), Some(&mut s.mn), &mut s.qa_last, 1, cfg.rms_eps)?;
@@ -1826,8 +1820,8 @@ fn forward(
             cur.copy_range_from_async(0, &ls.cur, 0, d, ex.st)?;
         }
     }
-    for ip in end..cfg.n_layer {
-        run(ip, ip, None, &mut blocks, &mut next_row, s, false)?;
+    for v in cfg.coda(taps) {
+        run(v, None, &mut blocks, &mut next_row, s, false)?;
     }
 
     // Speculative decoding: the final-norm output of every token (a feature), and in verify
@@ -1836,7 +1830,7 @@ fn forward(
         ex.ops.mix(ex.st, &s.bank, &blocks, rs, &s.cur, &w.output_res_query, 1, &mut s.m, d as u32, ntok as u32)?;
         ex.ops.rms_q8(ex.st, &s.m, d, Some(&w.output_norm), Some(&mut s.mn), &mut s.qa[0], ntok as u32, cfg.rms_eps)?;
         if let Some(f) = io.feats.as_deref_mut() {
-            f.copy_range_from_async(3 * s.tmax * d, &s.mn, 0, td, ex.st)?;
+            f.copy_range_from_async(visits::FINAL_NORM_PLANE * s.tmax * d, &s.mn, 0, td, ex.st)?;
         }
         if let Some((lg, na)) = io.all.as_mut() {
             let vp = w.output.n as usize;

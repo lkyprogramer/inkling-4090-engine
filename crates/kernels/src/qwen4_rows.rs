@@ -7,7 +7,7 @@
 
 use crate::ops::QAct;
 use crate::qwen::{GdnShape, GDN_D};
-use crate::qwen4::{sparse_max_splits, sparse_workspace, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
+use crate::qwen4::{qsa_first_score, qsa_keep_all, sparse_max_splits, sparse_workspace, IdxScore, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
 use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchConfig, Stream};
@@ -151,7 +151,8 @@ pub struct Qwen4Rows {
     ple_conv_state: Function,
     idx_store: Function,
     idx_blocks: Function,
-    idx_score: Function,
+    idx_score: IdxScore<7>,
+    qsa_keep_all: bool,
     topk_seg: Function,
     topk_merge: Function,
     attn_prep8: Function,
@@ -159,7 +160,7 @@ pub struct Qwen4Rows {
     attn_merge: Function,
     gdn_conv_prep: Function,
     gdn_recur_cs: Function,
-    idx_score_sp: Function,
+    idx_score_sp: IdxScore<7>,
     topk_fused: Function,
     attn_fused: Function,
     /// `ASTRAL_Q4_IDX_FUSE`: a counter per row (0 between launches), and the blocks of a row selected as one segment.
@@ -181,7 +182,8 @@ impl Qwen4Rows {
             ple_conv_state: f("astral_q4_ple_conv_state_l")?,
             idx_store: f("astral_q4_idx_store_l")?,
             idx_blocks: f("astral_q4_idx_blocks_l")?,
-            idx_score: f("astral_q4_idx_score_rt_l")?,
+            idx_score: IdxScore::new(reg, "astral_q4_idx_score_rt_l")?,
+            qsa_keep_all: qsa_keep_all()?,
             topk_seg: f("astral_q4_idx_topk_seg_l")?,
             topk_merge,
             attn_prep8: f("astral_q4_attn_prep8_l")?,
@@ -189,11 +191,16 @@ impl Qwen4Rows {
             attn_merge: f("astral_q4_attn_sparse_merge_l")?,
             gdn_conv_prep: f("astral_q4_gdn_conv_prep_l")?,
             gdn_recur_cs: f("astral_q4_gdn_recur_cs_l")?,
-            idx_score_sp: f("astral_q4_idx_score_sp_l")?,
+            idx_score_sp: IdxScore::new(reg, "astral_q4_idx_score_sp_l")?,
             topk_fused,
             attn_fused: f("astral_q4_attn_sparse8_fused_l")?,
             idx_fuse: None,
         })
+    }
+
+    /// `ASTRAL_Q4_QSA_KEEP_ALL=1`: skip unneeded scores independently for each conversation in the device table.
+    pub fn set_qsa_keep_all(&mut self, on: bool) {
+        self.qsa_keep_all = on;
     }
 
     /// `ASTRAL_Q4_IDX_FUSE=1`: [`Qwen4Rows::idx_select`] scores with the whole grid and selects in one launch (the same output): a counter
@@ -412,7 +419,7 @@ impl Qwen4Rows {
     }
 
     /// [`crate::qwen4::Qwen4Ops::idx_select`] with a rows table, in one group: each conversation's rows against its own block keys, then
-    /// the kept blocks of every row in segments.
+    /// the kept blocks of every row in segments. With `set_qsa_keep_all(true)`, only scores needed for selection are written.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_select(
         &self,
@@ -440,8 +447,9 @@ impl Qwen4Rows {
         need("idx nkept", nkept.dlen(), n)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
         let score = if self.idx_fuse.is_some() { &self.idx_score_sp } else { &self.idx_score };
-        launch!(score, s, (nb.div_ceil(64), segs, 1), 256, ROWS_MAX as u32 * 4 * x.heads * x.dim;
-            q = qi.dptr(), b = bkeys.off, sc = scores.dptr(), t = tab.dptr(), h = x.heads, d = x.dim, c = x.compress, m = nb, t0 = 0u32, r = rows, rt = ROWS_MAX as u32)?;
+        let cutoff = if self.qsa_keep_all { qsa_first_score(k, x.compress) } else { 0 };
+        let cfg = LaunchConfig { grid: (nb.div_ceil(64), segs, 1), block: (256, 1, 1), shared_mem_bytes: ROWS_MAX as u32 * 4 * x.heads * x.dim };
+        score.launch(s, cfg, [qi.dptr(), bkeys.off, scores.dptr(), tab.dptr()], [x.heads, x.dim, x.compress, nb, 0, rows, ROWS_MAX as u32], cutoff)?;
         let parts = nb.div_ceil(TOPK_SEG_S);
         let wi = kept.dptr() + u64::from(rows * k) * 4;
         let wn = wi + u64::from(rows * parts * k) * 4;

@@ -66,13 +66,14 @@ extern "C" __global__ void astral_q4_idx_blocks_l(const float* __restrict__ raw,
 // of query t0 + t (p = pos[0] + t0 + t): one group of queries, scores holding the group only
 // (its byte cap is the caller's; every score is computed as without groups).
 // grid = (ceil(nbmax / 8), group size), 256 threads: one warp per block, lanes split idim (idim = 128).
-extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const float* __restrict__ qi, const float* __restrict__ bkeys,
-                                                                      float* __restrict__ scores, const int* __restrict__ pos_p,
-                                                                      unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
-                                                                      unsigned t0) { PDL_WAIT();
+__device__ __forceinline__ void idx_score_body(const float* __restrict__ qi, const float* __restrict__ bkeys,
+                                               float* __restrict__ scores, const int* __restrict__ pos_p,
+                                               unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned first_score) {
     const unsigned t = blockIdx.y, lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned b = blockIdx.x * 8u + warp;
-    const unsigned nb = ((unsigned)pos_p[0] + t0 + t + 1u) / c;
+    const unsigned pos = (unsigned)pos_p[0] + t0 + t;
+    if (pos < first_score) return;
+    const unsigned nb = (pos + 1u) / c;
     if (b >= nb || b >= nbmax) return;
     const float* kb = bkeys + (u64)b * idim;
     float acc = 0.0f;
@@ -83,6 +84,26 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const floa
         acc += fmaxf(warp_sum(d), 0.0f);
     }
     if (lane == 0) scores[(u64)t * nbmax + b] = acc / sqrtf((float)idim);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0) { PDL_WAIT();
+    idx_score_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, 0u);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned first_score) { PDL_WAIT();
+    idx_score_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, first_score);
+}
+
+// Every selector writes [0, nb) without reading scores for nb <= K. Trim just that prefix of this tile before
+// loading queries and keys. p0 + r0 is the live position on graph replay, even when sg.pos - sg.r0 wrapped.
+// The ordinary entry points pass a constant zero, so the compiler eliminates the check there.
+__device__ __forceinline__ bool idx_score_suffix(unsigned p0, unsigned first_score, unsigned& r0, unsigned& rn) {
+    const unsigned pos = p0 + r0;
+    if (pos < first_score) {
+        const unsigned skip = first_score - pos;
+        if (skip >= rn) return false;
+        r0 += skip;
+        rn -= skip;
+    }
+    return true;
 }
 
 // M4-B: reduce-scatter of 32 per-lane sums over the warp. Each level is a level of warp_sum's xor butterfly (offsets
@@ -111,7 +132,7 @@ __device__ __forceinline__ void rs_level(float (&v)[32], unsigned lane) {
 // SP (with TB): the grid holds a block for every tile of 64 keys the capacity has, of which a short conversation fills a few; its rows are
 // split among so many blocks a tile as fit into the grid (every block then makes fewer passes; the scores do not change).
 template <bool TB, bool SP = false>
-__device__ __forceinline__ void astral_q4_idx_score_rt_b(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt) {
+__device__ __forceinline__ void astral_q4_idx_score_rt_b(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt, unsigned first_score = 0u) {
     extern __shared__ float qs[];
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     unsigned r0 = blockIdx.y * rt, rn = min(rt, rows - r0), p0 = (unsigned)pos_p[0] + t0;
@@ -123,6 +144,7 @@ __device__ __forceinline__ void astral_q4_idx_score_rt_b(const float* __restrict
         p0 = sg.pos - sg.r0;
         bkeys = reinterpret_cast<const float*>(sg.base + reinterpret_cast<u64>(bkeys));
     }
+    if (!idx_score_suffix(p0, first_score, r0, rn)) return;
     // The tile's last row sees the most blocks: a block of warps past all of them has nothing to score.
     unsigned bx = blockIdx.x;
     if (SP) {
@@ -188,6 +210,15 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt_l(const
 // ASTRAL_Q4_IDX_FUSE=1: the same scores from the whole grid. The grid must have a block for every tile of 64 of nbmax.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_sp_l(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt) { PDL_WAIT();
     astral_q4_idx_score_rt_b<true, true>(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, rt);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt, unsigned first_score) { PDL_WAIT();
+    astral_q4_idx_score_rt_b<false>(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, rt, first_score);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_rt_l_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt, unsigned first_score) { PDL_WAIT();
+    astral_q4_idx_score_rt_b<true>(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, rt, first_score);
+}
+extern "C" __global__ void __launch_bounds__(256) astral_q4_idx_score_sp_l_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned rt, unsigned first_score) { PDL_WAIT();
+    astral_q4_idx_score_rt_b<true, true>(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, rt, first_score);
 }
 
 // Inclusive scan of v over the block (1024 threads); also returns the block total.

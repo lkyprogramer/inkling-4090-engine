@@ -921,19 +921,37 @@ pub(super) fn cmd_qwen4_mtp_ref(dir: &str, gpu_out: &str, args: &[String]) -> Re
 /// catalog and memory plans of a Qwen4 checkpoint directory, as JSON. Reads headers only.
 pub(super) fn cmd_qwen4_inspect(dir: &str, opts: &[String]) -> Result<bool> {
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-inspect: {m}"));
-    let (mut caps, mut chunk, mut verify) = (vec![8192u64, 32_768, 131_072, 204_800], 1024u64, 16u64);
+    let (mut caps, mut chunk, mut verify) = (vec![8192u64, 32_768, 131_072, 204_800], None, 16u64);
+    let mut iq_planes = None;
     let mut it = opts.iter();
     while let Some(o) = it.next() {
         let v = it.next().ok_or_else(|| bad(format!("{o} needs a value")))?;
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad(format!("{o}: {s:?} is not a number")));
         match o.as_str() {
             "--capacity" => caps = v.split(',').map(num).collect::<Result<_>>()?,
-            "--chunk" => chunk = num(v)?,
+            "--chunk" => chunk = Some(num(v)?),
             "--verify" => verify = num(v)?,
+            "--iq-planes" => iq_planes = Some(v.as_str()),
             _ => return Err(bad(format!("unknown option {o}"))),
         }
     }
-    let out = astral_model::qwen4::inspect(std::path::Path::new(dir), &caps, chunk, verify)?;
+    let dir = std::path::Path::new(dir);
+    let planes = if let Some(which) = iq_planes {
+        if which != "env" {
+            let preset = astral_core::settings::preset(which)?;
+            astral_core::settings::use_preset(preset)?;
+            chunk.get_or_insert(preset.tmax as u64);
+        }
+        astral_core::settings::check()?;
+        let tmax = usize::try_from(chunk.unwrap_or(1024)).map_err(|_| bad("chunk is too large".into()))?;
+        Some(astral_model::qwen4::session::inspect_iq_planes(dir, tmax)?)
+    } else {
+        None
+    };
+    let mut out = astral_model::qwen4::inspect(dir, &caps, chunk.unwrap_or(1024), verify)?;
+    if let Some(planes) = planes {
+        out["iq_prefill"] = planes;
+    }
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     Ok(true)
 }

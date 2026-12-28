@@ -54,6 +54,32 @@ pub(crate) fn window(n: usize) -> Result<u32> {
     u32::try_from(n).ok().filter(|&n| n <= 1 << 20).ok_or_else(|| bad(format!("a sliding window of {n} tokens")))
 }
 
+/// The first three feature planes are written by first-match visit lookup.
+/// Keep checkpoint order, but require a separate visit for each plane.
+pub(crate) fn draft_taps(config: &serde_json::Value) -> Result<Vec<usize>> {
+    let invalid = || bad("target_layer_ids must contain four distinct unsigned integers".into());
+    let ids = config.get("target_layer_ids").and_then(|v| v.as_array()).ok_or_else(invalid)?;
+    if ids.len() != 4 {
+        return Err(invalid());
+    }
+    let mut taps = Vec::with_capacity(4);
+    for id in ids {
+        let visit = id.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(invalid)?;
+        if taps.contains(&visit) {
+            return Err(invalid());
+        }
+        taps.push(visit);
+    }
+    Ok(taps)
+}
+
+pub(crate) fn check_draft_visits(taps: &[usize], slots: usize) -> Result<()> {
+    if taps.len() != 4 || taps.last() != Some(&slots) || taps[..3].iter().any(|&visit| visit >= slots) {
+        return Err(bad(format!("target_layer_ids {taps:?} do not fit {slots} layer visits")));
+    }
+    Ok(())
+}
+
 impl DraftConfig {
     fn df2_shell(c: &Df2Config) -> Self {
         Self { hidden: c.hidden, layers: 0, heads: 1, kv_heads: 1, inter: 32, rank: 32, eps: c.eps, theta: c.theta, window: c.window, block: c.block, local: Vec::new(), taps: c.taps.clone() }
@@ -82,9 +108,9 @@ impl DraftConfig {
             window: window(u("sliding_window_size")?)?,
             block: u("block_size")?,
             local: (0..layers).map(|i| local_ids.contains(&i)).collect(),
-            taps: list("target_layer_ids")?,
+            taps: draft_taps(m)?,
         };
-        if c.layers == 0 || u("head_dim")? != HEAD_DIM as usize || c.taps.len() != 4 || c.block < 2 || m.get("markov_head_type").and_then(|x| x.as_str()) != Some("rnn_hidden") {
+        if c.layers == 0 || u("head_dim")? != HEAD_DIM as usize || c.block < 2 || m.get("markov_head_type").and_then(|x| x.as_str()) != Some("rnn_hidden") {
             return Err(bad(format!("unsupported mtp_config {m}")));
         }
         Ok(c)
@@ -295,6 +321,7 @@ impl DraftWeights {
     /// head into the target's LM head on the GPU.
     pub fn load(ctx: &Arc<Context>, dir: &Path, target: &TargetWeights, gemv: &Gemv, ops: &DsparkOps) -> Result<Self> {
         let cfg = DraftConfig::from_dir(dir)?;
+        check_draft_visits(&cfg.taps, target.cfg.n_slots())?;
         let st = Safetensors::open(dir.join("mtp.safetensors"))?;
         let get = |name: &str| -> Result<(Vec<f32>, Vec<u64>)> {
             let t = st.tensor(name).ok_or_else(|| bad(format!("mtp.safetensors: missing {name}")))?;
@@ -949,6 +976,69 @@ impl Spec {
 /// K, V (`kvw` channels each), attention output and FFN output (`dim` each).
 pub(crate) fn hist_offsets(rows: usize, kvw: usize, dim: usize) -> [usize; 4] {
     [0, rows * kvw, 2 * rows * kvw, 2 * rows * kvw + rows * dim]
+}
+
+#[cfg(test)]
+mod draft_taps_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn final_stream_follows_all_three_visits() {
+        assert!(check_draft_visits(&[7, 0, 2, 8], 8).is_ok());
+        for taps in [[8, 0, 2, 8], [0, 9, 2, 8], [0, 1, 9, 8], [0, 1, 2, 7], [0, 1, 2, 9]] {
+            assert!(check_draft_visits(&taps, 8).is_err(), "{taps:?}");
+        }
+    }
+
+    #[test]
+    fn both_checkpoint_formats_preserve_order_and_reject_invalid_ids() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("astral-taps-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut config = json!({
+            "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 1,
+            "num_key_value_heads": 1, "intermediate_size": 64, "head_dim": HEAD_DIM,
+            "rms_norm_eps": 1e-5, "sliding_window": 128, "block_size": 4,
+            "mask_token_id": 1, "selector_rank": 32, "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_top_k": astral_kernels::dspark::DF2_TOPK,
+            "selector_softcap_mode": "after_correction", "local_layer_ids": [],
+            "markov_head_type": "rnn_hidden", "markov_rank": 32,
+            "rope_theta": 10000, "sliding_window_size": 128
+        });
+        let path = dir.join("config.json");
+        for ids in [
+            json!([7, 0, 2, 8]),
+            json!([0, 1, 2]),
+            json!([0, 1, 2, 3, 8]),
+            json!([0, null, 1, 2, 8]),
+            json!([0, "1", 2, 8]),
+            json!([0, -1, 2, 8]),
+            json!([0, 1.5, 2, 8]),
+            json!([0, 0, 2, 8]),
+            json!([0, 2, 0, 8]),
+            json!([0, 2, 2, 8]),
+            json!([0, 1, 8, 8]),
+            json!(null),
+        ] {
+            config["target_layer_ids"] = ids.clone();
+            let mut root = config.clone();
+            root["dflash_config"] = config.clone();
+            root["mtp_config"] = config.clone();
+            std::fs::write(&path, root.to_string())?;
+            let df = Df2Config::from_dir(&dir);
+            let ds = DraftConfig::from_dir(&dir);
+            if ids == json!([7, 0, 2, 8]) {
+                assert_eq!(df?.unwrap().taps, [7, 0, 2, 8]);
+                assert_eq!(ds?.taps, [7, 0, 2, 8]);
+            } else {
+                assert!(df.is_err(), "DFlash2 accepted {ids}");
+                assert!(ds.is_err(), "DSpark accepted {ids}");
+            }
+        }
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

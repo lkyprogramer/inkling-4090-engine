@@ -389,13 +389,16 @@ pub(super) fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Res
     g.set_iq_s8(true);
     g.set_iq_t128(true);
     g.set_iq_raw(true);
-    g.set_iq_w8(true);
     g.set_iq_lb(true);
+    // Fixed-order reduction for the short activation-plane cases below. The timed grid never splits.
+    g.reserve_split_workspace(ctx, 2 * 17 * 8 * 1024)?;
     let qw = QwenOps::new(&reg)?;
+    let q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x5A9);
     let (mats, inter, k, slots) = (8usize, 512usize, 2048usize, 2200usize);
     for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M] {
+        g.set_iq_w8(true);
         let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
         let raw = random_ggml(&mut rng, ty, mats, 2 * inter, k);
         let m = GemvMatrix::upload(ctx, ty, (2 * inter) as u32, k as u32, mats as u32, &raw, &[], None)?;
@@ -436,6 +439,108 @@ pub(super) fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Res
             fused && same_q && same_d && nz,
             Some(format!("fused {fused}, int8 {same_q}, scales {same_d}; {t1:.1} us vs {t0:.1} us")),
         ));
+        iq_plane_cases(ctx, out, &mut g, &stream, &qw, &q4, &m)?;
+    }
+    Ok(())
+}
+
+/// Compare the complete active rows (these fixtures allocate exactly that many), including any retained f16 copy.
+fn iq_plane_difference(a: &QAct, b: &QAct, rows: u32, keep_h: bool) -> Result<Option<String>> {
+    if a.slots != rows || b.slots != rows || !a.has_f16() || b.has_f16() != keep_h {
+        return Ok(Some(format!("slots {}/{}, f16 {}/{}", a.slots, b.slots, a.has_f16(), b.has_f16())));
+    }
+    let ((aq, ad), (bq, bd)) = (a.to_host()?, b.to_host()?);
+    let k = a.k as usize;
+    if let Some(i) = aq.iter().zip(&bq).position(|(x, y)| x != y) {
+        return Ok(Some(format!("q row {} col {}", i / k, i % k)));
+    }
+    if let Some(i) = ad.iter().zip(&bd).position(|(x, y)| x.to_bits() != y.to_bits()) {
+        return Ok(Some(format!("d row {} group {}", i / (k / 32), i % (k / 32))));
+    }
+    if keep_h && a.f16_to_host()? != b.f16_to_host()? {
+        return Ok(Some("f16".into()));
+    }
+    Ok(None)
+}
+
+/// P1 norep: compare each producer to itself with either or both f16 copies omitted. Each run shares the exact same
+/// weights, token rows, route permutation and work items. Only the activation allocations change.
+fn iq_plane_cases(
+    ctx: &Arc<Context>,
+    out: &mut Vec<CaseResult>,
+    g: &mut Gemv,
+    stream: &Stream,
+    qw: &astral_kernels::qwen::QwenOps,
+    q4: &astral_kernels::qwen4::Qwen4Ops,
+    gate: &GemvMatrix,
+) -> Result<()> {
+    let (ty, h, inter) = (gate.ty, gate.k as usize, gate.n as usize / 2);
+    let mut rng = Rng::new(0x5A91);
+    let raw = random_ggml(&mut rng, ty, gate.n_mats as usize, h, inter);
+    let down = GemvMatrix::upload(ctx, ty, h as u32, inter as u32, gate.n_mats, &raw, &[], None)?;
+    let tok = g.iq_s8_tok(gate);
+    if !g.iq_s8_eligible(gate) || !g.iq_s8_eligible(&down) || tok != 128 || g.iq_s8_tok(&down) != tok {
+        return Err(AstralError::Invalid(format!("{ty:?}: expected IQ S8 T128 for both projections")));
+    }
+    let split_k = astral_core::settings::var_os("ASTRAL_NO_SPLITK").is_none();
+    // 17 x 8: 10 items, 2 gate splits. 9 x 4: first four experts, 5 items, 4 gate and 2 down splits.
+    // Disable W8 on the first grid so the fusion probe declines even if split K is disabled globally.
+    for (path, nt, top, w8, swq8) in [("swiglu_q8", 17usize, 8usize, false, true), ("swiglu + quantize", 9, 4, true, false), ("fused", 256, 8, true, true)] {
+        g.set_iq_w8(w8);
+        let slots = nt * top;
+        let (t, sl) = (nt as u32, slots as u32);
+        let mut x = rng.vec_f32(nt * h, 1.0);
+        // A zero group and exact half-integer rounding boundaries at scale 1/128.
+        x[..64].fill(0.0);
+        x[32..38].copy_from_slice(&[127.0 / 128.0, -127.0 / 128.0, 0.5 / 128.0, -0.5 / 128.0, 1.5 / 128.0, -1.5 / 128.0]);
+        let dx = DeviceBuffer::from_slice(ctx, &x)?;
+        let ids: Vec<i32> = (0..slots).map(|s| ((s + s / top) % top) as i32).collect();
+        let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+        let (mut order, mut start) = (DeviceBuffer::<i32>::zeroed(ctx, slots)?, DeviceBuffer::<i32>::zeroed(ctx, top + 1)?);
+        let mut items = DeviceBuffer::<u32>::zeroed(ctx, 3 * (top + slots.div_ceil(tok as usize)))?;
+        let (mut idx, mut xtok) = (DeviceBuffer::<u32>::zeroed(ctx, slots)?, DeviceBuffer::<u32>::zeroed(ctx, slots)?);
+        g.sort_slots(stream, &dids, top as u32, &mut order, &mut start)?;
+        let ni = g.moe_mma_items_tok(stream, &order, &start, sl, top as u32, &mut items, &mut idx, tok)?;
+        q4.div_u32(stream, &idx, &mut xtok, top as u32, sl)?;
+        let run = |hx: bool, ha: bool| -> Result<(QAct, QAct, Vec<f32>)> {
+            let alloc = |width, rows, keep| if keep { QAct::with_f16(ctx, width, rows) } else { QAct::new(ctx, width, rows) };
+            let (mut qx, mut qa) = (alloc(gate.k, t, hx)?, alloc(down.k, sl, ha)?);
+            g.quantize(stream, &dx, gate.k, t, &mut qx)?;
+            let fused = swq8 && g.launch_mma_swq(stream, gate, &qx, t, &mut qa, sl, &items, ni, &xtok, &idx, sl)?;
+            if fused != (swq8 && w8) {
+                return Err(AstralError::Invalid(format!("{ty:?} {path} qx.h={hx} qa.h={ha}: unexpected fusion result {fused}")));
+            }
+            if !fused {
+                let mut gu = DeviceBuffer::<f32>::zeroed(ctx, slots * 2 * inter)?;
+                g.launch_mma(stream, gate, &qx, t, &mut gu, sl, &items, ni, &xtok, &idx, sl)?;
+                if swq8 {
+                    qw.swiglu_q8(stream, &gu, 2 * inter, &mut qa, sl)?;
+                } else {
+                    let mut act = DeviceBuffer::<f32>::zeroed(ctx, slots * inter)?;
+                    q4.swiglu(stream, &gu, 2 * inter, down.k, &mut act, sl)?;
+                    g.quantize(stream, &act, down.k, sl, &mut qa)?;
+                }
+            }
+            let mut y = DeviceBuffer::<f32>::zeroed(ctx, slots * h)?;
+            g.launch_mma(stream, &down, &qa, sl, &mut y, sl, &items, ni, &idx, &idx, sl)?;
+            stream.synchronize()?;
+            Ok((qx, qa, y.to_vec()?))
+        };
+        let (x0, a0, y0) = run(true, true)?;
+        let routed = idx.to_vec()?.iter().zip(xtok.to_vec()?).all(|(&i, token)| i < sl && token == i / top as u32);
+        let valid = y0.iter().all(|v| v.is_finite()) && y0.chunks_exact(h).all(|row| row.iter().any(|v| *v != 0.0));
+        for (hx, ha) in [(true, false), (false, false), (false, true)] {
+            let (qx, qa, y) = run(hx, ha)?;
+            let xd = iq_plane_difference(&x0, &qx, t, hx)?;
+            let ad = iq_plane_difference(&a0, &qa, sl, ha)?;
+            let yd = y0.iter().zip(&y).position(|(a, b)| a.to_bits() != b.to_bits()).map(|i| (i / h, i % h));
+            out.push(exact(
+                "IQ S8 planes",
+                format!("{ty:?} {path}, {nt} x {top}, {ni} items, qx.h={hx} qa.h={ha} vs both f16 copies"),
+                routed && valid && xd.is_none() && ad.is_none() && yd.is_none(),
+                Some(format!("split K enabled {split_k}, route {routed}, valid down {valid}, first differences qx {xd:?}, qa {ad:?}, down {yd:?}")),
+            ));
+        }
     }
     Ok(())
 }

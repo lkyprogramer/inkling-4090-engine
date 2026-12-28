@@ -485,6 +485,28 @@ fn trace_prefill_left(prompt_len: usize, start: usize, anchors: Vec<usize>, pc: 
 }
 
 #[test]
+fn pf_last_state_200k_api_anchor_ends_its_own_run() {
+    // Supply the exact segmentation used by the model's cold 4096-anchor test.
+    let (len, step) = (204_800, 4_096);
+    let mut job = Job::new_for_test(vec![1; len]);
+    job.anchors = vec![step];
+    let anchors = spaced(job.anchors.iter().copied(), 1_024);
+    let mut pf = Prefill { anchors, next: 0, start: 0, run: None, rest: false, endp: None, t0: Instant::now() };
+    let pc = Some(PrefixCache::with_marks(8_192, step).with_end(256).with_end_inner(true).with_end_inner_min(65_536));
+    let (anchor, marks) = pf.next_segment(&pc, &job);
+    assert_eq!(anchor, 0..step);
+    assert!(marks.is_empty() && !pf.rest);
+    pf.start = anchor.end;
+    let (rest, marks) = pf.next_segment(&pc, &job);
+    assert_eq!(rest, step..len);
+    assert!(pf.rest);
+    assert_eq!(pf.endp, Some(204_544));
+    let mut expected: Vec<_> = (1..=24).map(|i| 8_192 * i - step).collect();
+    expected.push(204_544 - step);
+    assert_eq!(marks, expected);
+}
+
+#[test]
 fn prefill_left_is_exact_across_non_aligned_anchors_and_restores_preemption() {
     // Production tmax = 4096 with two non-aligned system anchors on a 14000-token prompt.
     let lefts = trace_prefill_left(14_000, 0, vec![1_500, 3_200], None, 4_096);

@@ -29,6 +29,27 @@
 | **VMM 块池、前缀复用与调度** | `KVPOOL=5120`、`SESSIONS=4`、`MERGE=8`、`PARK=3400`、`HOST_PARK=30720`、`DROP_LOAD_CACHE=1`、`REUSE=1`、`REUSE_CK=8192`、`REUSE_END=256`、`REUSE_END_IN=1`、`PREFIX_POOL=12`、`PREFIX_FIRST=1`、`TOK_CACHE=1`、`SCHED=1` | `2 MiB` VMM 零拷贝会话切换（`0.6–0.9 ms`）、`4` 会话合并 Verify、`256 MiB` 惰性主机锁页池、四锚点 GDN 检查点（常规续写/编辑 `53–108 ms`）与发射边界预填充抢占 |
 | **服务端默认行为** | `CLAMP_MAX_TOKENS=1`、`DEFAULT_SAMPLING=1`、`THINKING_BUDGET=16384`、`RESPONSES=1` | 官方默认采样参数（`1.0 / 0.95 / 20`）、思考 token 预算硬上限与闭合标签注入，以及 Codex `/v1/responses` 接口 |
 
+## Qwen4 IQ 预填实验
+
+`ASTRAL_Q4_IQ_NO_F16` 控制 P1 路由专家可省略的 FP16 激活副本。发布预设保持原值，每次对照新建会话。
+
+| 取值 | 申请的布局 |
+|---|---|
+| `off`（默认） | 已分配 P1 的会话保留两份副本 |
+| `qa` | 先测这一项。所有 down 都走 IQ S8 时，省略 SwiGLU 输出的 FP16 副本 |
+| `both` | 另申请省略输入副本。所有 gate/up 都需走 IQ S8，且 `ASTRAL_Q4_MOE_NOREP=1` |
+| `qx` | 单独验证输入副本，保留 SwiGLU 输出副本 |
+
+CPU 预检沿用预设要求的 `ASTRAL_Q4_EXPERTS_GGUF`、`ASTRAL_Q4_OVERLAY` 和混合输出头的 `ASTRAL_Q4_DRAFT_VOCAB` 路径。省略 `--chunk` 时采用所选预设的最大行数。
+
+```sh
+ASTRAL_Q4_IQ_NO_F16=both astral qwen4-inspect "$MODEL" --chunk 4096 --iq-planes qwen4-rtx4090@1
+```
+
+仅使用环境变量时传 `--iq-planes env`。预检把 `--chunk` 当作会话最大行数。`iq_prefill.visits` 列出每次访问的矩阵类型、尺寸和 S8 资格。两组独立决定是否保留，`Blocked` 给出首个阻挡层、类型、N 和 K。逻辑省写量按单次满块访问计算，工作区复用可能使实际显存节省为零。
+
+预检按尚未挂载原生 MTP 的主干计算。循环模型和最多八行的会话保留双副本。挂载原生 MTP 时会为 NVFP4 专家补齐缺失副本并清理旧图。实验按会话分配日志确认实际布局。GPU 窗口仍需逐位核对三种 SwiGLU 路径、共享专家、HC Mix、普通和投机解码及长预填。取消变量并重建会话和图可恢复原布局。
+
 ## 构建期变量（Build）
 
 | 变量名 | 默认值 | 说明 |
