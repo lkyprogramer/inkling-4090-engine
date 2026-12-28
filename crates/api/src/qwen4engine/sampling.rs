@@ -288,8 +288,13 @@ pub(super) fn pick(w: &[(u32, f64)], target: f64) -> u32 {
 /// accepted with the target's probability of `d` (None); otherwise the token drawn from the target's other tokens. The token at
 /// `pos` then follows the target's distribution `w` (speculative sampling with a one-point draft distribution).
 pub(super) fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) -> Option<u32> {
+    judge_at(w, mass, d, unit(seed ^ ACCEPT_SALT, pos), unit(seed, pos))
+}
+
+/// [`judge`] with its two uniforms: `take` for the draft, `draw` for the token in its place.
+pub(super) fn judge_at(w: &[(u32, f64)], mass: f64, d: u32, take: f64, draw: f64) -> Option<u32> {
     let pd = w.iter().find(|p| p.0 == d).map_or(0.0, |p| p.1);
-    if unit(seed ^ ACCEPT_SALT, pos) * mass < pd {
+    if take * mass < pd {
         return None;
     }
     let mut rm = 0.0;
@@ -303,7 +308,7 @@ pub(super) fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) ->
     let Some(last) = last else {
         return Some(d);
     };
-    let target = unit(seed, pos) * rm;
+    let target = draw * rm;
     let mut c = 0.0;
     for &(i, p) in w {
         if i != d {
@@ -319,13 +324,18 @@ pub(super) fn judge(w: &[(u32, f64)], mass: f64, d: u32, seed: u64, pos: u64) ->
 /// [`judge`] for a draft drawn from `q` (probabilities): accepted with probability min(1, p / q) for the target's p, else replaced by a
 /// draw from what p has over q. The token at `pos` follows the target's distribution whatever q is.
 pub(super) fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64) -> Option<u32> {
+    judge_drawn_at(w, mass, d, q, unit(seed ^ ACCEPT_SALT, pos), unit(seed, pos))
+}
+
+/// [`judge_drawn`] with its two uniforms, as [`judge_at`].
+pub(super) fn judge_drawn_at(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], take: f64, draw: f64) -> Option<u32> {
     let of = |v: &[(u32, f64)], t: u32| v.iter().find(|p| p.0 == t).map_or(0.0, |p| p.1);
-    if unit(seed ^ ACCEPT_SALT, pos) * of(q, d) < of(w, d) / mass {
+    if take * of(q, d) < of(w, d) / mass {
         return None;
     }
     let rest: Vec<(u32, f64)> = w.iter().map(|&(i, p)| (i, p / mass - of(q, i))).filter(|p| p.1 > 0.0).collect();
     let rm: f64 = rest.iter().map(|p| p.1).sum();
-    Some(if rest.is_empty() { pick(w, unit(seed, pos) * mass) } else { pick(&rest, unit(seed, pos) * rm) })
+    Some(if rest.is_empty() { pick(w, draw * mass) } else { pick(&rest, draw * rm) })
 }
 
 /// A terminal accepted draft has no observable successor. Mirror emit's budget transitions without sending tokens.

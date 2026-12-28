@@ -834,6 +834,8 @@ fn row_map_enabled(val: Option<&std::ffi::OsStr>) -> bool {
 }
 
 #[cfg(test)]
+mod draw_tests;
+#[cfg(test)]
 mod tests;
 
 #[test]
