@@ -4,6 +4,12 @@
 
 use super::*;
 
+// A full 4096-row prefill can occupy the worker for over 300 ms. Give a new
+// interactive decode a short opening before a large launch, without splitting
+// the launch or changing the model's arithmetic.
+const LARGE_PREFILL: usize = 2048;
+const DECODE_OPENING: Duration = Duration::from_millis(200);
+
 /// KV-2: whose turn it is among the running requests. Time is shared by class first (interactive `share`, background the rest, while both
 /// have one that can run), then evenly within a class, a prefill counting half (its launch is some forty rounds long, and until its
 /// end its client sees nothing).
@@ -32,6 +38,10 @@ pub(super) struct Turn {
     pub(super) class: Class,
     pub(super) vt: f64,
     pub(super) prefill: Option<(usize, Duration)>,
+    /// Restored state has to be opened before we know how many tokens can be reused.
+    pub(super) restoring: bool,
+    /// This interactive decoder just started and the worker can run large prefills.
+    pub(super) opening: bool,
 }
 
 impl Turns {
@@ -51,6 +61,25 @@ impl Turns {
         if !has(Class::Background) {
             self.vt[1] = self.vt[1].max(self.vt[0]);
         }
+        let winner = Self::head(t, class)?;
+        // A prefill in flight cannot yield. Let the interactive head decode first,
+        // but never let a fresh arrival reset the whole class's lead. Virtual time
+        // is service / share, so multiplying the gap by share recovers worker ms.
+        // charge and charge_batch still account for every round at its full cost.
+        if class == Class::Background
+            && !t[winner].restoring
+            && t[winner].prefill.is_some_and(|(left, _)| left >= LARGE_PREFILL)
+            && (self.vt[0] - self.vt[1]) * self.share < DECODE_OPENING.as_millis() as f64
+            && t.iter().any(|x| x.opening)
+            && let Some(i) = Self::head(t, Class::Interactive)
+            && t[i].prefill.is_none()
+        {
+            return Some(i);
+        }
+        Some(winner)
+    }
+
+    fn head(t: &[Turn], class: Class) -> Option<usize> {
         let of = |prefill: bool| t.iter().enumerate().filter(move |(_, x)| x.class == class && x.prefill.is_some() == prefill);
         let (at, w): (Vec<usize>, Vec<Waiting>) = of(true).filter_map(|(i, x)| x.prefill.map(|(cost, waited)| (i, Waiting { class, cost, waited }))).unzip();
         let first = engine::pick(&w).map(|k| at[k]);
@@ -156,15 +185,16 @@ pub(super) fn drop_turn(b: &Backend, a: Active, result: Result<&'static str>) {
 
 /// KV-2: one launch or one round of the request whose turn it is; its milliseconds.
 fn take_turn(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) -> f64 {
+    let large_launch_possible = run.len() > 1 && b.s.tmax() >= LARGE_PREFILL;
     let (ids, t): (Vec<u64>, Vec<Turn>) = run
         .iter()
         .filter(|a| runs(a))
         .map(|a| {
-            let prefill = match &a.ph {
-                Phase::Prefill(p) => Some((p.left(a.job.prompt.len()), a.job.queued.elapsed())),
-                Phase::Decode(_) => None,
+            let (prefill, opening) = match &a.ph {
+                Phase::Prefill(p) => (Some((p.left(a.job.prompt.len()), a.job.queued.elapsed())), false),
+                Phase::Decode(d) => (None, large_launch_possible && a.job.class == Class::Interactive && d.td.elapsed() < DECODE_OPENING),
             };
-            (a.id, Turn { class: a.job.class, vt: a.vt, prefill })
+            (a.id, Turn { class: a.job.class, vt: a.vt, prefill, restoring: !a.opened, opening })
         })
         .unzip();
     let Some(mut id) = b.turns.as_mut().and_then(|x| x.next(&t)).map(|i| ids[i]) else { return 0.0 };
@@ -618,7 +648,7 @@ fn mixed_rounds_leave_no_debt_when_a_prefill_splits_the_batch() {
     use super::Class::{Background, Interactive};
     for rows in [4, 5, 7, 1] {
         let mut x = Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2 };
-        let mut t = [Turn { class: Interactive, vt: 0.0, prefill: None }, Turn { class: Background, vt: 0.0, prefill: None }];
+        let mut t = [Turn { class: Interactive, vt: 0.0, prefill: None, restoring: false, opening: false }, Turn { class: Background, vt: 0.0, prefill: None, restoring: false, opening: false }];
         for _ in 0..1000 {
             assert!(x.next(&t).is_some());
             t[0].vt += x.charge_batch(true, Interactive, rows as f64);
@@ -647,7 +677,7 @@ fn mixed_pair_cannot_starve_a_third_unmergeable_decoder() {
     use super::Class::{Background, Interactive};
     for classes in [[Interactive, Background, Background], [Background, Interactive, Interactive]] {
         let mut x = Turns { max: 3, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
-        let mut t = classes.map(|class| Turn { class, vt: 0.0, prefill: None });
+        let mut t = classes.map(|class| Turn { class, vt: 0.0, prefill: None, restoring: false, opening: false });
         let mut missed = [0; 3];
         let mut batches = 0;
         for _ in 0..1000 {
@@ -675,8 +705,100 @@ fn mixed_pair_cannot_starve_a_third_unmergeable_decoder() {
 #[test]
 fn two_interactive_slots_cannot_displace_the_background_winner() {
     let mut x = Turns { max: 3, share: 0.65, vt: [8.0, 0.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 2, side: 1 };
-    let t = [Class::Interactive, Class::Interactive, Class::Background].map(|class| Turn { class, vt: 0.0, prefill: None });
+    let t = [Class::Interactive, Class::Interactive, Class::Background].map(|class| Turn { class, vt: 0.0, prefill: None, restoring: false, opening: false });
     let winner = x.next(&t).unwrap();
     assert_eq!(winner, 2);
     assert!(!covers_heads(winner as u64, None, &[0, 1]));
+}
+
+// The competing requests used to run short prefill -> 4096-row prefill -> decode.
+// Use the measured costs, including the prefill charge before the first token.
+#[test]
+fn opening_decode_gets_a_bounded_head_start_before_a_long_background_prefill() {
+    use super::Class::{Background, Interactive};
+    let mut x = Turns { max: 4, share: 0.65, vt: [0.0, 16.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 8, side: 1 };
+    let mut t = [
+        Turn { class: Interactive, vt: 0.0, prefill: Some((120, Duration::ZERO)), restoring: false, opening: false },
+        Turn { class: Background, vt: 0.0, prefill: Some((5187, Duration::ZERO)), restoring: false, opening: false },
+    ];
+    assert_eq!(x.next(&t), Some(0));
+    t[0].vt += x.charge(Interactive, true, 42.0);
+    t[0].prefill = None;
+    t[0].opening = true;
+    for _ in 0..14 {
+        assert_eq!(x.next(&t), Some(0));
+        t[0].vt += x.charge(Interactive, false, 8.0);
+    }
+    // Renewing the opening on every turn cannot extend the class lead indefinitely.
+    let mut advanced = 0;
+    while x.next(&t) == Some(0) {
+        t[0].vt += x.charge(Interactive, false, 8.0);
+        advanced += 1;
+        assert!(advanced <= 8);
+    }
+    assert_eq!(x.next(&t), Some(1));
+    let mut service = [0.0; 2];
+    for _ in 0..4000 {
+        let i = x.next(&t).unwrap();
+        let ms = if i == 0 { 8.0 } else { 315.0 };
+        t[i].vt += x.charge(t[i].class, i == 1, ms);
+        service[i] += ms;
+    }
+    assert!((service[0] / (service[0] + service[1]) - x.share).abs() < 0.01);
+}
+
+#[test]
+fn opening_priority_does_not_displace_other_heads_or_revive_old_streams() {
+    use super::Class::{Background, Interactive};
+    let mut x = Turns { max: 4, share: 0.65, vt: [50.0, 0.0], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 8, side: 1 };
+    let mut t = [
+        Turn { class: Background, vt: 0.0, prefill: Some((4096, Duration::ZERO)), restoring: false, opening: false },
+        Turn { class: Interactive, vt: 0.0, prefill: None, restoring: false, opening: false },
+        Turn { class: Interactive, vt: 1.0, prefill: None, restoring: false, opening: true },
+    ];
+    assert_eq!(x.next(&t[..2]), Some(0));
+    assert_eq!(x.next(&t), Some(1));
+    // The 4096-token prefix can be a host hit. Its length before open_turn
+    // tells us nothing about the size of the eventual prefill.
+    t[0].restoring = true;
+    assert_eq!(x.next(&t), Some(0));
+    t[0].restoring = false;
+    t[1].prefill = Some((64, Duration::ZERO));
+    assert_eq!(x.next(&t), Some(0));
+    t[1].prefill = None;
+    t[0].prefill = Some((128, Duration::ZERO));
+    assert_eq!(x.next(&t), Some(0));
+    t[0].prefill = None;
+    assert_eq!(x.next(&t), Some(0));
+    t[0].prefill = Some((5000, Duration::ZERO));
+    x.vt = [400.0, 0.0];
+    assert_eq!(x.next(&t), Some(0));
+    // A pending long prefill cannot displace a background decoder whose turn is due.
+    x.vt = [50.0, 0.0];
+    t[0].vt = 1.0;
+    let decoder = Turn { class: Background, vt: 0.0, prefill: None, restoring: false, opening: false };
+    let [prefill, old, new] = t;
+    assert_eq!(x.next(&[prefill, old, new, decoder]), Some(3));
+}
+
+#[test]
+fn opening_credit_is_limited_in_worker_time_at_every_share() {
+    use super::Class::{Background, Interactive};
+    for share in [0.50, 0.65, 0.90] {
+        let mut x = Turns { max: 2, share, vt: [8000.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 1 };
+        let mut t = [
+            Turn { class: Interactive, vt: 0.0, prefill: None, restoring: false, opening: true },
+            Turn { class: Background, vt: 0.0, prefill: Some((4096, Duration::ZERO)), restoring: false, opening: false },
+        ];
+        // The first 196 ms include prefill service. Only the request's own
+        // virtual time discounts that work, never the class lead.
+        t[0].vt += x.charge(Interactive, true, 42.0);
+        t[0].vt += x.charge(Interactive, false, 154.0);
+        assert_eq!(x.next(&t), Some(0));
+        t[0].opening = false;
+        assert_eq!(x.next(&t), Some(1));
+        t[0].opening = true;
+        t[0].vt += x.charge(Interactive, false, 8.0);
+        assert_eq!(x.next(&t), Some(1));
+    }
 }
