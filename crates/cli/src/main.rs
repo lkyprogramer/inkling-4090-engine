@@ -561,10 +561,16 @@ fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
     Ok(true)
 }
 
+enum SettingsExport {
+    Print,
+    File(String),
+}
+
 struct ParsedServeQwen4 {
     shutdown_timeout: Option<std::time::Duration>,
     config: astral_api::Qwen4ServerConfig,
     preset: Option<&'static settings::Preset>,
+    export: Option<SettingsExport>,
 }
 
 /// Q4-15: `serve-qwen4 <dir> (--draft <dir> | --no-draft) [--ctx N] [--tmax N] [--host H] [--port P] [--name S]
@@ -572,6 +578,12 @@ struct ParsedServeQwen4 {
 /// LQ-R03: `--loop` serves the looped trunk of the Looped-Qwen4 checkpoint in `<dir>` (with `--no-draft`, without ASTRAL_Q4_REUSE).
 fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4, CliError> {
     let bad = |m: String| usage_err("serve-qwen4", format!("serve-qwen4: {m}"));
+    // Detect export requests before parsing so earlier errors are redacted and an
+    // option missing a value cannot consume --print-settings and start a server.
+    let is_export = |raw: &str| matches!(raw.split('=').next(), Some("--print-settings" | "--settings-out"));
+    let exporting = a.iter().any(|arg| is_export(arg));
+    let invalid = |field: &str, detail: String| bad(if exporting { format!("invalid {field}") } else { detail });
+    let mut export = None;
     let mut dir = None::<String>;
     let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
     let (mut host, mut port, mut name, mut queue) = ("127.0.0.1".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
@@ -579,14 +591,27 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
 
-    let mut p = args::ArgParser::new(a);
+    let mut p = args::ArgParser::new(a).reject_separate_options(exporting);
     while let Some(arg) = p.next_arg() {
         match arg {
+            args::Arg::Positional(pos) if is_export(pos) => return Err(bad("settings export options must precede --".into())),
             args::Arg::Positional(pos) => {
                 if dir.is_some() {
-                    return Err(bad(format!("unexpected argument {pos}")));
+                    return Err(invalid("argument", format!("unexpected argument {pos}")));
                 }
                 dir = Some(pos.to_string());
+            }
+            args::Arg::Option("--print-settings" | "--settings-out") if export.is_some() => return Err(bad("choose only one settings export".into())),
+            args::Arg::Option("--print-settings") => {
+                p.expect_no_value("--print-settings").map_err(bad)?;
+                export = Some(SettingsExport::Print);
+            }
+            args::Arg::Option("--settings-out") => {
+                let path = p.take_value("--settings-out").map_err(bad)?;
+                if path.is_empty() {
+                    return Err(bad("--settings-out needs a file path".into()));
+                }
+                export = Some(SettingsExport::File(path.to_string()));
             }
             args::Arg::Option("--no-draft") => {
                 p.expect_no_value("--no-draft").map_err(bad)?;
@@ -595,35 +620,38 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
             args::Arg::Option("--draft") => draft = Some(p.take_value("--draft").map_err(bad)?.to_string()),
             args::Arg::Option("--ctx") => {
                 let v = p.take_value("--ctx").map_err(bad)?;
-                ctx = Some(v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| bad(format!("--ctx {v} must be >= 1")))?);
+                ctx = Some(v.parse().ok().filter(|&c: &u32| c > 0).ok_or_else(|| invalid("--ctx", format!("--ctx {v} must be >= 1")))?);
             }
             args::Arg::Option("--tmax") => {
                 let v = p.take_value("--tmax").map_err(bad)?;
-                tmax = Some(v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("--tmax {v} must be in 1..=8192")))?);
+                tmax = Some(v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| invalid("--tmax", format!("--tmax {v} must be in 1..=8192")))?);
             }
             args::Arg::Option("--preset") => {
                 let v = p.take_value("--preset").map_err(bad)?;
-                preset = Some(settings::preset(v).map_err(|e| bad(e.to_string()))?);
+                preset = Some(settings::preset(v).map_err(|e| invalid("--preset", e.to_string()))?);
             }
             args::Arg::Option("--host") => host = p.take_value("--host").map_err(bad)?.to_string(),
             args::Arg::Option("--port") => {
                 let v = p.take_value("--port").map_err(bad)?;
-                port = v.parse().map_err(|_| bad(format!("--port must be a number (0..=65535), got '{v}'")))?;
+                port = v.parse().map_err(|_| invalid("--port", format!("--port must be a number (0..=65535), got '{v}'")))?;
             }
             args::Arg::Option("--name") => name = p.take_value("--name").map_err(bad)?.to_string(),
             args::Arg::Option("--queue") => {
                 let v = p.take_value("--queue").map_err(bad)?;
-                queue = v.parse().ok().filter(|&q: &usize| q > 0).ok_or_else(|| bad(format!("--queue {v} must be >= 1")))?;
+                queue = v.parse().ok().filter(|&q: &usize| q > 0).ok_or_else(|| invalid("--queue", format!("--queue {v} must be >= 1")))?;
             }
-            args::Arg::Option("--shutdown-timeout") => shutdown_timeout = Some(p.take_value("--shutdown-timeout").and_then(parse_shutdown_timeout).map_err(bad)?),
+            args::Arg::Option("--shutdown-timeout") => {
+                let v = p.take_value("--shutdown-timeout").map_err(bad)?;
+                shutdown_timeout = Some(parse_shutdown_timeout(v).map_err(|e| invalid("--shutdown-timeout", e))?);
+            }
             args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
             args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
             args::Arg::Option("--loop") => loop_dir = Some(p.take_value("--loop").map_err(bad)?.to_string()),
             args::Arg::Option("--passes") => {
                 let v = p.take_value("--passes").map_err(bad)?;
-                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| bad(format!("--passes {v} must be >= 1")))?);
+                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| invalid("--passes", format!("--passes {v} must be >= 1")))?);
             }
-            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+            args::Arg::Option(o) => return Err(invalid("option", p.unknown_option(o))),
         }
     }
 
@@ -643,7 +671,7 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
     let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
     let config = astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts };
-    Ok(ParsedServeQwen4 { config, preset, shutdown_timeout })
+    Ok(ParsedServeQwen4 { config, preset, shutdown_timeout, export })
 }
 
 fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
@@ -651,12 +679,70 @@ fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
     if let Some(p) = parsed.preset {
         settings::use_preset(p)?;
     }
-    eprintln!("astral: {}", settings::check()?);
-    let shutdown_timeout = astral_api::resolve_shutdown_timeout(parsed.shutdown_timeout)?;
+    let shutdown_timeout = if let Some(export) = &parsed.export {
+        let checked = settings::check_for_export()?;
+        let timeout = astral_api::resolve_shutdown_timeout(parsed.shutdown_timeout)?;
+        write_qwen4_settings(&parsed.config.engine, parsed.preset, &checked, export)?;
+        if matches!(export, SettingsExport::Print) {
+            return Ok(true);
+        }
+        eprintln!("astral: {}", checked.startup);
+        timeout
+    } else {
+        eprintln!("astral: {}", settings::check()?);
+        astral_api::resolve_shutdown_timeout(parsed.shutdown_timeout)?
+    };
     let shutdown = astral_api::Shutdown::new();
     let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
     astral_api::serve_qwen4_with_shutdown(parsed.config, shutdown, shutdown_timeout)?;
     Ok(true)
+}
+
+/// Only report what is known before the tokenizer, model, device and server are opened.
+fn write_qwen4_settings(engine: &astral_api::qwen4engine::Qwen4Config, preset: Option<&settings::Preset>, checked: &settings::CheckedSettings, export: &SettingsExport) -> Result<()> {
+    use astral_core::AstralError::Invalid;
+    use std::io::Write;
+
+    // Reject contradictions already known here. Asset-dependent checks stay with the loader.
+    let value = |name: &str| checked.values.get(name).and_then(|v| v.as_deref());
+    if engine.draft.is_none() && value("ASTRAL_Q4_LOOKUP").is_some() {
+        return Err(Invalid("ASTRAL_Q4_LOOKUP requires --draft".into()));
+    }
+    if engine.looped.is_some() && value("ASTRAL_Q4_REUSE") == Some("1") {
+        return Err(Invalid("--loop takes no ASTRAL_Q4_REUSE".into()));
+    }
+    if let Some(v) = value("ASTRAL_Q4_REUSE_CK")
+        && !v.parse::<usize>().is_ok_and(|n| n.is_multiple_of(engine.tmax))
+    {
+        return Err(Invalid("ASTRAL_Q4_REUSE_CK must be a multiple of --tmax".into()));
+    }
+    if engine.draft.is_some()
+        && value("ASTRAL_Q4_DRAFT_VOCAB").is_some()
+        && matches!(value("ASTRAL_Q4_HEAD"), None | Some("dense"))
+        && value("ASTRAL_Q4_DENSE_Q6") == Some("1")
+        && value("ASTRAL_Q4_DENSE_LOW").is_some_and(|s| s.split(',').any(|g| g == "lm_head"))
+    {
+        return Err(Invalid("ASTRAL_Q4_DRAFT_VOCAB cannot gather a Q6 lm_head".into()));
+    }
+    let json = serde_json::json!({
+        "schema": "astral.qwen4.settings.v1",
+        "stage": "pre_device",
+        "preset": preset.map(ToString::to_string),
+        "ctx": engine.ctx,
+        "tmax": engine.tmax,
+        "queue": engine.queue,
+        "draft": engine.draft.is_some(),
+        "looped": engine.looped.is_some(),
+        "passes": engine.looped.as_ref().and_then(|(_, passes)| *passes),
+        "settings": checked.values,
+        "startup": checked.startup,
+    });
+    let line = format!("{json}\n");
+    match export {
+        SettingsExport::Print => std::io::stdout().lock().write_all(line.as_bytes())?,
+        SettingsExport::File(path) => std::fs::File::create_new(path)?.write_all(line.as_bytes())?,
+    }
+    Ok(())
 }
 
 /// `build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]`: tokenize UTF-8 corpus
@@ -844,6 +930,18 @@ mod tests {
         assert_eq!(a.config.engine.tmax, 256);
         assert_eq!(a.config.engine.dir, PathBuf::from("qwen_dir"));
         assert_eq!(a.config.tokenizer, PathBuf::from("qwen_dir/tokenizer-compat/tokenizer.json"));
+    }
+
+    #[test]
+    fn serve_qwen4_settings_file_keeps_server_options() {
+        let mut argv = strs(&["--draft=draft", "--shutdown-timeout=7", "qwen_dir", "--allowed-host=a.test", "--allowed-host=b.test", "--port=0", "--name=test"]);
+        let serving = parse_serve_qwen4_args(&argv).unwrap();
+        assert!(serving.export.is_none());
+        argv.push("--settings-out=settings.json".into());
+        let recording = parse_serve_qwen4_args(&argv).unwrap();
+        assert!(matches!(recording.export, Some(SettingsExport::File(ref path)) if path == "settings.json"));
+        assert_eq!(recording.config, serving.config);
+        assert_eq!(recording.shutdown_timeout, serving.shutdown_timeout);
     }
 
     #[test]

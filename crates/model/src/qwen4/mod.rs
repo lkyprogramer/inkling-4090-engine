@@ -10,6 +10,7 @@
 pub mod config;
 pub mod draft;
 pub mod draft_ref;
+mod draft_weights;
 pub mod gdn_ref;
 pub mod hostpark;
 pub mod loop_ref;
@@ -29,14 +30,17 @@ use astral_loader::safetensors_set::SafetensorsSet;
 use serde_json::{json, Value};
 use std::path::Path;
 
+fn catalog(spec: &config::Qwen4Spec, set: &SafetensorsSet) -> std::result::Result<weights::Catalog, Vec<String>> {
+    let descs: Vec<_> = set.names().filter_map(|n| set.tensor(n)).map(|t| weights::TensorDesc { name: t.name.clone(), dtype: t.dtype.clone(), shape: t.shape.clone(), bytes: t.len }).collect();
+    weights::build(spec, &descs)
+}
+
 /// Spec, catalog and memory plans of the checkpoint in `dir` (`config.json` plus safetensors
 /// shards), as JSON. Catalog problems are an error listing every one of them.
 pub fn inspect(dir: &Path, capacities: &[u64], chunk: u64, verify_rows: u64) -> Result<Value> {
     let spec = config::Qwen4Spec::from_file(dir.join("config.json"))?;
     let set = SafetensorsSet::open(dir)?;
-    let descs: Vec<weights::TensorDesc> =
-        set.names().filter_map(|n| set.tensor(n)).map(|t| weights::TensorDesc { name: t.name.clone(), dtype: t.dtype.clone(), shape: t.shape.clone(), bytes: t.len }).collect();
-    let cat = weights::build(&spec, &descs).map_err(|e| AstralError::Invalid(format!("qwen4 catalog: {} problem(s):\n{}", e.len(), e.join("\n"))))?;
+    let cat = catalog(&spec, &set).map_err(|e| AstralError::Invalid(format!("qwen4 catalog: {} problem(s):\n{}", e.len(), e.join("\n"))))?;
     let groups: serde_json::Map<String, Value> =
         cat.groups.iter().map(|(g, b)| (g.name().to_string(), json!({"bytes": b.bytes, "tensors": b.tensors, "gib": b.bytes as f64 / (1u64 << 30) as f64}))).collect();
     let mut plans = Vec::new();
@@ -49,7 +53,7 @@ pub fn inspect(dir: &Path, capacities: &[u64], chunk: u64, verify_rows: u64) -> 
     let ple = ple_constants(&spec, &set, cat.ple_rows_per_part)?;
     Ok(json!({
         "dir": dir.display().to_string(),
-        "tensors": descs.len(),
+        "tensors": set.len(),
         "shards": set.shard_names().count(),
         "spec": {
             "hidden": spec.hidden, "layers": spec.n_layers(), "gdn_layers": spec.count(config::LayerKind::Gdn), "qsa_layers": spec.count(config::LayerKind::Qsa),

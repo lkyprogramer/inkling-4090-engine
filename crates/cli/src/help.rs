@@ -135,6 +135,8 @@ const SERVE_QWEN4_FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: "--draft <dir>", description: "DFlash2 draft directory (mutually exclusive with --no-draft)", default: None },
     FlagSpec { flag: "--no-draft", description: "Serve without a speculative draft (mutually exclusive with --draft)", default: None },
     FlagSpec { flag: "--preset <name[@version]>", description: "A measured configuration for every ASTRAL_* variable the environment does not set (see astral settings)", default: None },
+    FlagSpec { flag: "--print-settings", description: "Print resolved, redacted settings as JSON and exit before loading the model or starting the server", default: None },
+    FlagSpec { flag: "--settings-out <file>", description: "Create a new file with the same pre-device JSON, then start the server (exclusive with --print-settings)", default: None },
     FlagSpec { flag: "--ctx <n>", description: "Maximum context length in tokens", default: Some("8192, or the preset's") },
     FlagSpec { flag: "--tmax <n>", description: "Maximum tokens per prefill/verify launch (1..=8192)", default: Some("128, or the preset's") },
     FlagSpec { flag: "--host <addr>", description: "Bind address (0.0.0.0: every interface; there is no authentication)", default: Some("127.0.0.1") },
@@ -872,6 +874,8 @@ mod tests {
 
         let qwen4 = render_command_help(find_command("serve-qwen4").unwrap());
         for expected in [
+            "--print-settings",
+            "--settings-out",
             "--preset",
             "--draft",
             "--no-draft",

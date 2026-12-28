@@ -147,7 +147,7 @@ impl ExecutionPlan {
                     return Err("draft lists no target layer".into());
                 }
                 for (i, &k) in ids.iter().enumerate() {
-                    if k + 1 >= n {
+                    if k >= n.saturating_sub(1) {
                         return Err(format!("tap {i} = layer {k}: must be below the last layer {}", n - 1));
                     }
                     if i > 0 && ids[i - 1] >= k {
@@ -467,7 +467,7 @@ mod tests {
     fn draft_ids_rejected() {
         let s = Qwen4Spec::from_value(&release()).unwrap();
         for style in [TapStyle::NextAttnInput, TapStyle::OutputStreamMean] {
-            let bads: [&[u32]; 5] = [&[], &[39], &[5, 5], &[23, 19], &[19, 40]];
+            let bads: [&[u32]; 6] = [&[], &[39], &[5, 5], &[23, 19], &[19, 40], &[u32::MAX]];
             for bad in bads {
                 assert!(ExecutionPlan::trunk(&s, Some(&draft(bad, style))).is_err(), "{bad:?} {style:?}");
             }

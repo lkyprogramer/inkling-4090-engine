@@ -17,6 +17,7 @@ pub struct PrefillRun {
     pub(super) need: Option<usize>,
     pub(super) last: bool,
     nl0: bool,
+    last_state: bool,
 }
 
 impl PrefillRun {
@@ -37,11 +38,21 @@ impl PrefillRun {
             *at += c.len();
             Some(*at)
         });
-        Ok(PrefillRun { ends: ends.collect(), tokens: tokens.to_vec(), marks: marks.to_vec(), at: 0, next: 0, start, need: None, last: false, nl0: false })
+        Ok(PrefillRun { ends: ends.collect(), tokens: tokens.to_vec(), marks: marks.to_vec(), at: 0, next: 0, start, need: None, last: false, nl0: false, last_state: false })
     }
 
     pub fn is_done(&self) -> bool {
         self.at == self.ends.len()
+    }
+
+    /// Logit rows and whether the last QSA may stop after storing its state. Mark callbacks
+    /// retain the original launch, including when a mark splits the last chunk in two.
+    fn launch_output(&self, to: usize) -> (usize, bool) {
+        if self.nl0 && self.at + 1 < self.ends.len() {
+            (0, self.last_state && self.marks.get(self.next) != Some(&to))
+        } else {
+            (1, false)
+        }
     }
 
     /// Tokens of this run already prefilled.
@@ -143,6 +154,7 @@ impl Session {
         // Q4-21 (`ASTRAL_Q4_PF_NL0=1`, default off): only the last launch runs the final mixer and the LM head (nothing reads
         // an earlier launch's logits).
         run.nl0 = astral_core::settings::var_os("ASTRAL_Q4_PF_NL0").is_some_and(|v| v == "1");
+        run.last_state = run.nl0 && astral_core::settings::var_os("ASTRAL_Q4_PF_LAST_STATE").is_some_and(|v| v == "1");
         Ok(run)
     }
 
@@ -160,8 +172,10 @@ impl Session {
         let first = run.need.map_or(0, |n| upto.saturating_sub(n).saturating_sub(self.pos as usize));
         self.dfeed_skip = first >= to - from;
         self.dfeed_first = first.min(to - from);
-        let nl = if run.nl0 && run.at + 1 < run.ends.len() { 0 } else { 1 };
+        let (nl, last_state) = run.launch_output(to);
+        self.pf_last_state = last_state && !self.lacks() && self.pending.is_empty();
         let r = self.plain(&run.tokens[from..to], nl, None, None, None);
+        self.pf_last_state = false;
         self.dfeed_skip = false;
         self.dfeed_first = 0;
         self.prefetch = None;
@@ -180,5 +194,82 @@ impl Session {
     /// Q4-14: the greedy choice after the last launch's prompt.
     pub fn greedy_last(&mut self) -> Result<u32> {
         Ok(self.greedy_rows(1)?[0])
+    }
+}
+
+#[cfg(test)]
+mod last_state_tests {
+    use super::*;
+
+    #[test]
+    fn pf_last_state_requires_nl0_and_stops_at_each_mark_and_segment_end() {
+        let mut run = PrefillRun::plan(&[0; 51], &[32, 45], 16, 7).unwrap();
+        assert_eq!(run.launch_output(16), (1, false));
+        run.last_state = true;
+        assert_eq!(run.launch_output(16), (1, false));
+        run.nl0 = true;
+        run.last_state = false;
+        assert_eq!(run.launch_output(16), (0, false));
+        run.last_state = true;
+        let mut outputs = Vec::new();
+        while !run.is_done() {
+            let to = run.ends[run.at];
+            outputs.push((to, run.launch_output(to)));
+            run.advance().unwrap();
+        }
+        assert_eq!(outputs, [(16, (0, true)), (32, (0, false)), (45, (0, false)), (51, (1, false))]);
+    }
+
+    // Match Prefill::next_segment in the API. A cold anchor ends its own run. Only the
+    // remainder has marks, expressed relative to the anchor rather than the prompt.
+    fn preset_200k_eligible(start: usize) -> Vec<usize> {
+        let preset = astral_core::settings::preset("qwen4-rtx4090@1").unwrap();
+        let value = |key: &str| preset.values.iter().find(|(name, _)| *name == key).unwrap().1.parse::<usize>().unwrap();
+        let (len, step) = (204_800, preset.tmax);
+        let pc = PrefixCache::with_marks(value("ASTRAL_Q4_REUSE_CK"), step)
+            .with_end(value("ASTRAL_Q4_REUSE_END"))
+            .with_end_inner(value("ASTRAL_Q4_REUSE_END_IN") == 1)
+            .with_end_inner_min(value("ASTRAL_Q4_REUSE_END_IN_MIN"));
+        let mut marks = pc.mark_points(start, len);
+        marks.extend(pc.end_point(start, len));
+        assert_eq!((marks.len(), marks.last().copied()), (25, Some(204_544)));
+        let offsets: Vec<_> = marks.iter().map(|&m| m - start).collect();
+        let prompt = vec![0; len];
+        let mut runs = Vec::new();
+        if start > 0 {
+            runs.push(PrefillRun::plan(&prompt[..start], &[], step, 0).unwrap());
+        }
+        runs.push(PrefillRun::plan(&prompt[start..], &offsets, step, start).unwrap());
+        assert_eq!(runs.iter().map(|r| r.ends.len()).sum::<usize>(), 51);
+        let mut eligible = Vec::new();
+        for mut run in runs {
+            run.nl0 = value("ASTRAL_Q4_PF_NL0") == 1;
+            run.last_state = true;
+            while !run.is_done() {
+                let to = run.ends[run.at];
+                let (nl, state_only) = run.launch_output(to);
+                let mark = run.advance().unwrap();
+                assert_eq!(nl, usize::from(run.is_done()));
+                if state_only {
+                    assert!(mark.is_none() && !run.is_done());
+                    eligible.push(run.start + to);
+                }
+            }
+        }
+        eligible
+    }
+
+    #[test]
+    fn pf_last_state_preset_200k_single_segment() {
+        let eligible = preset_200k_eligible(0);
+        assert_eq!(eligible.len(), 25);
+        assert_eq!(eligible, (1..=49).step_by(2).map(|i| i * 4_096).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pf_last_state_preset_200k_cold_4096_anchor() {
+        let eligible = preset_200k_eligible(4_096);
+        assert_eq!(eligible.len(), 24);
+        assert_eq!(eligible, (3..=49).step_by(2).map(|i| i * 4_096).collect::<Vec<_>>());
     }
 }
