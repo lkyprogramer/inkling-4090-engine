@@ -48,7 +48,12 @@ fn interactive_requests_get_their_share_of_the_turns() {
         let mut used = vec![0.0; class.len()];
         let mut vt = vec![0.0; class.len()];
         for _ in 0..n {
-            let t: Vec<Turn> = class.iter().zip(&vt).enumerate().map(|(i, (&class, &vt))| Turn { class, vt, restoring: false, opening: false, prefill: (prefill == Some(i)).then_some((100_000, Duration::ZERO)) }).collect();
+            let t: Vec<Turn> = class
+                .iter()
+                .zip(&vt)
+                .enumerate()
+                .map(|(i, (&class, &vt))| Turn { class, vt, restoring: false, opening: false, prefill: (prefill == Some(i)).then_some((100_000, Duration::ZERO)) })
+                .collect();
             let i = x.next(&t).unwrap();
             let ms = if prefill == Some(i) { 330.0 } else { 8.0 };
             vt[i] += x.charge(class[i], prefill == Some(i), ms);
