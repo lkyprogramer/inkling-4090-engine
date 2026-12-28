@@ -23,8 +23,8 @@ pub(super) struct Lazy {
     pub(super) last: usize,
     /// Verifies recorded so far ([`Unmade`]).
     pub(super) nth: u64,
-    /// The parts of the last merged verify: first row, rows, PLE token history before them.
-    pub(super) parts: Vec<(usize, usize, Option<Vec<i64>>)>,
+    /// The last merged verify in share order. Empty and already committed shares have no part.
+    parts: [Option<VerifiedPart>; SEGS_MAX],
     /// Set while a lazy launch's kernels are launched or captured: conversations in the table.
     pub(super) run: Option<u32>,
     /// Keyed by (rows, 0 for [`Session::settle`]; the record written, or settled; conversations).
@@ -48,6 +48,23 @@ pub(super) struct Unmade {
 pub struct Share<'a> {
     pub slot: Option<&'a mut StateSlot>,
     pub tokens: &'a [u32],
+}
+
+/// The address goes with the state across exchanges. Reusing it for another run or
+/// overwriting the launch's taps invalidates the old share, even at the same position.
+#[derive(Clone, Copy)]
+struct ShareState {
+    base: u64,
+    run: RunId,
+    launch: u64,
+    pos: u32,
+}
+
+struct VerifiedPart {
+    state: ShareState,
+    row: usize,
+    tokens: Vec<u32>,
+    before: Vec<i64>,
 }
 
 /// KV-3: the inputs of the recurrent updates of a verify's rows, per GDN visit and per PLE visit in plan order.
@@ -113,7 +130,7 @@ impl Lazy {
             rec: [rec()?, rec()?],
             last: 0,
             nth: 0,
-            parts: Vec::new(),
+            parts: Default::default(),
             run: None,
             execs: Vec::new(),
             history: Vec::new(),
@@ -144,34 +161,24 @@ pub(super) struct LazyVisit<'a> {
     pub(super) ple: Option<(&'a mut DeviceBuffer<f32>, &'a DeviceBuffer<f32>)>,
 }
 
-// Even an empty history belongs to exactly one successful commit.
-fn commit_part(part: &mut (usize, usize, Option<Vec<i64>>), txn: &mut StateTxn, tokens: usize, accepted: usize) -> Result<(usize, Commit, Vec<i64>)> {
-    let (row, rows, before) = part;
-    if *rows != tokens || accepted >= tokens || before.is_none() {
-        return Err(bad(format!("invalid or repeated commit of {accepted} drafts: {tokens} tokens, {rows} verified")));
+// Check the complete proposal, including rejected drafts, before consuming the step or its history.
+fn commit_part(parts: &mut [Option<VerifiedPart>], i: usize, state: ShareState, txn: &mut StateTxn, tokens: &[u32], accepted: usize) -> Result<(usize, Commit, Vec<i64>)> {
+    let part = parts.get_mut(i).and_then(Option::as_mut).ok_or_else(|| bad(format!("no uncommitted share {i} in the last merged verify")))?;
+    let old = part.state;
+    if old.base != state.base || !old.run.is(state.run) || old.launch != state.launch {
+        return Err(bad(format!("share {i} belongs to another state or launch")));
+    }
+    if part.tokens != tokens || accepted >= tokens.len() {
+        return Err(bad(format!("invalid proposal or acceptance of {accepted} drafts for share {i} ({} verified rows)", part.tokens.len())));
+    }
+    let step = astral_kvcache::Step { start: u64::from(old.pos), rows: tokens.len() as u64 };
+    if txn.open_step() != Some(step) || u64::from(state.pos) != step.start + step.rows {
+        return Err(bad(format!("share {i} no longer has its verified step")));
     }
     let commit = txn.commit(accepted as u64).map_err(txn_err)?;
-    Ok((*row, commit, before.take().ok_or_else(|| bad("share already committed".into()))?))
-}
-
-#[cfg(test)]
-#[test]
-fn failed_share_commit_preserves_history_for_retry() {
-    let mut part = (3, 3, Some(vec![7, 8]));
-    let mut txn = StateTxn::new(16);
-    let mut direct = txn.clone();
-    direct.begin(2).unwrap();
-    let mut original = part.clone();
-    assert!(commit_part(&mut part, &mut txn, 3, 1).is_err());
-    txn.begin(2).unwrap();
-    assert!(commit_part(&mut part, &mut txn, 2, 1).is_err());
-    assert!(commit_part(&mut part, &mut txn, 3, 3).is_err());
-    assert_eq!(part, original);
-    assert_eq!(commit_part(&mut part, &mut txn, 3, 1).unwrap(), commit_part(&mut original, &mut direct, 3, 1).unwrap());
-    txn.begin(2).unwrap();
-    assert!(commit_part(&mut part, &mut txn, 3, 1).is_err());
-    assert_eq!(txn.committed(), 2);
-    assert!(txn.open_step().is_some());
+    let result = (part.row, commit, std::mem::take(&mut part.before));
+    parts[i] = None;
+    Ok(result)
 }
 
 impl Session {
@@ -183,6 +190,11 @@ impl Session {
     /// KV-3: the address the state's buffers are offsets from.
     pub(super) fn state_base(&self) -> u64 {
         self.mem.as_ref().map_or(0, |m| m.range.base())
+    }
+
+    fn share_state(&self, slot: Option<&StateSlot>) -> ShareState {
+        let (base, run, pos) = slot.map_or_else(|| (self.state_base(), self.run, self.pos), |s| (s.mem.range.base(), s.run, s.pos));
+        ShareState { base, run, launch: self.taps_nth, pos }
     }
 
     /// KV-3: [`Session::verify_launch`] without a snapshot: the kept rows of the step before update the state first, the step's own do not.
@@ -411,6 +423,32 @@ impl Session {
     /// digits from the one it has alone: some kernels are chosen by the number of rows. Every state that lacks updates of the last verify
     /// must be among the shares or settled before. After a failure the states of all shares are undefined ([`Session::reset`] each).
     pub fn verify_shares(&mut self, shares: &mut [Share<'_>]) -> Result<usize> {
+        let result = self.verify_shares_with(shares, false);
+        self.finish_share_verify(result)
+    }
+
+    /// [`Session::verify_shares`] and [`Session::choices`] for all its rows. The GPU copy shares the verify's wait.
+    /// This returns owned choices in share order, leaving the logits and any requested sampling candidates available.
+    pub fn verify_shares_greedy(&mut self, shares: &mut [Share<'_>]) -> Result<Vec<u32>> {
+        let result = self.verify_shares_with(shares, self.gpu_greedy).and_then(|rows| {
+            if !self.gpu_greedy {
+                return self.greedy_rows(rows);
+            }
+            Ok(self.pin.choice.as_slice()[..rows].iter().map(|&c| c as u32).collect())
+        });
+        self.finish_share_verify(result)
+    }
+
+    fn finish_share_verify<T>(&mut self, result: Result<T>) -> Result<T> {
+        // A failure before selection leaves the request pending, one after it can leave a result marked ready.
+        if result.is_err() {
+            self.s.cand_ask = None;
+            self.drop_cands();
+        }
+        result
+    }
+
+    fn verify_shares_with(&mut self, shares: &mut [Share<'_>], greedy: bool) -> Result<usize> {
         self.share_reads.fill((0, 0.0, 0.0));
         self.usable()?;
         let rows: usize = shares.iter().map(|s| s.tokens.len()).sum();
@@ -439,7 +477,8 @@ impl Session {
         self.taps_nth += 1;
         let segs = shares.iter().map(|s| self.seg(s.slot.as_deref(), s.tokens.len() as u32)).collect::<Result<Vec<_>>>()?;
         // The inputs of all rows; each conversation's PLE history moves with its own tokens.
-        let (mut emb, mut ple, mut parts, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut emb, mut ple, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        let mut parts: [Option<VerifiedPart>; SEGS_MAX] = Default::default();
         let mut r0 = 0;
         for (index, s) in shares.iter().enumerate() {
             let before = s.slot.as_ref().map_or(&self.ple_history, |l| &l.ple_history);
@@ -450,10 +489,10 @@ impl Session {
                 emb.extend_from_slice(&st.emb);
                 ple.extend_from_slice(st.ple.as_deref().unwrap_or_default());
                 after.push(st.hist_out);
+                parts[index] = Some(VerifiedPart { state: self.share_state(s.slot.as_deref()), row: r0, tokens: st.tokens, before: st.hist_in });
             } else {
                 after.push(before.clone());
             }
-            parts.push((r0, t, Some(before.clone())));
             r0 += t;
         }
         self.drop_cands();
@@ -472,20 +511,11 @@ impl Session {
             *pos += tokens.len() as u32;
             (*history, *unmade) = (hist, Unmade::default());
         }
-        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
-        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
-        if !ple.is_empty() {
-            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(&ple);
-            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
-        }
-        let tab = rows_table(&segs)?;
-        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
-        let write = 1 - z.last;
-        self.run_lazy((rows, write, SEGS_MAX as u32))?;
-        self.cands_ahead(rows)?;
+        let write = 1 - self.lazy.as_ref().ok_or_else(no_lazy)?.last;
+        let queued = self.enqueue_share_rows(&emb, &ple, &segs, rows, write, greedy);
+        // Even a failed enqueue can leave the stream using the pinned inputs, candidates or choices.
         self.stream.synchronize()?;
+        queued?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         (z.last, z.nth, z.parts) = (write, z.nth + 1, parts);
         self.poisoned = false;
@@ -493,17 +523,19 @@ impl Session {
     }
 
     /// KV-3: [`Session::commit`] of the step share `i` of the last merged verify opened: its anchor and first `accepted` drafts stay.
+    /// Commit the latest round's shares once each, in any order, with the original index, state and complete token sequence.
+    /// Indices are reused each round. A retry from an older round with the same inputs cannot be distinguished from a new commit.
     pub fn commit_share(&mut self, i: usize, share: &mut Share<'_>, accepted: usize) -> Result<Commit> {
         self.usable()?;
+        let state = self.share_state(share.slot.as_deref());
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         let nth = z.nth;
-        let part = z.parts.get_mut(i).ok_or_else(|| bad(format!("no share {i} in the last merged verify")))?;
         let toks = share.tokens;
         let (txn, pos, hist, unmade, unfed) = match share.slot.as_deref_mut() {
             Some(l) => (&mut l.txn, &mut l.pos, &mut l.ple_history, &mut l.unmade, &mut l.unfed),
             None => (&mut self.txn, &mut self.pos, &mut self.ple_history, &mut self.unmade, &mut self.unfed),
         };
-        let (r0, c, history) = commit_part(part, txn, toks.len(), accepted)?;
+        let (r0, c, history) = commit_part(&mut z.parts, i, state, txn, toks, accepted)?;
         let n = accepted + 1;
         *hist = history;
         if let Some(p) = self.w.layers.iter().find_map(|l| l.ple.as_ref()) {
@@ -533,6 +565,26 @@ impl Session {
     /// KV-3: the greedy choices of the last verify's first `rows` rows ([`Session::verify_shares`]).
     pub fn choices(&mut self, rows: usize) -> Result<Vec<u32>> {
         self.greedy_rows(rows)
+    }
+
+    fn enqueue_share_rows(&mut self, emb: &[u16], ple: &[u8], segs: &[Seg], rows: usize, write: usize, greedy: bool) -> Result<()> {
+        let tab = rows_table(segs)?;
+        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(emb);
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
+        if !ple.is_empty() {
+            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(ple);
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
+        }
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
+        self.run_lazy((rows, write, SEGS_MAX as u32))?;
+        // Outside the captured graph, in the same order for graph replay and eager launches.
+        self.cands_ahead(rows)?;
+        if greedy {
+            self.enqueue_greedy_rows(rows)?;
+        }
+        Ok(())
     }
 
     /// KV-3: the kernels of `key` (see [`Lazy::execs`]) on the session's stream, from its graph when graphs are on.
@@ -604,5 +656,106 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    fn member() -> ShareState {
+        ShareState { base: 1024, run: RunId::of(1), launch: 23, pos: 10 }
+    }
+
+    fn open(start: u32, rows: usize) -> StateTxn {
+        let mut txn = StateTxn::new(u64::from(u32::MAX));
+        txn.advance(u64::from(start)).unwrap();
+        txn.begin(rows as u64 - 1).unwrap();
+        txn
+    }
+
+    #[test]
+    fn single_commit_and_rollback_leave_a_merged_step_open_for_retry() {
+        let old = member();
+        let state = ShareState { pos: old.pos + 3, ..old };
+        let tokens = [1, 2, 3];
+        let mut parts = [Some(VerifiedPart { state: old, row: 0, tokens: tokens.to_vec(), before: vec![7] })];
+        let mut txn = open(old.pos, tokens.len());
+        let mut single = txn.clone();
+        let mut cancelled = txn.clone();
+        assert!(single_txn(&mut txn, 0).and_then(|t| t.commit(2).map_err(txn_err)).is_err());
+        assert!(single_txn(&mut txn, 0).and_then(|t| t.rollback().map_err(txn_err)).is_err());
+        assert_eq!((txn.committed(), txn.open_step()), (single.committed(), single.open_step()));
+        assert_eq!(single_txn(&mut cancelled, tokens.len()).unwrap().rollback().unwrap(), txn.open_step().unwrap());
+        let expected = single_txn(&mut single, tokens.len()).unwrap().commit(2).unwrap();
+        assert_eq!(commit_part(&mut parts, 0, state, &mut txn, &tokens, 2).unwrap(), (0, expected, vec![7]));
+    }
+
+    #[test]
+    fn failed_share_commit_preserves_history_for_retry() {
+        let old = member();
+        let state = ShareState { pos: old.pos + 3, ..old };
+        let tokens = [1, 2, 3];
+        let mut parts = [Some(VerifiedPart { state: old, row: 3, tokens: tokens.to_vec(), before: vec![7, 8] })];
+        for mut wrong in [StateTxn::new(16), open(old.pos - 1, 3), open(old.pos, 2)] {
+            let before = (wrong.committed(), wrong.open_step());
+            assert!(commit_part(&mut parts, 0, state, &mut wrong, &tokens, 1).is_err());
+            assert_eq!((wrong.committed(), wrong.open_step()), before);
+        }
+        let mut txn = open(old.pos, 3);
+        let mut direct = txn.clone();
+        assert!(commit_part(&mut parts, 0, state, &mut txn, &tokens[..2], 1).is_err());
+        assert!(commit_part(&mut parts, 0, state, &mut txn, &tokens, 3).is_err());
+        assert_eq!(txn.open_step(), direct.open_step());
+        let mut duplicate = direct.clone();
+        assert_eq!(commit_part(&mut parts, 0, state, &mut txn, &tokens, 1).unwrap(), (3, direct.commit(1).unwrap(), vec![7, 8]));
+        assert!(commit_part(&mut parts, 0, state, &mut duplicate, &tokens, 1).is_err());
+        assert_eq!(duplicate.committed(), u64::from(old.pos));
+        assert!(duplicate.open_step().is_some());
+    }
+
+    #[test]
+    fn identical_proposals_stay_with_their_own_rows_and_history_in_reverse_commit_order() {
+        let a = member();
+        let b = ShareState { base: 2048, run: RunId::of(2), ..a };
+        let tokens = [10, 20, 30, 40];
+        let mut parts = [Some(VerifiedPart { state: a, row: 0, tokens: tokens.to_vec(), before: vec![4] }), None, Some(VerifiedPart { state: b, row: 4, tokens: tokens.to_vec(), before: vec![9] })];
+        let mut ta = open(a.pos, 4);
+        let mut tb = open(b.pos, 4);
+        let a = ShareState { pos: a.pos + 4, ..a };
+        let b = ShareState { pos: b.pos + 4, ..b };
+        for i in [0, 1, parts.len()] {
+            assert!(commit_part(&mut parts, i, b, &mut tb, &tokens, 1).is_err());
+        }
+        for wrong in [ShareState { base: a.base, ..b }, ShareState { run: a.run, ..b }, ShareState { launch: b.launch + 1, ..b }, ShareState { pos: b.pos - 1, ..b }] {
+            assert!(commit_part(&mut parts, 2, wrong, &mut tb, &tokens, 1).is_err());
+        }
+        for j in 0..tokens.len() {
+            let mut altered = tokens;
+            altered[j] += 1;
+            assert!(commit_part(&mut parts, 2, b, &mut tb, &altered, 1).is_err());
+        }
+        assert_eq!(tb.open_step(), ta.open_step());
+        let (row, c, history) = commit_part(&mut parts, 2, b, &mut tb, &tokens, 1).unwrap();
+        assert_eq!((row, c.committed, history), (4, 12, vec![9]));
+        let (row, c, history) = commit_part(&mut parts, 0, a, &mut ta, &tokens, 3).unwrap();
+        assert_eq!((row, c.committed, history), (0, 14, vec![4]));
+    }
+
+    #[test]
+    fn every_accepted_prefix_fits_the_verified_boundary_even_with_empty_history() {
+        for rows in 1..=ROWS_MAX {
+            let old = ShareState { pos: u32::MAX - rows as u32, ..member() };
+            let state = ShareState { pos: u32::MAX, ..old };
+            let tokens = vec![42; rows];
+            for accepted in 0..rows {
+                let mut txn = open(old.pos, rows);
+                let mut parts = [Some(VerifiedPart { state: old, row: 0, tokens: tokens.clone(), before: Vec::new() })];
+                let (_, c, history) = commit_part(&mut parts, 0, state, &mut txn, &tokens, accepted).unwrap();
+                assert_eq!(c.committed, u64::from(old.pos) + 1 + accepted as u64);
+                assert_eq!(c.discard_end, u64::from(u32::MAX));
+                assert!(history.is_empty() && txn.open_step().is_none() && parts[0].is_none());
+            }
+        }
     }
 }

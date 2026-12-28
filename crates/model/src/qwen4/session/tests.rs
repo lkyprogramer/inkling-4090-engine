@@ -3,6 +3,8 @@
 
 use super::{bf16_rows_q8_0, row_positions, SPARSE_ROWS};
 
+mod assets;
+
 fn bf16(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
 }

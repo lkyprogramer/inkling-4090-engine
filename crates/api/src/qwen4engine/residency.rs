@@ -1335,12 +1335,31 @@ pub(super) fn make_state(b: &mut Backend, run: &mut [Active], class: Class) -> R
     }
 }
 
+/// Pool bytes before the saturating subtraction. Moving a slot can still fail at execution time (for example, a full host tier).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Room {
+    pub(super) free: usize,
+    pub(super) lanes: usize,
+    pub(super) aside: usize,
+    pub(super) growth: usize,
+}
+
+impl Room {
+    pub(super) fn available(&self) -> usize {
+        (self.free + self.lanes + self.aside).saturating_sub(self.growth)
+    }
+}
+
 /// KV-2: pool bytes a request of the class can get now: the free ones and those of what [`space`] would move for it, except that a new
 /// background request moves no running one and not the [`firm`] conversation; less what the running ones on the device still take: rows
 /// to grow by, and the checkpoint of one that has none yet (it is made in the prefill). With `copied`, of the parked ones only those
 /// with a host copy; without the one named `own`.
 pub(super) fn room(b: &Backend, run: &[Active], class: Class, copied: bool, own: Option<Key<Lane>>) -> usize {
-    let Some(park) = b.park.as_ref() else { return 0 };
+    room_balance(b, run, class, copied, own).available()
+}
+
+pub(super) fn room_balance(b: &Backend, run: &[Active], class: Class, copied: bool, own: Option<Key<Lane>>) -> Room {
+    let Some(park) = b.park.as_ref() else { return Room::default() };
     let any = class == Class::Interactive;
     let last = firm(park, run, class);
     let lanes: usize = park.lanes.iter().filter(|&(k, _)| Some(k) != last && Some(k) != own && (!copied || park.copied(k))).map(|(_, l)| l.bytes()).sum();
@@ -1356,26 +1375,58 @@ pub(super) fn room(b: &Backend, run: &[Active], class: Class, copied: bool, own:
         Place::Host(_) | Place::Leaving(_) | Place::CopyFailed => 0,
     };
     let growth: usize = run.iter().map(takes).sum();
-    (b.s.pool_bytes().0 + lanes + run.iter().map(aside).sum::<usize>()).saturating_sub(growth)
+    Room { free: b.s.pool_bytes().0, lanes, aside: run.iter().map(aside).sum(), growth }
 }
 
 fn restore_rows(prompt: usize, h: &HostParked) -> usize {
     prompt.max(h.pos() as usize) + ROWS_AHEAD
 }
 
-enum Start {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
     Lane(Key<Lane>),
     Shared(Key<Shared>),
     Cold,
 }
 
+/// A fresh prompt, an entire old host history, or the additional bytes for an already resident lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Charge {
+    Prompt,
+    Restore,
+    Grow,
+}
+
+/// Rows requested before the pool applies its capacity cap, and the byte comparison that decides this candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StartCheck {
+    pub(super) charge: Charge,
+    pub(super) rows: usize,
+    pub(super) need: usize,
+    pub(super) available: usize,
+}
+
+impl StartCheck {
+    pub(super) fn fits(self) -> bool {
+        self.need <= self.available
+    }
+}
+
 /// Pick the longest usable hit before taking a lane or pinning a prefix. A host
 /// checkpoint can rewind only after the entire old answer has been mapped.
 fn start_plan(b: &Backend, run: &[Active], job: &Job, copied: bool) -> Option<(Start, Option<Key<Lane>>)> {
+    choose_start(b, run, job, copied, |_, _, _| {})
+}
+
+/// Visit only the candidates actually checked, with the hit length and the decisive charge. The online caller keeps no trace.
+/// When even the prompt does not fit, skip the shared scan and the full host sizing, as neither can improve on that bound.
+pub(super) fn choose_start(b: &Backend, run: &[Active], job: &Job, copied: bool, mut visit: impl FnMut(Start, usize, StartCheck)) -> Option<(Start, Option<Key<Lane>>)> {
     let park = b.park.as_ref()?;
     let available = room(b, run, job.class, copied, None);
-    let need = b.s.pool_need(job.prompt.len() + ROWS_AHEAD);
-    let fits = |h: &HostParked| need <= available && (h.pos() as usize <= job.prompt.len() || b.s.pool_need(restore_rows(job.prompt.len(), h)) <= available);
+    let rows = job.prompt.len() + ROWS_AHEAD;
+    let prompt = StartCheck { charge: Charge::Prompt, rows, need: b.s.pool_need(rows), available };
+    let fresh = prompt.fits();
+    visit(Start::Cold, 0, prompt);
     let mut skipped = None;
     let best = park
         .lanes
@@ -1385,26 +1436,33 @@ fn start_plan(b: &Backend, run: &[Active], job: &Job, copied: bool) -> Option<(S
             if hit == 0 {
                 return None;
             }
-            // A resident lane already owns its blocks. Exclude them from reclaimable room.
-            let usable = match &l.state {
-                Tier::Host(h) if !fits(h) => {
-                    skipped = skipped.max(Some((hit, k)));
-                    false
+            let check = match &l.state {
+                Tier::Host(h) if fresh && h.pos() as usize > job.prompt.len() => {
+                    let rows = restore_rows(job.prompt.len(), h);
+                    StartCheck { charge: Charge::Restore, rows, need: b.s.pool_need(rows), available }
                 }
-                Tier::Host(_) => true,
-                _ => need <= available || need.saturating_sub(l.bytes()) <= room(b, run, job.class, copied, Some(k)),
+                Tier::Host(_) => prompt,
+                // Do not count a resident lane's blocks both as owned and as reclaimable.
+                _ if !fresh => StartCheck { charge: Charge::Grow, rows, need: prompt.need.saturating_sub(l.bytes()), available: room(b, run, job.class, copied, Some(k)) },
+                _ => prompt,
             };
+            visit(Start::Lane(k), hit, check);
+            let usable = check.fits();
+            if !usable && !l.on_device() {
+                skipped = skipped.max(Some((hit, k)));
+            }
             usable.then_some((hit, k))
         })
         .max();
     let protect = skipped.map(|(_, k)| k);
     // Shared entries hold precisely their prefix, never a past answer.
-    if need <= available
-        && let Some((_, k)) = longest_prefix(park.prefixes(job.salt), &job.prompt).filter(|&(h, _)| best.is_none_or(|(n, _)| h > n))
-    {
-        return Some((Start::Shared(k), protect));
+    if fresh && let Some((hit, k)) = longest_prefix(park.prefixes(job.salt), &job.prompt) {
+        visit(Start::Shared(k), hit, prompt);
+        if best.is_none_or(|(n, _)| hit > n) {
+            return Some((Start::Shared(k), protect));
+        }
     }
-    best.map(|(_, k)| Start::Lane(k)).or_else(|| (need <= available).then_some(Start::Cold)).map(|plan| (plan, protect))
+    best.map(|(_, k)| Start::Lane(k)).or_else(|| fresh.then_some(Start::Cold)).map(|plan| (plan, protect))
 }
 
 /// Background requests wait for copies to be written between turns when needed.
