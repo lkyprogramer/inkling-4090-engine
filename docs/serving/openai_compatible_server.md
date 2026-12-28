@@ -215,6 +215,12 @@ The worker's `host_rows` array gives the number of host table reads, their total
 
 For concurrent sessions, `own_ms[1]` includes each full merged decode round experienced by that member. `merged_ms` isolates these full durations and is repeated for every participating member. Only `merged_part_ms` apportions each round by member rows. Sum the shares across all members of the same complete rounds to recover worker elapsed time. None of these fields measures CUDA kernel time.
 
+### Interactive decode during background prefill
+
+In multi-session Qwen4 serving, the worker can yield only between launches. A background prefill with at least 2,048 prompt tokens left and `--tmax` of at least 2,048 can briefly yield to interactive decoding. This applies for the first 384 ms after an interactive decoder starts, only if the next interactive turn is a decode. The scheduler still picks the least-served eligible decoder in the class. A queued interactive prefill cannot use this priority. A restored background request keeps its normal turn until the cache hit length is known.
+
+Each round is charged as usual. Once the interactive class leads by 384 ms of worker service, the next due background turn proceeds even when new decoders keep arriving. A round already under way runs to completion. This limits the extra service the class can borrow. It does not guarantee a maximum time between streamed events or preempt a running prefill.
+
 ### Output time limit
 
 `ASTRAL_MAX_REQUEST_SECONDS` starts at the first generated token received by the handler. On expiry the handler requests a halt even during worker silence or SSE backpressure. It allows up to 100 ms for cache accounting and returns `length` (Responses uses `incomplete` with `max_output_tokens`). A late worker completion cannot override the time limit. Stop-string handling allows up to one second for accounting, capped by the remaining output time. Missing acknowledgements count as zero cached tokens. GPU work may still be finishing. Each network write has its own timeout. A stalled client can receive the finish event later or lose the connection before delivery.
