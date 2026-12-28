@@ -3,6 +3,11 @@
 //! Reading the checkpoint: matrices in the formats the settings ask for, the experts' planes, and the weights of every layer.
 
 use super::*;
+use crate::qwen4::draft_ref::DraftSpec;
+use astral_loader::safetensors::StTensor;
+
+mod assets;
+pub use assets::inspect_assets;
 
 fn to_f32(dtype: &str, b: &[u8], name: &str) -> Result<Vec<f32>> {
     Ok(match dtype {
@@ -107,15 +112,17 @@ pub fn preflight_head(dir: &Path, draft: Option<&Path>) -> Result<()> {
     let head = head_kind()?;
     let ids = draft_vocab_ids()?;
     let vocab = Qwen4Spec::from_file(dir.join("config.json"))?.vocab as usize;
+    let spec = draft.map(DraftSpec::from_dir).transpose()?;
+    check_head_selection(head, ids.as_deref(), vocab, spec.as_ref())
+}
+
+fn check_head_selection(head: HeadKind, ids: Option<&[u32]>, vocab: usize, draft: Option<&DraftSpec>) -> Result<()> {
     let low = astral_core::settings::var("ASTRAL_Q4_DENSE_LOW").unwrap_or_default();
     let packed = astral_core::settings::var("ASTRAL_Q4_DENSE_Q6").as_deref() == Ok("1") && low.split(',').any(|g| g == "lm_head");
-    check_head_vocab(head, packed, ids.as_deref(), vocab, draft.is_some())?;
-    if let Some(path) = draft {
-        let config = std::fs::read(path.join("config.json"))?;
-        let value = serde_json::from_slice(&config).map_err(|e| bad(format!("draft config.json: {e}")))?;
-        let spec = crate::qwen4::draft_ref::DraftSpec::from_value(&value)?;
+    check_head_vocab(head, packed, ids, vocab, draft.is_some())?;
+    if let Some(spec) = draft {
         crate::qwen4::draft::validate_vocab(spec.vocab, vocab)?;
-        if let Some(&id) = ids.as_ref().and_then(|ids| ids.last())
+        if let Some(&id) = ids.and_then(|ids| ids.last())
             && id as usize >= spec.vocab
         {
             return Err(bad(format!("ASTRAL_Q4_DRAFT_VOCAB: largest id {id} outside draft vocabulary {}", spec.vocab)));
@@ -171,6 +178,13 @@ pub(super) enum HeadKind {
     Hybrid,
 }
 
+fn check_overlay(base: &StTensor, over: &StTensor) -> Result<()> {
+    if over.dtype != base.dtype || over.shape != base.shape {
+        return Err(bad(format!("overlay {}: {} {:?} where the checkpoint has {} {:?}", base.name, over.dtype, over.shape, base.dtype, base.shape)));
+    }
+    Ok(())
+}
+
 impl Load<'_> {
     pub(super) fn full(name: &str) -> String {
         if name == "lm_head.weight" || name.starts_with("mtp.") {
@@ -186,9 +200,7 @@ impl Load<'_> {
         if let Some(o) = self.overlay
             && let Some(v) = o.tensor(&full)
         {
-            if v.dtype != t.dtype || v.shape != t.shape {
-                return Err(bad(format!("overlay {full}: {} {:?} where the checkpoint has {} {:?}", v.dtype, v.shape, t.dtype, t.shape)));
-            }
+            check_overlay(t, v)?;
             self.overlaid.lock().map_err(|_| bad("overlay lock".into()))?.insert(full.clone());
             return Ok((v.dtype.clone(), v.shape.clone(), o.read(&full, 4 << 30)?));
         }
@@ -407,10 +419,7 @@ fn locate_with_overlay<'a>(set: &'a SafetensorsSet, overlay: Option<&'a Safetens
     if let Some(o) = overlay
         && let Some(ov_loc) = o.locate(&full)
     {
-        let (vt, bt) = (ov_loc.tensor(), base_loc.tensor());
-        if vt.dtype != bt.dtype || vt.shape != bt.shape {
-            return Err(bad(format!("overlay {full}: {} {:?} where the checkpoint has {} {:?}", vt.dtype, vt.shape, bt.dtype, bt.shape)));
-        }
+        check_overlay(base_loc.tensor(), ov_loc.tensor())?;
         overlaid.push(full);
         return Ok((o, ov_loc));
     }
@@ -764,6 +773,16 @@ pub struct Weights {
 }
 
 impl Weights {
+    pub(super) fn validate_shapes(s: &Qwen4Spec) -> Result<()> {
+        if s.eos.is_empty() {
+            return Err(bad("PLE requires a nonempty eos_token_id".into()));
+        }
+        if s.qsa.head_dim != astral_kernels::qwen4::Q4_HD || s.gdn.key_dim != 128 || s.gdn.value_dim != 128 || s.gdn.conv_kernel != 4 || s.qsa.index_kv_heads != 1 {
+            return Err(bad(format!("unsupported shapes: QSA head {} GDN {}x{} conv {} indexer kv heads {}", s.qsa.head_dim, s.gdn.key_dim, s.gdn.value_dim, s.gdn.conv_kernel, s.qsa.index_kv_heads)));
+        }
+        Ok(())
+    }
+
     /// Loads the release checkpoint in `dir`; `progress(layer)` after each layer.
     pub fn load(ctx: &Arc<Context>, dir: &Path, mut progress: impl FnMut(usize)) -> Result<Self> {
         let spec = Qwen4Spec::from_file(dir.join("config.json"))?;
@@ -771,9 +790,7 @@ impl Weights {
         let emb_loc = set.locate(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad(format!("no tensor {PREFIX}embed_tokens.weight")))?;
         let s = spec.clone();
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
-        if s.qsa.head_dim != astral_kernels::qwen4::Q4_HD || s.gdn.key_dim != 128 || s.gdn.value_dim != 128 || s.gdn.conv_kernel != 4 || s.qsa.index_kv_heads != 1 {
-            return Err(bad(format!("unsupported shapes: QSA head {} GDN {}x{} conv {} indexer kv heads {}", s.qsa.head_dim, s.gdn.key_dim, s.gdn.value_dim, s.gdn.conv_kernel, s.qsa.index_kv_heads)));
-        }
+        Self::validate_shapes(&s)?;
         // Q4-17a (default bf16): ASTRAL_Q4_DENSE=q8 loads the dense trunk matrices in Q8_0 (see Weights::dense).
         let dense_q8 = match astral_core::settings::var("ASTRAL_Q4_DENSE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("bf16") => false,
@@ -1010,6 +1027,26 @@ impl Weights {
 #[cfg(test)]
 mod head_tests {
     use super::*;
+
+    #[test]
+    fn ple_requires_an_eos_token_before_loading() {
+        let mut config = crate::qwen4::config::tests::release();
+        assert!(Weights::validate_shapes(&Qwen4Spec::from_value(&config).unwrap()).is_ok());
+        config["text_config"]["eos_token_id"] = serde_json::json!([]);
+        let err = Weights::validate_shapes(&Qwen4Spec::from_value(&config).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("eos_token_id"));
+    }
+
+    #[test]
+    fn hybrid_rows_must_fit_the_draft_even_when_the_target_is_larger() {
+        let d = DraftSpec::from_value(&crate::qwen4::draft_ref::tests::release_config()).unwrap();
+        let mut ids = (0..16).collect::<Vec<u32>>();
+        let valid = |ids: &[u32]| check_head_selection(HeadKind::Hybrid, Some(ids), d.vocab + 1, Some(&d));
+        ids[15] = d.vocab as u32 - 1;
+        assert!(valid(&ids).is_ok());
+        ids[15] += 1;
+        assert!(valid(&ids).is_err());
+    }
 
     #[test]
     fn validate_draft_rows_before_loading() {

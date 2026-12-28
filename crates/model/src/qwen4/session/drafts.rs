@@ -3,6 +3,24 @@
 //! The drafts a session proposes from: DFlash2 and the native MTP block.
 
 use super::*;
+use crate::qwen4::draft_ref::DraftSpec;
+
+/// The plan used at attachment and by offline preflight. Each feature must be produced
+/// exactly once and in FC column order, without changing any weight visit or state slot.
+pub(super) fn draft_plan(s: &Qwen4Spec, trunk: &ExecutionPlan, draft: &DraftSpec) -> Result<ExecutionPlan> {
+    let dt = draft.taps(TapStyle::NextAttnInput);
+    let plan = ExecutionPlan::trunk(s, Some(&dt)).map_err(bad)?;
+    let bare = |v: &Visit| Visit { tap: None, ..*v };
+    let visits = dt.tap_layer_ids();
+    let writes = plan.tap_writes(s.hidden as usize);
+    if plan.visits.iter().map(bare).ne(trunk.visits.iter().map(bare))
+        || writes.len() != visits.len()
+        || writes.iter().enumerate().any(|(i, w)| w.point != TapPoint::AttnInput || w.slot as usize != i || w.visit != visits[i])
+    {
+        return Err(bad("the draft's plan differs from the session's beyond one attention-input tap per feature".into()));
+    }
+    Ok(plan)
+}
 
 impl Session {
     /// Q4-13: loads the DFlash2 draft in `dir` (on the trunk plan, before the first token). From then
@@ -36,21 +54,8 @@ impl Session {
         if self.s.lmax < d.spec.block {
             return Err(bad(format!("lmax {} below the draft block {}", self.s.lmax, d.spec.block)));
         }
-        // The trunk plan with the draft's taps: the same visits and state slots as the session's, only
-        // the tap annotations are new (each an attention input, one per feature slot).
-        let dt = d.spec.taps(TapStyle::NextAttnInput);
-        let plan = ExecutionPlan::trunk(&self.w.spec, Some(&dt)).map_err(bad)?;
-        let bare = |v: &Visit| Visit { tap: None, ..*v };
-        let mut slots: Vec<u32> = plan.visits.iter().filter_map(|v| v.tap).map(|t| t.slot).collect();
-        slots.sort_unstable();
-        if plan.visits.len() != self.plan.visits.len()
-            || plan.visits.iter().zip(&self.plan.visits).any(|(a, b)| bare(a) != bare(b))
-            || plan.visits.iter().filter_map(|v| v.tap).any(|t| t.point != TapPoint::AttnInput)
-            || slots != (0..dt.config_layer_ids.len() as u32).collect::<Vec<u32>>()
-        {
-            return Err(bad("the draft's plan differs from the session's beyond one attention-input tap per feature".into()));
-        }
-        let stride = slots.len() * h;
+        let plan = draft_plan(&self.w.spec, &self.plan, &d.spec)?;
+        let stride = d.spec.target_layer_ids.len() * h;
         let cat = DeviceBuffer::zeroed(&self.ctx, self.s.tmax * stride)?;
         d.arena = scope.map(astral_gpu::BumpScope::finish).transpose()?;
         let bytes = d.weight_bytes + d.state_bytes + cat.bytes() as u64;

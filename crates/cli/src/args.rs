@@ -17,12 +17,20 @@ pub struct ArgParser<'a> {
     args: &'a [String],
     idx: usize,
     after_double_dash: bool,
+    reject_separate_options: bool,
     attached_value: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> ArgParser<'a> {
     pub fn new(args: &'a [String]) -> Self {
-        Self { args, idx: 0, after_double_dash: false, attached_value: None }
+        Self { args, idx: 0, after_double_dash: false, reject_separate_options: false, attached_value: None }
+    }
+
+    /// Require `--flag=--value` for values starting with `--` so a missing value
+    /// cannot swallow a later option or the end-of-options delimiter.
+    pub fn reject_separate_options(mut self, enabled: bool) -> Self {
+        self.reject_separate_options = enabled;
+        self
     }
 
     /// Returns the next positional argument or option name.
@@ -57,6 +65,9 @@ impl<'a> ArgParser<'a> {
         }
         if self.idx < self.args.len() {
             let val = self.args[self.idx].as_str();
+            if self.reject_separate_options && val.starts_with("--") {
+                return Err(format!("{flag} needs a value"));
+            }
             self.idx += 1;
             return Ok(val);
         }

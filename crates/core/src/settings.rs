@@ -6,6 +6,7 @@
 //! empty variable takes the preset's value away.
 
 use crate::{AstralError, Result};
+use std::collections::BTreeMap;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::fmt;
@@ -584,19 +585,24 @@ fn nearest(name: &str) -> Option<&'static str> {
 
 /// What is wrong with the variables `own` of the environment, alone or over `p`: names nothing reads, values they do not take, variables that do
 /// nothing without another one, paths the preset waits for.
-fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
+fn problems(own: &[(String, OsString)], p: Option<&Preset>, redact: bool) -> Vec<String> {
     let mut bad = Vec::new();
     let known = |n: &str| SETTINGS.binary_search_by_key(&n, |s| s.0).ok().map(|i| SETTINGS[i].1);
     let get = |n: &str| pick(own.iter().find(|o| o.0 == n).map(|o| o.1.clone()), n, p);
     for (n, _) in own {
         let Some(kind) = known(n) else {
-            bad.push(format!("{n}: nothing reads it{}", nearest(n).map_or(String::new(), |k| format!(" (did you mean {k}?)"))));
+            if redact {
+                bad.push("unknown ASTRAL_* setting".into());
+            } else {
+                bad.push(format!("{n}: nothing reads it{}", nearest(n).map_or(String::new(), |k| format!(" (did you mean {k}?)"))));
+            }
             continue;
         };
         // An empty one over a preset takes its value away; else its reader sees it.
         let Some(v) = get(n) else { continue };
         match v.to_str().map(|v| (v, takes(kind, v))) {
             Some((_, Ok(()))) => {}
+            Some((_, Err(want))) if redact => bad.push(format!("{n}: {want}")),
             Some((v, Err(want))) => bad.push(format!("{n}={v}: {want}")),
             None => bad.push(format!("{n}: not UTF-8")),
         }
@@ -627,8 +633,11 @@ fn own() -> Vec<(String, OsString)> {
 /// Checks the environment over the preset in use, all of it at once. What to report at the start: the preset, and what the environment
 /// changes in it.
 pub fn check() -> Result<String> {
-    let (own, p) = (own(), USED.get().copied());
-    let bad = problems(&own, p);
+    checked_startup(&own(), USED.get().copied(), false)
+}
+
+fn checked_startup(own: &[(String, OsString)], p: Option<&Preset>, redact: bool) -> Result<String> {
+    let bad = problems(own, p, redact);
     if !bad.is_empty() {
         return Err(AstralError::Invalid(format!("the environment's settings:\n  {}", bad.join("\n  "))));
     }
@@ -636,9 +645,49 @@ pub fn check() -> Result<String> {
     let changed: Vec<String> = own
         .iter()
         .filter(|(n, v)| !p.given.contains(&n.as_str()) && pick(None, n, Some(p)).as_ref() != Some(v))
-        .map(|(n, v)| if matches!(SETTINGS.binary_search_by_key(&n.as_str(), |s| s.0).map(|i| SETTINGS[i].1), Ok(File | Text)) { n.clone() } else { format!("{n}={}", v.to_string_lossy()) })
+        .map(|(n, v)| match SETTINGS.binary_search_by_key(&n.as_str(), |s| s.0).map(|i| SETTINGS[i].1) {
+            Ok(File | Text) => n.clone(),
+            Ok(Set) if redact => n.clone(),
+            _ => format!("{n}={}", v.to_string_lossy()),
+        })
         .collect();
     Ok(format!("preset {p}{}", if changed.is_empty() { String::new() } else { format!(", from the environment: {}", changed.join(" ")) }))
+}
+
+/// Validated inputs to the settings readers, before model- and device-dependent defaults.
+/// A removed preset value is null. Absent names have no value in either source.
+pub struct CheckedSettings {
+    pub startup: String,
+    pub values: BTreeMap<&'static str, Option<String>>,
+}
+
+/// Use the same environment snapshot, preset and validation as [`check`]. Only closed
+/// vocabularies and numbers may appear verbatim in an export or its diagnostics.
+pub fn check_for_export() -> Result<CheckedSettings> {
+    let (own, p) = (own(), USED.get().copied());
+    let startup = checked_startup(&own, p, true)?;
+    let mut values = BTreeMap::new();
+    for &(name, kind) in SETTINGS {
+        let supplied = own.iter().find(|o| o.0 == name).map(|o| o.1.clone());
+        let Some(v) = pick(supplied, name, p) else {
+            if pick(None, name, p).is_some() {
+                values.insert(name, None);
+            }
+            continue;
+        };
+        let v = v.to_str().expect("validated setting");
+        let safe = match kind {
+            Flag | Num(..) | Real(..) | One(_) => v,
+            Set => "1",
+            File => "<file>",
+            Text if v.is_empty() => "<empty>",
+            Text if matches!(name, "ASTRAL_Q4_DENSE_KEEP" | "ASTRAL_Q4_DENSE_LOW") && v.split(',').all(|s| matches!(s, "lm_head" | "gdn" | "qsa" | "shared" | "ple")) => v,
+            Text if name == "ASTRAL_Q4_DRAFT_NB" && v.parse::<usize>().is_ok() => v,
+            Text => "<redacted>",
+        };
+        values.insert(name, Some(safe.to_owned()));
+    }
+    Ok(CheckedSettings { startup, values })
 }
 
 #[cfg(test)]
@@ -649,6 +698,10 @@ mod tests {
 
     fn env(v: &[(&str, &str)]) -> Vec<(String, OsString)> {
         v.iter().map(|(n, v)| (n.to_string(), OsString::from(v))).collect()
+    }
+
+    fn problems(own: &[(String, OsString)], p: Option<&Preset>) -> Vec<String> {
+        super::problems(own, p, false)
     }
 
     fn sources(dir: &Path, f: &mut dyn FnMut(&Path, &str)) {

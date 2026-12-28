@@ -787,7 +787,7 @@ pub struct Session {
     txn: StateTxn,
     /// Allocated by the first [`Session::verify`] (plain sessions do not pay for it).
     snap: Option<Snapshot>,
-    /// The open step's tokens (anchor, drafts).
+    /// A single verify's anchor and drafts. Merged verifies keep their tokens in each share.
     pending: Vec<u32>,
     /// Set while a launch or a restore runs; still set after one failed part-way.
     poisoned: bool,
@@ -831,6 +831,15 @@ pub struct Session {
     taps_nth: u64,
     dlazy: bool,
     row_maps: Option<RowMaps>,
+}
+
+// Both single-verify paths save every row in pending before a step can be closed.
+// A merged step must stay open for commit_share, even on the session's own state.
+fn single_txn(txn: &mut StateTxn, pending_rows: usize) -> Result<&mut StateTxn> {
+    if txn.open_step().is_some_and(|step| step.rows != pending_rows as u64) {
+        return Err(bad("a merged step must be committed with commit_share".into()));
+    }
+    Ok(txn)
 }
 
 impl Session {
@@ -1494,11 +1503,12 @@ impl Session {
         Ok(t)
     }
 
-    /// Keeps the open step's anchor and its first `accepted` drafts: restores the snapshot and replays
+    /// Keeps a single verify's anchor and its first `accepted` drafts: restores the snapshot and replays
     /// them unless all were accepted. The boundary moves to `start + accepted + 1`.
+    /// A merged step stays open for [`Session::commit_share`].
     pub fn commit(&mut self, accepted: usize) -> Result<Commit> {
         self.usable()?;
-        let c = self.txn.commit(accepted as u64).map_err(txn_err)?;
+        let c = single_txn(&mut self.txn, self.pending.len())?.commit(accepted as u64).map_err(txn_err)?;
         let toks = std::mem::take(&mut self.pending);
         let n = (c.committed - c.committed_before) as usize;
         if self.lazy.as_ref().is_some_and(|z| z.open) {
@@ -1599,10 +1609,11 @@ impl Session {
         Ok(())
     }
 
-    /// Drops the open step: the state returns to the snapshot, the boundary stays.
+    /// Drops a single verify's step: the state returns to the snapshot, the boundary stays.
+    /// A merged step stays open for [`Session::commit_share`].
     pub fn rollback(&mut self) -> Result<()> {
         self.usable()?;
-        let s = self.txn.rollback().map_err(txn_err)?;
+        let s = single_txn(&mut self.txn, self.pending.len())?.rollback().map_err(txn_err)?;
         self.pending.clear();
         if self.lazy.as_ref().is_some_and(|z| z.open) {
             return self.keep_rows(s.start, &[]);

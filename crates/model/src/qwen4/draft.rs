@@ -19,6 +19,7 @@
 //! never race a kernel.
 
 use super::draft_ref::DraftSpec;
+use super::draft_weights::MAX_TENSOR_BYTES;
 use super::hostpark::{Extent, HostStore};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, Event, PinnedBuffer, Stream};
@@ -27,8 +28,8 @@ use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
 use astral_kernels::qwen4::Qwen4Ops;
 use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff, DRAFT_WORDS, DRAWN_WORDS, ROWS_MAX};
 use astral_kernels::KernelRegistry;
+use astral_loader::safetensors::StTensor;
 use astral_loader::safetensors_set::SafetensorsSet;
-use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -245,6 +246,45 @@ fn bf16_f32(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect()
 }
 
+/// Ring geometry used both before opening a device and by the draft allocator.
+pub(super) fn draft_ring(s: &DraftSpec, target_hidden: usize, lm_rows: usize, tmax: usize) -> Result<(usize, usize)> {
+    let (h, hd) = (s.hidden, s.head_dim);
+    if hd != HEAD_DIM as usize || s.conv_kernel != 2 || s.conv_group != 16 || s.top_k != DF2_TOPK as usize || !h.is_multiple_of(32) || s.block < 2 {
+        return Err(bad(format!("unsupported shape: head_dim {hd}, conv {} x group {}, top-k {}, hidden {h}, block {}", s.conv_kernel, s.conv_group, s.top_k, s.block)));
+    }
+    validate_vocab(s.vocab, lm_rows)?;
+    if target_hidden != h {
+        return Err(bad(format!("target width {target_hidden} differs from the draft width {h}")));
+    }
+    // The ring holds a whole window plus the block, and one whole context write.
+    let overflow = || bad("draft ring size overflow".into());
+    let rows = s.window.checked_add(s.block).ok_or_else(overflow)?.max(tmax);
+    u32::try_from(rows).map_err(|_| overflow())?;
+    let elems = rows.checked_mul(s.kv_heads).and_then(|n| n.checked_mul(hd)).ok_or_else(overflow)?;
+    Ok((rows, elems))
+}
+
+/// The ring check covers hidden width and head size. The MLP's down projection also
+/// needs an input width accepted by the selected GEMV upload format.
+pub(super) fn draft_format(s: &DraftSpec) -> Result<&'static str> {
+    let dense = match astral_core::settings::var("ASTRAL_Q4_DRAFT").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("bf16") => "bf16",
+        Ok("q8") => "q8",
+        Ok("q6") => "q6",
+        _ => return Err(bad("ASTRAL_Q4_DRAFT: want bf16, q8 or q6".into())),
+    };
+    check_down_width(dense, s.inter)?;
+    Ok(dense)
+}
+
+fn check_down_width(dense: &str, inter: usize) -> Result<()> {
+    let multiple = if dense == "bf16" { 4 } else { 32 };
+    if !inter.is_multiple_of(multiple) {
+        return Err(bad(format!("{dense} needs an intermediate size divisible by {multiple}, got {inter}")));
+    }
+    Ok(())
+}
+
 impl GpuDraft {
     /// Loads the draft checkpoint in `dir` (`config.json`, `model.safetensors`; every tensor BF16
     /// with the shape the configuration implies, nothing else present) for a target of hidden size
@@ -253,55 +293,35 @@ impl GpuDraft {
     /// `embed` gives the target's raw embedding row of a token (the mask rows). `reg` holds the kernel modules (the
     /// target's: Q4-17f, one copy on the device).
     pub fn open(ctx: &Arc<Context>, reg: &KernelRegistry, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, own_ring: bool, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
-        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?).map_err(|e| bad(format!("config.json: {e}")))?;
-        let s = DraftSpec::from_value(&v)?;
-        let (h, hd, kvw, qw) = (s.hidden, s.head_dim, s.kv_heads * s.head_dim, s.heads * s.head_dim);
-        // What the kernels are written for: 128-wide heads, a two-tap convolution over groups of 16,
-        // 16 candidates per row.
-        if hd != HEAD_DIM as usize || s.conv_kernel != 2 || s.conv_group != 16 || s.top_k != DF2_TOPK as usize || !h.is_multiple_of(32) || s.block < 2 {
-            return Err(bad(format!("unsupported shape: head_dim {hd}, conv {} x group {}, top-k {}, hidden {h}, block {}", s.conv_kernel, s.conv_group, s.top_k, s.block)));
-        }
-        validate_vocab(s.vocab, lm_rows as usize)?;
+        let s = DraftSpec::from_dir(dir)?;
+        let (ring, ring_elems) = draft_ring(&s, target_hidden, lm_rows as usize, tmax)?;
+        let (h, kvw, qw) = (s.hidden, s.kv_heads * s.head_dim, s.heads * s.head_dim);
         // Q4-17d (default bf16): ASTRAL_Q4_DRAFT=q8 loads the draft's matrices in Q8_0, each row quantised from its
         // BF16 values as the trunk's dense Q8_0 (astral_quant::quantize_bf16_q8_0_planes). Norms, convolution bases and the
         // selector codebooks stay as released. The target verifies every proposal, so only the acceptance can change.
         // q6: values of at most 31 packed in six bits, on tensor cores in proposals.
-        let (q8, q6) = match astral_core::settings::var("ASTRAL_Q4_DRAFT").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("bf16") => (false, false),
-            Ok("q8") => (true, false),
-            Ok("q6") => (false, true),
-            v => return Err(bad(format!("ASTRAL_Q4_DRAFT={v:?}: want bf16, q8 or q6"))),
-        };
+        let dense = draft_format(&s)?;
         let floor = match astral_core::settings::var("ASTRAL_Q4_DRAFT_FLOOR").as_deref() {
             Err(_) => None,
             Ok(v) => Some(v.parse::<f32>().ok().filter(|f| *f > 0.0 && *f < 1.0).ok_or_else(|| bad(format!("ASTRAL_Q4_DRAFT_FLOOR={v} (0 < f < 1)")))?),
         };
         let set = SafetensorsSet::open(dir)?;
-        let taps = s.target_layer_ids.len();
-        let expected = 15 * s.layers + 6;
-        if set.len() != expected {
-            return Err(bad(format!("{} tensors, expected {expected}", set.len())));
-        }
-        let raw = |name: &str, shape: &[usize]| -> Result<Vec<u8>> {
-            let t = set.tensor(name).ok_or_else(|| bad(format!("no tensor {name}")))?;
-            if t.dtype != "BF16" || t.shape.iter().map(|&x| x as usize).ne(shape.iter().copied()) {
-                return Err(bad(format!("{name}: {} {:?}, expected BF16 {shape:?}", t.dtype, t.shape)));
-            }
-            set.read(name, 1 << 30)
-        };
+        let w = s.weights(&set, target_hidden)?;
+        let raw = |t: &StTensor| set.read(&t.name, MAX_TENSOR_BYTES);
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let mut weight_bytes = 0u64;
-        let mut mat = |names: &[(String, usize)], k: usize| -> Result<GemvMatrix> {
+        let mut mat = |stack: &[&StTensor]| -> Result<GemvMatrix> {
             let mut b = Vec::new();
             let mut n = 0usize;
-            for (name, rows) in names {
-                b.extend(raw(name, &[*rows, k])?);
-                n += rows;
+            let k = stack[0].shape[1] as usize;
+            for t in stack {
+                b.extend(raw(t)?);
+                n += t.shape[0] as usize;
             }
-            let m = if q8 {
+            let m = if dense == "q8" {
                 let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 127, threads)?;
                 GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
-            } else if q6 {
+            } else if dense == "q6" {
                 let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 31, threads)?;
                 let packed = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads)?;
                 GemvMatrix::upload_q6(ctx, n as u32, k as u32, &packed, &sc)?
@@ -311,52 +331,48 @@ impl GpuDraft {
             weight_bytes += m.bytes() as u64;
             Ok(m)
         };
-        let vecf = |name: &str, shape: &[usize]| -> Result<DeviceBuffer<f32>> { DeviceBuffer::from_slice(ctx, &bf16_f32(&raw(name, shape)?)) };
+        let vecf = |t: &StTensor| -> Result<DeviceBuffer<f32>> { DeviceBuffer::from_slice(ctx, &bf16_f32(&raw(t)?)) };
         let g = 2 * s.conv_kernel * (h / s.conv_group);
         let mut layers = Vec::with_capacity(s.layers);
-        for i in 0..s.layers {
-            let p = |n: &str| format!("layers.{i}.{n}");
-            let (q, k, vv) = (p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight"));
+        for l in &w.layers {
             layers.push(Layer {
-                wqkv: mat(&[(q, qw), (k.clone(), kvw), (vv.clone(), kvw)], h)?,
-                wkv: mat(&[(k, kvw), (vv, kvw)], h)?,
-                wo: mat(&[(p("self_attn.o_proj.weight"), h)], qw)?,
-                wgu: mat(&[(p("mlp.gate_proj.weight"), s.inter), (p("mlp.up_proj.weight"), s.inter)], h)?,
-                wdown: mat(&[(p("mlp.down_proj.weight"), h)], s.inter)?,
-                aproj: mat(&[(p("attention_conv.kernel_projection.weight"), g)], h)?,
-                mproj: mat(&[(p("mlp_conv.kernel_projection.weight"), g)], h)?,
-                abase: vecf(&p("attention_conv.base_kernel"), &[2, s.conv_kernel, h])?,
-                mbase: vecf(&p("mlp_conv.base_kernel"), &[2, s.conv_kernel, h])?,
-                in_ln: vecf(&p("input_layernorm.weight"), &[h])?,
-                post_ln: vecf(&p("post_attention_layernorm.weight"), &[h])?,
-                q_norm: vecf(&p("self_attn.q_norm.weight"), &[hd])?,
-                k_norm: vecf(&p("self_attn.k_norm.weight"), &[hd])?,
+                wqkv: mat(&[l.q, l.k, l.v])?,
+                wkv: mat(&[l.k, l.v])?,
+                wo: mat(&[l.o])?,
+                wgu: mat(&[l.gate, l.up])?,
+                wdown: mat(&[l.down])?,
+                aproj: mat(&[l.aproj])?,
+                mproj: mat(&[l.mproj])?,
+                abase: vecf(l.abase)?,
+                mbase: vecf(l.mbase)?,
+                in_ln: vecf(l.in_ln)?,
+                post_ln: vecf(l.post_ln)?,
+                q_norm: vecf(l.q_norm)?,
+                k_norm: vecf(l.k_norm)?,
             });
         }
-        let fc = mat(&[("fc.weight".into(), h)], taps * target_hidden)?;
-        let sel = mat(&[("candidate_selector.hidden_projection.weight".into(), s.selector_rank)], h)?;
-        let book = |name: &str| -> Result<DeviceBuffer<u16>> {
-            let b = raw(name, &[s.vocab, s.selector_rank])?;
+        let fc = mat(&[w.fc])?;
+        let sel = mat(&[w.sel])?;
+        let book = |t: &StTensor| -> Result<DeviceBuffer<u16>> {
+            let b = raw(t)?;
             DeviceBuffer::from_slice(ctx, &b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<u16>>())
         };
-        let (pred, succ) = (book("candidate_selector.predecessor_codebook")?, book("candidate_selector.successor_codebook")?);
-        let hidden_norm = vecf("hidden_norm.weight", &[h])?;
-        let norm = vecf("norm.weight", &[h])?;
+        let (pred, succ) = (book(w.pred)?, book(w.succ)?);
+        let hidden_norm = vecf(w.hidden_norm)?;
+        let norm = vecf(w.norm)?;
         weight_bytes += (pred.bytes() + succ.bytes() + hidden_norm.bytes() + norm.bytes()) as u64;
         weight_bytes += layers.iter().map(|l| [&l.abase, &l.mbase, &l.in_ln, &l.post_ln, &l.q_norm, &l.k_norm].iter().map(|b| b.bytes() as u64).sum::<u64>()).sum::<u64>();
         let mask_row = embed(s.mask_token)?;
-        if mask_row.len() != h || target_hidden != h {
+        if mask_row.len() != h {
             return Err(bad(format!("target width {target_hidden} / mask row {} differ from the draft width {h}", mask_row.len())));
         }
-        // The ring holds a row's whole window plus the block, and one whole context write.
-        let ring = (s.window + s.block).max(tmax);
         let (nb, nd) = (s.block, s.block - 1);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let parts = nd * (DF2_PARTS * DF2_TOPK) as usize;
         let q4 = Qwen4Ops::new(reg)?;
         let mut me = Self {
-            kc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
-            vc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring * kvw)).collect::<Result<_>>()?,
+            kc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring_elems)).collect::<Result<_>>()?,
+            vc: (0..if own_ring { s.layers } else { 0 }).map(|_| z(ring_elems)).collect::<Result<_>>()?,
             ring: ring as u32,
             tmax,
             ctx_raw: z(tmax * h)?,
@@ -410,13 +426,7 @@ impl GpuDraft {
             arena: None,
             target_hidden,
             weight_bytes,
-            dense: if q6 {
-                "q6"
-            } else if q8 {
-                "q8"
-            } else {
-                "bf16"
-            },
+            dense,
             layers,
             fc,
             hidden_norm,
@@ -1074,6 +1084,15 @@ pub(super) fn validate_vocab(vocab: usize, lm_rows: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_down_projection_matches_upload_alignment() {
+        for dense in ["bf16", "q8", "q6"] {
+            assert!(super::check_down_width(dense, 6144).is_ok());
+            assert!(super::check_down_width(dense, 6145).is_err());
+            assert_eq!(super::check_down_width(dense, 6148).is_ok(), dense == "bf16");
+        }
+    }
+
     /// Values of at most 31, the largest of each block at 31, each product with the scale within half a step (and the scale's f16 rounding).
     #[test]
     fn q8_rows_become_six_bit_rows() {
