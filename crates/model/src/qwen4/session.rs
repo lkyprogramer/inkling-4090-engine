@@ -1171,7 +1171,7 @@ impl Session {
         if w.q6_max > 0 {
             ops.gemv.reserve_q6_stream(&stream)?;
         }
-        let lazy = Lazy::from_env(lazy::LazyInit { ctx, reg: &reg, sp: &w.spec, plan: &plan, s: &sc, capacity, kv8, looped: lw.is_some() })?;
+        let lazy = Lazy::from_env(ctx, &reg, &w.spec, &plan, &sc, capacity, kv8, lw.is_some())?;
         let mut runs = Runs::default();
         let run = runs.start();
         Ok(Self {

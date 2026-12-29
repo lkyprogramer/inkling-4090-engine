@@ -88,21 +88,10 @@ impl LazyGdn {
     }
 }
 
-pub(super) struct LazyInit<'a> {
-    pub(super) ctx: &'a Arc<Context>,
-    pub(super) reg: &'a KernelRegistry,
-    pub(super) sp: &'a Qwen4Spec,
-    pub(super) plan: &'a ExecutionPlan,
-    pub(super) s: &'a Scratch,
-    pub(super) capacity: u32,
-    pub(super) kv8: bool,
-    pub(super) looped: bool,
-}
-
 impl Lazy {
     /// None without `ASTRAL_Q4_LAZY=1`.
-    pub(super) fn from_env(cfg: LazyInit<'_>) -> Result<Option<Self>> {
-        let LazyInit { ctx, reg, sp, plan, s, capacity, kv8, looped } = cfg;
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_env(ctx: &Arc<Context>, reg: &KernelRegistry, sp: &Qwen4Spec, plan: &ExecutionPlan, s: &Scratch, capacity: u32, kv8: bool, looped: bool) -> Result<Option<Self>> {
         let on = |k: &str| match astral_core::settings::var(k).as_deref() {
             Err(_) | Ok("0") => Ok(false),
             Ok("1") => Ok(true),

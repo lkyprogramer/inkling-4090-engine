@@ -1188,8 +1188,8 @@ impl Session {
         Ok(Some(next))
     }
 
-    /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
-    /// (`config.json` with `mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
+    /// Enables speculative decoding with the draft in `dir`, a DFlash2 checkpoint (`config.json` with `dflash_config`) or the
+    /// native DSpark draft (`mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
     pub fn enable_spec(&mut self, dir: &std::path::Path, k: usize) -> Result<()> {
         validate_verify_attention(astral_core::settings::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
         let ctx = self.stream.context().clone();
@@ -1208,7 +1208,6 @@ impl Session {
         let mut sp = Spec::new(&ctx, dw, dops, k, self.s.tmax, self.capacity, c.n_slots(), c.kv_width(), c.dim, self.w.output.n as usize)?;
         if let Some(cfg) = df2_cfg {
             let df = crate::dflash2::Df2::load(&ctx, dir, cfg, &self.w, &self.ops, &sp.ops, k, self.s.tmax, sp.capacity)?;
-            eprintln!("dflash2 draft: {:.2} GB", df.bytes as f64 / 1e9);
             sp.df2 = Some(Box::new(df));
         }
         // Check the target writes of this draft, including any separately installed alternative.
@@ -1233,7 +1232,8 @@ impl Session {
             let f = astral_core::private::append(std::path::Path::new(&p)).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
             sp.log = Some(std::io::BufWriter::new(f));
         }
-        eprintln!("dspark draft: {:.2} GB, k = {k}", sp.w.bytes as f64 / 1e9);
+        let (kind, bytes) = sp.df2.as_ref().map_or(("dspark", sp.w.bytes), |df| ("dflash2", df.bytes));
+        eprintln!("{kind} draft: {:.2} GB, k = {k}", bytes as f64 / 1e9);
         self.spec = Some(Box::new(sp));
         self.spec_epoch += 1;
         Ok(())

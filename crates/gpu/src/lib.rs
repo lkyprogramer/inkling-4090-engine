@@ -77,11 +77,6 @@ fn error_name(code: sys::CUresult) -> String {
     format!("CUresult {code}")
 }
 
-/// Whether the CUDA driver can be loaded and initialised on this machine.
-pub fn is_available() -> bool {
-    sys::driver().is_ok()
-}
-
 /// CUDA driver API version as reported by `cuDriverGetVersion` (e.g. 13000).
 pub fn driver_version() -> Result<i32> {
     let d = drv()?;
@@ -99,13 +94,10 @@ pub mod attr {
     pub const MULTIPROCESSOR_COUNT: i32 = 16;
     pub const INTEGRATED: i32 = 18;
     pub const ECC_ENABLED: i32 = 32;
-    pub const PCI_BUS_ID: i32 = 33;
-    pub const PCI_DEVICE_ID: i32 = 34;
     pub const MEMORY_CLOCK_RATE_KHZ: i32 = 36;
     pub const GLOBAL_MEMORY_BUS_WIDTH: i32 = 37;
     pub const L2_CACHE_SIZE: i32 = 38;
     pub const MAX_THREADS_PER_MULTIPROCESSOR: i32 = 39;
-    pub const PCI_DOMAIN_ID: i32 = 50;
     pub const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
     pub const COMPUTE_CAPABILITY_MINOR: i32 = 76;
     pub const MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 81;
@@ -953,15 +945,6 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             return Err(AstralError::Invalid(format!("view of {t}-byte elements as {u}-byte ones")));
         }
         Ok(DeviceViewMut { ptr: self.ptr, len: self.len * t / u, _b: PhantomData })
-    }
-
-    /// [`DeviceBuffer::view_as_mut`], read only.
-    pub fn view_as<U: DeviceCopy>(&self) -> Result<DeviceView<'_, U>> {
-        let (t, u) = (size_of::<T>(), size_of::<U>());
-        if u == 0 || u > t {
-            return Err(AstralError::Invalid(format!("view of {t}-byte elements as {u}-byte ones")));
-        }
-        Ok(DeviceView { ptr: self.ptr, len: self.len * t / u, _b: PhantomData })
     }
 
     /// Two disjoint mutable views: `[0, mid)` and `[mid, len)`.

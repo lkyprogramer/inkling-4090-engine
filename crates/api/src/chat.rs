@@ -29,16 +29,6 @@ const INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Channels the official response template also maps to `content` (tokenizer_config.json).
 const CONTENT_EXTRA: [&str; 2] = ["<|content_tool_error|>", "<|content_invoke_tool_text|>"];
 
-/// Parameters for encoding one chat message frame into a token buffer.
-struct FrameParams<'a> {
-    role_ids: &'a [u32],
-    role_name: Option<&'a str>,
-    content_ids: &'a [u32],
-    body: &'a str,
-    counting: bool,
-    salt: u64,
-}
-
 fn parse_effort(effort: Option<&Value>) -> Result<f64, String> {
     let num = match effort {
         None | Some(Value::Null) => 0.9,
@@ -431,14 +421,15 @@ impl InklingChat {
         Ok(())
     }
 
-    fn push_frame(&self, out: &mut Vec<u32>, frame: FrameParams<'_>) -> Result<(), String> {
-        self.cap.check(out.len(), 0, frame.counting)?;
-        out.extend_from_slice(frame.role_ids);
-        if let Some(n) = frame.role_name {
-            self.dt(out, n, frame.counting, frame.salt)?;
+    #[allow(clippy::too_many_arguments)]
+    fn push_frame(&self, out: &mut Vec<u32>, role_ids: &[u32], role_name: Option<&str>, content_ids: &[u32], body: &str, counting: bool, salt: u64) -> Result<(), String> {
+        self.cap.check(out.len(), 0, counting)?;
+        out.extend_from_slice(role_ids);
+        if let Some(n) = role_name {
+            self.dt(out, n, counting, salt)?;
         }
-        out.extend_from_slice(frame.content_ids);
-        self.dt(out, frame.body, frame.counting, frame.salt)?;
+        out.extend_from_slice(content_ids);
+        self.dt(out, body, counting, salt)?;
         out.extend_from_slice(&self.static_ids.end_message);
         Ok(())
     }
@@ -545,24 +536,24 @@ impl InklingChat {
             let has_reasoning = truthy(m.get("reasoning_content")) || truthy(m.get("reasoning"));
             if assistant && has_reasoning {
                 let rc = str_of(m, "reasoning_content").or_else(|| str_of(m, "reasoning")).unwrap_or("");
-                self.push_frame(&mut out, FrameParams { role_ids, role_name, content_ids: &self.static_ids.content_thinking, body: rc, counting, salt })?;
+                self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_thinking, rc, counting, salt)?;
             }
             match m.get("content") {
                 Some(Value::String(c)) => {
                     if !c.is_empty() || !(assistant && (has_tools || has_reasoning)) {
-                        self.push_frame(&mut out, FrameParams { role_ids, role_name, content_ids: &self.static_ids.content_text, body: c, counting, salt })?;
+                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, c, counting, salt)?;
                     }
                 }
                 Some(Value::Array(parts)) => {
                     for p in parts {
                         match p {
-                            Value::String(s) => self.push_frame(&mut out, FrameParams { role_ids, role_name, content_ids: &self.static_ids.content_text, body: s, counting, salt })?,
+                            Value::String(s) => self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, s, counting, salt)?,
                             Value::Object(_) => {
                                 let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                                 match ty {
                                     "text" | "input_text" => {
                                         let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                                        self.push_frame(&mut out, FrameParams { role_ids, role_name, content_ids: &self.static_ids.content_text, body: t, counting, salt })?;
+                                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, t, counting, salt)?;
                                     }
                                     "image" | "input_image" | "image_url" => return Err("image input is not supported by this server yet".into()),
                                     "audio" | "input_audio" | "audio_url" => return Err("Inkling 2 does not accept audio input".into()),
