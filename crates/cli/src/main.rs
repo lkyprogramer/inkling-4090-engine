@@ -554,6 +554,7 @@ fn parse_serve_args(a: &[String]) -> std::result::Result<(astral_api::ServerConf
 
 fn cmd_serve(a: &[String]) -> std::result::Result<bool, CliError> {
     let (cfg, shutdown_timeout) = parse_serve_args(a)?;
+    eprintln!("astral: {}", settings::check()?);
     let shutdown_timeout = astral_api::resolve_shutdown_timeout(shutdown_timeout)?;
     let shutdown = astral_api::Shutdown::new();
     let _signals = install_shutdown_handler(shutdown.clone(), shutdown_timeout)?;
