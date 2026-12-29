@@ -181,6 +181,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_HC_MIX64", Flag),
     ("ASTRAL_Q4_HC_MIX_TC", Num(1, 64)),
     ("ASTRAL_Q4_HC_MMA", Fixed("1")),
+    ("ASTRAL_Q4_HC_PACK", Num(0, 2)),
     ("ASTRAL_Q4_HC_Q8", Flag),
     ("ASTRAL_Q4_HEAD", One(&["dense", "nvfp4", "hybrid"])),
     ("ASTRAL_Q4_HOST_PARK", Num(0, MIB)),

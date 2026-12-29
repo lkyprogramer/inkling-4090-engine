@@ -80,6 +80,7 @@ For tests, ablations and measurements. Not for serving.
 | `DENSE_LOW_MAX` |  | largest value of those groups (31: six bits) |
 | `DRAFT_NB` |  | proposals run only the first rows of a block |
 | `DRAFT_TAIL` |  | what is done with a proposal's later rows |
+| `HC_PACK` |  | the mixers' matrices of the layers in 12 bits a value: 1 packed (a quarter fewer bytes read a round), 2 the same rounded values in BF16, to compare |
 | `HC_Q8` |  | the mixers' down matrices in eight bits: a numeric change that was not taken |
 | `HOST_PARK_AHEAD` |  | every parked state is copied to the host at once |
 | `PROFILE` |  | numerics profile of the command-line session |

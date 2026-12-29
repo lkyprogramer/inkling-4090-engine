@@ -101,6 +101,7 @@ const GROUPS: [Group; 61] = [
     ("q4_iq_s8", q4_iq_s8_cases),
     ("q4_iq_lb", q4_iq_lb_cases),
     ("q4_hc_mix_tc", q4_hc_mix_tc_cases),
+    ("q4_hc_pack", q4_hc_pack_cases),
     ("q4_draft_attn2", q4_draft_attn2_cases),
     ("q4_hc_tile", q4_hc_tile_cases),
     ("q4_idx_rows", q4_idx_rows_cases),

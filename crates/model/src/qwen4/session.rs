@@ -77,6 +77,7 @@ use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, Paged
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{GdnShape, QwenOps};
 use astral_kernels::qwen4::{idx_key_len, sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
+use astral_kernels::qwen4_pack::HcPackOps;
 use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnPrep, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
@@ -232,6 +233,8 @@ struct Scratch {
     /// streams in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]), else through `hcd` (`[tmax][S H]`, empty with 4).
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
+    /// ASTRAL_Q4_HC_PACK=1: the matrices of the step at hand unpacked, for launches of more than [`HC_PACK_ROWS`] rows.
+    hc_open: Option<(GemvMatrix, DeviceBuffer<u16>)>,
     /// Q4-21: an inject also normalises the streams for the next step (a layer's MLP step, or the next
     /// visit's attention step) ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
     n_ready: bool,
@@ -326,6 +329,7 @@ struct Ops {
     gemv: Gemv,
     qw: QwenOps,
     q4: Qwen4Ops,
+    hcp: HcPackOps,
 }
 
 /// L1 (`ASTRAL_Q4_PAR=1`, launches of at most 8 tokens): independent work of a layer on a second lane, forked from and
@@ -436,22 +440,24 @@ impl Ahead {
             p.extend(AheadSpan::of(&m.qs));
             p.extend(AheadSpan::of(&m.aux));
         };
+        let up = self.up;
+        let hc = |m: &Hc, p: &mut Vec<AheadSpan>| match &m.pack {
+            Some(k) => p.extend(k.planes().into_iter().take(1 + usize::from(up)).filter_map(AheadSpan::of)),
+            None => {
+                mat(&m.dz, p);
+                p.extend(Some(&m.up).filter(|_| up).and_then(AheadSpan::of));
+            }
+        };
         match &tail.mixer {
             Mixer::Gdn { out, .. } => mat(out, &mut parts),
             Mixer::Qsa { wo, .. } => mat(wo, &mut parts),
         }
-        mat(&tail.mlp_hc.dz, &mut parts);
-        if self.up {
-            parts.extend(AheadSpan::of(&tail.mlp_hc.up));
-        }
+        hc(&tail.mlp_hc, &mut parts);
         mat(&tail.moe.router, &mut parts);
         mat(&tail.moe.shared_gu, &mut parts);
         mat(&tail.moe.shared_down, &mut parts);
         if let Some(n) = head {
-            mat(&n.attn_hc.dz, &mut parts);
-            if self.up {
-                parts.extend(AheadSpan::of(&n.attn_hc.up));
-            }
+            hc(&n.attn_hc, &mut parts);
             match &n.mixer {
                 Mixer::Gdn { wqkvz, wab, .. } => {
                     mat(wqkvz, &mut parts);
@@ -878,7 +884,7 @@ impl Session {
             gemv.reserve_s8_workspace(ctx, kmax, tmax as u32)?;
         }
         gemv.reserve_q6_workspace(w.q6_max);
-        let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)? };
+        let ops = Ops { gemv, qw: QwenOps::new(&reg)?, q4: Qwen4Ops::new(&reg)?, hcp: HcPackOps::new(&reg)? };
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n.max(1));
         let (h, st, r) = (s.hidden as usize, s.hc.streams as usize, s.hc.lowrank as usize);
         let sh = st * h;
@@ -1012,12 +1018,21 @@ impl Session {
             s.set_carved(group_end)?;
             s.finish()?;
         }
+        let hc_open = match w.layers.iter().find(|l| l.attn_hc.pack.is_some()) {
+            Some(l) => {
+                let m = &l.attn_hc.dz;
+                let raw = vec![0u8; 2 * m.n as usize * m.k as usize];
+                Some((GemvMatrix::upload(ctx, m.ty, m.n, m.k, 1, &raw, &[], None)?, DeviceBuffer::zeroed(ctx, sh * r)?))
+            }
+            None => None,
+        };
         let sc = Scratch {
             tmax,
             lmax,
             alias,
             hca: z(t * r)?,
             hcd: z(if st == 4 { 0 } else { t * sh })?,
+            hc_open,
             n_ready: false,
             comb_rms: flag("ASTRAL_Q4_COMB_RMS")?,
             comb_defer: None,

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::qwen4::draft_ref::DraftSpec;
+use astral_kernels::qwen4_pack::{hc_round, HcPacked, HC_K};
 use astral_loader::safetensors::StTensor;
 
 mod assets;
@@ -226,12 +227,33 @@ impl Load<'_> {
     /// A BF16 tensor's raw values on the device.
     pub(super) fn bf16(&mut self, name: &str) -> Result<DeviceBuffer<u16>> {
         let (dtype, _, b) = self.read(name)?;
-        if dtype != "BF16" {
-            return Err(bad(format!("{name}: dtype {dtype}, expected BF16")));
-        }
-        let v: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let v = bf16_values(&dtype, &b, name)?;
         self.bytes += b.len();
         DeviceBuffer::from_slice(self.ctx, &v)
+    }
+
+    /// A layer's gated residual with the values of 12 bits ([`HcPack`]), packed or in BF16.
+    fn hc_pack(&mut self, base: &str, dz: &[String], packed: bool) -> Result<(GemvMatrix, DeviceBuffer<u16>, Option<HcPacked>)> {
+        let read = |name: &str| -> Result<Vec<u16>> {
+            let (dtype, _, b) = self.read(name)?;
+            bf16_values(&dtype, &b, name)
+        };
+        let mut down = Vec::new();
+        for name in dz {
+            down.extend(read(name)?);
+        }
+        let up = read(&format!("{base}.input_mix_weight_up.weight"))?;
+        let (n, k) = ((down.len() / HC_K as usize) as u32, HC_K);
+        if packed {
+            let p = HcPacked::new(self.ctx, &down, &up)?;
+            self.bytes += p.bytes();
+            return Ok((GemvMatrix::shape(self.ctx, GemvType::Bf16, n, k)?, DeviceBuffer::zeroed(self.ctx, 1)?, Some(p)));
+        }
+        let raw: Vec<u8> = hc_round(&down)?.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let m = GemvMatrix::upload(self.ctx, GemvType::Bf16, n, k, 1, &raw, &[], None)?;
+        let up = DeviceBuffer::from_slice(self.ctx, &hc_round(&up)?)?;
+        self.bytes += m.bytes() + up.bytes();
+        Ok((m, up, None))
     }
 
     /// BF16 matrices with the same columns stacked by rows into one GEMV matrix.
@@ -595,7 +617,7 @@ impl MtpWeights {
             if inject {
                 dz.push(format!("{base}.block_inject_weight.weight"));
             }
-            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: l.mat(&dz)?, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            let hc = Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: l.mat(&dz)?, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject, pack: None };
             if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
                 return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
             }
@@ -703,6 +725,34 @@ pub(super) struct Hc {
     pub(super) dz: GemvMatrix,
     pub(super) up: DeviceBuffer<u16>,
     pub(super) inject: bool,
+    /// ASTRAL_Q4_HC_PACK=1: the values in 12 bits; `dz` is then only its shape and `up` empty.
+    pub(super) pack: Option<HcPacked>,
+}
+
+/// ASTRAL_Q4_HC_PACK: 0 as in the checkpoint; 1 the gated residuals of the layers in 12 bits a value; 2 the values of 1 kept in BF16.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HcPack {
+    Off,
+    Packed,
+    Rounded,
+}
+
+impl HcPack {
+    fn get() -> Result<Self> {
+        match astral_core::settings::var("ASTRAL_Q4_HC_PACK").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => Ok(Self::Off),
+            Ok("1") => Ok(Self::Packed),
+            Ok("2") => Ok(Self::Rounded),
+            v => Err(bad(format!("ASTRAL_Q4_HC_PACK={v:?}: want 0, 1 or 2"))),
+        }
+    }
+}
+
+fn bf16_values(dtype: &str, b: &[u8], name: &str) -> Result<Vec<u16>> {
+    if dtype != "BF16" {
+        return Err(bad(format!("{name}: dtype {dtype}, expected BF16")));
+    }
+    Ok(b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())
 }
 
 pub(super) struct Ple {
@@ -887,7 +937,16 @@ impl Weights {
             Ok("1") => true,
             v => return Err(bad(format!("ASTRAL_Q4_HC_Q8={v:?}: want 0 or 1"))),
         };
-        let dense = if hc_q8 { format!("{dense} + hc q8") } else { dense };
+        let hc_pack = HcPack::get()?;
+        if hc_pack != HcPack::Off && (hc_q8 || st * h != HC_K as usize) {
+            return Err(bad(format!("ASTRAL_Q4_HC_PACK: BF16 matrices of {HC_K} columns only")));
+        }
+        let dense = match (hc_q8, hc_pack) {
+            (true, _) => format!("{dense} + hc q8"),
+            (_, HcPack::Packed) => format!("{dense} + hc 12 bit"),
+            (_, HcPack::Rounded) => format!("{dense} + hc 12 bit values in bf16"),
+            _ => dense,
+        };
         // Q4-21 (default unset; Swift): ASTRAL_Q4_OVERLAY=<dir> (a safetensors set) replaces the checkpoint's tensors of the
         // same names (a numeric change); every overlay tensor must be one the load reads.
         let overlay = astral_core::settings::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose()?;
@@ -899,8 +958,13 @@ impl Weights {
             if inject {
                 dz.push(format!("{base}.block_inject_weight.weight"));
             }
-            let hc =
-                Hc { norm: l.vec(&format!("{base}.hc_norm.weight"), true)?, dz: if l.hc_q8 { l.q8(&dz)? } else { l.mat(&dz)? }, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject };
+            let norm = l.vec(&format!("{base}.hc_norm.weight"), true)?;
+            // The final mixer (no inject) stays as it is.
+            if inject && hc_pack != HcPack::Off {
+                let (dz, up, pack) = l.hc_pack(base, &dz, hc_pack == HcPack::Packed)?;
+                return Ok(Hc { norm, dz, up, inject, pack });
+            }
+            let hc = Hc { norm, dz: if l.hc_q8 { l.q8(&dz)? } else { l.mat(&dz)? }, up: l.bf16(&format!("{base}.input_mix_weight_up.weight"))?, inject, pack: None };
             if hc.up.len() != st * h * r || hc.dz.n as usize != r + if inject { st } else { 0 } {
                 return Err(bad(format!("{base}: up {} values, down/inject {} rows", hc.up.len(), hc.dz.n)));
             }

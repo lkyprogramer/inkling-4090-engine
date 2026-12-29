@@ -68,6 +68,71 @@ fn prefill_state_visit(plan: &ExecutionPlan, t: usize, nl: usize, ordinary_prefi
     (last.kind == LayerKind::Qsa && last.tap.is_none()).then_some(last.visit as usize)
 }
 
+/// ASTRAL_Q4_HC_PACK=1: launches of up to so many rows read the packed matrices, larger ones an unpacked copy.
+const HC_PACK_ROWS: u32 = 16;
+
+/// The dz projection and the mix of one gated-residual step: `s.n` (with `lazy` the streams and their 1 / rms) into `s.dz`, `s.inp` and
+/// `s.inj`. `open`: where packed matrices are unpacked to.
+#[allow(clippy::too_many_arguments)]
+fn hc_mix(ops: &Ops, st: &Stream, sp: &Qwen4Spec, hc: &Hc, open: Option<&mut (GemvMatrix, DeviceBuffer<u16>)>, s: &mut Scratch, nt: u32, lazy: bool, want: Option<MixQ>) -> Result<()> {
+    let (h, stn, xbf) = (sp.hidden, sp.hc.streams, s.xbf);
+    let (dz, up) = match (&hc.pack, open) {
+        (None, _) => (&hc.dz, &hc.up),
+        (Some(p), _) if nt <= HC_PACK_ROWS => return ops.hcp.mix(st, p, &s.n, &mut s.dz, &mut s.inp, &mut s.inj, nt),
+        (Some(p), Some((dz, up))) => {
+            ops.hcp.unpack(st, p, &mut dz.qs, up)?;
+            (&*dz, &*up)
+        }
+        (Some(_), None) => return Err(bad("qwen4 hc_mix: packed matrices without the buffer to unpack them".into())),
+    };
+    if lazy {
+        match s.xb.as_ref().filter(|_| xbf) {
+            Some(xb) => ops.gemv.launch_bf16_norm(st, dz, xb, &s.hinv, &hc.norm, &mut s.dz, nt)?,
+            None => ops.gemv.launch_bf16_norm(st, dz, &s.x, &s.hinv, &hc.norm, &mut s.dz, nt)?,
+        }
+    } else {
+        mm(ops, st, dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
+    }
+    if nt > 16 {
+        // Q4-21 (P1): the dot products of the mix on tensor cores.
+        let r = sp.hc.lowrank;
+        ops.q4.hc_prep(st, &s.dz, dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
+        if stn == 4 {
+            // Q4-21: quantise inp in the same kernel where layer_forward asked for it.
+            match want {
+                Some(MixQ::Ws) => {
+                    let (hca, x, xb, hinv, nw, n, inp) = (&s.hca, &s.x, s.xb.as_ref().filter(|_| xbf), &s.hinv, &hc.norm, &s.n, &mut s.inp);
+                    s.mixq_fill = Some(ops.gemv.s8_fill(h, nt, |q| match (lazy, xb) {
+                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, xb, hinv, nw, inp, r, nt, q),
+                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, x, hinv, nw, inp, r, nt, q),
+                        (false, _) => ops.gemv.hc_mix_mma_into(st, up, hca, n, inp, h, r, nt, q),
+                    })?);
+                }
+                Some(MixQ::Qx) => {
+                    let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
+                    match (lazy, s.xb.as_ref().filter(|_| xbf)) {
+                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
+                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
+                        (false, _) => ops.gemv.hc_mix_mma_into(st, up, &s.hca, &s.n, &mut s.inp, h, r, nt, &mut q.qx)?,
+                    }
+                    s.mixq_qx = true;
+                }
+                None if lazy => match s.xb.as_ref().filter(|_| xbf) {
+                    Some(xb) => ops.gemv.hc_mix_mma_norm(st, up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                    None => ops.gemv.hc_mix_mma_norm(st, up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
+                },
+                None => ops.gemv.hc_mix_mma(st, up, &s.hca, &s.n, &mut s.inp, h, r, nt)?,
+            }
+        } else {
+            ops.gemv.launch_tf32_bf16(st, up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
+            ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
+        }
+    } else {
+        ops.q4.hc_mix(st, &s.n, &s.dz, dz.n as usize, up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
+    }
+    Ok(())
+}
+
 /// One gated-residual step: normalise the streams, mix them into `s.inp`, copy any tap, run
 /// `sub`, and inject its output from `s.o`. A state-only QSA produces no output to inject.
 #[allow(clippy::too_many_arguments)]
@@ -99,51 +164,10 @@ fn hc_step(
             None => ops.q4.rms_groups(st, &s.x, shw, &hc.norm, &mut s.n, shw, h, stn, sp.rms_eps as f32, nt)?,
         }
     }
-    if lazy {
-        match s.xb.as_ref().filter(|_| xbf) {
-            Some(xb) => ops.gemv.launch_bf16_norm(st, &hc.dz, xb, &s.hinv, &hc.norm, &mut s.dz, nt)?,
-            None => ops.gemv.launch_bf16_norm(st, &hc.dz, &s.x, &s.hinv, &hc.norm, &mut s.dz, nt)?,
-        }
-    } else {
-        mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
-    }
-    if nt > 16 {
-        // Q4-21 (P1): the dot products of the mix on tensor cores.
-        let r = sp.hc.lowrank;
-        ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
-        if stn == 4 {
-            // Q4-21: quantise inp in the same kernel where layer_forward asked for it.
-            match want {
-                Some(MixQ::Ws) => {
-                    let (up, hca, x, xb, hinv, nw, n, inp) = (&hc.up, &s.hca, &s.x, s.xb.as_ref().filter(|_| xbf), &s.hinv, &hc.norm, &s.n, &mut s.inp);
-                    s.mixq_fill = Some(ops.gemv.s8_fill(h, nt, |q| match (lazy, xb) {
-                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, xb, hinv, nw, inp, r, nt, q),
-                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, up, hca, x, hinv, nw, inp, r, nt, q),
-                        (false, _) => ops.gemv.hc_mix_mma_into(st, up, hca, n, inp, h, r, nt, q),
-                    })?);
-                }
-                Some(MixQ::Qx) => {
-                    let q = s.p1.as_mut().ok_or_else(|| bad("P1 MoE buffers missing".into()))?;
-                    match (lazy, s.xb.as_ref().filter(|_| xbf)) {
-                        (true, Some(xb)) => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
-                        (true, None) => ops.gemv.hc_mix_mma_norm_into(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt, &mut q.qx)?,
-                        (false, _) => ops.gemv.hc_mix_mma_into(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt, &mut q.qx)?,
-                    }
-                    s.mixq_qx = true;
-                }
-                None if lazy => match s.xb.as_ref().filter(|_| xbf) {
-                    Some(xb) => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, xb, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
-                    None => ops.gemv.hc_mix_mma_norm(st, &hc.up, &s.hca, &s.x, &s.hinv, &hc.norm, &mut s.inp, r, nt)?,
-                },
-                None => ops.gemv.hc_mix_mma(st, &hc.up, &s.hca, &s.n, &mut s.inp, h, r, nt)?,
-            }
-        } else {
-            ops.gemv.launch_tf32_bf16(st, &hc.up, stn * h, r, &s.hca, r, &mut s.hcd, nt)?;
-            ops.q4.hc_comb(st, &s.n, &s.hcd, &mut s.inp, stn, h, nt)?;
-        }
-    } else {
-        ops.q4.hc_mix(st, &s.n, &s.dz, hc.dz.n as usize, &hc.up, sp.hc.lowrank, &mut s.inp, Some(&mut s.inj), stn, h, nt)?;
-    }
+    let mut open = s.hc_open.take();
+    let mixed = hc_mix(ops, st, sp, hc, open.as_mut(), s, nt, lazy, want);
+    s.hc_open = open;
+    mixed?;
     match tap {
         TapDst::None => {}
         TapDst::Host(a) => {

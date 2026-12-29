@@ -49,6 +49,63 @@ pub(super) fn q4_hc_mix_tc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) 
     Ok(())
 }
 
+/// ASTRAL_Q4_HC_PACK: the packed HC kernels against `astral_gemv_bf16_mma` and `astral_q4_hc_mix_s4r256_tc` on the values the packed form
+/// stands for, bit for bit, at 1 to 16 tokens (the BF16 kernels in groups of 8), and those values back from the unpacking.
+pub(super) fn q4_hc_pack_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4_pack::{hc_round, HcPackOps, HcPacked};
+    let reg = KernelRegistry::load(ctx)?;
+    let g = Gemv::new(&reg)?;
+    let mut q4 = astral_kernels::qwen4::Qwen4Ops::new(&reg)?;
+    q4.set_hc_mix_tc_min(0);
+    let hcp = HcPackOps::new(&reg)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x12B1);
+    let (s, h, r, rows, k, tmax) = (4usize, 2048usize, 256usize, 260usize, 8192usize, 16usize);
+    // Every 9th value 2^-13 to 2^-21 of the others: both sides of the least exponent, and zeros.
+    let mut bf = |n: usize| -> Vec<u16> {
+        let scale = |i: usize| if i % 9 == 0 { 2f32.powi(-13 - (i / 9 % 9) as i32) } else { 1.0 };
+        rng.vec_f32(n, 2.0).iter().enumerate().map(|(i, v)| ((v * scale(i)).to_bits() >> 16) as u16).collect()
+    };
+    let (down, up) = (bf(rows * k), bf(s * h * r));
+    let (rd, ru) = (hc_round(&down)?, hc_round(&up)?);
+    let changed = down.iter().zip(&rd).chain(up.iter().zip(&ru)).filter(|(a, b)| a != b).count();
+    let raw: Vec<u8> = rd.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let m = GemvMatrix::upload(ctx, GemvType::Bf16, rows as u32, k as u32, 1, &raw, &[], None)?;
+    let du = DeviceBuffer::from_slice(ctx, &ru)?;
+    let p = HcPacked::new(ctx, &down, &up)?;
+    let (mut od, mut ou) = (DeviceBuffer::<u8>::zeroed(ctx, 2 * rows * k)?, DeviceBuffer::<u16>::zeroed(ctx, s * h * r)?);
+    hcp.unpack(&stream, &p, &mut od, &mut ou)?;
+    stream.synchronize()?;
+    let back = od.to_vec()? == raw && ou.to_vec()? == ru;
+    let n = DeviceBuffer::from_slice(ctx, &rng.vec_f32(tmax * k, 1.0))?;
+    let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
+    let (mut dz0, mut in0, mut ij0) = (z(tmax * rows)?, z(tmax * h)?, z(tmax * s)?);
+    for t0 in [0usize, 8] {
+        let x = n.view(t0 * k, 8 * k)?;
+        g.launch_bf16_mma(&stream, &m, &x, k as u32, &mut dz0.view_mut(t0 * rows, 8 * rows)?, 8)?;
+        let (dz, mut inj) = (dz0.view(t0 * rows, 8 * rows)?, ij0.view_mut(t0 * s, 8 * s)?);
+        q4.hc_mix(&stream, &x, &dz, rows, &du, r as u32, &mut in0.view_mut(t0 * h, 8 * h)?, Some(&mut inj), s as u32, h as u32, 8)?;
+    }
+    stream.synchronize()?;
+    let want = [dz0.to_vec()?, in0.to_vec()?, ij0.to_vec()?];
+    let mut differ = 0usize;
+    for t in [1usize, 2, 3, 5, 8, 9, 13, 16] {
+        let (mut dz, mut inp, mut inj) = (z(tmax * rows)?, z(tmax * h)?, z(tmax * s)?);
+        hcp.mix(&stream, &p, &n, &mut dz, &mut inp, &mut inj, t as u32)?;
+        stream.synchronize()?;
+        for ((a, b), w) in want.iter().zip([dz.to_vec()?, inp.to_vec()?, inj.to_vec()?]).zip([rows, h, s]) {
+            differ += (0..tmax * w).filter(|&i| b[i].to_bits() != if i < t * w { a[i].to_bits() } else { 0 }).count();
+        }
+    }
+    out.push(exact(
+        "astral_q4_hc_down_p / _up_p / _unpack",
+        "260 x 8192 and 8192 x 256 in 12 bits, 1 to 16 tokens: the bits of the BF16 kernels on the rounded values, nothing past the last token; unpacked: those values".to_string(),
+        differ == 0 && back && changed > 0,
+        Some(format!("{differ} values differ; {changed} rounded; unpacked the same {back}")),
+    ));
+    Ok(())
+}
+
 /// Q4-14e: `astral_q4_hc_mix_tiled` against `astral_q4_hc_mix` bit for bit (the sub-layer input and the inject scales):
 /// Qwen4's shape (4 streams, hidden 2048, lowrank 256) at launches of one partial tile, one full tile, a full and a
 /// partial one, and several, without the inject scales (the final mixer), a lowrank that is not a multiple of 32 with

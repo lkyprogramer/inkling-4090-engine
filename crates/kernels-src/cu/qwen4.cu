@@ -21,6 +21,7 @@
 #include "qwen4/attn_mma.cuh"
 #include "qwen4/attn_rows.cuh"
 #include "qwen4/hc.cuh"
+#include "qwen4/hc_pack.cuh"
 #include "qwen4/select.cuh"
 #include "qwen4/experts.cuh"
 #include "qwen4/draft.cuh"

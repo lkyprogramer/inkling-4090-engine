@@ -131,6 +131,12 @@ pub struct SplitHead {
 pub(super) const SPLIT_SLOTS: u32 = 8;
 
 impl GemvMatrix {
+    /// A matrix's shape without its values, for weights kept in another form.
+    pub fn shape(ctx: &std::sync::Arc<astral_gpu::Context>, ty: GemvType, n: u32, k: u32) -> Result<Self> {
+        let none = || DeviceBuffer::zeroed(ctx, 1);
+        Ok(Self { ty, n, k, n_mats: 1, qs: none()?, aux: none()?, mat_scale: None, frag: None, mx_scale: None, mx_values: None, tc_head: false, split: None, q6: false })
+    }
+
     /// Uploads repacked planes. `qs`/`aux` hold all `n_mats` matrices back to back.
     #[allow(clippy::too_many_arguments)]
     pub fn upload(ctx: &std::sync::Arc<astral_gpu::Context>, ty: GemvType, n: u32, k: u32, n_mats: u32, qs: &[u8], aux: &[u8], mat_scale: Option<&[f32]>) -> Result<Self> {
