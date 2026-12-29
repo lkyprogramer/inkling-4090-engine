@@ -265,33 +265,33 @@ pub(crate) const OVERLOAD_RETRY_AFTER_SECS: u32 = 1;
 pub(crate) struct RequestOutcome {
     pub(crate) status: u16,
     pub(crate) error_code: Option<&'static str>,
-    pub(crate) request_id: Option<String>,
+    pub(crate) generation_id: Option<String>,
     pub(crate) stream_outcome: Option<obs::StreamOutcome>,
 }
 
 impl RequestOutcome {
-    pub(crate) fn ok(status: u16, request_id: Option<String>) -> Self {
-        Self { status, error_code: None, request_id, stream_outcome: None }
+    pub(crate) fn ok(status: u16, generation_id: Option<String>) -> Self {
+        Self { status, error_code: None, generation_id, stream_outcome: None }
     }
 
-    pub(crate) fn error(status: u16, code: &'static str, request_id: Option<String>) -> Self {
-        Self { status, error_code: Some(code), request_id, stream_outcome: None }
+    pub(crate) fn error(status: u16, code: &'static str, generation_id: Option<String>) -> Self {
+        Self { status, error_code: Some(code), generation_id, stream_outcome: None }
     }
 
-    pub(crate) fn from_api_err(err: &ApiErr, request_id: Option<String>) -> Self {
-        Self { status: err.status, error_code: Some(err.code), request_id, stream_outcome: None }
+    pub(crate) fn from_api_err(err: &ApiErr, generation_id: Option<String>) -> Self {
+        Self { status: err.status, error_code: Some(err.code), generation_id, stream_outcome: None }
     }
 
     /// How an SSE reply ended: its status was sent long before.
-    pub(crate) fn stream(outcome: obs::StreamOutcome, request_id: Option<String>) -> Self {
+    pub(crate) fn stream(outcome: obs::StreamOutcome, generation_id: Option<String>) -> Self {
         let error_code = (outcome != obs::StreamOutcome::Completed).then_some(outcome.as_str());
-        Self { status: 200, error_code, request_id, stream_outcome: Some(outcome) }
+        Self { status: 200, error_code, generation_id, stream_outcome: Some(outcome) }
     }
 
     /// The client went away before the end of its reply.
-    pub(crate) fn disconnected(streaming: bool, request_id: Option<String>) -> Self {
+    pub(crate) fn disconnected(streaming: bool, generation_id: Option<String>) -> Self {
         let outcome = obs::StreamOutcome::ClientDisconnected;
-        Self { status: 200, error_code: Some(outcome.as_str()), request_id, stream_outcome: streaming.then_some(outcome) }
+        Self { status: 200, error_code: Some(outcome.as_str()), generation_id, stream_outcome: streaming.then_some(outcome) }
     }
 }
 
@@ -526,7 +526,7 @@ fn reject_busy(app: &App, stream: &mut TcpStream) {
     // Answered non-blockingly on the accepting thread so stalled clients or slow stderr never block accept().
     http::write_busy_nonblocking(stream, OVERLOAD_RETRY_AFTER_SECS, "server busy: too many connections");
     app.metrics.record_http_request(obs::Route::Unknown, 503);
-    app.logger.log(obs::HttpLogEntry::new("-", "-", 503, started.elapsed(), Some("server_is_overloaded"), None));
+    app.logger.log(obs::HttpLogEntry::new("-", "-", 503, started.elapsed(), Some("server_is_overloaded"), None, None));
 }
 
 #[derive(Default)]
@@ -818,24 +818,27 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, mut reads: Op
             Err(http::ReadError::Refused(status, msg)) => {
                 let code = http::error_code_for_status(status);
                 let retry_after = (status == 503).then_some(OVERLOAD_RETRY_AFTER_SECS);
-                let res = http::respond_error_typed(&mut stream, status, code, msg, None, retry_after);
+                let request_id = app.mint_request_id();
+                let (res, _) = http::with_response_options(false, false, Some(request_id.clone()), || http::respond_error_typed(&mut stream, status, code, msg, None, retry_after));
                 app.metrics.record_http_request(obs::Route::Unknown, status);
-                app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), None));
+                app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), Some(request_id), None));
                 return res;
             }
             Err(http::ReadError::Io(e)) if served > 0 && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(()),
             Err(http::ReadError::Io(e)) => return Err(e),
         };
         served += 1;
+        let request_id = req.request_id.take().unwrap_or_else(|| app.mint_request_id());
         let allow_keep_alive = req.keep_alive && served < max_requests && !app.engine.draining();
-        let (outcome, keep_open) = http::with_response_options(req.method == "HEAD", allow_keep_alive, || dispatch_request(app, &mut stream, &mut req, room, fast.is_some(), started));
+        let (outcome, keep_open) =
+            http::with_response_options(req.method == "HEAD", allow_keep_alive, Some(request_id.clone()), || dispatch_request(app, &mut stream, &mut req, room, fast.is_some(), started));
         let outcome = outcome?;
         let route = obs::Route::from_path(&req.path);
         app.metrics.record_http_request(route, outcome.status);
         if let Some(stream_outcome) = outcome.stream_outcome {
             app.metrics.record_stream_outcome(route, stream_outcome);
         }
-        app.logger.log(obs::HttpLogEntry::new(&req.method, &req.path, outcome.status, started.elapsed(), outcome.error_code, outcome.request_id.or(req.request_id)));
+        app.logger.log(obs::HttpLogEntry::new(&req.method, &req.path, outcome.status, started.elapsed(), outcome.error_code, Some(request_id), outcome.generation_id));
         if !keep_open || app.engine.draining() {
             return Ok(());
         }
@@ -1210,6 +1213,12 @@ impl App {
 
     fn reserve_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The `x-request-id` of a request that came without one.
+    fn mint_request_id(&self) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        format!("req_{:x}_{}", self.boot, SEQ.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -2806,7 +2815,7 @@ mod tests {
         assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_ok}");
         assert!(preflight_ok.contains("\r\nVary: Origin\r\n"), "{preflight_ok}");
         assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_ok}");
-        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"), "{preflight_ok}");
+        assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight_ok}");
 
         let preflight_denied = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n", false);
         assert!(preflight_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{preflight_denied}");
@@ -2820,6 +2829,7 @@ mod tests {
         let resp = raw_exchange(allow.clone(), &chat_ok, true);
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
         assert!(resp.contains("\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n"), "{resp}");
+        assert!(resp.contains("\r\nAccess-Control-Expose-Headers: x-request-id\r\n"), "{resp}");
         assert!(resp.contains("\r\nVary: Origin\r\n"), "{resp}");
 
         let sse_payload = r#"{"stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
@@ -2831,6 +2841,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
         assert!(resp.contains("\r\nContent-Type: text/event-stream\r\n"), "{resp}");
         assert!(resp.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+        assert!(resp.contains("\r\nAccess-Control-Expose-Headers: x-request-id\r\n"), "{resp}");
         assert!(resp.contains("\r\nVary: Origin\r\n"), "{resp}");
 
         let sse_disallowed = format!(
@@ -3376,10 +3387,13 @@ mod tests {
             ]
         );
         assert_eq!(logged[0].request_id.as_deref(), Some("req-health-1"));
+        assert_eq!(logged[0].generation_id, None);
         assert_eq!(logged[4].error_code, Some("not_found"));
         assert_eq!(logged[5].error_code, Some("method_not_allowed"));
-        assert!(logged[7].request_id.as_deref().is_some_and(|id| id.starts_with("cmpl-")));
-        assert!(logged[8].request_id.as_deref().is_some_and(|id| id.starts_with("chatcmpl-")));
+        assert!(logged[7].request_id.as_deref().is_some_and(|id| id.starts_with("req_")));
+        assert!(logged[7].generation_id.as_deref().is_some_and(|id| id.starts_with("cmpl-")));
+        assert!(logged[8].request_id.as_deref().is_some_and(|id| id.starts_with("req_")));
+        assert!(logged[8].generation_id.as_deref().is_some_and(|id| id.starts_with("chatcmpl-")));
         for entry in logged.iter() {
             assert!(!entry.timestamp.is_empty());
             assert!(entry.duration_ms >= 0.0);
@@ -3388,6 +3402,23 @@ mod tests {
             assert!(!line.contains("secret-prompt-text"), "prompt leaked: {line}");
             assert!(!line.contains("top-secret-chat-message"), "chat content leaked: {line}");
         }
+    }
+
+    #[test]
+    fn every_reply_names_its_request() {
+        let (mut app, _jobs) = test_app();
+        let logged = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = logged.clone();
+        super::Arc::get_mut(&mut app).unwrap().logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |e| sink.lock().unwrap().push(e)));
+        // An id of the client's, none, and a request that is refused before it is read.
+        let ids = ["GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-request-id: mine\r\n\r\n", "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET\r\n\r\n"].map(|raw| {
+            let wire = send_one(&app, raw);
+            wire.lines().find_map(|l| l.strip_prefix("x-request-id: ")).unwrap_or_else(|| panic!("{wire}")).to_string()
+        });
+        assert_eq!(ids[0], "mine");
+        assert!(ids[1].starts_with("req_0_") && ids[2].starts_with("req_0_") && ids[1] != ids[2], "{ids:?}");
+        let logged = logged.lock().unwrap();
+        assert!(logged.iter().map(|e| e.request_id.as_deref()).eq(ids.iter().map(|id| Some(id.as_str()))), "{logged:?}");
     }
 
     #[test]

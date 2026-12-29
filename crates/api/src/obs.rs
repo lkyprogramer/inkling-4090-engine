@@ -285,12 +285,13 @@ pub(crate) struct HttpLogEntry {
     pub(crate) duration_ms: f64,
     pub(crate) error_code: Option<&'static str>,
     pub(crate) request_id: Option<String>,
+    pub(crate) generation_id: Option<String>,
 }
 
 impl HttpLogEntry {
-    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>) -> Self {
+    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>, generation_id: Option<String>) -> Self {
         let duration_ms = ((duration.as_secs_f64() * 1e3) * 1e3).round() / 1e3;
-        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id }
+        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id, generation_id }
     }
 
     pub(crate) fn to_json_line(&self) -> String {
@@ -307,6 +308,9 @@ impl HttpLogEntry {
         }
         if let Some(id) = &self.request_id {
             obj["request_id"] = json!(id);
+        }
+        if let Some(id) = &self.generation_id {
+            obj["generation_id"] = json!(id);
         }
         obj.to_string()
     }
