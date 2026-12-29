@@ -3,7 +3,7 @@
 // Part of gemv.cu, which includes it in order.
 
 // =============================================================================================
-// Native MXFP4 decode GEMV: values in the NVFP4 nibble layout (`qs`, K/2 bytes per row), one
+// Native MXFP4 decode GEMV (gemv_mx4_split below): values in the NVFP4 nibble layout (`qs`, K/2 bytes per row), one
 // E8M0 scale byte per 32 values (`es`, K/32 bytes per row: the checkpoint's own scales). Same
 // structure as gemv_fp4_smem (activations staged in shared memory, weights streamed): one scale
 // per 16-byte unit, 2^(e - 128) from the exponent bits (the extra 2^-1 undoes the doubled
@@ -232,10 +232,9 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_wgmma2(
 #endif
 }
 
-// Native MXFP4 decode GEMV with each row's K split over WR warps (8 / WR rows per block).
-// WR == 1 writes the warp sum directly with no shared reduction; WR > 1 reduces partial sums in
-// shared memory (more blocks and fewer dependent load rounds for short, wide matrices, e.g.
-// N <= 8192). Same parameters as GEMV_Q_ENTRY (aux = es, mat_aux = n * K / 32).
+// Native MXFP4 decode GEMV with each row's K split over WR warps (8 / WR rows per block). WR = 1 writes the warp's sum
+// itself; above it the partial sums are reduced in shared memory: more blocks and fewer dependent load rounds for short,
+// wide matrices (N <= 8192, e.g. 5120 x 17408).
 template <unsigned U, unsigned WR>
 __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const u8* __restrict__ es, const signed char* __restrict__ xq,
                                                const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
@@ -296,7 +295,7 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
         }
     }
     acc = warp_sum_f(acc);
-    if constexpr (WR == 1) {
+    if constexpr (WR == 1u) {
         if (lane == 0 && n < N) y[(u64)s * N + n] = acc;
     } else {
         __shared__ float part[8];

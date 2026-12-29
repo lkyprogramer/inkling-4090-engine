@@ -16,6 +16,7 @@ impl Gemv {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn raw(&self, stream: &Stream, m: &GemvMatrix, x: DevicePtr, x_stride: u32, y: DevicePtr, slots: u32, ids: DevicePtr) -> Result<()> {
         if let Some(sp) = &m.split {
             return self.raw_split(stream, m, sp, x, x_stride, y, slots, ids);

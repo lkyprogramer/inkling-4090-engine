@@ -12,8 +12,8 @@ astral serve <model> [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
-| `--draft <dir>` | checkpoint dir | Override DSpark draft directory |
+| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and default DSpark draft. Required when `<model>` is a GGUF file |
+| `--draft <dir>` | checkpoint dir | Override draft directory (auto-detects DSpark and DFlash2 checkpoints) |
 | `--draft-alt <dir>` | none | Alternate draft directory for long contexts |
 | `--alt-from <n>` | `4096` | Context length threshold (prompt tokens) to switch to `--draft-alt` (requires `--draft-alt`) |
 | `--no-draft` | off | Serve without speculative decoding |
@@ -45,7 +45,7 @@ astral serve <model> [options]
 
 `HEAD` returns the headers and status of the corresponding `GET` without a body. The server reserves capacity for `GET` and `HEAD` on `/health`, `/ready` and `/metrics` under connection pressure. Disabled routes return `404`. Unsupported methods on active routes return `405` with `Allow`. Send JSON with `Content-Type: application/json` on all POST routes.
 
-`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections and HTTP counts by route and status class. The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code and request ID.
+`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections, HTTP counts by route and status class (`astral_http_requests_total`), and streaming termination counts by route and outcome (`astral_stream_outcomes_total` with `outcome` in `completed`, `server_error`, `invalid_tool_call`, `client_disconnected`). The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code (`client_disconnected` when the client left before the end of its reply), the `request_id` and, for a generation, its `generation_id` (`chatcmpl-*`, `cmpl-*` or `resp_*`, the ID of the reply and of the request log). Every reply carries its `request_id` in the `x-request-id` header: the client's own (control characters removed, at most 64 characters), else one the server makes. Only the `503` for too many connections has none.
 
 ## Request parameters
 
@@ -65,7 +65,7 @@ astral serve <model> [options]
 | `ignore_eos` | both | Boolean; keep generating past the end-of-answer token |
 | `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
 | `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
-| `tools` | chat | Function tools; calls come back in `tool_calls`. For Inkling a message's `name`, or the function name a tool result takes from its call, may have at most 256 bytes. On `/v1/responses` tool and namespace names may have at most 128 bytes, and all names and descriptions together 4 MiB, a namespace's description counted once more for each member |
+| `tools` | chat | Function tools with a name; calls come back in `tool_calls`. Other tool types and `strict: true` return `400` with `unsupported_value`, on `/v1/responses` too. For Inkling a message's `name`, or the function name a tool result takes from its call, may have at most 256 bytes. On `/v1/responses` tool and namespace names may have at most 128 bytes, and all names and descriptions together 4 MiB, a namespace's description counted once more for each member |
 | `tool_choice` | chat | Absent, `null`, or `"auto"` only (enforced on both Inkling and Qwen4); other values return `400` with `unsupported_value` |
 | `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
 | `cache_salt` | both, `/v1/responses` | A string that is not empty (as in vLLM): the request reuses only prefixes kept from requests with the same one, and leaves its own to them. See [shared caches](#shared-caches) |
@@ -80,7 +80,7 @@ Sampling is active for both Inkling 2 Mini (`astral serve`) and Qwen4-35B-A3B (`
 
 On `POST /v1/responses`, supply the served `model` and `input`. Pass `reasoning` as an object or `null`. Its `effort` takes a Qwen4 effort string or `null`, and `summary` accepts only `"auto"` or `null`. Omitted or null `temperature`, `top_p` and `top_k` default individually to `1.0`, `0.95` and `20`. The same range and type checks apply as for chat. Omitted or null `tools` is returned as `[]`.
 
-**Compatibility change for `POST /v1/responses`.** Earlier builds accepted and echoed `strict: true` without enforcing the schema. Both streaming and non-streaming requests now return HTTP 400 before generation for any such function, including namespace members. The error identifies the field (for example `tools[1].strict` or `tools[0].tools[1].strict`). Omitting `strict` or passing `false` or `null` preserves best-effort calls. Validate their arguments before execution. Other values receive HTTP 400.
+**Compatibility change for `POST /v1/responses` and `POST /v1/chat/completions`.** Earlier builds accepted `strict: true` without enforcing the schema, and `/v1/chat/completions` also hosted tool types and tools without a name. Both streaming and non-streaming requests now return HTTP 400 before generation for any such function, including namespace members. The error identifies the field (for example `tools[1].strict`, `tools[0].tools[1].strict` or, on chat, `tools[1].function.strict`). Omitting `strict` or passing `false` or `null` preserves best-effort calls. Validate their arguments before execution. Other values receive HTTP 400.
 
 Chat responses follow the OpenAI schema. The model's thinking is returned in `message.reasoning_content` (`delta.reasoning_content` when streaming), the answer in `content`, and tool calls in `tool_calls` with `finish_reason: "tool_calls"`. Non-streaming responses always include `usage`; streaming responses emit a final `usage` chunk only when `stream_options.include_usage` is `true`.
 
@@ -124,7 +124,7 @@ Common HTTP statuses and string `error.code` values:
 - `503` `server_is_overloaded` — queue, connection or body-memory capacity exhausted. A full engine queue returns `Retry-After: 1`
 - `503` `engine_unavailable` — engine draining or worker stopped. No `Retry-After` header
 
-Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses).
+Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses). `astral_http_requests_total` counts such a stream as `2xx`; `astral_stream_outcomes_total` and the log's error code say how it ended.
 
 ## HTTP/1.1 transport and limits
 

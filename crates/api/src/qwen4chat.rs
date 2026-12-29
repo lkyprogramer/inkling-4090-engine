@@ -24,6 +24,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
+/// Token ids of a data segment together with `(byte_offset, id_count)` cuts between parallel pieces.
+type EncodedCuts = (Vec<u32>, Vec<(usize, usize)>);
+
 /// Control-token ids of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Controls {
@@ -500,7 +503,7 @@ impl Qwen4Chat {
     /// Q4-21 (TOK_PREFIX): a data segment's ids and the cuts between its pieces ((byte offset, id count) after each piece but
     /// the last). From par_min bytes on, pieces of about 4 KiB ([`par_pieces`]) go to up to TOK_PAR threads, a contiguous run
     /// each; the cuts are where a later segment with the same start can pick up ([`Qwen4Chat::dt`]).
-    fn enc_cuts(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+    fn enc_cuts(&self, text: &str) -> Result<EncodedCuts, String> {
         let mut ids = Vec::new();
         if text.len() < self.par_min {
             Self::enc(&self.data, &mut ids, text)?;
@@ -1196,8 +1199,8 @@ fn parse_call_given(raw: &str, tools: &Value, given: &Borders) -> Option<(String
     if !(tail == "\n" || tail == "\r\n") || name.is_empty() {
         return None;
     }
-    let schemas = properties(&name, tools);
-    let declared = |k: &str| schemas.is_none_or(|s| s.contains_key(k));
+    let params = Params::of(&name, tools);
+    let declared = |k: &str| params.open || params.keys.contains_key(k);
     // The key of a block opening at the start of `s` (None: no block opens there).
     let opens = |s: &str| s.strip_prefix("<parameter=").and_then(|a| a.find('>').map(|g| a[..g].to_string()));
     let ws = |c: char| c.is_ascii_whitespace();
@@ -1227,30 +1230,72 @@ fn parse_call_given(raw: &str, tools: &Value, given: &Borders) -> Option<(String
         if v.split('\n').any(|line| line.strip_prefix("<parameter=").and_then(|l| l.strip_suffix('>')).is_some_and(declared)) {
             return None;
         }
-        args.insert(key.clone(), decode_value(v, schemas.and_then(|s| s.get(&key))));
+        args.insert(key.clone(), decode_value(v, params.keys.get(key.as_str()).copied(), params.root));
         rest = next;
     }
     Some((name, args))
 }
 
-fn properties<'a>(name: &str, tools: &'a Value) -> Option<&'a Map<String, Value>> {
-    tools.as_array()?.iter().find_map(|t| {
-        let f = t.get("function").filter(|_| t.get("type").and_then(Value::as_str) == Some("function"))?;
-        (f.get("name").and_then(Value::as_str) == Some(name)).then(|| f.get("parameters").and_then(|p| p.get("properties")).and_then(Value::as_object)).flatten()
-    })
+/// The parameters a function's schema declares, its own before those of its `allOf` branches and local references.
+struct Params<'a> {
+    keys: HashMap<&'a str, &'a Value>,
+    /// The schema declares no parameters, or refers to something that is not in it: no key can be called undeclared.
+    open: bool,
+    /// The schema local references are read from.
+    root: &'a Value,
 }
 
-/// The detector's JSON-schema type of a parameter.
-fn schema_type(s: &Value) -> Option<String> {
+impl<'a> Params<'a> {
+    fn of(name: &str, tools: &'a Value) -> Self {
+        let root = tools.as_array().into_iter().flatten().find_map(|t| {
+            let f = t.get("function").filter(|_| t.get("type").and_then(Value::as_str) == Some("function"))?;
+            f.get("parameters").filter(|_| f.get("name").and_then(Value::as_str) == Some(name))
+        });
+        let root = root.unwrap_or(&Value::Null);
+        let (mut keys, mut declares, mut lost, mut seen) = (HashMap::new(), false, false, HashSet::new());
+        let mut nodes = std::collections::VecDeque::from([root]);
+        while let Some(node) = nodes.pop_front() {
+            if let Some(own) = node.get("properties").and_then(Value::as_object) {
+                declares = true;
+                for (k, v) in own {
+                    keys.entry(k.as_str()).or_insert(v);
+                }
+            }
+            if let Some(r) = node.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)) {
+                match local_ref(r, root) {
+                    Some(target) => nodes.push_back(target),
+                    None => lost = true,
+                }
+            }
+            nodes.extend(node.get("allOf").and_then(Value::as_array).into_iter().flatten());
+        }
+        Self { keys, open: !declares || lost, root }
+    }
+}
+
+/// What a reference into the same schema (`#`, `#/$defs/X`) points to.
+fn local_ref<'a>(r: &str, root: &'a Value) -> Option<&'a Value> {
+    root.pointer(r.strip_prefix('#')?)
+}
+
+/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
+fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -> Option<String> {
     let o = s.as_object()?;
     match o.get("type") {
         Some(Value::String(t)) => return Some(t.to_lowercase()),
         Some(Value::Array(ts)) => return Some(ts.iter().find(|t| *t != "null").map_or("null".into(), |t| id_text(t).to_lowercase())),
         _ => {}
     }
+    let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
+    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
+        return Some(t);
+    }
+    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
+        return Some(t);
+    }
     for k in ["anyOf", "oneOf"] {
         if let Some(Value::Array(cs)) = o.get(k) {
-            return cs.iter().filter_map(schema_type).find(|t| t != "null");
+            return cs.iter().filter_map(|c| schema_type(c, root, seen)).find(|t| t != "null");
         }
     }
     if o.contains_key("properties") {
@@ -1278,9 +1323,29 @@ fn schema_type(s: &Value) -> Option<String> {
     )
 }
 
+/// A JSON number written with a point or an exponent, when it is a whole one that fits 64 bits. Read from its digits: a float
+/// rounds `9007199254740993.0` to its neighbour, and `9007199254740992.5` and `1e-400` to whole numbers.
+fn whole_number(raw: &str) -> Option<Value> {
+    let t = raw.trim();
+    let (negative, t) = t.strip_prefix('-').map_or((false, t), |t| (true, t));
+    let (mantissa, exp) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [int, frac].concat();
+    let significant = digits.trim_start_matches('0').trim_end_matches('0');
+    if significant.is_empty() {
+        return Some(json!(0));
+    }
+    let trailing = digits.len() - digits.trim_end_matches('0').len();
+    let shift = exp.parse::<i64>().ok()?.checked_add(trailing as i64)?.checked_sub(frac.len() as i64)?;
+    // 20 digits hold every 64-bit integer, and any 20 digits fit an i128.
+    let shift = usize::try_from(shift).ok().filter(|s| significant.len() <= 20 && *s <= 20 - significant.len())?;
+    let n = significant.parse::<i128>().ok()? * 10i128.pow(shift as u32) * if negative { -1 } else { 1 };
+    i64::try_from(n).map(|n| json!(n)).or_else(|_| u64::try_from(n).map(|n| json!(n))).ok()
+}
+
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
-fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
-    let kind = schema.and_then(schema_type);
+fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
+    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
@@ -1288,8 +1353,8 @@ fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
     let ok = match kind.as_deref() {
         None => true,
         Some("integer") => {
-            if let Some(f) = v.as_f64().filter(|f| !v.is_i64() && !v.is_u64() && f.fract() == 0.0 && f.abs() < 9.0e15) {
-                return json!(f as i64);
+            if let Some(whole) = v.as_number().filter(|n| n.is_f64()).and_then(|_| whole_number(raw)) {
+                return whole;
             }
             v.is_i64() || v.is_u64()
         }
@@ -1673,6 +1738,58 @@ mod tests {
         open.push(q.c.tool_open, &q.tok);
         assert!(open.tool_calls("x").is_err());
         assert!(parse_call("\n<function=f>\nno newline</function>", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn whole_numbers_are_read_from_their_digits() {
+        let (root, int) = (Value::Null, json!({"type": "integer"}));
+        for (raw, want) in [
+            ("3", json!(3)),
+            ("3.0", json!(3)),
+            ("-0.0", json!(0)),
+            ("0e99999999999999999999", json!(0)),
+            ("2.50e1", json!(25)),
+            ("1200e-2", json!(12)),
+            ("9007199254740993.0", json!(9_007_199_254_740_993_i64)),
+            ("9.007199254740993e15", json!(9_007_199_254_740_993_i64)),
+            ("-9223372036854775808.0", json!(i64::MIN)),
+            ("18446744073709551615.0", json!(u64::MAX)),
+            // Not whole, or not in 64 bits: the text stays.
+            ("3.5", json!("3.5")),
+            ("9007199254740992.5", json!("9007199254740992.5")),
+            ("1e-400", json!("1e-400")),
+            ("18446744073709551616.0", json!("18446744073709551616.0")),
+            ("-9223372036854775809.0", json!("-9223372036854775809.0")),
+            ("1e300", json!("1e300")),
+            ("true", json!("true")),
+        ] {
+            assert_eq!(decode_value(raw, Some(&int), &root), want, "{raw}");
+        }
+        assert_eq!(decode_value("1.5", Some(&json!({"type": "number"})), &root), json!(1.5));
+    }
+
+    #[test]
+    fn a_schema_is_read_through_its_references() {
+        let call = |params: Value, body: &str| {
+            let tools = json!([{"type": "function", "function": {"name": "f", "parameters": params}}]);
+            parse_call(&format!("\n<function=f>\n{body}</function>\n"), &tools).map(|c| Value::Object(c.1))
+        };
+        let p = |k: &str, v: &str| format!("<parameter={k}>\n{v}\n</parameter>\n");
+        let defs = json!({"Args": {"type": "object", "properties": {"code": {"type": "string"}}}, "Code": {"type": "string", "enum": ["1", "2"]}, "Loop": {"$ref": "#/$defs/Loop"}});
+        // The whole parameter object behind a reference, alone, in an `allOf`, or beside the schema's own properties.
+        for root in [json!({"$ref": "#/$defs/Args"}), json!({"allOf": [{"$ref": "#/$defs/Args"}]}), json!({"properties": {"n": {"type": "integer"}}, "allOf": [{"$ref": "#/$defs/Args"}]})] {
+            let mut root = root;
+            root["$defs"] = defs.clone();
+            assert_eq!(call(root.clone(), &p("code", "123")), Some(json!({"code": "123"})), "{root}");
+            assert_eq!(call(root.clone(), &p("other", "1")), None, "{root}");
+        }
+        // One parameter behind a reference; one that only refers to itself has no type.
+        let root = json!({"$defs": defs, "properties": {"a": {"$ref": "#/$defs/Code"}, "b": {"anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]}, "c": {"allOf": [{"$ref": "#/$defs/Code"}]}, "d": {"$ref": "#/$defs/Loop"}}});
+        let body = ["a", "b", "c", "d"].map(|k| p(k, "1")).concat();
+        assert_eq!(call(root, &body), Some(json!({"a": "1", "b": "1", "c": "1", "d": 1})));
+        // A reference to another document: its parameters are unknown, so none is refused, and the known ones keep their types.
+        let root = json!({"properties": {"s": {"type": "string"}}, "allOf": [{"$ref": "https://example.com/args.json"}]});
+        assert_eq!(call(root, &(p("s", "1") + &p("t", "1"))), Some(json!({"s": "1", "t": 1})));
     }
 
     #[test]

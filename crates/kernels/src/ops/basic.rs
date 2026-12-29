@@ -97,8 +97,6 @@ pub struct GemvMxfp4F32 {
 impl GemvMxfp4F32 {
     pub const MAX_BATCH: u32 = 4;
     pub const ROWS_PER_BLOCK: u32 = 8;
-    /// Largest E8M0 exponent the kernel decodes exactly (see `block_scale` in mxfp4.cu).
-    pub const MAX_SCALE_EXP: u8 = 240;
 
     pub fn new(reg: &KernelRegistry) -> Result<Self> {
         let f = |b: u32| reg.function("mxfp4", &format!("astral_gemv_mxfp4_f32_b{b}"));

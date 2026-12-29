@@ -421,6 +421,7 @@ impl InklingChat {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_frame(&self, out: &mut Vec<u32>, role_ids: &[u32], role_name: Option<&str>, content_ids: &[u32], body: &str, counting: bool, salt: u64) -> Result<(), String> {
         self.cap.check(out.len(), 0, counting)?;
         out.extend_from_slice(role_ids);

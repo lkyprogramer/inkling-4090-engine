@@ -82,10 +82,10 @@ A GGUF file of the model works too: pass it as the model and the checkpoint dire
 Loading takes about half a minute: weights, draft, and CUDA graph capture. The server is ready when it prints:
 
 ```text
-astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, DSpark draft, k = 6)
+astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, draft k = 6)
 ```
 
-Add `--no-draft` to serve without speculative decoding, `--dflash2 <dir>` to use a DFlash2 block-diffusion draft instead of DSpark, or `--ctx 205824` (uses FP8 global K/V automatically above `132,096` tokens). See the [server reference](../serving/openai_compatible_server.md) for every option.
+Add `--no-draft` to serve without speculative decoding, `--draft <dir>` to use a DFlash2 block-diffusion draft instead of DSpark (auto-detected from the checkpoint), or `--ctx 205824` (uses FP8 global K/V automatically above `132,096` tokens). See the [server reference](../serving/openai_compatible_server.md) for every option.
 
 ### 3. Send a request
 
