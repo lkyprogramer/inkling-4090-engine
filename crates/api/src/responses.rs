@@ -1017,14 +1017,14 @@ fn run(
     }
     let calls = match parser.tool_calls(tag) {
         Ok(c) => c,
-        Err(e) => return fail(out, &pending, "invalid_tool_call", e),
+        Err(e) => return fail(out, &pending, "invalid_tool_call", crate::malformed_call(&e)),
     };
     let mut named = Vec::with_capacity(calls.len());
     for c in &calls {
         let f = &c["function"];
         let model_name = f["name"].as_str().unwrap_or_default();
         let Some((ns, name)) = req.names.by_model.get(model_name) else {
-            return fail(out, &pending, "invalid_tool_call", format!("the answer calls {model_name:?}, which is not one of the request's tools"));
+            return fail(out, &pending, "invalid_tool_call", crate::malformed_call(&format!("the answer calls {model_name:?}, which is not one of the request's tools")));
         };
         named.push((c["id"].as_str().unwrap_or_default().to_string(), ns.clone(), name.clone(), f["arguments"].as_str().unwrap_or("{}").to_string()));
     }

@@ -21,16 +21,6 @@ Qwen4 combines 30 in-place recurrent Gated DeltaNet (`GDN`) layers, 10 indexed s
 
 ---
 
-### Experimental merged greedy readback
-
-`ASTRAL_Q4_MERGE_GREEDY_AHEAD=1` requires `ASTRAL_Q4_MERGE` and defaults to off. In a merged verify with at least two active members and one or more greedy requests, GPU argmax and the pinned copy run on the verify stream after any queued sampling selection, outside graph capture. All rows keep their share order. The worker waits once for verification and these choices. Separate sampling transfers can still require additional waits. Single requests, fully sampled batches and `ASTRAL_GPU_GREEDY=0` keep their usual paths.
-
-Before enabling this on a device, compare the same build with the flag off and on in A B B A order. Keep the prompts, seeds, share order and verified rows identical. Include 2, 4, 6 and 8 rows, empty update-only shares, mixed sampling and greedy requests in both orders, rejection and full acceptance. Check eager execution, graph replay and capture fallback, with `ASTRAL_Q4_CAND_AHEAD` off and on. Compare choices, sampled tokens, accepted lengths, commit positions and the next round bit for bit. Include single-request, CPU greedy and all-sampled controls.
-
-Use a CUDA timeline to count eligible verifies, argmax sequences, copies and stream waits. Expect one choice copy and one fewer wait per eligible verify. Check the separate candidate overflow copy and full-logits fallback. On enqueue or wait failure, verify that no choices are consumed and reset affected states before retrying. Report the measured host gap and round time weighted by eligible traffic. Fully sampled traffic offers no gain here.
-
----
-
 ## Inkling 2 Mini (`serve`, DSpark & DFlash2)
 
 ## How it works

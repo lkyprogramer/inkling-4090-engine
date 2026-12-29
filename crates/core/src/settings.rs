@@ -208,7 +208,6 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_LOOKUP", Num(2, 64)),
     ("ASTRAL_Q4_LOOKUP_MIN", Num(1, 64)),
     ("ASTRAL_Q4_MERGE", Num(0, 8)),
-    ("ASTRAL_Q4_MERGE_GREEDY_AHEAD", Flag),
     ("ASTRAL_Q4_MERGE_SIDE", Num(1, 3)),
     ("ASTRAL_Q4_MIX_Q", Flag),
     ("ASTRAL_Q4_MOE_NOREP", Flag),
@@ -340,7 +339,6 @@ const NEEDS: &[(&str, &str)] = &[
     ("ASTRAL_Q4_ATTN_FUSE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_SESSIONS"),
-    ("ASTRAL_Q4_MERGE_GREEDY_AHEAD", "ASTRAL_Q4_MERGE"),
     ("ASTRAL_Q4_DRAFT_TEMP", "ASTRAL_Q4_LAZY_DRAFT"),
     ("ASTRAL_Q4_SKIP_UNUSED_TAPS", "ASTRAL_Q4_DFEED_TAIL"),
     ("ASTRAL_Q4_SESSIONS", "ASTRAL_Q4_KVPOOL"),
@@ -811,20 +809,6 @@ mod tests {
         assert!(problems(&vars, p).iter().any(|e| e.contains("PF_F16S")));
         vars.push(("ASTRAL_Q4_PF_F16S".into(), "0".into()));
         assert!(problems(&vars, p).is_empty());
-    }
-
-    #[test]
-    fn merged_greedy_ahead_is_opt_in_and_requires_merge() {
-        let key = "ASTRAL_Q4_MERGE_GREEDY_AHEAD";
-        let preset = preset("qwen4-rtx4090@1").unwrap();
-        assert!(pick(None, key, Some(preset)).is_none());
-        assert!(problems(&env(&[(key, "0")]), None).is_empty());
-        assert_eq!(problems(&env(&[(key, "1"), ("ASTRAL_Q4_MERGE", "0")]), None), [format!("{key} does nothing without ASTRAL_Q4_MERGE")]);
-        let mut vars = env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_OVERLAY", "/"), ("ASTRAL_Q4_DRAFT_VOCAB", "Cargo.toml"), (key, "1"), ("ASTRAL_GPU_GREEDY", "0")]);
-        assert!(problems(&vars, Some(preset)).is_empty());
-        vars.retain(|(name, _)| name != key);
-        vars.push((key.into(), "2".into()));
-        assert_eq!(problems(&vars, Some(preset)), [format!("{key}=2: 0 or 1")]);
     }
 
     #[test]

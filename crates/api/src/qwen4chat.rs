@@ -1119,6 +1119,7 @@ impl Qwen4Parser {
 
     /// Tool calls made by the answer, as OpenAI `tool_calls` entries (`call_<prefix>_<i>` ids).
     ///
+    /// A last call written whole but for its close token is taken as closed.
     /// A call that is unclosed (the answer ended inside it) or whose markup `parse_call` refuses goes out with its raw
     /// text as `arguments`, which is not JSON (the OpenAI API allows arguments that do not parse): clients such as pi
     /// and Codex then report the error to the model, which can write the call again, instead of the request failing.
@@ -1128,7 +1129,14 @@ impl Qwen4Parser {
     pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
         for (i, (raw, closed)) in self.calls.iter().enumerate() {
-            let parsed = if *closed { parse_call_given(raw, &self.tools, &self.given) } else { None };
+            let parsed = if *closed {
+                parse_call_given(raw, &self.tools, &self.given)
+            } else if raw.trim_end().ends_with("</function>") {
+                // The answer ended after a whole call, without its close token.
+                parse_call_given(&format!("{}\n", raw.trim_end()), &self.tools, &self.given)
+            } else {
+                None
+            };
             let (name, arguments) = match parsed {
                 Some((name, args)) => (name, Value::Object(args).to_string()),
                 None => (raw_call_name(raw).ok_or_else(|| format!("tool call {i}: no <function=NAME> markup"))?, raw.clone()),
@@ -1716,7 +1724,21 @@ mod tests {
         let calls = p.tool_calls("x").unwrap();
         let args: Vec<&str> = calls.iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
         assert_eq!(args, ["{\"x\":\"1\"}", "{\"x\":\"a <tool_call> b\"}"]);
-        for bad in ["\n{\"name\": \"f\", \"arguments\": {}}\n", "\n<function=>\n</function>\n", "\nplain text\n"] {
+        // The answer ends after a whole call, without the close token: the call is taken; one whose value is still open is not.
+        let args = |s: &str| {
+            let mut p = q.parser(opt, Some(&tools));
+            p.push(q.c.think_close, &q.tok);
+            p.push(q.c.tool_open, &q.tok);
+            feed(&mut p, s);
+            p.finish(&q.tok);
+            p.tool_calls("x").unwrap()[0]["function"]["arguments"].as_str().unwrap().to_string()
+        };
+        assert_eq!(args(valid), "{\"x\":2}");
+        assert_eq!(args(valid.trim_end()), "{\"x\":2}");
+        assert_eq!(args(undeclared), undeclared);
+        let open = "\n<function=f>\n<parameter=x>\n2 </function>";
+        assert_eq!(args(open), open);
+        for bad in ["\n{\"name\": \"f\", \"arguments\": {}}\n", "\n", "", "\n<function=>\n</function>\n", "\nplain text\n"] {
             let mut p = q.parser(opt, Some(&tools));
             p.push(q.c.think_close, &q.tok);
             p.push(q.c.tool_open, &q.tok);

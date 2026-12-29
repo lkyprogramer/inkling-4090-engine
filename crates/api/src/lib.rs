@@ -513,6 +513,11 @@ struct Lane {
     fast: Option<Slot>,
 }
 
+/// The message for an answer whose tool call cannot be used. The words "server error" make clients such as pi send the request again.
+pub(crate) fn malformed_call(why: &str) -> String {
+    format!("server error: the model wrote a tool call that cannot be used ({why}); send the request again")
+}
+
 fn reject_busy(app: &App, stream: &mut TcpStream) {
     let started = Instant::now();
     // Answered non-blockingly on the accepting thread so stalled clients or slow stderr never block accept().
@@ -1581,7 +1586,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
             Ok(calls) => calls,
             Err(message) => {
-                let error = ApiErr::new(500, "invalid_tool_call", None, message).body();
+                let error = ApiErr::new(500, "invalid_tool_call", None, malformed_call(&message)).body();
                 if streaming {
                     live.data(&error.to_string())?;
                     live.data("[DONE]")?;
@@ -1804,6 +1809,7 @@ mod tests {
                 if expected == "invalid_tool_call" {
                     assert_eq!(last["error"]["type"], "server_error", "{context}");
                     assert_eq!(last["error"]["code"], expected, "{context}");
+                    assert!(last["error"]["message"].as_str().unwrap().starts_with("server error: "), "{context}");
                     assert!(events.iter().all(|e| e["choices"][0]["finish_reason"].is_null()), "{context}");
                     assert_eq!(status.split_whitespace().nth(1).unwrap(), if stream { "200" } else { "500" }, "{context}");
                 } else {

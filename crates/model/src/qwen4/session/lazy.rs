@@ -423,32 +423,6 @@ impl Session {
     /// digits from the one it has alone: some kernels are chosen by the number of rows. Every state that lacks updates of the last verify
     /// must be among the shares or settled before. After a failure the states of all shares are undefined ([`Session::reset`] each).
     pub fn verify_shares(&mut self, shares: &mut [Share<'_>]) -> Result<usize> {
-        let result = self.verify_shares_with(shares, false);
-        self.finish_share_verify(result)
-    }
-
-    /// [`Session::verify_shares`] and [`Session::choices`] for all its rows. The GPU copy shares the verify's wait.
-    /// This returns owned choices in share order, leaving the logits and any requested sampling candidates available.
-    pub fn verify_shares_greedy(&mut self, shares: &mut [Share<'_>]) -> Result<Vec<u32>> {
-        let result = self.verify_shares_with(shares, self.gpu_greedy).and_then(|rows| {
-            if !self.gpu_greedy {
-                return self.greedy_rows(rows);
-            }
-            Ok(self.pin.choice.as_slice()[..rows].iter().map(|&c| c as u32).collect())
-        });
-        self.finish_share_verify(result)
-    }
-
-    fn finish_share_verify<T>(&mut self, result: Result<T>) -> Result<T> {
-        // A failure before selection leaves the request pending, one after it can leave a result marked ready.
-        if result.is_err() {
-            self.s.cand_ask = None;
-            self.drop_cands();
-        }
-        result
-    }
-
-    fn verify_shares_with(&mut self, shares: &mut [Share<'_>], greedy: bool) -> Result<usize> {
         self.share_reads.fill((0, 0.0, 0.0));
         self.usable()?;
         let rows: usize = shares.iter().map(|s| s.tokens.len()).sum();
@@ -511,11 +485,20 @@ impl Session {
             *pos += tokens.len() as u32;
             (*history, *unmade) = (hist, Unmade::default());
         }
-        let write = 1 - self.lazy.as_ref().ok_or_else(no_lazy)?.last;
-        let queued = self.enqueue_share_rows(&emb, &ple, &segs, rows, write, greedy);
-        // Even a failed enqueue can leave the stream using the pinned inputs, candidates or choices.
+        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
+        if !ple.is_empty() {
+            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(&ple);
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
+        }
+        let tab = rows_table(&segs)?;
+        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
+        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
+        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
+        let write = 1 - z.last;
+        self.run_lazy((rows, write, SEGS_MAX as u32))?;
+        self.cands_ahead(rows)?;
         self.stream.synchronize()?;
-        queued?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
         (z.last, z.nth, z.parts) = (write, z.nth + 1, parts);
         self.poisoned = false;
@@ -565,26 +548,6 @@ impl Session {
     /// KV-3: the greedy choices of the last verify's first `rows` rows ([`Session::verify_shares`]).
     pub fn choices(&mut self, rows: usize) -> Result<Vec<u32>> {
         self.greedy_rows(rows)
-    }
-
-    fn enqueue_share_rows(&mut self, emb: &[u16], ple: &[u8], segs: &[Seg], rows: usize, write: usize, greedy: bool) -> Result<()> {
-        let tab = rows_table(segs)?;
-        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(emb);
-        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
-        if !ple.is_empty() {
-            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(ple);
-            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
-        }
-        let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
-        self.run_lazy((rows, write, SEGS_MAX as u32))?;
-        // Outside the captured graph, in the same order for graph replay and eager launches.
-        self.cands_ahead(rows)?;
-        if greedy {
-            self.enqueue_greedy_rows(rows)?;
-        }
-        Ok(())
     }
 
     /// KV-3: the kernels of `key` (see [`Lazy::execs`]) on the session's stream, from its graph when graphs are on.

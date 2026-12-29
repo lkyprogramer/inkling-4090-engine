@@ -66,8 +66,6 @@ struct Backend {
     pc: Option<PrefixCache>,
     /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`, default on; `=0` disables): a sampled row's candidates found on the GPU (the same draws as on the host).
     gpu_sample: bool,
-    /// With GPU greedy decoding, queue merged choices before waiting for the verify (default off).
-    merge_greedy_ahead: bool,
     /// Q4-21 (`ASTRAL_Q4_SPEC_SAMPLE=1`): sampled requests in speculative rounds (the draft's tokens accepted with the target's
     /// probability, a rejected one replaced from the rest: the target's distribution).
     spec_sample: bool,
@@ -503,7 +501,6 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         block,
         pc,
         gpu_sample: !astral_core::settings::var_os("ASTRAL_Q4_GPU_SAMPLE").is_some_and(|v| v == "0"),
-        merge_greedy_ahead: flag("ASTRAL_Q4_MERGE_GREEDY_AHEAD"),
         spec_sample: flag("ASTRAL_Q4_SPEC_SAMPLE"),
         spec_lead,
         draft_temp,
