@@ -45,7 +45,7 @@ astral serve <model> [options]
 
 `HEAD` returns the headers and status of the corresponding `GET` without a body. The server reserves capacity for `GET` and `HEAD` on `/health`, `/ready` and `/metrics` under connection pressure. Disabled routes return `404`. Unsupported methods on active routes return `405` with `Allow`. Send JSON with `Content-Type: application/json` on all POST routes.
 
-`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections and HTTP counts by route and status class. The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code and request ID.
+`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections, HTTP counts by route and status class (`astral_http_requests_total`), and streaming termination counts by route and outcome (`astral_stream_outcomes_total` with `outcome` in `completed`, `server_error`, `invalid_tool_call`, `client_disconnected`). The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code (including `client_disconnected` for streaming disconnects) and request ID.
 
 ## Request parameters
 
@@ -124,7 +124,7 @@ Common HTTP statuses and string `error.code` values:
 - `503` `server_is_overloaded` — queue, connection or body-memory capacity exhausted. A full engine queue returns `Retry-After: 1`
 - `503` `engine_unavailable` — engine draining or worker stopped. No `Retry-After` header
 
-Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses).
+Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses). `astral_http_requests_total` continues to record the wire-level HTTP `2xx` status, while `astral_stream_outcomes_total{route, outcome}` records the terminal stream outcome (`completed`, `server_error`, `invalid_tool_call`, or `client_disconnected`) and the `http_request` access log records `error_code` (`server_error`, `invalid_tool_call`, or `client_disconnected`).
 
 ## HTTP/1.1 transport and limits
 

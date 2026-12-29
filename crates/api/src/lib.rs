@@ -266,19 +266,32 @@ pub(crate) struct RequestOutcome {
     pub(crate) status: u16,
     pub(crate) error_code: Option<&'static str>,
     pub(crate) request_id: Option<String>,
+    pub(crate) stream_outcome: Option<obs::StreamOutcome>,
 }
 
 impl RequestOutcome {
     pub(crate) fn ok(status: u16, request_id: Option<String>) -> Self {
-        Self { status, error_code: None, request_id }
+        Self { status, error_code: None, request_id, stream_outcome: None }
     }
 
     pub(crate) fn error(status: u16, code: &'static str, request_id: Option<String>) -> Self {
-        Self { status, error_code: Some(code), request_id }
+        Self { status, error_code: Some(code), request_id, stream_outcome: None }
     }
 
     pub(crate) fn from_api_err(err: &ApiErr, request_id: Option<String>) -> Self {
-        Self { status: err.status, error_code: Some(err.code), request_id }
+        Self { status: err.status, error_code: Some(err.code), request_id, stream_outcome: None }
+    }
+
+    pub(crate) fn stream_completed(request_id: Option<String>) -> Self {
+        Self { status: 200, error_code: None, request_id, stream_outcome: Some(obs::StreamOutcome::Completed) }
+    }
+
+    pub(crate) fn stream_error(code: &'static str, outcome: obs::StreamOutcome, request_id: Option<String>) -> Self {
+        Self { status: 200, error_code: Some(code), request_id, stream_outcome: Some(outcome) }
+    }
+
+    pub(crate) fn stream_disconnected(request_id: Option<String>) -> Self {
+        Self::stream_error("client_disconnected", obs::StreamOutcome::ClientDisconnected, request_id)
     }
 }
 
@@ -829,6 +842,9 @@ fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, mut reads: Op
         let outcome = outcome?;
         let route = obs::Route::from_path(&req.path);
         app.metrics.record_http_request(route, outcome.status);
+        if let Some(stream_outcome) = outcome.stream_outcome {
+            app.metrics.record_stream_outcome(route, stream_outcome);
+        }
         app.logger.log(obs::HttpLogEntry::new(&req.method, &req.path, outcome.status, started.elapsed(), outcome.error_code, outcome.request_id.or(req.request_id)));
         if !keep_open || app.engine.draining() {
             return Ok(());
@@ -1438,10 +1454,14 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     let object = if chat_req { "chat.completion" } else { "text_completion" };
     let chunk_object = if chat_req { "chat.completion.chunk" } else { "text_completion" };
     if streaming {
-        http::sse_start_with_cors(stream, cors)?;
+        if http::sse_start_with_cors(stream, cors).is_err() {
+            return Ok(RequestOutcome::stream_disconnected(Some(id)));
+        }
         if chat_req {
             let first = json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": Value::Null }] });
-            http::sse_send(stream, &first.to_string())?;
+            if http::sse_send(stream, &first.to_string()).is_err() {
+                return Ok(RequestOutcome::stream_disconnected(Some(id)));
+            }
         }
     }
     let mut pending = http::PendingResponse::new(streaming, cors);
@@ -1474,11 +1494,18 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         }
         res
     };
+    let disconnected_outcome = |id: String| {
+        if streaming {
+            RequestOutcome::stream_disconnected(Some(id))
+        } else {
+            RequestOutcome::ok(200, Some(id))
+        }
+    };
     loop {
         let ev = live.clock.receive(&rx, &halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if live.disconnected(&mut pending) {
-                return Ok(RequestOutcome::ok(200, Some(id)));
+                return Ok(disconnected_outcome(id));
             }
             checked = Instant::now();
         }
@@ -1490,7 +1517,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 live.keepalive()
             };
             if res.is_err() {
-                return Ok(RequestOutcome::ok(200, Some(id)));
+                return Ok(RequestOutcome::stream_disconnected(Some(id)));
             }
             last_sent = Instant::now();
         }
@@ -1552,7 +1579,7 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 let (size, stopped) = shown(&full[sent..], &stops);
                 let end = sent + size;
                 if send_delta(&mut live, &mut last_sent, part, &full[sent..end]).is_err() {
-                    return Ok(RequestOutcome::ok(200, Some(id))); // client gone: dropping rx cancels the request
+                    return Ok(RequestOutcome::stream_disconnected(Some(id))); // client gone: dropping rx cancels the request
                 }
                 sent = end;
                 if stopped {
@@ -1560,12 +1587,12 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                     finish = "stop";
                     halt.store(true, Ordering::Relaxed);
                     let clock = live.clock;
-                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::ok(200, Some(id))) };
+                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(disconnected_outcome(id)) };
                     cached = c.min(prompt.len());
                     break;
                 }
             } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
-                return Ok(RequestOutcome::ok(200, Some(id)));
+                return Ok(RequestOutcome::stream_disconnected(Some(id)));
             }
         }
         if token.is_none() {
@@ -1575,9 +1602,10 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     if let Some(e) = error {
         let err = ApiErr::new(500, "server_error", None, e);
         if streaming {
-            let _ = live.data(&err.body().to_string());
-            live.data("[DONE]")?;
-            return Ok(RequestOutcome::error(200, "server_error", Some(id)));
+            if live.data(&err.body().to_string()).is_err() || live.data("[DONE]").is_err() {
+                return Ok(RequestOutcome::stream_disconnected(Some(id)));
+            }
+            return Ok(RequestOutcome::stream_error("server_error", obs::StreamOutcome::ServerError, Some(id)));
         }
         err.respond_pending(&pending, live.raw)?;
         return Ok(RequestOutcome::from_api_err(&err, Some(id)));
@@ -1588,9 +1616,10 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
             Err(message) => {
                 let error = ApiErr::new(500, "invalid_tool_call", None, malformed_call(&message)).body();
                 if streaming {
-                    live.data(&error.to_string())?;
-                    live.data("[DONE]")?;
-                    return Ok(RequestOutcome::error(200, "invalid_tool_call", Some(id)));
+                    if live.data(&error.to_string()).is_err() || live.data("[DONE]").is_err() {
+                        return Ok(RequestOutcome::stream_disconnected(Some(id)));
+                    }
+                    return Ok(RequestOutcome::stream_error("invalid_tool_call", obs::StreamOutcome::InvalidToolCall, Some(id)));
                 }
                 pending.respond_json(live.raw, 500, &error)?;
                 return Ok(RequestOutcome::error(500, "invalid_tool_call", Some(id)));
@@ -1615,7 +1644,9 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
     if streaming {
         // Release the pending suffix once generation ends without completing a stop string.
         let full: &str = if chat_req { parser.content() } else { &completion };
-        send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..])?;
+        if send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..]).is_err() {
+            return Ok(RequestOutcome::stream_disconnected(Some(id)));
+        }
         let mut fin_delta = json!({});
         if !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
@@ -1634,13 +1665,17 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         } else {
             json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish }] })
         };
-        live.data(&last.to_string())?;
-        if include_usage {
-            live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [], "usage": usage }).to_string())?;
+        if live.data(&last.to_string()).is_err() {
+            return Ok(RequestOutcome::stream_disconnected(Some(id)));
         }
-        live.data("[DONE]")?;
+        if include_usage && live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [], "usage": usage }).to_string()).is_err() {
+            return Ok(RequestOutcome::stream_disconnected(Some(id)));
+        }
+        if live.data("[DONE]").is_err() {
+            return Ok(RequestOutcome::stream_disconnected(Some(id)));
+        }
         app.metrics.observe_e2e(started.elapsed());
-        return Ok(RequestOutcome::ok(200, Some(id)));
+        return Ok(RequestOutcome::stream_completed(Some(id)));
     }
     let resp = if chat_req {
         let mut msg = json!({ "role": "assistant", "content": parser.content() });
@@ -4511,5 +4546,139 @@ mod tests {
         post(&qwen_app);
         let super::Proto::Qwen4(q) = &qwen_app.proto else { unreachable!() };
         assert_eq!(q.cache_counts(), (0, 0), "POST /tokenize must not insert into Qwen4Chat caches");
+    }
+
+    #[test]
+    fn streaming_outcomes_record_metrics_and_access_logs_across_all_paths() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let entries = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let ic = crate::chat::toy();
+        let sp = crate::chat::Specials::from_tokenizer(&ic.tok).unwrap();
+        let bad_tool = [sp.message_model, sp.invoke_tool_json.unwrap(), sp.end_message];
+        let (engine, jobs) = super::Engine::test_engine();
+        let app = super::App {
+            engine,
+            tok: ic.tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::Duration::from_millis(50),
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: super::obs::HttpLogger::with_hook(super::Arc::new(move |e| {
+                sink.lock().unwrap().push(e);
+            })),
+        };
+
+        // 1. Non-streaming completion must NOT increment astral_stream_outcomes_total.
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt":[1],"max_tokens":2,"stream":false}"#));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            assert!(req.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        });
+        let text = app.metrics.render(0, 0);
+        assert!(!text.contains("astral_stream_outcomes_total{"), "non-streaming request must not record stream outcomes: {text}");
+        assert!(text.contains("vllm:e2e_request_latency_seconds_count 1\n"), "{text}");
+
+        // 2. Streaming /v1/completions completed normally.
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt":[1],"max_tokens":2,"stream":true}"#));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Token(1)).unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            assert!(wire.contains("data: [DONE]\n\n"), "{wire}");
+        });
+
+        // 3. Streaming /v1/completions mid-stream server_error (Event::Error).
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/completions", r#"{"prompt":[1],"max_tokens":2,"stream":true}"#));
+            let job = jobs.recv().unwrap();
+            job.tx.send(super::Event::Error("boom".into())).unwrap();
+            drop(job);
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            assert!(wire.contains(r#""code":"server_error""#), "{wire}");
+        });
+
+        // 4. Streaming /v1/chat/completions mid-stream server_error (worker dropped channel).
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#));
+            let job = jobs.recv().unwrap();
+            drop(job);
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            assert!(wire.contains(r#""code":"server_error""#), "{wire}");
+        });
+
+        // 5. Streaming /v1/chat/completions mid-stream invalid_tool_call.
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#));
+            let job = jobs.recv().unwrap();
+            for &t in &bad_tool {
+                job.tx.send(super::Event::Token(t)).unwrap();
+            }
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            drop(job);
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            assert!(wire.contains(r#""code":"invalid_tool_call""#), "{wire}");
+        });
+
+        // 6. Streaming /v1/completions client disconnect during polling/keepalive (skips observe_e2e).
+        std::thread::scope(|s| {
+            let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = r#"{"prompt":[1],"max_tokens":4,"stream":true}"#;
+            let raw = format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let mut client = super::TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(super::Duration::from_secs(2))).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let handler = s.spawn(|| super::handle(&app, server).unwrap());
+            let job = jobs.recv().unwrap();
+            // Read the SSE response headers, then drop the client socket.
+            let mut buf = [0u8; 256];
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0);
+            drop(client);
+            wait_for(super::Duration::from_secs(2), || job.cancel.load(Ordering::Relaxed));
+            drop(job);
+            handler.join().unwrap();
+        });
+
+        let text = app.metrics.render(0, 0);
+        // Wire-level HTTP status counts stay 2xx for all 6 requests.
+        assert!(text.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"2xx\"} 4\n"), "{text}");
+        assert!(text.contains("astral_http_requests_total{route=\"/v1/chat/completions\",status_class=\"2xx\"} 2\n"), "{text}");
+        // Stream outcome counts match each termination path.
+        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/completions\",outcome=\"completed\"} 1\n"), "{text}");
+        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/completions\",outcome=\"server_error\"} 1\n"), "{text}");
+        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/completions\",outcome=\"client_disconnected\"} 1\n"), "{text}");
+        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/chat/completions\",outcome=\"server_error\"} 1\n"), "{text}");
+        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/chat/completions\",outcome=\"invalid_tool_call\"} 1\n"), "{text}");
+        // Only the non-streaming completion + the completed streaming completion observe e2e latency.
+        assert!(text.contains("vllm:e2e_request_latency_seconds_count 2\n"), "{text}");
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 6, "{logged:?}");
+        assert_eq!((logged[0].path.as_str(), logged[0].status, logged[0].error_code), ("/v1/completions", 200, None));
+        assert_eq!((logged[1].path.as_str(), logged[1].status, logged[1].error_code), ("/v1/completions", 200, None));
+        assert_eq!((logged[2].path.as_str(), logged[2].status, logged[2].error_code), ("/v1/completions", 200, Some("server_error")));
+        assert_eq!((logged[3].path.as_str(), logged[3].status, logged[3].error_code), ("/v1/chat/completions", 200, Some("server_error")));
+        assert_eq!((logged[4].path.as_str(), logged[4].status, logged[4].error_code), ("/v1/chat/completions", 200, Some("invalid_tool_call")));
+        assert_eq!((logged[5].path.as_str(), logged[5].status, logged[5].error_code), ("/v1/completions", 200, Some("client_disconnected")));
+        assert!(logged[5].request_id.as_deref().is_some_and(|id| id.starts_with("cmpl-")));
     }
 }
