@@ -152,7 +152,7 @@ const SERVE_QWEN4_FLAGS: &[FlagSpec] = &[
 ];
 
 const BUILD_DRAFT_VOCAB_FLAGS: &[FlagSpec] = &[
-    FlagSpec { flag: "--input <file>", description: "UTF-8 corpus text file to tokenize (repeatable; '-' or omitted reads stdin)", default: Some("stdin") },
+    FlagSpec { flag: "--input <file>", description: "UTF-8 corpus text file to tokenize (repeatable; omitted reads piped stdin, '-' forces stdin even on a terminal)", default: Some("piped stdin") },
     FlagSpec { flag: "--out <file>", description: "Output file for newline-separated token IDs ('-' or omitted writes stdout)", default: Some("stdout") },
     FlagSpec { flag: "--limit <n>", description: "Maximum number of distinct token IDs to emit (at least 16)", default: Some("65536") },
     HELP_FLAG,
@@ -311,7 +311,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         group: Group::Serving,
         summary: "Build a frequency-ranked draft vocabulary file for Qwen4 hybrid LM head",
         usage: "astral build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]",
-        notes: "<dir> is a Qwen4 checkpoint directory containing tokenizer-compat/tokenizer.json. Reads UTF-8 text from --input file(s) or stdin and writes at least 16 and at most --limit distinct valid token IDs.",
+        notes: "<dir> is a Qwen4 checkpoint directory containing tokenizer-compat/tokenizer.json. Reads UTF-8 text from --input file(s) or piped stdin (pass --input - to read from an interactive terminal) and writes at least 16 and at most --limit distinct valid token IDs.",
         flags: BUILD_DRAFT_VOCAB_FLAGS,
         submodes: &[],
     },
