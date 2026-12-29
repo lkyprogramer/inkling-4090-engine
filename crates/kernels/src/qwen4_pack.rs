@@ -150,9 +150,7 @@ impl HcPackOps {
         if down.len() < m.rows as usize * K * 2 || up.len() < K * R {
             return Err(invalid(format!("hc unpack: down {} bytes, up {} values", down.len(), up.len())));
         }
-        for (f, src, dst, rows, scale, per) in
-            [(&self.unpack_down, &m.down, down.device_ptr(), m.rows, m.down_scale, 512), (&self.unpack_up, &m.up, up.device_ptr(), K as u32, m.up_scale, 8)]
-        {
+        for (f, src, dst, rows, scale, per) in [(&self.unpack_down, &m.down, down.device_ptr(), m.rows, m.down_scale, 512), (&self.unpack_up, &m.up, up.device_ptr(), K as u32, m.up_scale, 8)] {
             let (mut ps, mut pd, mut r, mut sc) = (src.device_ptr(), dst, rows, scale);
             let cfg = LaunchConfig { grid: ((rows * per).div_ceil(256), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
             // SAFETY: params match astral_q4_hc_unpack_{down,up}; both buffers hold `rows` rows, checked above and by HcPacked::new.
