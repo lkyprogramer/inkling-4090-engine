@@ -245,12 +245,13 @@ pub(crate) struct HttpLogEntry {
     pub(crate) duration_ms: f64,
     pub(crate) error_code: Option<&'static str>,
     pub(crate) request_id: Option<String>,
+    pub(crate) generation_id: Option<String>,
 }
 
 impl HttpLogEntry {
-    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>) -> Self {
+    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>, generation_id: Option<String>) -> Self {
         let duration_ms = ((duration.as_secs_f64() * 1e3) * 1e3).round() / 1e3;
-        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id }
+        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id, generation_id }
     }
 
     pub(crate) fn to_json_line(&self) -> String {
@@ -267,6 +268,9 @@ impl HttpLogEntry {
         }
         if let Some(id) = &self.request_id {
             obj["request_id"] = json!(id);
+        }
+        if let Some(id) = &self.generation_id {
+            obj["generation_id"] = json!(id);
         }
         obj.to_string()
     }
@@ -384,5 +388,19 @@ mod tests {
         assert!(text.contains("astral_http_requests_total{route=\"/v1/models/{id}\",status_class=\"2xx\"} 1\n"), "{text}");
         assert!(!text.contains("a%2Fb"));
         assert!(text.contains("astral_http_open_connections 4\n"), "{text}");
+    }
+
+    #[test]
+    fn http_log_entry_serializes_request_id_and_generation_id_separately() {
+        let with_gen = HttpLogEntry::new("POST", "/v1/chat/completions", 503, Duration::from_millis(12), Some("server_is_overloaded"), Some("gw-req-42".into()), Some("chatcmpl-7".into()));
+        let parsed: serde_json::Value = serde_json::from_str(&with_gen.to_json_line()).unwrap();
+        assert_eq!(parsed["request_id"], "gw-req-42");
+        assert_eq!(parsed["generation_id"], "chatcmpl-7");
+        assert_eq!(parsed["error_code"], "server_is_overloaded");
+
+        let without_gen = HttpLogEntry::new("GET", "/v1/models", 200, Duration::from_millis(1), None, Some("req_0_1".into()), None);
+        let parsed: serde_json::Value = serde_json::from_str(&without_gen.to_json_line()).unwrap();
+        assert_eq!(parsed["request_id"], "req_0_1");
+        assert!(parsed.get("generation_id").is_none(), "{parsed}");
     }
 }

@@ -553,7 +553,7 @@ impl PendingResponse {
             return true;
         }
         // A later HTTP request may arrive while generation is pending. Leave it for the buffered reader.
-        let reusable = !self.streaming && RESPONSE.get().keep_alive;
+        let reusable = !self.streaming && RESPONSE.with(|r| r.borrow().keep_alive);
         let result = if reusable {
             stream.peek(&mut [0; 1])
         } else {
@@ -589,7 +589,7 @@ impl PendingResponse {
     pub(crate) fn respond_json_with_retry(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value, retry_after: Option<u32>) -> io::Result<()> {
         let extra = extra_headers(self.cors_origin.as_deref(), retry_after);
         if self.streaming || self.saw_eof || self.extra != 0 {
-            RESPONSE.set(ResponseOptions { keep_alive: false, ..RESPONSE.get() });
+            RESPONSE.with(|r| r.borrow_mut().keep_alive = false);
         }
         write_response(stream, status, "application/json", value.to_string().as_bytes(), false, self.saw_eof && !self.streaming, &extra)
     }
@@ -616,7 +616,7 @@ fn reason(status: u16) -> &'static str {
 
 fn cors_headers(cors_origin: Option<&str>) -> String {
     match cors_origin {
-        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Expose-Headers: x-request-id\r\nVary: Origin\r\n"),
         None => String::new(),
     }
 }
@@ -645,48 +645,65 @@ pub(crate) fn respond_opt_body(stream: &mut TcpStream, status: u16, content_type
 
 pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io::Result<()> {
     let extra = format!(
-        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent\r\n"
+        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"
     );
     write_response(stream, 200, "text/plain", b"", false, false, &extra)
 }
 
 // A connection is served synchronously by one HTTP thread. Limit the options to one
 // dispatch, including error replies, and only reuse the socket after a complete write.
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct ResponseOptions {
     head_only: bool,
     keep_alive: bool,
     reusable: bool,
+    request_id: Option<String>,
 }
 
 thread_local! {
-    static RESPONSE: std::cell::Cell<ResponseOptions> = const { std::cell::Cell::new(ResponseOptions { head_only: false, keep_alive: false, reusable: false }) };
+    static RESPONSE: std::cell::RefCell<ResponseOptions> = const {
+        std::cell::RefCell::new(ResponseOptions { head_only: false, keep_alive: false, reusable: false, request_id: None })
+    };
 }
 
-pub(crate) fn with_response_options<T>(head_only: bool, keep_alive: bool, dispatch: impl FnOnce() -> T) -> (T, bool) {
-    struct Restore(ResponseOptions);
+pub(crate) fn with_response_options<T>(head_only: bool, keep_alive: bool, request_id: Option<String>, dispatch: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<ResponseOptions>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            RESPONSE.set(self.0);
+            if let Some(prev) = self.0.take() {
+                RESPONSE.with(|r| r.replace(prev));
+            }
         }
     }
-    let _restore = Restore(RESPONSE.replace(ResponseOptions { head_only, keep_alive, reusable: false }));
+    let prev = RESPONSE.with(|r| r.replace(ResponseOptions { head_only, keep_alive, reusable: false, request_id }));
+    let _restore = Restore(Some(prev));
     let result = dispatch();
-    (result, RESPONSE.get().reusable)
+    let reusable = RESPONSE.with(|r| r.borrow().reusable);
+    (result, reusable)
+}
+
+fn request_id_header(request_id: Option<&str>) -> String {
+    match request_id {
+        Some(id) if !id.is_empty() => format!("x-request-id: {id}\r\n"),
+        _ => String::new(),
+    }
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool, prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
-    let options = RESPONSE.get();
+    let (opt_head_only, opt_keep_alive, req_id_hdr) = RESPONSE.with(|r| {
+        let opt = r.borrow();
+        (opt.head_only, opt.keep_alive, request_id_header(opt.request_id.as_deref()))
+    });
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
-    let reusable = options.keep_alive && status < 400 && !prefix_sent;
+    let reusable = opt_keep_alive && status < 400 && !prefix_sent;
     let conn = if reusable { "keep-alive" } else { "close" };
-    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n{extra_headers}\r\n", reason(status), body.len());
-    if head_only || options.head_only {
+    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n{req_id_hdr}{extra_headers}\r\n", reason(status), body.len());
+    if head_only || opt_head_only {
         send(stream, head.as_bytes())?;
     } else {
         send_parts(stream, &[head.as_bytes(), body])?;
     }
-    RESPONSE.set(ResponseOptions { reusable, ..options });
+    RESPONSE.with(|r| r.borrow_mut().reusable = reusable);
     Ok(())
 }
 
@@ -787,8 +804,9 @@ pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 pub(crate) fn sse_start_with_cors(stream: &mut TcpStream, cors_origin: Option<&str>) -> io::Result<()> {
+    let req_id_hdr = RESPONSE.with(|r| request_id_header(r.borrow().request_id.as_deref()));
     let extra = cors_headers(cors_origin);
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{extra}\r\n");
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{req_id_hdr}{extra}\r\n");
     send(stream, head.as_bytes())
 }
 
@@ -886,11 +904,30 @@ mod tests {
 
         let with_origin = capture_response(|s| respond_with_cors(s, 200, "text/plain", b"ok", Some("https://ui.example")));
         assert!(with_origin.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{with_origin}");
+        assert!(with_origin.contains("\r\nAccess-Control-Expose-Headers: x-request-id\r\n"), "{with_origin}");
         assert!(with_origin.contains("\r\nVary: Origin\r\n"), "{with_origin}");
 
         let sse_origin = capture_response(|s| sse_start_with_cors(s, Some("https://ui.example")));
         assert!(sse_origin.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{sse_origin}");
+        assert!(sse_origin.contains("\r\nAccess-Control-Expose-Headers: x-request-id\r\n"), "{sse_origin}");
         assert!(sse_origin.contains("\r\nVary: Origin\r\n"), "{sse_origin}");
+
+        let preflight = capture_response(|s| respond_preflight(s, "https://ui.example"));
+        assert!(preflight.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight}");
+    }
+
+    #[test]
+    fn incoming_request_id_is_sanitized_and_capped() {
+        let req = read(b"GET /health HTTP/1.1\r\nHost: a\r\nX-Request-Id: req-\x07\x1b-123\r\n\r\n").unwrap().unwrap();
+        assert_eq!(req.request_id.as_deref(), Some("req--123"));
+
+        let long_id = "a".repeat(100);
+        let wire = format!("GET /health HTTP/1.1\r\nHost: a\r\nX-Request-Id: {long_id}\r\n\r\n");
+        let req = read(wire.as_bytes()).unwrap().unwrap();
+        assert_eq!(req.request_id.as_deref(), Some("a".repeat(64).as_str()));
+
+        let req = read(b"GET /health HTTP/1.1\r\nHost: a\r\nX-Request-Id: \x00\x1f\r\n\r\n").unwrap().unwrap();
+        assert_eq!(req.request_id, None);
     }
 
     #[test]
@@ -1008,7 +1045,7 @@ mod tests {
         let timeout = Duration::from_secs(2);
         server.set_read_timeout(Some(timeout)).unwrap();
         let body = "x".repeat(3 * MAX_EXTRA);
-        let (_, reusable) = with_response_options(false, true, || {
+        let (_, reusable) = with_response_options(false, true, None, || {
             let mut pending = PendingResponse::new(false, None);
             // This request arrives after the initial read, so none of its bytes are in the parser's buffer.
             write!(client, "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -1321,18 +1358,24 @@ mod tests {
 
     #[test]
     fn request_options_reset_and_only_successful_writes_allow_reuse() {
-        let (wire, reuse) = with_response_options(true, true, || capture_response(|s| respond(s, 200, "text/plain", b"ok")));
+        let (wire, reuse) = with_response_options(true, true, Some("req-ok-1".into()), || capture_response(|s| respond(s, 200, "text/plain", b"ok")));
         assert!(reuse);
         assert!(wire.contains("Connection: keep-alive\r\n"));
+        assert!(wire.contains("x-request-id: req-ok-1\r\n"), "{wire}");
         assert!(wire.ends_with("\r\n\r\n"));
-        let (err, reuse) = with_response_options(true, true, || capture_response(|s| respond_error_typed(s, 503, "server_is_overloaded", "busy", None, Some(1))));
+        let (err, reuse) = with_response_options(true, true, Some("req-err-2".into()), || capture_response(|s| respond_error_typed(s, 503, "server_is_overloaded", "busy", None, Some(1))));
         assert!(!reuse);
         assert!(err.contains("Retry-After: 1\r\n"));
+        assert!(err.contains("x-request-id: req-err-2\r\n"), "{err}");
         assert!(err.ends_with("\r\n\r\n"));
-        let (_, reuse) = with_response_options(false, true, || ());
+        let (sse, _) = with_response_options(false, false, Some("req-sse-3".into()), || capture_response(|s| sse_start_with_cors(s, Some("https://ui.example"))));
+        assert!(sse.contains("x-request-id: req-sse-3\r\n"), "{sse}");
+        assert!(sse.contains("Access-Control-Expose-Headers: x-request-id\r\n"), "{sse}");
+        let (_, reuse) = with_response_options(false, true, None, || ());
         assert!(!reuse);
         let wire = capture_response(|s| respond(s, 200, "text/plain", b"ok"));
         assert!(wire.contains("Connection: close\r\n"));
+        assert!(!wire.contains("x-request-id:"), "request_id leaked after scope exit: {wire}");
         assert!(wire.ends_with("\r\n\r\nok"));
     }
 

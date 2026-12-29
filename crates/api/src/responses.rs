@@ -1774,4 +1774,63 @@ mod tests {
         assert_eq!((logged[0].path.as_str(), logged[0].status, logged[0].error_code), ("/v1/responses", 503, Some("server_is_overloaded")));
         assert_eq!((logged[1].path.as_str(), logged[1].status, logged[1].error_code), ("/v1/responses", 503, Some("engine_unavailable")));
     }
+
+    #[test]
+    fn responses_echoes_x_request_id_and_splits_generation_id_in_logs() {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let (mut a, jobs) = app(None);
+        a.logger = crate::obs::HttpLogger::with_hook(Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        }));
+        let post_with_id = |body: &Value, id: &str| {
+            let b = body.to_string();
+            format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nx-request-id: {id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+        };
+        let run_one = |a: &App, wire_req: String, finish_job: bool| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            client.write_all(wire_req.as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            std::thread::scope(|s| {
+                let h = s.spawn(|| crate::handle(a, server).unwrap());
+                if finish_job {
+                    let job = jobs.recv().unwrap();
+                    job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+                    drop(job);
+                }
+                let mut wire = String::new();
+                client.read_to_string(&mut wire).unwrap();
+                h.join().unwrap();
+                wire
+            })
+        };
+
+        // 200 JSON response.
+        let json_wire = run_one(&a, post_with_id(&json!({"model": "qwen4", "input": "hi", "stream": false}), "caller-resp-json"), true);
+        assert!(json_wire.starts_with("HTTP/1.1 200 OK\r\n"), "{json_wire}");
+        assert!(json_wire.contains("\r\nx-request-id: caller-resp-json\r\n"), "{json_wire}");
+
+        // 200 SSE response.
+        let sse_wire = run_one(&a, post_with_id(&json!({"model": "qwen4", "input": "hi", "stream": true}), "caller-resp-sse"), true);
+        assert!(sse_wire.starts_with("HTTP/1.1 200 OK\r\n"), "{sse_wire}");
+        assert!(sse_wire.contains("\r\nContent-Type: text/event-stream\r\n"), "{sse_wire}");
+        assert!(sse_wire.contains("\r\nx-request-id: caller-resp-sse\r\n"), "{sse_wire}");
+
+        // 503 queue-full error response: echoes caller x-request-id and logs both request_id and resp_* generation_id.
+        a.engine.submit(Job::new_for_test(vec![1])).unwrap();
+        let err_wire = run_one(&a, post_with_id(&json!({"model": "qwen4", "input": "hi", "stream": false}), "caller-resp-503"), false);
+        assert!(err_wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{err_wire}");
+        assert!(err_wire.contains("\r\nx-request-id: caller-resp-503\r\n"), "{err_wire}");
+
+        let logged = entries.lock().unwrap();
+        assert_eq!(logged.len(), 3, "{logged:?}");
+        assert_eq!(logged[0].request_id.as_deref(), Some("caller-resp-json"));
+        assert!(logged[0].generation_id.as_deref().is_some_and(|id| id.starts_with("resp_")), "{:?}", logged[0]);
+        assert_eq!(logged[1].request_id.as_deref(), Some("caller-resp-sse"));
+        assert!(logged[1].generation_id.as_deref().is_some_and(|id| id.starts_with("resp_")), "{:?}", logged[1]);
+        assert_eq!((logged[2].status, logged[2].request_id.as_deref()), (503, Some("caller-resp-503")));
+        assert!(logged[2].generation_id.as_deref().is_some_and(|id| id.starts_with("resp_")), "{:?}", logged[2]);
+    }
 }
