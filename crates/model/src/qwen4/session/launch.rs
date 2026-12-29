@@ -898,8 +898,8 @@ impl Session {
     /// Q4-20: captures the kernels of a launch of shape `key` (tokens, logits rows, state-only record) as a graph; nothing
     /// runs. A failed capture turns graphs off for this session.
     pub(super) fn capture(&mut self, key: (usize, usize, bool)) -> Result<()> {
-        let recording = std::mem::replace(&mut self.recording, key.2);
         self.stream.begin_capture()?;
+        let recording = std::mem::replace(&mut self.recording, key.2);
         let body = self.launch_kernels(key.0, key.1, None, None, None, false);
         let end = self.stream.end_capture();
         self.recording = recording;

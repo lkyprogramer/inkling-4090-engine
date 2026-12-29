@@ -711,21 +711,25 @@ impl GpuDraft {
         self.rows.iter().flat_map(|r| &r.lane).flat_map(|x| &x.ready).try_for_each(|e| st.wait_event(e))
     }
 
-    /// KV-3: captures the graphs of [`GpuDraft::propose_rows`] and [`GpuDraft::feed_rows`] when graphs are on.
+    /// KV-3: captures the graphs of [`GpuDraft::propose_rows`] and [`GpuDraft::feed_rows`] when graphs are on. A failed capture
+    /// turns graphs off for this draft: both then launch their kernels one by one.
     pub fn warm_rows(&mut self, gemv: &Gemv, st: &Stream, lm_head: &GemvMatrix, cat: &DeviceBuffer<f32>) -> Result<()> {
         if !self.graph.0 || self.rows.as_ref().is_none_or(|r| r.propose.is_some()) {
             return Ok(());
         }
         st.begin_capture()?;
         let body = self.feed_alone(gemv, st, cat);
-        let feed = st.end_capture();
-        body?;
+        let feed = body.and(st.end_capture());
         st.begin_capture()?;
         let body = self.feed_kernels(gemv, st, cat).and_then(|()| self.propose_kernels(gemv, st, lm_head, true));
-        let propose = st.end_capture();
-        body?;
-        if let Some(r) = self.rows.as_mut() {
-            (r.feed, r.propose) = (Some(feed?), Some(propose?));
+        let propose = body.and(st.end_capture());
+        match (feed, propose, self.rows.as_mut()) {
+            (Ok(f), Ok(p), Some(r)) => (r.feed, r.propose) = (Some(f), Some(p)),
+            (Err(e), ..) | (_, Err(e), _) => {
+                eprintln!("qwen4 draft: graph capture failed, launching eagerly from now on: {e}");
+                self.graph.0 = false;
+            }
+            _ => {}
         }
         Ok(())
     }
