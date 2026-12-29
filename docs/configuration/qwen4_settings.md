@@ -1,12 +1,12 @@
 # Qwen4 settings by role
 
-Every `ASTRAL_Q4_*` variable (written here without that prefix), its value in `qwen4-rtx4090@2` (empty: not set) and what it does. [Environment variables](environment_variables.md) explains presets; `astral settings` prints the values each one takes. A test in `crates/core/src/settings.rs` compares this page with the sources, so a new variable needs a row here.
+Every `ASTRAL_Q4_*` variable (written here without that prefix), its value in `qwen4-rtx4090@3` (empty: not set) and what it does. [Environment variables](environment_variables.md) explains presets; `astral settings` prints the values each one takes. A test in `crates/core/src/settings.rs` compares this page with the sources, so a new variable needs a row here.
 
 ## Deploy
 
 A machine or its traffic decides the value: files, formats, memory, scheduling, request defaults.
 
-| Variable | `@2` | What it does |
+| Variable | `@3` | What it does |
 |---|---|---|
 | `DEFAULT_SAMPLING` | `1` | a request without sampling fields takes the release's |
 | `DENSE` | `q8` | format of the dense trunk matrices |
@@ -23,9 +23,9 @@ A machine or its traffic decides the value: files, formats, memory, scheduling, 
 | `HOST_PARK_FLOOR` |  | MiB of host memory left free |
 | `HOST_PARK_IDLE` |  | seconds until an empty host chunk is given back |
 | `HOST_PARK_TTL` |  | seconds until an unused conversation is dropped |
-| `IDX_K16` |  | the index's block keys kept as f16: 126 MiB less a conversation |
+| `IDX_K16` | `1` | the index's block keys kept as f16: 126 MiB less a conversation (@3) |
 | `KV` | `fp8` | format of the K / V cache |
-| `KVPOOL` | `5120` | MiB of device memory all conversations' states share |
+| `KVPOOL` | `5840` | MiB of device memory all conversations' states share |
 | `KVPOOL_STATES` |  | most states on the device at a time |
 | `KVPOOL_WARM` |  | states beside the first with their graphs captured at the start |
 | `LOOKUP` | `8` | a draft is taken from the prompt itself where its last this many tokens occurred before |
@@ -45,7 +45,7 @@ A machine or its traffic decides the value: files, formats, memory, scheduling, 
 | `REUSE_END_IN_MIN` | `65536` | shortest prefill that is split for it |
 | `REUSE_TAIL` | `2` | prompt-end checkpoints kept on the host |
 | `SESSIONS` | `4` | conversations that run at a time |
-| `SESSIONS_MOVE` |  | MiB of a state moved beside a round |
+| `SESSIONS_MOVE` | `32` | MiB of a state moved beside a round (@3) |
 | `SESSIONS_SHARE` |  | percent of the time interactive requests get beside background ones |
 | `THINKING_BUDGET` | `16384` | thinking budget of a request that sends none |
 | `TOK_CACHE_BYTES` |  | size of that cache |
@@ -54,7 +54,7 @@ A machine or its traffic decides the value: files, formats, memory, scheduling, 
 
 Off, or its default, goes back to a simpler or older path that is still maintained.
 
-| Variable | `@2` | What it does |
+| Variable | `@3` | What it does |
 |---|---|---|
 | `ATTN_SHARE` | `1` | K and V of a verify read once for the heads that share them (@2) |
 | `COMB_RMS` | `1` | the same for decode and verify, with the norm (@2) |
@@ -72,7 +72,7 @@ Off, or its default, goes back to a simpler or older path that is still maintain
 
 For tests, ablations and measurements. Not for serving.
 
-| Variable | `@2` | What it does |
+| Variable | `@3` | What it does |
 |---|---|---|
 | `AHEAD_MB` |  | most MiB one read-ahead launch reads (64) |
 | `ARGMAX_MB` |  | greedy choice over 128 blocks a row |
@@ -94,7 +94,7 @@ For tests, ablations and measurements. Not for serving.
 
 Every published preset has the same value, and nothing else is measured any more. Do not change them on their own: later versions make the preset's value the only one.
 
-| Variable | `@2` | What it does |
+| Variable | `@3` | What it does |
 |---|---|---|
 | `AHEAD` | `16` | weight read-ahead into the L2 cache for one-token launches, in blocks |
 | `AHEAD_UP` | `1` | also read ahead the mixers' BF16 up matrices |

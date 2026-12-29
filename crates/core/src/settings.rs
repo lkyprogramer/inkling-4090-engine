@@ -507,6 +507,23 @@ const RTX4090_1: [(&str, &str); 114] = [
 /// Version 2: the same outputs bit for bit; a decode round 1.7% and a cold 200K prefill 1.9% shorter.
 const RTX4090_2: [(&str, &str); 118] = with(RTX4090_1, [("ASTRAL_Q4_ATTN_SHARE", "1"), ("ASTRAL_Q4_COMB_RMS", "1"), ("ASTRAL_Q4_IQ_NO_F16", "both"), ("ASTRAL_Q4_PF_LAST_STATE", "1")]);
 
+/// Version 3: three conversations of about 150K tokens on the device at once: the index's keys in half the memory, a larger block pool, and more
+/// of a conversation moved to or from the host beside a round. The index scores rounded keys, so outputs may differ from version 2's.
+const RTX4090_3: [(&str, &str); 120] = changed(with(RTX4090_2, [("ASTRAL_Q4_IDX_K16", "1"), ("ASTRAL_Q4_SESSIONS_MOVE", "32")]), ("ASTRAL_Q4_KVPOOL", "5840"));
+
+/// `old` with another value for one of its names.
+const fn changed<'a, const N: usize>(mut old: [(&'a str, &'a str); N], new: (&'a str, &'a str)) -> [(&'a str, &'a str); N] {
+    let (mut i, mut found) = (0, false);
+    while i < N {
+        if !before(old[i].0.as_bytes(), new.0.as_bytes()) && !before(new.0.as_bytes(), old[i].0.as_bytes()) {
+            (old[i], found) = (new, true);
+        }
+        i += 1;
+    }
+    assert!(found);
+    old
+}
+
 /// `old` and `new`, both sorted by name, as one sorted list.
 const fn with<'a, const N: usize, const M: usize, const K: usize>(old: [(&'a str, &'a str); N], new: [(&'a str, &'a str); M]) -> [(&'a str, &'a str); K] {
     assert!(N + M == K);
@@ -532,7 +549,7 @@ const fn before(a: &[u8], b: &[u8]) -> bool {
     i < b.len() && (i == a.len() || a[i] < b[i])
 }
 
-pub const PRESETS: &[Preset] = &[rtx4090(1, &RTX4090_1), rtx4090(2, &RTX4090_2)];
+pub const PRESETS: &[Preset] = &[rtx4090(1, &RTX4090_1), rtx4090(2, &RTX4090_2), rtx4090(3, &RTX4090_3)];
 
 const fn rtx4090(version: u32, values: &'static [(&'static str, &'static str)]) -> Preset {
     Preset { name: "qwen4-rtx4090", version, given: &["ASTRAL_Q4_EXPERTS_GGUF", "ASTRAL_Q4_OVERLAY"], ctx: 206_848, tmax: 4096, values }
@@ -826,7 +843,7 @@ mod tests {
             }
             format!("{p} {h:016x}")
         };
-        assert_eq!(PRESETS.iter().map(sum).collect::<Vec<_>>(), ["qwen4-rtx4090@1 50a3b0550c2c0487", "qwen4-rtx4090@2 283916180ec4ece3"]);
+        assert_eq!(PRESETS.iter().map(sum).collect::<Vec<_>>(), ["qwen4-rtx4090@1 50a3b0550c2c0487", "qwen4-rtx4090@2 283916180ec4ece3", "qwen4-rtx4090@3 eff28d959cdbe4ef"]);
     }
 
     #[test]

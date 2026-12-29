@@ -16,7 +16,7 @@ The defaults are the fastest measured configuration. The variables below exist f
 
 With or without a preset, `serve-qwen4` checks the settings before it loads anything and stops with a list of everything wrong: a name nothing reads (with the nearest one that exists), a value out of range, a variable that does nothing without another one, a file that is not there. The start of its log says which preset runs and what the environment changes.
 
-Without a version the name means the newest, `qwen4-rtx4090@2`: version 1 and four more values, with bit-identical outputs. `ASTRAL_Q4_ATTN_SHARE=1` and `ASTRAL_Q4_COMB_RMS=1` make a decode round 1.7% shorter; `ASTRAL_Q4_PF_LAST_STATE=1` and `ASTRAL_Q4_IQ_NO_F16=both` make a cold 200K prefill 1.9% shorter and take 48 MiB less memory.
+Without a version the name means the newest, `qwen4-rtx4090@3`: version 2 with `ASTRAL_Q4_IDX_K16=1`, `ASTRAL_Q4_KVPOOL=5840` and `ASTRAL_Q4_SESSIONS_MOVE=32`, so that three conversations of about 150K tokens stay on the device. The attention index then scores keys rounded to f16, and outputs may differ from version 2's. Version 2 is version 1 and four more values, with bit-identical outputs. `ASTRAL_Q4_ATTN_SHARE=1` and `ASTRAL_Q4_COMB_RMS=1` make a decode round 1.7% shorter; `ASTRAL_Q4_PF_LAST_STATE=1` and `ASTRAL_Q4_IQ_NO_F16=both` make a cold 200K prefill 1.9% shorter and take 48 MiB less memory.
 
 ### What `qwen4-rtx4090@1` locks (`114` values, `--ctx 206848 --tmax 4096`)
 

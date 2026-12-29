@@ -80,7 +80,7 @@ fn preview_supports_reordered_equals_and_delimited_checkpoint_paths() {
 #[test]
 fn resolved_preset_cli_environment_and_explicit_removals() {
     let j = json(&preset().output().unwrap());
-    assert_eq!(j["preset"], "qwen4-rtx4090@2");
+    assert_eq!(j["preset"], "qwen4-rtx4090@3");
     assert_eq!(j["ctx"], 206848);
     assert_eq!(j["tmax"], 4096);
     assert_eq!(j["draft"], true);
