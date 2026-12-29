@@ -12,8 +12,8 @@ astral serve <model> [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
-| `--draft <dir>` | checkpoint dir | Override DSpark draft directory |
+| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and default DSpark draft. Required when `<model>` is a GGUF file |
+| `--draft <dir>` | checkpoint dir | Override draft directory (auto-detects DSpark and DFlash2 checkpoints) |
 | `--draft-alt <dir>` | none | Alternate draft directory for long contexts |
 | `--alt-from <n>` | `4096` | Context length threshold (prompt tokens) to switch to `--draft-alt` (requires `--draft-alt`) |
 | `--no-draft` | off | Serve without speculative decoding |
@@ -45,7 +45,7 @@ astral serve <model> [options]
 
 `HEAD` returns the headers and status of the corresponding `GET` without a body. The server reserves capacity for `GET` and `HEAD` on `/health`, `/ready` and `/metrics` under connection pressure. Disabled routes return `404`. Unsupported methods on active routes return `405` with `Allow`. Send JSON with `Content-Type: application/json` on all POST routes.
 
-`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections and HTTP counts by route and status class. The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code and request ID.
+`/metrics` exposes running and waiting requests, token counts, latency histograms (end-to-end, first token and time per output token), open connections, HTTP counts by route and status class (`astral_http_requests_total`), and streaming termination counts by route and outcome (`astral_stream_outcomes_total` with `outcome` in `completed`, `server_error`, `invalid_tool_call`, `client_disconnected`). The server also writes best-effort `http_request` JSON lines to stderr with method, path, status, duration in milliseconds and, when available, error code (`client_disconnected` when the client left before the end of its reply), the `request_id` and, for a generation, its `generation_id` (`chatcmpl-*`, `cmpl-*` or `resp_*`, the ID of the reply and of the request log). Every reply carries its `request_id` in the `x-request-id` header: the client's own (control characters removed, at most 64 characters), else one the server makes. Only the `503` for too many connections has none.
 
 ## Request parameters
 
@@ -124,7 +124,7 @@ Common HTTP statuses and string `error.code` values:
 - `503` `server_is_overloaded` — queue, connection or body-memory capacity exhausted. A full engine queue returns `Retry-After: 1`
 - `503` `engine_unavailable` — engine draining or worker stopped. No `Retry-After` header
 
-Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses).
+Once SSE headers have been sent, a generation error can arrive within an HTTP 200 stream. Check the final event (for example, `response.failed` on Responses). `astral_http_requests_total` counts such a stream as `2xx`; `astral_stream_outcomes_total` and the log's error code say how it ended.
 
 ## HTTP/1.1 transport and limits
 

@@ -28,6 +28,7 @@ use crate::error::{
     validate_tool_type, ApiErr, ToolTextBudget, ToolType, HINTS,
 };
 use crate::http;
+use crate::obs::StreamOutcome;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
 use serde_json::{json, Map, Value};
@@ -850,14 +851,17 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         "usage": null, "metadata": {},
     });
     let streaming = req.stream;
-    if streaming {
-        http::sse_start_with_cors(stream, cors)?;
+    if streaming && http::sse_start_with_cors(stream, cors).is_err() {
+        return Ok(crate::RequestOutcome::disconnected(true, Some(id)));
     }
     let stream = http::EventStream::new(stream, streaming, app.limits.time, &halt)?;
     let mut out = Output { n: tag.clone(), streaming, seq: 0, last: Instant::now(), gone: false, base, items: Vec::new(), reasoning: TextItem::default(), message: TextItem::default(), stream };
     let first = out.object("in_progress");
     out.emit("response.created", json!({ "response": first }));
     out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
+    if out.gone {
+        return Ok(crate::RequestOutcome::disconnected(true, Some(id)));
+    }
     run(app, &mut out, &req, rx, parser, prompt.len(), &tag, &id, cors, started)
 }
 
@@ -894,13 +898,16 @@ fn run(
         let ev = out.stream.clock.receive(&rx, out.stream.halt, CLIENT_CHECK.min(app.keepalive));
         if checked.elapsed() >= CLIENT_CHECK {
             if out.gone || out.stream.disconnected(&mut pending) {
-                return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
+                return Ok(crate::RequestOutcome::disconnected(out.streaming, Some(id.to_string())));
             }
             checked = Instant::now();
         }
         if out.streaming && out.last.elapsed() >= app.keepalive {
             let o = out.object("in_progress");
             out.emit("response.in_progress", json!({ "response": o }));
+            if out.gone {
+                return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
+            }
         }
         let token = match ev {
             Ok(Event::Token(t)) => {
@@ -947,26 +954,31 @@ fn run(
             out.close_reasoning("completed");
         }
         if out.gone {
-            return Ok(crate::RequestOutcome::ok(200, Some(id.to_string()))); // client gone: dropping rx cancels the request
+            // Client gone: dropping rx cancels the request.
+            return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
         }
         if token.is_none() {
             break;
         }
     }
     let use_ = usage(prompt, cached, generated, reasoning_tokens);
-    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, code: &'static str, message: String| -> io::Result<crate::RequestOutcome> {
+    let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, outcome: StreamOutcome, message: String| -> io::Result<crate::RequestOutcome> {
+        let code = outcome.as_str();
         let mut o = out.object("failed");
         o["error"] = json!({ "code": code, "message": message });
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.failed", json!({ "response": o }));
-            return Ok(crate::RequestOutcome::error(200, code, Some(id.to_string())));
+            if out.gone {
+                return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
+            }
+            return Ok(crate::RequestOutcome::stream(outcome, Some(id.to_string())));
         }
         pending.respond_json(out.stream.raw, 500, &json!({ "error": { "message": message, "type": "server_error", "param": null, "code": code } }))?;
         Ok(crate::RequestOutcome::error(500, code, Some(id.to_string())))
     };
     if let Some(e) = error {
-        return fail(out, &pending, "server_error", e);
+        return fail(out, &pending, StreamOutcome::ServerError, e);
     }
     if finish == "length" {
         // Cut at the cap: what was written so far, marked incomplete, and no tool call (the batch may be unfinished).
@@ -977,10 +989,11 @@ fn run(
         o["usage"] = use_.clone();
         if out.streaming {
             out.emit("response.incomplete", json!({ "response": o }));
-            if !out.gone {
-                app.metrics.observe_e2e(started.elapsed());
+            if out.gone {
+                return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
             }
-            return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
+            app.metrics.observe_e2e(started.elapsed());
+            return Ok(crate::RequestOutcome::stream(StreamOutcome::Completed, Some(id.to_string())));
         }
         pending.respond_json(out.stream.raw, 200, &o)?;
         app.metrics.observe_e2e(started.elapsed());
@@ -988,14 +1001,14 @@ fn run(
     }
     let calls = match parser.tool_calls(tag) {
         Ok(c) => c,
-        Err(e) => return fail(out, &pending, "invalid_tool_call", crate::malformed_call(&e)),
+        Err(e) => return fail(out, &pending, StreamOutcome::InvalidToolCall, crate::malformed_call(&e)),
     };
     let mut named = Vec::with_capacity(calls.len());
     for c in &calls {
         let f = &c["function"];
         let model_name = f["name"].as_str().unwrap_or_default();
         let Some((ns, name)) = req.names.by_model.get(model_name) else {
-            return fail(out, &pending, "invalid_tool_call", crate::malformed_call(&format!("the answer calls {model_name:?}, which is not one of the request's tools")));
+            return fail(out, &pending, StreamOutcome::InvalidToolCall, crate::malformed_call(&format!("the answer calls {model_name:?}, which is not one of the request's tools")));
         };
         named.push((c["id"].as_str().unwrap_or_default().to_string(), ns.clone(), name.clone(), f["arguments"].as_str().unwrap_or("{}").to_string()));
     }
@@ -1008,10 +1021,11 @@ fn run(
     o["usage"] = use_.clone();
     if out.streaming {
         out.emit("response.completed", json!({ "response": o }));
-        if !out.gone {
-            app.metrics.observe_e2e(started.elapsed());
+        if out.gone {
+            return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
         }
-        return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
+        app.metrics.observe_e2e(started.elapsed());
+        return Ok(crate::RequestOutcome::stream(StreamOutcome::Completed, Some(id.to_string())));
     }
     pending.respond_json(out.stream.raw, 200, &o)?;
     app.metrics.observe_e2e(started.elapsed());
@@ -1744,5 +1758,40 @@ mod tests {
         assert_eq!(logged.len(), 2, "{logged:?}");
         assert_eq!((logged[0].path.as_str(), logged[0].status, logged[0].error_code), ("/v1/responses", 503, Some("server_is_overloaded")));
         assert_eq!((logged[1].path.as_str(), logged[1].status, logged[1].error_code), ("/v1/responses", 503, Some("engine_unavailable")));
+    }
+
+    #[test]
+    fn a_stream_is_counted_by_how_it_ended() {
+        let c = toy().c;
+        let body = json!({"model": "qwen4", "input": "hi", "tools": [{"type": "function", "name": "f"}], "stream": true});
+        let (mut a, jobs) = app(None);
+        a.keepalive = Duration::from_millis(50);
+        for tokens in [[vec![c.think_close], text("ok")].concat(), [vec![c.think_close, c.tool_open], text("\nplain\n"), vec![c.tool_close]].concat(), Vec::new()] {
+            let gone = tokens.is_empty();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.write_all(post(&body).as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            std::thread::scope(|s| {
+                let handler = s.spawn(|| crate::handle(&a, server).unwrap());
+                let job = jobs.recv().unwrap();
+                if gone {
+                    // Hangs up after the first bytes, while the answer is still to come.
+                    assert!(client.read(&mut [0; 16]).unwrap() > 0);
+                    drop(client);
+                } else {
+                    for t in tokens {
+                        job.tx.send(Event::Token(t)).unwrap();
+                    }
+                    job.tx.send(Event::Done { finish: "stop", cached: 0 }).unwrap();
+                    client.read_to_string(&mut String::new()).unwrap();
+                }
+                handler.join().unwrap();
+            });
+        }
+        let text = a.metrics.render(0, 0);
+        for outcome in ["completed", "invalid_tool_call", "client_disconnected"] {
+            assert!(text.contains(&format!("astral_stream_outcomes_total{{route=\"/v1/responses\",outcome=\"{outcome}\"}} 1\n")), "{text}");
+        }
     }
 }

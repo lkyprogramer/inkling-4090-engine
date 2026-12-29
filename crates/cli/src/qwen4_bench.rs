@@ -453,7 +453,8 @@ pub(super) fn cmd_qwen4_turns(dir: &str, draft_dir: &str, out: &str, args: &[Str
         const SCORE_OFF: usize = 777;
         if score && *start > SCORE_OFF && prompt.len() > *start + 1 {
             let tail = &prompt[*start..];
-            let run = |sess: &mut Session, prefix: &dyn Fn(&mut Session) -> Result<()>| -> Result<(Vec<f64>, Vec<u32>, Vec<Vec<f32>>)> {
+            type ScoreRun = (Vec<f64>, Vec<u32>, Vec<Vec<f32>>);
+            let run = |sess: &mut Session, prefix: &dyn Fn(&mut Session) -> Result<()>| -> Result<ScoreRun> {
                 sess.reset()?;
                 prefix(sess)?;
                 let (mut nll, mut am, mut kept) = (Vec::new(), Vec::new(), Vec::new());

@@ -87,6 +87,8 @@ impl Config {
     }
 }
 
+// One a layer, never moved about: boxing the larger one would only add a hop.
+#[allow(clippy::large_enum_variant)]
 enum Mixer {
     Linear {
         /// [in_proj_qkv; in_proj_z] stacked by rows.

@@ -11,7 +11,7 @@ use crate::request_log::{micros, RequestTrace};
 use astral_core::{AstralError, Result};
 use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, GraphExec, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps};
-use astral_kernels::inkling::{AttnPrep, AttnShape, InklingOps};
+use astral_kernels::inkling::{AttnPrep, AttnShape, CtrlMultiJob, InklingOps, MixRmsJob, RmsQ8Job};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, MmaWork, MultiItem, QAct, QItem, RmsNormF32, QITEM_ROWS};
 use astral_kernels::KernelRegistry;
 use astral_loader::{Gguf, TensorInfo};
@@ -1188,8 +1188,8 @@ impl Session {
         Ok(Some(next))
     }
 
-    /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
-    /// (`config.json` with `mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
+    /// Enables speculative decoding with the draft in `dir`, a DFlash2 checkpoint (`config.json` with `dflash_config`) or the
+    /// native DSpark draft (`mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
     pub fn enable_spec(&mut self, dir: &std::path::Path, k: usize) -> Result<()> {
         validate_verify_attention(astral_core::settings::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
         let ctx = self.stream.context().clone();
@@ -1208,7 +1208,6 @@ impl Session {
         let mut sp = Spec::new(&ctx, dw, dops, k, self.s.tmax, self.capacity, c.n_slots(), c.kv_width(), c.dim, self.w.output.n as usize)?;
         if let Some(cfg) = df2_cfg {
             let df = crate::dflash2::Df2::load(&ctx, dir, cfg, &self.w, &self.ops, &sp.ops, k, self.s.tmax, sp.capacity)?;
-            eprintln!("dflash2 draft: {:.2} GB", df.bytes as f64 / 1e9);
             sp.df2 = Some(Box::new(df));
         }
         // Check the target writes of this draft, including any separately installed alternative.
@@ -1233,7 +1232,8 @@ impl Session {
             let f = astral_core::private::append(std::path::Path::new(&p)).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
             sp.log = Some(std::io::BufWriter::new(f));
         }
-        eprintln!("dspark draft: {:.2} GB, k = {k}", sp.w.bytes as f64 / 1e9);
+        let (kind, bytes) = sp.df2.as_ref().map_or(("dspark", sp.w.bytes), |df| ("dflash2", df.bytes));
+        eprintln!("{kind} draft: {:.2} GB, k = {k}", bytes as f64 / 1e9);
         self.spec = Some(Box::new(sp));
         self.spec_epoch += 1;
         Ok(())
@@ -2151,7 +2151,7 @@ fn layer(
                 })
                 .collect::<Result<_>>()?;
             let Scratch { bank, cur, mixed, normed, qa, .. } = &mut *s;
-            let mut outs: Vec<(&dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct)> = Vec::with_capacity(n_in);
+            let mut outs: Vec<MixRmsJob<'_>> = Vec::with_capacity(n_in);
             for (j, ((w, y), a)) in norms.iter().zip(normed.iter_mut()).zip(qa.iter_mut()).take(n_in).enumerate() {
                 outs.push((*w as &dyn Dev<f32>, keep_normed(j).then_some(y as &mut dyn DevMut<f32>), a));
             }
@@ -2184,7 +2184,7 @@ fn layer(
         {
             let mut cds = [cd0, cd1, cd2];
             let [c0, c1, c2] = &mut cds;
-            let mut jobs: [(&GemvMatrix, &GemvMatrix, &dyn Dev<f32>, &dyn Dev<f32>, &mut dyn DevMut<f32>, &mut dyn DevMut<f32>); 3] = [
+            let mut jobs: [CtrlMultiJob<'_>; 3] = [
                 (&lp.down[0], &lp.gain_forget[0], &xs[0], &ms[0], c0, &mut *i0),
                 (&lp.down[1], &lp.gain_forget[1], &xs[1], &ms[1], c1, &mut *i1),
                 (&lp.down[2], &lp.gain_forget[2], &xs[2], &ms[2], c2, &mut *i2),
@@ -2200,7 +2200,7 @@ fn layer(
         };
         let [n0, n1, n2] = normed;
         let [q0, q1, q2] = qa;
-        let mut rj: [(&dyn Dev<f32>, &dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct); 3] = [(&*i0, norm(0)?, Some(n0), q0), (&*i1, norm(1)?, Some(n1), q1), (&*i2, norm(2)?, Some(n2), q2)];
+        let mut rj: [RmsQ8Job<'_>; 3] = [(&*i0, norm(0)?, Some(n0), q0), (&*i1, norm(1)?, Some(n1), q1), (&*i2, norm(2)?, Some(n2), q2)];
         ex.ops.rms_q8_multi(st, &mut rj, d, nt, cfg.rms_eps)?;
     } else if let Some(li) = loop_i {
         let lp = &w.loops[li];
@@ -2469,7 +2469,7 @@ fn layer(
     let fuse_fctrl = loop_i.is_some() && !(ntok == 1 || small_batch(ntok)) && s.dbg.is_none();
     if fuse_ffn {
         let Scratch { bank, cur, m, mn, qa, .. } = &mut *s;
-        let mut outs: [(&dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct); 1] = [(&l.ffn_norm, Some(mn as &mut dyn DevMut<f32>), &mut qa[0])];
+        let mut outs: [MixRmsJob<'_>; 1] = [(&l.ffn_norm, Some(mn as &mut dyn DevMut<f32>), &mut qa[0])];
         // K22-I: the mixed row only for the probe (armed when decoding).
         let m = (ntok == 1).then_some(m as &mut dyn DevMut<f32>);
         ex.ops.mix_rms_q8(st, &*bank, blocks, rs, &*cur, &l.ffn_res_query, m, du, nt, &mut outs, cfg.rms_eps)?;
