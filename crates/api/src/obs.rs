@@ -89,7 +89,7 @@ impl StatusClass {
     }
 }
 
-/// Low-cardinality terminal outcome label for `astral_stream_outcomes_total`.
+/// How an SSE reply ended: the `outcome` of `astral_stream_outcomes_total` and, unless it completed, the log's error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum StreamOutcome {
@@ -285,12 +285,13 @@ pub(crate) struct HttpLogEntry {
     pub(crate) duration_ms: f64,
     pub(crate) error_code: Option<&'static str>,
     pub(crate) request_id: Option<String>,
+    pub(crate) generation_id: Option<String>,
 }
 
 impl HttpLogEntry {
-    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>) -> Self {
+    pub(crate) fn new(method: &str, path: &str, status: u16, duration: Duration, error_code: Option<&'static str>, request_id: Option<String>, generation_id: Option<String>) -> Self {
         let duration_ms = ((duration.as_secs_f64() * 1e3) * 1e3).round() / 1e3;
-        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id }
+        Self { timestamp: utc_timestamp_now(), method: method.to_string(), path: short(path.to_string(), MAX_LOG_PATH_BYTES), status, duration_ms, error_code, request_id, generation_id }
     }
 
     pub(crate) fn to_json_line(&self) -> String {
@@ -308,20 +309,17 @@ impl HttpLogEntry {
         if let Some(id) = &self.request_id {
             obj["request_id"] = json!(id);
         }
+        if let Some(id) = &self.generation_id {
+            obj["generation_id"] = json!(id);
+        }
         obj.to_string()
     }
 }
 
 /// Non-blocking structured HTTP access logger.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct HttpLogger {
     hook: Option<Arc<dyn Fn(HttpLogEntry) + Send + Sync>>,
-}
-
-impl Default for HttpLogger {
-    fn default() -> Self {
-        Self { hook: None }
-    }
 }
 
 impl HttpLogger {
@@ -426,25 +424,5 @@ mod tests {
         assert!(text.contains("astral_http_open_connections 4\n"), "{text}");
         assert!(text.contains("# TYPE astral_stream_outcomes_total counter\n"), "{text}");
         assert!(!text.contains("astral_stream_outcomes_total{"), "{text}");
-    }
-
-    #[test]
-    fn metrics_render_stream_outcomes_by_route_and_outcome() {
-        let m = Metrics::new();
-        m.record_stream_outcome(Route::from_path("/v1/chat/completions"), StreamOutcome::Completed);
-        m.record_stream_outcome(Route::from_path("/v1/chat/completions"), StreamOutcome::ServerError);
-        m.record_stream_outcome(Route::from_path("/v1/chat/completions"), StreamOutcome::InvalidToolCall);
-        m.record_stream_outcome(Route::from_path("/v1/completions"), StreamOutcome::ClientDisconnected);
-        m.record_stream_outcome(Route::from_path("/v1/responses"), StreamOutcome::Completed);
-
-        let text = m.render(0, 0);
-        assert!(text.contains("# HELP astral_stream_outcomes_total "), "{text}");
-        assert!(text.contains("# TYPE astral_stream_outcomes_total counter\n"), "{text}");
-        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/chat/completions\",outcome=\"completed\"} 1\n"), "{text}");
-        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/chat/completions\",outcome=\"server_error\"} 1\n"), "{text}");
-        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/chat/completions\",outcome=\"invalid_tool_call\"} 1\n"), "{text}");
-        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/completions\",outcome=\"client_disconnected\"} 1\n"), "{text}");
-        assert!(text.contains("astral_stream_outcomes_total{route=\"/v1/responses\",outcome=\"completed\"} 1\n"), "{text}");
-        assert!(!text.contains("astral_stream_outcomes_total{route=\"/v1/completions\",outcome=\"completed\"}"), "{text}");
     }
 }

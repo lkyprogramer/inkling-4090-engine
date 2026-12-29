@@ -90,6 +90,7 @@ impl LazyGdn {
 
 impl Lazy {
     /// None without `ASTRAL_Q4_LAZY=1`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_env(ctx: &Arc<Context>, reg: &KernelRegistry, sp: &Qwen4Spec, plan: &ExecutionPlan, s: &Scratch, capacity: u32, kv8: bool, looped: bool) -> Result<Option<Self>> {
         let on = |k: &str| match astral_core::settings::var(k).as_deref() {
             Err(_) | Ok("0") => Ok(false),
