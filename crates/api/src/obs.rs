@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Synthetic Minds LTD
 //! In-process HTTP access logging and Prometheus metrics (`GET /metrics`).
 //!
-//! All metric updates are lock-free atomics with low-cardinality labels (`route`, `status_class`).
+//! All metric updates are lock-free atomics with low-cardinality labels (`route`, `status_class`, `outcome`).
 //! Access logs write one structured JSON line per HTTP request to stderr via a bounded background
 //! channel so connection-limit rejections never block the accepting thread.
 
@@ -89,6 +89,29 @@ impl StatusClass {
     }
 }
 
+/// How an SSE reply ended: the `outcome` of `astral_stream_outcomes_total` and, unless it completed, the log's error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum StreamOutcome {
+    Completed = 0,
+    ServerError = 1,
+    InvalidToolCall = 2,
+    ClientDisconnected = 3,
+}
+
+impl StreamOutcome {
+    const ALL: [Self; 4] = [Self::Completed, Self::ServerError, Self::InvalidToolCall, Self::ClientDisconnected];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::ServerError => "server_error",
+            Self::InvalidToolCall => "invalid_tool_call",
+            Self::ClientDisconnected => "client_disconnected",
+        }
+    }
+}
+
 /// Lock-free atomic Prometheus histogram storing non-cumulative bucket counts and nanosecond sum.
 struct Histogram<const N: usize> {
     bounds: [f64; N],
@@ -134,6 +157,7 @@ impl<const N: usize> Histogram<N> {
 /// In-process lock-free metrics state shared by the HTTP server and inference handlers.
 pub(crate) struct Metrics {
     http_requests: [[AtomicU64; 4]; crate::routes::ROUTES.len() + 1],
+    stream_outcomes: [[AtomicU64; 4]; crate::routes::ROUTES.len() + 1],
     pub(crate) open_connections: Arc<AtomicUsize>,
     pub(crate) fast_connections: Arc<AtomicUsize>,
     prompt_tokens_total: AtomicU64,
@@ -153,6 +177,7 @@ impl Metrics {
     pub(crate) fn new() -> Self {
         Self {
             http_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            stream_outcomes: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             open_connections: Arc::new(AtomicUsize::new(0)),
             fast_connections: Arc::new(AtomicUsize::new(0)),
             prompt_tokens_total: AtomicU64::new(0),
@@ -166,6 +191,10 @@ impl Metrics {
     pub(crate) fn record_http_request(&self, route: Route, status: u16) {
         let class = StatusClass::from_status(status);
         self.http_requests[route.index()][class as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_stream_outcome(&self, route: Route, outcome: StreamOutcome) {
+        self.stream_outcomes[route.index()][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn add_prompt_tokens(&self, n: u64) {
@@ -223,6 +252,17 @@ impl Metrics {
                 let count = self.http_requests[route.index()][class as usize].load(Ordering::Relaxed);
                 if count > 0 {
                     let _ = writeln!(out, "astral_http_requests_total{{route=\"{}\",status_class=\"{}\"}} {count}", route.as_str(), class.as_str());
+                }
+            }
+        }
+
+        let _ = writeln!(out, "# HELP astral_stream_outcomes_total Total streaming responses terminated by route and outcome.");
+        let _ = writeln!(out, "# TYPE astral_stream_outcomes_total counter");
+        for route in crate::routes::ROUTES.iter().map(Route::Known).chain([Route::Unknown]) {
+            for outcome in StreamOutcome::ALL {
+                let count = self.stream_outcomes[route.index()][outcome as usize].load(Ordering::Relaxed);
+                if count > 0 {
+                    let _ = writeln!(out, "astral_stream_outcomes_total{{route=\"{}\",outcome=\"{}\"}} {count}", route.as_str(), outcome.as_str());
                 }
             }
         }
@@ -384,5 +424,7 @@ mod tests {
         assert!(text.contains("astral_http_requests_total{route=\"/v1/models/{id}\",status_class=\"2xx\"} 1\n"), "{text}");
         assert!(!text.contains("a%2Fb"));
         assert!(text.contains("astral_http_open_connections 4\n"), "{text}");
+        assert!(text.contains("# TYPE astral_stream_outcomes_total counter\n"), "{text}");
+        assert!(!text.contains("astral_stream_outcomes_total{"), "{text}");
     }
 }
