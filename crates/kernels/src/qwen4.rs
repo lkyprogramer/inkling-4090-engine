@@ -259,6 +259,8 @@ pub struct Qwen4Ops {
     hc_inject_inv_2048: Function,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ`): `astral_q4_moe_combine_inject_inv_2048` ([`Qwen4Ops::moe_combine_inject_inv`]).
     moe_combine_inject_inv_2048: Function,
+    /// `ASTRAL_Q4_COMB_RMS`: `astral_q4_moe_combine_inject_rms_2048` ([`Qwen4Ops::moe_combine_inject_rms`]).
+    moe_combine_inject_rms_2048: Function,
     /// L4 (`ASTRAL_Q4_PF_F16S`): the forms on f16 residual streams of embed_streams, rms_groups_2048, ple_gate, add, hc_inject,
     /// hc_inject_inv_2048 and moe_combine_inject_inv_2048 (taken by the wrappers below when the stream buffer holds u16).
     embed_streams_h: Function,
@@ -424,6 +426,7 @@ impl Qwen4Ops {
             hc_inject_rms_2048: f("astral_q4_hc_inject_rms_2048")?,
             hc_inject_inv_2048: f("astral_q4_hc_inject_inv_2048")?,
             moe_combine_inject_inv_2048: f("astral_q4_moe_combine_inject_inv_2048")?,
+            moe_combine_inject_rms_2048: f("astral_q4_moe_combine_inject_rms_2048")?,
             embed_streams_h: f("astral_q4_embed_streams_h")?,
             rms_groups_2048_h: f("astral_q4_rms_groups_2048_h")?,
             ple_gate_h: f("astral_q4_ple_gate_h")?,
@@ -1034,6 +1037,62 @@ impl Qwen4Ops {
         let xb = f16_streams::<T>("moe_combine_inject_inv")?;
         let f = if xb { &self.moe_combine_inject_inv_2048_h } else { &self.moe_combine_inject_inv_2048 };
         Self::go(f, s, Self::cfg((ntok, 1, 1), 256, 0), &mut p)?;
+        Ok(true)
+    }
+
+    /// `ASTRAL_Q4_COMB_RMS`: [`Qwen4Ops::moe_combine`] into a row that is never stored, then [`Qwen4Ops::hc_inject_rms`] of it, in one
+    /// kernel (a block per token and stream): the same bits. Returns false, launching nothing, where `hc_inject_rms` would.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_inject_rms(
+        &self,
+        s: &Stream,
+        x: &mut impl DevMut<f32>,
+        y: &impl Dev<f32>,
+        w: &impl Dev<f32>,
+        k: u32,
+        sy: &impl Dev<f32>,
+        sg: &impl Dev<f32>,
+        sg_stride: usize,
+        inj: &impl Dev<f32>,
+        norm: &impl Dev<f32>,
+        n: &mut impl DevMut<f32>,
+        streams: u32,
+        hidden: u32,
+        eps: f32,
+        ntok: u32,
+    ) -> Result<bool> {
+        if !self.fast_small || hidden != 2048 || streams == 0 {
+            return Ok(false);
+        }
+        let (nt, width) = (ntok as usize, product(&[streams, hidden]));
+        if ntok == 0 || sg_stride == 0 || norm.dlen() == 0 || !width.is_multiple_of(norm.dlen()) {
+            return Err(invalid(format!("qwen4 moe_combine_inject_rms: {ntok} tokens, {streams} x {hidden}, weight {}, shared-gate stride {sg_stride}", norm.dlen())));
+        }
+        need("combine y", y.dlen(), nt * product(&[k, hidden]))?;
+        need("combine w", w.dlen(), nt * k as usize)?;
+        need("combine shared", sy.dlen(), nt * hidden as usize)?;
+        need("combine shared gate", sg.dlen(), (nt - 1) * sg_stride + 1)?;
+        need("inject x", x.dlen(), nt * width)?;
+        need("inject scales", inj.dlen(), nt * streams as usize)?;
+        need("rms y", n.dlen(), nt * width)?;
+        let (mut px, mut py, mut pw, mut kk, mut ps, mut pg, mut gs) = (x.dptr(), y.dptr(), w.dptr(), k, sy.dptr(), sg.dptr(), sg_stride as u32);
+        let (mut pj, mut pm, mut wp, mut pn, mut st, mut e) = (inj.dptr(), norm.dptr(), norm.dlen() as u32, n.dptr(), streams, eps);
+        let mut p = [
+            param(&mut px),
+            param(&mut py),
+            param(&mut pw),
+            param(&mut kk),
+            param(&mut ps),
+            param(&mut pg),
+            param(&mut gs),
+            param(&mut pj),
+            param(&mut pm),
+            param(&mut wp),
+            param(&mut pn),
+            param(&mut st),
+            param(&mut e),
+        ];
+        Self::go(&self.moe_combine_inject_rms_2048, s, Self::cfg((streams, ntok, 1), 256, 0), &mut p)?;
         Ok(true)
     }
 

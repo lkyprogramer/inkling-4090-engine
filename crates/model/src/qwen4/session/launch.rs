@@ -191,6 +191,14 @@ fn hc_step(
             (s.n_ready, s.n_lazy) = (true, true);
             return Ok(());
         }
+        if s.comb_rms
+            && nt <= 8
+            && let Some(nx) = nx
+            && ops.q4.moe_combine_inject_rms(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &nx.norm, &mut s.n, stn, h, eps, nt)?
+        {
+            (s.n_ready, s.n_lazy) = (true, false);
+            return Ok(());
+        }
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
     }
     if let Some(nx) = nx {
@@ -595,8 +603,9 @@ pub(super) fn layer_forward(
             ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
             mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
         }
-        // Q4-21 (ASTRAL_Q4_COMB_INJ=1): hc_step combines (in its lazy inject where that runs, else before injecting).
-        if s.comb_inj && nt > 16 {
+        // Q4-21 (ASTRAL_Q4_COMB_INJ=1; at most 8 tokens: ASTRAL_Q4_COMB_RMS=1): hc_step combines (in its inject where that runs, else before
+        // injecting).
+        if (s.comb_inj && nt > 16) || (s.comb_rms && nt <= 8) {
             s.comb_defer = Some((k, 2 * si as usize, sgw));
             return Ok(());
         }

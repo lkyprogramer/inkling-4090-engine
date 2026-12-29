@@ -80,13 +80,13 @@ pub(super) fn q4_rows_idx_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResul
     Ok(())
 }
 
-/// `ASTRAL_Q4_ATTN_FUSE`: the sparse attention, its merge and its gate in one launch against three, bit for bit: K 512, rows of a few
+/// `ASTRAL_Q4_ATTN_FUSE` and `ATTN_SHARE`: the sparse attention, its merge and its gate in one launch against three, bit for bit: K 512, rows of a few
 /// positions (every block kept, a tail alone), of a full selection with and without a tail, one row and eight.
 pub(super) fn q4_rows_attn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
     use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, Qwen4Ops, Q4_HD};
-    use astral_kernels::qwen4_rows::{rows_table, AttnShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX};
+    use astral_kernels::qwen4_rows::{rows_table, AttnShape, Kv8, Qwen4Rows, Seg, StateOff, ROWS_MAX, SHARE_ROWS};
     let reg = KernelRegistry::load(ctx)?;
-    let (ops, q4) = (Qwen4Rows::new(&reg)?, Qwen4Ops::new(&reg)?);
+    let (mut ops, q4) = (Qwen4Rows::new(&reg)?, Qwen4Ops::new(&reg)?);
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0xA77);
     let a = AttnShape { heads: 16, kv_heads: 2, rotary: 64, theta: 1e4, eps: 1e-6, capacity: 4096 };
@@ -102,7 +102,7 @@ pub(super) fn q4_rows_attn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResu
     let len = ROWS_MAX * 16 * hd;
     let (q, gate) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(len, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(len, 2.0))?);
     let cnt = DeviceBuffer::<u32>::zeroed(ctx, ROWS_MAX * 16)?;
-    for (pos, rows) in [(0u32, 3u32), (90, 8), (2046, 8), (3500, 1), (4000, 4), (4080, 8)] {
+    for (pos, rows) in [(0u32, 3u32), (90, 8), (2046, 8), (3500, 1), (3800, 3), (4000, 4), (4080, 8)] {
         let tab = DeviceBuffer::from_slice(ctx, &rows_table(&[Seg { base: 0, pos, n: rows, k0: 0, k: 0 }])?)?;
         let (mut kept, mut nk) = (vec![0i32; ROWS_MAX * k as usize], vec![0i32; ROWS_MAX]);
         for r in 0..rows as usize {
@@ -116,7 +116,8 @@ pub(super) fn q4_rows_attn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResu
         }
         let (kept, nk) = (DeviceBuffer::from_slice(ctx, &kept)?, DeviceBuffer::from_slice(ctx, &nk)?);
         let mut res = Vec::new();
-        for fuse in [None, Some((&gate, &cnt))] {
+        for (fuse, share) in [(None, false), (Some((&gate, &cnt)), false), (Some((&gate, &cnt)), true)] {
+            ops.set_attn_share(share);
             let mut work = DeviceBuffer::<f32>::zeroed(ctx, sparse_workspace(rows, 16, sparse_max_splits(k)))?;
             let mut o = DeviceBuffer::<f32>::zeroed(ctx, len)?;
             let us = us_each(&stream, || {
@@ -128,8 +129,14 @@ pub(super) fn q4_rows_attn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResu
             })?;
             res.push((o.to_vec()?, us));
         }
-        let same = res[0].0.iter().zip(&res[1].0).all(|(x, y)| x.to_bits() == y.to_bits()) && res[0].0.iter().filter(|v| **v != 0.0 && v.is_finite()).count() == rows as usize * 16 * hd;
-        out.push(exact("astral_q4_attn_sparse8_fused_l", format!("{rows} rows at {pos}, K {k}: vs three launches, equal"), same, Some(format!("{:.2} us vs {:.2} us", res[1].1, res[0].1))));
+        let full = res[0].0.iter().filter(|v| **v != 0.0 && v.is_finite()).count() == rows as usize * 16 * hd;
+        for (r, name) in res[1..].iter().zip(["astral_q4_attn_sparse8_fused_l", "astral_q4_attn_sparse8_share_l"]) {
+            if name.ends_with("share_l") && rows < SHARE_ROWS {
+                continue; // the launch per head again
+            }
+            let same = full && res[0].0.iter().zip(&r.0).all(|(x, y)| x.to_bits() == y.to_bits());
+            out.push(exact(name, format!("{rows} rows at {pos}, K {k}: vs three launches, equal"), same, Some(format!("{:.2} us vs {:.2} us", r.1, res[0].1))));
+        }
     }
     Ok(())
 }

@@ -97,6 +97,10 @@ impl Lazy {
             Ok(v) => Err(bad(format!("{k}={v} (0 or 1)"))),
         };
         let (gdn_fuse, idx_fuse, attn_fuse) = (on("ASTRAL_Q4_GDN_FUSE")?, on("ASTRAL_Q4_IDX_FUSE")?, on("ASTRAL_Q4_ATTN_FUSE")?);
+        let attn_share = on("ASTRAL_Q4_ATTN_SHARE")?;
+        if attn_share && !attn_fuse {
+            return Err(bad("ASTRAL_Q4_ATTN_SHARE needs ASTRAL_Q4_ATTN_FUSE=1".into()));
+        }
         if !on("ASTRAL_Q4_LAZY")? {
             return if gdn_fuse || idx_fuse || attn_fuse { Err(bad("ASTRAL_Q4_GDN_FUSE, _IDX_FUSE and _ATTN_FUSE need ASTRAL_Q4_LAZY=1".into())) } else { Ok(None) };
         }
@@ -118,6 +122,7 @@ impl Lazy {
             })
         };
         let mut rows = Qwen4Rows::new(reg)?;
+        rows.set_attn_share(attn_share);
         if idx_fuse {
             rows.set_idx_fuse(Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)))?;
         }

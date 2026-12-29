@@ -53,7 +53,7 @@ fn exact(kernel: &'static str, case: String, pass: bool, info: Option<String>) -
 /// A group of cases, named after its function.
 type Group = (&'static str, fn(&Arc<Context>, &mut Vec<CaseResult>) -> Result<()>);
 
-const GROUPS: [Group; 59] = [
+const GROUPS: [Group; 60] = [
     ("rmsnorm", rmsnorm_cases),
     ("backend", backend_cases),
     ("arena", arena_cases),
@@ -77,6 +77,7 @@ const GROUPS: [Group; 59] = [
     ("preq", preq_cases),
     ("iq_swq", iq_swq_cases),
     ("comb_inj", comb_inj_cases),
+    ("comb_rms", comb_rms_cases),
     ("router_fused", router_fused_cases),
     ("head_tc", head_tc_cases),
     ("head_split", head_split_cases),

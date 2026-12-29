@@ -115,6 +115,50 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_i
     }
 }
 
+// ASTRAL_Q4_COMB_RMS=1 (at most 8 tokens, with HC_IRMS): astral_q4_moe_combine kept in registers, then astral_q4_hc_inject_rms_2048: the same
+// fmaf chains and sums, so the same bits, without the combined row in memory. Every stream's block combines the row itself.
+// grid = (S, T), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_rms_2048(
+    float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
+    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, const float* __restrict__ nw, unsigned w_period,
+    float* __restrict__ n, unsigned S, float eps) { PDL_WAIT();
+    const unsigned g = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    float* xr = x + ((u64)t * S + g) * 2048u;
+    const float* sr = sy + (u64)t * 2048u;
+    float v[8], wv[8], sv[8], o[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) { v[j] = xr[i + 256u * j]; sv[j] = sr[i + 256u * j]; wv[j] = nw[((u64)g * 2048u + i + 256u * j) % w_period]; o[j] = 0.0f; }
+    const float gate = sg[(u64)t * sg_stride], sj = inj[(u64)t * S + g];
+    for (unsigned e0 = 0; e0 < k; e0 += 4u) {   // four rows' loads at a time
+        float we[4], ye[4][8];
+#pragma unroll
+        for (unsigned e = 0; e < 4u; ++e) {
+            const bool in = e0 + e < k;
+            const u64 r = (u64)t * k + e0 + e;
+            we[e] = in ? w[r] : 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) ye[e][j] = in ? y[r * 2048u + i + 256u * j] : 0.0f;
+        }
+#pragma unroll
+        for (unsigned e = 0; e < 4u; ++e)
+            if (e0 + e < k)
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we[e], ye[e][j], o[j]);
+    }
+    const float gs = sigm(gate);
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        v[j] = fmaf(fmaf(gs, sv[j], o[j]), sj, v[j]);
+        xr[i + 256u * j] = v[j];
+        ss = fmaf(v[j], v[j], ss);
+    }
+    const float inv = rsqrtf(block_sum(ss) / 2048.0f + eps);
+    float* nr = n + ((u64)t * S + g) * 2048u;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) nr[i + 256u * j] = v[j] * inv * wv[j];
+}
+
 // astral_q4_hc_mix for S == 4 and R == 256: a warp's 32 up values (4 streams x 8 per lane) and 4 stream inputs are
 // loaded before the SiLU table is built; the dot products, sums and the mix are those of astral_q4_hc_mix.
 extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_s4r256(const float* __restrict__ n, const float* __restrict__ dz, unsigned dz_stride,

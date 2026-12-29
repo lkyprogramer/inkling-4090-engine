@@ -7,7 +7,7 @@
 
 use crate::ops::QAct;
 use crate::qwen::{GdnShape, GDN_D};
-use crate::qwen4::{qsa_first_score, qsa_keep_all, sparse_max_splits, sparse_workspace, IdxScore, Q4_HD, TOPK_SEG_CAP, TOPK_SEG_S};
+use crate::qwen4::{qsa_first_score, qsa_keep_all, sparse_max_splits, sparse_workspace, IdxScore, Q4_HD, SPARSE_SB, TOPK_SEG_CAP, TOPK_SEG_S};
 use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchConfig, Stream};
@@ -15,6 +15,8 @@ use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchC
 /// Rows of one table, and conversations (`KV3_ROWS`, the `SegT` entries after them).
 pub const ROWS_MAX: usize = 8;
 pub const SEGS_MAX: usize = 4;
+/// `ASTRAL_Q4_ATTN_SHARE`: from so many rows on, K and V read once per KV head (1 and 2 rows are 5-7% faster with a block per head).
+pub const SHARE_ROWS: u32 = 3;
 /// `ASTRAL_Q4_IDX_FUSE`: rows of up to so many blocks are selected as one segment, and the most shared memory a merge may take beside the
 /// segment pass's own.
 pub const IDX_SOLO: u32 = 2 * TOPK_SEG_S;
@@ -163,6 +165,9 @@ pub struct Qwen4Rows {
     idx_score_sp: IdxScore<7>,
     topk_fused: Function,
     attn_fused: Function,
+    /// `ASTRAL_Q4_ATTN_SHARE=1`: `attn_fused` with the K and V bytes of a split read once for the heads of a KV head.
+    attn_share: Function,
+    share: bool,
     /// `ASTRAL_Q4_IDX_FUSE`: a counter per row (0 between launches), and the blocks of a row selected as one segment.
     idx_fuse: Option<(DeviceBuffer<u32>, u32)>,
 }
@@ -194,6 +199,8 @@ impl Qwen4Rows {
             idx_score_sp: IdxScore::new(reg, "astral_q4_idx_score_sp_l")?,
             topk_fused,
             attn_fused: f("astral_q4_attn_sparse8_fused_l")?,
+            attn_share: f("astral_q4_attn_sparse8_share_l")?,
+            share: false,
             idx_fuse: None,
         })
     }
@@ -201,6 +208,12 @@ impl Qwen4Rows {
     /// `ASTRAL_Q4_QSA_KEEP_ALL=1`: skip unneeded scores independently for each conversation in the device table.
     pub fn set_qsa_keep_all(&mut self, on: bool) {
         self.qsa_keep_all = on;
+    }
+
+    /// `ASTRAL_Q4_ATTN_SHARE=1`: a fused [`Qwen4Rows::attn_sparse8`] of 8 heads per KV head and 4 positions per block reads K and V once
+    /// per KV head (the same bits); other shapes, and fewer than [`SHARE_ROWS`] rows, keep the block per head.
+    pub fn set_attn_share(&mut self, on: bool) {
+        self.share = on;
     }
 
     /// `ASTRAL_Q4_IDX_FUSE=1`: [`Qwen4Rows::idx_select`] scores with the whole grid and selects in one launch (the same output): a counter
@@ -545,7 +558,9 @@ impl Qwen4Rows {
             if max_splits > 64 {
                 return Err(invalid(format!("qwen4 rows attention in one launch: {max_splits} splits")));
             }
-            return launch!(self.attn_fused, s, (a.heads, max_splits, rows), 128, 0;
+            let share = self.share && rows >= SHARE_ROWS && a.heads == 8 * a.kv_heads && compress == 4 && k.is_multiple_of(SPARSE_SB);
+            let (f, across, threads) = if share { (&self.attn_share, a.kv_heads, 256) } else { (&self.attn_fused, a.heads, 128) };
+            return launch!(f, s, (across, max_splits, rows), threads, 0;
                 pq = q.dptr(), kc = kv.kc.off, vc = kv.vc.off, ks = kv.ks.off, vs = kv.vs.off, w = work.dptr(), ke = kept.dptr(), nk = nkept.dptr(), kk = k, t = tab.dptr(),
                 h = a.heads, kh = a.kv_heads, sc = 1.0f32 / (Q4_HD as f32).sqrt(), c = compress, cap = a.capacity, ms = max_splits, o = out.dptr(), g = gate.dptr(), ct = cnt.dptr());
         }

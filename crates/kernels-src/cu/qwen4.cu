@@ -19,6 +19,7 @@
 #include "qwen4/index.cuh"
 #include "qwen4/attn.cuh"
 #include "qwen4/attn_mma.cuh"
+#include "qwen4/attn_rows.cuh"
 #include "qwen4/hc.cuh"
 #include "qwen4/select.cuh"
 #include "qwen4/experts.cuh"

@@ -258,6 +258,8 @@ struct Scratch {
     iq_swq: bool,
     /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
     comb_inj: bool,
+    /// `ASTRAL_Q4_COMB_RMS=1` (with HC_IRMS): the same at most 8 tokens, into the inject that normalises for the next step.
+    comb_rms: bool,
     /// Q4-21 (`ASTRAL_Q4_QX_SHARE=1`): the shared expert's gate_up int8 GEMM reads the routed experts' activations (`quantize(inp)`
     /// under MOE_NOREP) instead of quantising `inp` again.
     qx_share: bool,
@@ -1073,6 +1075,7 @@ impl Session {
             rec_direct: flag("ASTRAL_Q4_REC_DIRECT")?,
             iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
             comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
+            comb_rms: flag("ASTRAL_Q4_COMB_RMS")?,
             qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
             comb_defer: None,
             mix_q: flag("ASTRAL_Q4_MIX_Q")?,

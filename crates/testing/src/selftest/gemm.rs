@@ -377,6 +377,45 @@ pub(super) fn comb_inj_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
     Ok(())
 }
 
+/// `ASTRAL_Q4_COMB_RMS`: `astral_q4_moe_combine_inject_rms_2048` bit for bit `moe_combine` then `hc_inject_rms` (streams and their
+/// normalised rows), 1 to 8 tokens, with timing.
+pub(super) fn comb_rms_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    let reg = KernelRegistry::load(ctx)?;
+    let mut q4 = Qwen4Ops::new(&reg)?;
+    q4.set_fast_small(true);
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0xC0B2);
+    let (s, h, sgw) = (4usize, 2048usize, 1025usize);
+    let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for (nt, k) in [(1usize, 8usize), (3, 7), (8, 8)] {
+        let x0 = rng.vec_f32(nt * s * h, 1.0);
+        let up = |v: Vec<f32>| DeviceBuffer::from_slice(ctx, &v);
+        let (dy, dw, dsy) = (up(rng.vec_f32(nt * k * h, 1.0))?, up(rng.vec_f32(nt * k, 0.3))?, up(rng.vec_f32(nt * h, 1.0))?);
+        let (dsg, dinj, dn) = (up(rng.vec_f32(nt * sgw, 2.0))?, up(rng.vec_f32(nt * s, 0.5))?, up(rng.vec_f32(s * h, 1.0))?);
+        let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, n);
+        let (mut xa, mut xb, mut na, mut nb, mut o) = (up(x0.clone())?, up(x0.clone())?, z(nt * s * h)?, z(nt * s * h)?, z(nt * h)?);
+        let ev: Vec<Event> = (0..3).map(|_| Event::new(ctx)).collect::<Result<_>>()?;
+        ev[0].record(&stream)?;
+        q4.moe_combine(&stream, &dy, &dw, k as u32, &dsy, &dsg, sgw, &mut o, h as u32, nt as u32)?;
+        let two = q4.hc_inject_rms(&stream, &mut xa, &o, &dinj, &dn, &mut na, s as u32, h as u32, 1e-6, nt as u32)?;
+        ev[1].record(&stream)?;
+        let one = q4.moe_combine_inject_rms(&stream, &mut xb, &dy, &dw, k as u32, &dsy, &dsg, sgw, &dinj, &dn, &mut nb, s as u32, h as u32, 1e-6, nt as u32)?;
+        ev[2].record(&stream)?;
+        stream.synchronize()?;
+        let (t0, t1) = (f64::from(ev[0].elapsed_ms(&ev[1])?) * 1000.0, f64::from(ev[1].elapsed_ms(&ev[2])?) * 1000.0);
+        let (xa, xb, na, nb) = (xa.to_vec()?, xb.to_vec()?, na.to_vec()?, nb.to_vec()?);
+        let moved = xa.iter().zip(&x0).any(|(a, b)| a != b) && na.iter().all(|v| v.is_finite()) && na.iter().any(|v| *v != 0.0);
+        out.push(exact(
+            "astral_q4_moe_combine_inject_rms_2048",
+            format!("{nt} tokens, top-{k} + shared, {s} streams: bit for bit moe_combine + hc_inject_rms"),
+            two && one && moved && bits(&xa, &xb) && bits(&na, &nb),
+            Some(format!("{t1:.1} us vs {t0:.1} us (one launch each)")),
+        ));
+    }
+    Ok(())
+}
+
 /// Q4-21 ASTRAL_Q4_IQ_SWQ: `astral_gemm_*_s8_t128s` (gate_up GEMM with SwiGLU + per-32 quantisation in its epilogue) bit for bit
 /// `launch_mma` (t128w) then `astral_qw_swiglu_q8`: int8 values and scales of the down GEMM's activations, 2,200 slots over 8
 /// experts (no split K), IQ3_S / IQ3_XXS / IQ2_XXS (and, with `set_iq_lb`, IQ2_XS / IQ2_S / IQ1_M) gate_up of 2 x 512 rows over
