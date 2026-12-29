@@ -24,6 +24,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
+/// Token ids of a data segment together with `(byte_offset, id_count)` cuts between parallel pieces.
+type EncodedCuts = (Vec<u32>, Vec<(usize, usize)>);
+
 /// Control-token ids of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Controls {
@@ -500,7 +503,7 @@ impl Qwen4Chat {
     /// Q4-21 (TOK_PREFIX): a data segment's ids and the cuts between its pieces ((byte offset, id count) after each piece but
     /// the last). From par_min bytes on, pieces of about 4 KiB ([`par_pieces`]) go to up to TOK_PAR threads, a contiguous run
     /// each; the cuts are where a later segment with the same start can pick up ([`Qwen4Chat::dt`]).
-    fn enc_cuts(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+    fn enc_cuts(&self, text: &str) -> Result<EncodedCuts, String> {
         let mut ids = Vec::new();
         if text.len() < self.par_min {
             Self::enc(&self.data, &mut ids, text)?;

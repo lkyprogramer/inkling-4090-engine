@@ -92,8 +92,8 @@ enum Mixer {
         /// [in_proj_qkv; in_proj_z] stacked by rows.
         wqkvz: GemvMatrix,
         /// [in_proj_a; in_proj_b] (BF16), and an F32 copy for the prefill GEMM.
-        wab: GemvMatrix,
-        wab32: GemvMatrix,
+        wab: Box<GemvMatrix>,
+        wab32: Box<GemvMatrix>,
         conv: DeviceBuffer<f32>,
         neg_a: DeviceBuffer<f32>,
         dt_bias: DeviceBuffer<f32>,
@@ -337,8 +337,8 @@ impl Weights {
                 let neg_a: Vec<f32> = a_log.iter().map(|x| -x.exp()).collect();
                 Mixer::Linear {
                     wqkvz: l.mat(&[&b("linear_attn.in_proj_qkv"), &b("linear_attn.in_proj_z")])?,
-                    wab: l.mat(&[&b("linear_attn.in_proj_a"), &b("linear_attn.in_proj_b")])?,
-                    wab32: l.mat_f32(&[&b("linear_attn.in_proj_a"), &b("linear_attn.in_proj_b")])?,
+                    wab: Box::new(l.mat(&[&b("linear_attn.in_proj_a"), &b("linear_attn.in_proj_b")])?),
+                    wab32: Box::new(l.mat_f32(&[&b("linear_attn.in_proj_a"), &b("linear_attn.in_proj_b")])?),
                     conv: l.vec(&b("linear_attn.conv1d.weight"), false)?,
                     neg_a: DeviceBuffer::from_slice(ctx, &neg_a)?,
                     dt_bias: l.vec(&b("linear_attn.dt_bias"), false)?,

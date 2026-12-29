@@ -273,15 +273,9 @@ impl HttpLogEntry {
 }
 
 /// Non-blocking structured HTTP access logger.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct HttpLogger {
     hook: Option<Arc<dyn Fn(HttpLogEntry) + Send + Sync>>,
-}
-
-impl Default for HttpLogger {
-    fn default() -> Self {
-        Self { hook: None }
-    }
 }
 
 impl HttpLogger {

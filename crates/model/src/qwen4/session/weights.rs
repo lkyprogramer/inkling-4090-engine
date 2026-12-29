@@ -717,7 +717,7 @@ pub(super) enum Mixer {
         /// [in_proj_qkv; in_proj_z].
         wqkvz: GemvMatrix,
         /// [in_proj_a; in_proj_b].
-        wab: GemvMatrix,
+        wab: Box<GemvMatrix>,
         conv: DeviceBuffer<f32>,
         neg_a: DeviceBuffer<f32>,
         dt_bias: DeviceBuffer<f32>,
@@ -954,7 +954,7 @@ impl Weights {
                     let neg_a: Vec<f32> = a_log.iter().map(|x| -x.exp()).collect();
                     Mixer::Gdn {
                         wqkvz: l.dense("gdn", &[format!("{a}.in_proj_qkv.weight"), format!("{a}.in_proj_z.weight")])?,
-                        wab: l.mat(&[format!("{a}.in_proj_a.weight"), format!("{a}.in_proj_b.weight")])?,
+                        wab: Box::new(l.mat(&[format!("{a}.in_proj_a.weight"), format!("{a}.in_proj_b.weight")])?),
                         conv: l.vec(&format!("{a}.conv1d.weight"), false)?,
                         neg_a: DeviceBuffer::from_slice(ctx, &neg_a)?,
                         dt_bias: l.vec(&format!("{a}.dt_bias"), false)?,

@@ -983,6 +983,7 @@ impl Gemv {
                 _ => (&self.fq_mx, Self::ROWS_PER_BLOCK, m.k + m.k / 8),
             }
         } else if m.ty == GemvType::Nvfp4 && astral_core::settings::var_os("ASTRAL_GEMV_V1").is_none() {
+            // Keep explicit match (not unwrap_or(1)) so invalid parsed values still fall back to 1.
             let r = match astral_core::settings::var("ASTRAL_GEMV_R").ok().and_then(|v| v.parse::<u32>().ok()) {
                 Some(r @ (1 | 2 | 4)) => r,
                 _ => 1, // fastest on H100 for every shape measured (Qwen3.8 and Inkling decode)

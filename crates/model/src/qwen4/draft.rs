@@ -292,6 +292,7 @@ impl GpuDraft {
     /// `own_ring` false (KV-1): the context ring is not allocated; it comes with each conversation's state ([`GpuDraft::exchange`]).
     /// `embed` gives the target's raw embedding row of a token (the mask rows). `reg` holds the kernel modules (the
     /// target's: Q4-17f, one copy on the device).
+    #[allow(clippy::too_many_arguments)]
     pub fn open(ctx: &Arc<Context>, reg: &KernelRegistry, dir: &Path, target_hidden: usize, lm_rows: u32, tmax: usize, own_ring: bool, embed: &dyn Fn(u32) -> Result<Vec<f32>>) -> Result<Self> {
         let s = DraftSpec::from_dir(dir)?;
         let (ring, ring_elems) = draft_ring(&s, target_hidden, lm_rows as usize, tmax)?;
