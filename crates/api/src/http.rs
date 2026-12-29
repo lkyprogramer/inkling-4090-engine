@@ -193,7 +193,7 @@ pub(crate) fn read_request_buffered<G>(
     mut grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
 ) -> Result<Option<(Request, G)>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
-    let mut r = BufReader::new(Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time }));
+    let mut r = BufReader::with_capacity(64 << 10, Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time }));
     let mut room = MAX_HEAD;
     let Some(line) = head_line(&mut r, &mut room)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
