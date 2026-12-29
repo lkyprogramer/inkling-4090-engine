@@ -29,6 +29,8 @@ pub enum Kind {
     File,
     /// Whatever its reader takes.
     Text,
+    /// Nothing reads it any more: the workspace does what this value asked for, and takes no other.
+    Fixed(&'static str),
 }
 
 use Kind::*;
@@ -141,8 +143,8 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_BF16_M", Flag),
     ("ASTRAL_Q4_BF16_MW", Num(0, 4)),
     ("ASTRAL_Q4_BF16_TC_MIN", Num(1, 64)),
-    ("ASTRAL_Q4_CAND_AHEAD", Flag),
-    ("ASTRAL_Q4_COMB_INJ", Flag),
+    ("ASTRAL_Q4_CAND_AHEAD", Fixed("1")),
+    ("ASTRAL_Q4_COMB_INJ", Fixed("1")),
     ("ASTRAL_Q4_COMB_RMS", Flag),
     ("ASTRAL_Q4_DEFAULT_SAMPLING", Flag),
     ("ASTRAL_Q4_DENSE", One(&["bf16", "q8"])),
@@ -154,7 +156,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_DENSE_S8", Flag),
     ("ASTRAL_Q4_DENSE_TC_MIN", Num(1, 64)),
     ("ASTRAL_Q4_DFEED_LAST", Flag),
-    ("ASTRAL_Q4_DFEED_TAIL", Flag),
+    ("ASTRAL_Q4_DFEED_TAIL", Fixed("1")),
     ("ASTRAL_Q4_DRAFT", One(&["bf16", "q8", "q6"])),
     ("ASTRAL_Q4_DRAFT_ATTN2", Flag),
     ("ASTRAL_Q4_DRAFT_ATTN_TC", Flag),
@@ -172,13 +174,13 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_GEMM_L", Flag),
     ("ASTRAL_Q4_GPU_SAMPLE", Flag),
     ("ASTRAL_Q4_GRAPH", Num(0, 2)),
-    ("ASTRAL_Q4_HC_FUSE", Flag),
-    ("ASTRAL_Q4_HC_IRMS", Flag),
-    ("ASTRAL_Q4_HC_LAZY", Flag),
+    ("ASTRAL_Q4_HC_FUSE", Fixed("1")),
+    ("ASTRAL_Q4_HC_IRMS", Fixed("1")),
+    ("ASTRAL_Q4_HC_LAZY", Fixed("1")),
     ("ASTRAL_Q4_HC_MIX2", Flag),
     ("ASTRAL_Q4_HC_MIX64", Flag),
     ("ASTRAL_Q4_HC_MIX_TC", Num(1, 64)),
-    ("ASTRAL_Q4_HC_MMA", Flag),
+    ("ASTRAL_Q4_HC_MMA", Fixed("1")),
     ("ASTRAL_Q4_HC_Q8", Flag),
     ("ASTRAL_Q4_HEAD", One(&["dense", "nvfp4", "hybrid"])),
     ("ASTRAL_Q4_HOST_PARK", Num(0, MIB)),
@@ -199,7 +201,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_IQ_NO_F16", One(&["off", "qa", "qx", "both"])),
     ("ASTRAL_Q4_IQ_RAW", Flag),
     ("ASTRAL_Q4_IQ_S8", Flag),
-    ("ASTRAL_Q4_IQ_SWQ", Flag),
+    ("ASTRAL_Q4_IQ_SWQ", Fixed("1")),
     ("ASTRAL_Q4_IQ_T128", Flag),
     ("ASTRAL_Q4_IQ_W8", Flag),
     ("ASTRAL_Q4_KV", One(&["f16", "fp8"])),
@@ -212,28 +214,28 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_LOOKUP_MIN", Num(1, 64)),
     ("ASTRAL_Q4_MERGE", Num(0, 8)),
     ("ASTRAL_Q4_MERGE_SIDE", Num(1, 3)),
-    ("ASTRAL_Q4_MIX_Q", Flag),
+    ("ASTRAL_Q4_MIX_Q", Fixed("1")),
     ("ASTRAL_Q4_MOE_NOREP", Flag),
     ("ASTRAL_Q4_OVERLAY", File),
-    ("ASTRAL_Q4_P1_ROUTER", Flag),
+    ("ASTRAL_Q4_P1_ROUTER", Fixed("1")),
     ("ASTRAL_Q4_PAR", Flag),
     ("ASTRAL_Q4_PARK", Num(0, MIB)),
     ("ASTRAL_Q4_PARK_MIN", Num(1, ANY)),
     ("ASTRAL_Q4_PF_F16S", Flag),
     ("ASTRAL_Q4_PF_LAST_STATE", Flag),
     ("ASTRAL_Q4_PF_NL0", Flag),
-    ("ASTRAL_Q4_PF_OVERLAP", Flag),
+    ("ASTRAL_Q4_PF_OVERLAP", Fixed("1")),
     ("ASTRAL_Q4_PLE_READERS", Num(1, 64)),
     ("ASTRAL_Q4_PLE_WARM", Flag),
     ("ASTRAL_Q4_PREFIX_FIRST", Flag),
     ("ASTRAL_Q4_PREFIX_MIN", Num(1, ANY)),
     ("ASTRAL_Q4_PREFIX_POOL", Num(0, 1024)),
-    ("ASTRAL_Q4_PREQ", Flag),
+    ("ASTRAL_Q4_PREQ", Fixed("1")),
     ("ASTRAL_Q4_PROFILE", Text),
     ("ASTRAL_Q4_Q6MMA_PIPE", Flag),
     ("ASTRAL_Q4_QSA_KEEP_ALL", Flag),
-    ("ASTRAL_Q4_QX_SHARE", Flag),
-    ("ASTRAL_Q4_REC_DIRECT", Flag),
+    ("ASTRAL_Q4_QX_SHARE", Fixed("1")),
+    ("ASTRAL_Q4_REC_DIRECT", Fixed("1")),
     ("ASTRAL_Q4_REUSE", Flag),
     ("ASTRAL_Q4_REUSE_CK", Num(0, ANY)),
     ("ASTRAL_Q4_REUSE_END", Num(0, ANY)),
@@ -245,17 +247,17 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_ROW_MAP", Flag),
     ("ASTRAL_Q4_S8_LW", One(&["0", "1", "2", "4", "5", "6"])),
     ("ASTRAL_Q4_S8_SC", Flag),
-    ("ASTRAL_Q4_SAMPLE_SEL", Flag),
+    ("ASTRAL_Q4_SAMPLE_SEL", Fixed("1")),
     ("ASTRAL_Q4_SCRATCH_ALIAS", Flag),
     ("ASTRAL_Q4_SESSIONS", Num(1, 4)),
     ("ASTRAL_Q4_SESSIONS_MOVE", Num(1, 256)),
     ("ASTRAL_Q4_SESSIONS_SHARE", Num(50, 90)),
     ("ASTRAL_Q4_SKIP_UNUSED_TAPS", Flag),
-    ("ASTRAL_Q4_SNAP_BATCH", Flag),
+    ("ASTRAL_Q4_SNAP_BATCH", Fixed("1")),
     ("ASTRAL_Q4_SPARSE_G", Flag),
     ("ASTRAL_Q4_SPEC_SAMPLE", Flag),
     ("ASTRAL_Q4_SPEC_SAMPLE_LEAD", Num(0, 64)),
-    ("ASTRAL_Q4_SWQ8", Flag),
+    ("ASTRAL_Q4_SWQ8", Fixed("1")),
     ("ASTRAL_Q4_THINKING_BUDGET", Num(1, ANY)),
     ("ASTRAL_Q4_TMAX", Num(1, 8192)),
     ("ASTRAL_Q4_TOK_CACHE", Flag),
@@ -333,7 +335,6 @@ const NEEDS: &[(&str, &str)] = &[
     ("ASTRAL_Q4_AHEAD_UP", "ASTRAL_Q4_AHEAD"),
     ("ASTRAL_Q4_AHEAD_V", "ASTRAL_Q4_AHEAD"),
     ("ASTRAL_Q4_AHEAD_VMAX", "ASTRAL_Q4_AHEAD"),
-    ("ASTRAL_Q4_HC_FUSE", "ASTRAL_Q4_HC_MMA"),
     ("ASTRAL_Q4_PF_LAST_STATE", "ASTRAL_Q4_PF_NL0"),
     ("ASTRAL_Q4_IQ_DQ3", "ASTRAL_Q4_IQ_DQ"),
     ("ASTRAL_Q4_LAZY_DRAFT", "ASTRAL_Q4_LAZY"),
@@ -341,11 +342,9 @@ const NEEDS: &[(&str, &str)] = &[
     ("ASTRAL_Q4_IDX_FUSE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_ATTN_FUSE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_ATTN_SHARE", "ASTRAL_Q4_ATTN_FUSE"),
-    ("ASTRAL_Q4_COMB_RMS", "ASTRAL_Q4_HC_IRMS"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_LAZY"),
     ("ASTRAL_Q4_MERGE", "ASTRAL_Q4_SESSIONS"),
     ("ASTRAL_Q4_DRAFT_TEMP", "ASTRAL_Q4_LAZY_DRAFT"),
-    ("ASTRAL_Q4_SKIP_UNUSED_TAPS", "ASTRAL_Q4_DFEED_TAIL"),
     ("ASTRAL_Q4_SESSIONS", "ASTRAL_Q4_KVPOOL"),
     ("ASTRAL_Q4_SESSIONS", "ASTRAL_Q4_REUSE"),
     ("ASTRAL_Q4_KVPOOL", "ASTRAL_Q4_HOST_PARK"),
@@ -606,6 +605,7 @@ fn takes(kind: Kind, v: &str) -> std::result::Result<(), String> {
         One(of) => of.contains(&v),
         File => std::path::Path::new(v).exists(),
         Text => true,
+        Fixed(only) => v == only,
     };
     if ok {
         return Ok(());
@@ -619,6 +619,7 @@ fn takes(kind: Kind, v: &str) -> std::result::Result<(), String> {
         One(of) => format!("one of {}", of.join(", ")),
         File => "no such file or directory".into(),
         Text => String::new(),
+        Fixed(only) => format!("{only}, the only value left: leave it out"),
     })
 }
 
@@ -655,7 +656,11 @@ fn problems(own: &[(String, OsString)], p: Option<&Preset>, redact: bool) -> Vec
             continue;
         };
         // An empty one over a preset takes its value away; else its reader sees it.
-        let Some(v) = get(n) else { continue };
+        let v = match get(n) {
+            Some(v) => v,
+            None if matches!(kind, Fixed(_)) => OsString::new(),
+            None => continue,
+        };
         match v.to_str().map(|v| (v, takes(kind, v))) {
             Some((_, Ok(()))) => {}
             Some((_, Err(want))) if redact => bad.push(format!("{n}: {want}")),
@@ -733,7 +738,7 @@ pub fn check_for_export() -> Result<CheckedSettings> {
         };
         let v = v.to_str().expect("validated setting");
         let safe = match kind {
-            Flag | Num(..) | Real(..) | One(_) => v,
+            Flag | Num(..) | Real(..) | One(_) | Fixed(_) => v,
             Set => "1",
             File => "<file>",
             Text if v.is_empty() => "<empty>",
@@ -789,8 +794,9 @@ mod tests {
             }
         });
         let table: BTreeSet<String> = SETTINGS.iter().map(|s| s.0.to_string()).collect();
+        let live: BTreeSet<String> = SETTINGS.iter().filter(|s| !matches!(s.1, Fixed(_))).map(|s| s.0.to_string()).collect();
         assert_eq!(read.difference(&table).collect::<Vec<_>>(), Vec::<&String>::new(), "read, not in SETTINGS");
-        assert_eq!(table.difference(&read).collect::<Vec<_>>(), Vec::<&String>::new(), "in SETTINGS, read nowhere");
+        assert_eq!(live.difference(&read).collect::<Vec<_>>(), Vec::<&String>::new(), "in SETTINGS, read nowhere");
         assert!(SETTINGS.is_sorted_by(|a, b| a.0 < b.0));
     }
 
@@ -829,6 +835,8 @@ mod tests {
         for (n, role, v) in &rows {
             assert!(["Deploy", "Rollback", "Diagnose", "Fixed"].contains(role), "{n}: {role}");
             assert_eq!(*v, value(PRESETS.last().unwrap(), n), "{n}");
+            let kind = SETTINGS.iter().find(|s| s.0 == n).unwrap().1;
+            assert!(!matches!(kind, Fixed(only) if *role != "Fixed" || only != *v), "{n}");
             assert!(*role != "Fixed" || PRESETS.iter().all(|p| value(p, n) == *v), "{n} is not fixed");
         }
     }
@@ -885,6 +893,16 @@ mod tests {
         assert!(problems(&vars, p).iter().any(|e| e.contains("PF_F16S")));
         vars.push(("ASTRAL_Q4_PF_F16S".into(), "0".into()));
         assert!(problems(&vars, p).is_empty());
+    }
+
+    #[test]
+    fn a_fixed_variable_takes_its_value_and_no_other() {
+        let p = preset("qwen4-rtx4090@1").unwrap();
+        let own = |v| env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_HC_MMA", v), ("ASTRAL_Q4_HEAD", "nvfp4"), ("ASTRAL_Q4_OVERLAY", "/")]);
+        assert_eq!(problems(&own("1"), Some(p)), Vec::<String>::new());
+        for v in ["0", ""] {
+            assert_eq!(problems(&own(v), Some(p)), [format!("ASTRAL_Q4_HC_MMA={v}: 1, the only value left: leave it out")]);
+        }
     }
 
     #[test]

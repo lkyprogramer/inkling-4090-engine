@@ -92,7 +92,7 @@ For tests, ablations and measurements. Not for serving.
 
 ## Fixed
 
-Every published preset has the same value, and nothing else is measured any more. Do not change them on their own: later versions make the preset's value the only one.
+Every published preset has the same value, and nothing else is measured any more. Do not change them on their own. Where `astral settings` prints `Fixed`, the sources no longer have the other path: the variable is still accepted with this value, so presets and scripts keep working, and refused with another.
 
 | Variable | `@3` | What it does |
 |---|---|---|

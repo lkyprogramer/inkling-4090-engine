@@ -196,8 +196,6 @@ struct P1Moe {
     /// tokens' own rows (the same bits as from their copies).
     xtok: DeviceBuffer<u32>,
     norep: bool,
-    /// Q4-21 (`ASTRAL_Q4_SWQ8=1`): SwiGLU writes `qa` directly (`astral_qw_swiglu_q8`: the same bits as SwiGLU, then quantize).
-    swq8: bool,
 }
 
 /// M4-A2: rows per launch of the sparse attention reader. Its split workspace (heads x splits x 258 floats per row,
@@ -230,50 +228,27 @@ struct Scratch {
     /// Q4-21 (`ASTRAL_Q4_SCRATCH_ALIAS=1`): the GDN, QSA and routed-MoE groups share memory, so nothing may read one after
     /// its phase of a layer (traces of the kept blocks are refused).
     alias: bool,
-    /// Q4-21 (P1, opt-in, launches of more than 16 tokens: never a verify): `ASTRAL_Q4_HC_MMA=1` runs the gated-residual mix through a TF32 GEMM
-    /// into `hcd` (`[tmax][S H]`) from `hca` (`[tmax][lowrank]`), empty when off; `ASTRAL_Q4_P1_ROUTER=1` the router through
-    /// [`mm`].
+    /// Q4-21 (launches of more than 16 tokens: never a verify): the gated-residual mix runs on tensor cores from `hca` (`[tmax][lowrank]`), with 4
+    /// streams in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]), else through `hcd` (`[tmax][S H]`, empty with 4).
     hca: DeviceBuffer<f32>,
     hcd: DeviceBuffer<f32>,
-    hc_mma: bool,
-    /// Q4-21 (`ASTRAL_Q4_HC_FUSE=1`, with `hc_mma`): the mix's GEMM and combine in one kernel ([`astral_kernels::ops::Gemv::hc_mix_mma`]).
-    hc_fuse: bool,
-    /// Q4-21 (`ASTRAL_Q4_HC_IRMS=1`): an inject also normalises the streams for the next step (a layer's MLP step, or the next
+    /// Q4-21: an inject also normalises the streams for the next step (a layer's MLP step, or the next
     /// visit's attention step) ([`astral_kernels::qwen4::Qwen4Ops::hc_inject_rms`]); `n_ready` says `n` holds them.
-    hc_irms: bool,
     n_ready: bool,
-    /// Q4-21 (`ASTRAL_Q4_HC_LAZY=1`, with `hc_irms` and `hc_fuse`): an inject stores each row's `1 / rms` in `hinv` instead of the
+    /// Q4-21: before a step with the fused mix and the f16 GEMM, an inject stores each row's `1 / rms` in `hinv` instead of the
     /// normalised streams, and the next step's dz GEMM and mix normalise `x` as they read it (the same bits); `n_lazy` (with
     /// `n_ready`) says `hinv` holds them and `n` holds nothing.
-    hc_lazy: bool,
     n_lazy: bool,
-    /// L4 (`ASTRAL_Q4_REC_DIRECT=1`): in a state-only verify the GDN input projections and the PLE gate write their rows straight into
-    /// the record, and the step reads them there, instead of writing scratch and copying (61 device copies per verify on trunk).
-    rec_direct: bool,
-    /// Q4-21 (`ASTRAL_Q4_PREQ=1`): the GDN output norm and the QSA output gate quantise straight into the int8 activations of the
-    /// output projection ([`astral_kernels::ops::Gemv::launch_s8_with`]) where it takes the int8 GEMM: the same bits, one launch
-    /// and one f32 round trip fewer.
-    preq: bool,
-    /// Q4-21 (`ASTRAL_Q4_IQ_SWQ=1`, with SWQ8, IQ_RAW and IQ_W8): the IQ gate_up kernel applies SwiGLU and quantises in its epilogue.
-    iq_swq: bool,
-    /// Q4-21 (`ASTRAL_Q4_COMB_INJ=1`, with HC_LAZY): the MoE leaves its combine to hc_step's lazy inject (one kernel).
-    comb_inj: bool,
     /// `ASTRAL_Q4_COMB_RMS=1` (with HC_IRMS): the same at most 8 tokens, into the inject that normalises for the next step.
     comb_rms: bool,
-    /// Q4-21 (`ASTRAL_Q4_QX_SHARE=1`): the shared expert's gate_up int8 GEMM reads the routed experts' activations (`quantize(inp)`
-    /// under MOE_NOREP) instead of quantising `inp` again.
-    qx_share: bool,
     /// The deferred combine (top-k, offset of the shared gate in `sgu`, its stride): set by the MoE, taken by hc_step.
     comb_defer: Option<(u32, usize, usize)>,
-    /// Q4-21 (`ASTRAL_Q4_MIX_Q=1`): the fused mix also quantises `inp` per 32 for the step's first int8 GEMM.
-    mix_q: bool,
     /// Where the next hc_step's mix quantises (set by layer_forward before the step, taken by hc_step).
     mixq_want: Option<MixQ>,
     /// What the last mix left: the int8 workspace fill (`Gemv::s8_fill`), or true in `mixq_qx` for the MoE's `qx`.
     mixq_fill: Option<u64>,
     mixq_qx: bool,
     hinv: DeviceBuffer<f32>,
-    p1_router: bool,
     emb: DeviceBuffer<u16>,
     x: DeviceBuffer<f32>,
     /// L4 (`ASTRAL_Q4_PF_F16S=1`, B class): f16 residual streams for prefill launches on the lazy HC path; `xbf` says the current launch keeps its
@@ -327,16 +302,9 @@ struct Scratch {
     choice: DeviceBuffer<i32>,
     /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB`): the per-block partials of the greedy choice (up to ARGMAX_MB_ROWS rows).
     choice_part: DeviceBuffer<u32>,
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): the sampling candidates of the logits rows ([`Session::cand_rows`]) and their per-row
-    /// spans, allocated at first use.
-    cand: Option<Cand>,
-    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`, default on; `=0` disables): [`Session::cand_rows`] through `Qwen4Ops::sample_sel` (one host round
-    /// trip), and its scratch, output and row count, allocated at first use.
-    sample_sel: bool,
+    /// The sampling candidates of the logits rows ([`Session::cand_rows`]), allocated at first use.
     cand_sel: Option<CandSel>,
-    /// `ASTRAL_Q4_CAND_AHEAD=1` (default off; needs `sample_sel`): a lazy verify launches the selection of its candidates behind
-    /// itself, so the device goes on without the host; `cand_ask`: the span and top_k asked for ([`Session::expect_cands`]).
-    cand_ahead: bool,
+    /// The span and top_k a lazy verify selects candidates for behind its own kernels ([`Session::expect_cands`]).
     cand_ask: Option<(f32, usize)>,
     /// L0 (`ASTRAL_Q4_ROUTE_LOG=1`, diagnostics, default off): `[ROUTE_LOG_VISITS][lmax][top_k]`, each visit's routed ids of
     /// the last launch of at most lmax rows, copied after the router ([`Session::route_distinct`]).
@@ -767,18 +735,12 @@ pub struct Session {
     /// PLE conv histories, one per PLE visit, in visit order.
     ple_conv: Vec<DeviceBuffer<f32>>,
     ple_history: Vec<i64>,
-    /// Q4-21 (`ASTRAL_Q4_PF_OVERLAP=1`): the next prefill launch's tokens ([`Self::prefill_chunks`]) and their host rows, built
-    /// while the current launch runs ([`Self::upload`]).
-    pf_overlap: bool,
     /// Set only around an unmarked, non-final [`Session::prefill_next`] launch. Other zero-logit
     /// launches (including score and speculative replay) still run every layer in full.
     pf_last_state: bool,
     prefetch: Option<Vec<u32>>,
     staged: Option<Staged>,
     share_reads: [(u64, f64, f64); SEGS_MAX],
-    /// Q4-21 (`ASTRAL_Q4_DFEED_TAIL=1`): a prefill feeds the DFlash2 draft only the window + block rows before each stop (a mark
-    /// or its end): a proposal there or later reads no older row ([`Self::prefill_chunks`]).
-    dfeed_tail: bool,
     /// Set only for the duration of a plain prefill launch, including its draft feed.
     dfeed: DraftFeed,
     /// Reusable page-locked host staging buffers for stream-ordered async uploads and greedy readback.
@@ -973,15 +935,6 @@ impl Session {
                 Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
             }
         };
-        let flag_on = |name: &str| -> Result<bool> {
-            match astral_core::settings::var(name).as_deref() {
-                Err(_) | Ok("1") => Ok(true),
-                Ok("0") => Ok(false),
-                Ok(v) => Err(bad(format!("{name}={v} (0 or 1)"))),
-            }
-        };
-        let hc_mma = flag("ASTRAL_Q4_HC_MMA")?;
-        let hc_fuse = hc_mma && flag("ASTRAL_Q4_HC_FUSE")?;
         // Q4-21: under ASTRAL_Q4_MOE_NOREP=1 every launch of more than 8 tokens takes P1's MoE without rep_rows, so the
         // replicated input rows are only needed up to 8 tokens and the P1 activations hold one row per token.
         let p1_moe = ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || w.layers.iter().all(|l| l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
@@ -1022,7 +975,6 @@ impl Session {
                     idx: DeviceBuffer::zeroed(ctx, t * k)?,
                     xtok: DeviceBuffer::zeroed(ctx, t * k)?,
                     norep,
-                    swq8: flag("ASTRAL_Q4_SWQ8")?,
                 }),
                 false => None,
             },
@@ -1064,27 +1016,16 @@ impl Session {
             tmax,
             lmax,
             alias,
-            hca: z(if hc_mma { t * r } else { 0 })?,
-            hcd: z(if hc_mma && !(hc_fuse && st == 4) { t * sh } else { 0 })?,
-            hc_mma,
-            hc_fuse,
-            hc_irms: flag("ASTRAL_Q4_HC_IRMS")?,
+            hca: z(t * r)?,
+            hcd: z(if st == 4 { 0 } else { t * sh })?,
             n_ready: false,
-            hc_lazy: flag("ASTRAL_Q4_HC_LAZY")?,
-            preq: flag("ASTRAL_Q4_PREQ")?,
-            rec_direct: flag("ASTRAL_Q4_REC_DIRECT")?,
-            iq_swq: flag("ASTRAL_Q4_IQ_SWQ")?,
-            comb_inj: flag("ASTRAL_Q4_COMB_INJ")?,
             comb_rms: flag("ASTRAL_Q4_COMB_RMS")?,
-            qx_share: flag("ASTRAL_Q4_QX_SHARE")?,
             comb_defer: None,
-            mix_q: flag("ASTRAL_Q4_MIX_Q")?,
             mixq_want: None,
             mixq_fill: None,
             mixq_qx: false,
             n_lazy: false,
             hinv: z(t * st)?,
-            p1_router: flag("ASTRAL_Q4_P1_ROUTER")?,
             emb: DeviceBuffer::zeroed(ctx, t * h)?,
             x: z(t * sh)?,
             xb: if flag("ASTRAL_Q4_PF_F16S")? { Some(DeviceBuffer::zeroed(ctx, t * sh)?) } else { None },
@@ -1132,10 +1073,7 @@ impl Session {
             logits: z(lmax * s.vocab as usize)?,
             choice: DeviceBuffer::zeroed(ctx, lmax)?,
             choice_part: DeviceBuffer::zeroed(ctx, (lmax.min(astral_kernels::qwen4::ARGMAX_MB_ROWS as usize) * astral_kernels::qwen4::ARGMAX_MB_P as usize * 2).max(1))?,
-            cand: None,
-            sample_sel: flag_on("ASTRAL_Q4_SAMPLE_SEL")?,
             cand_sel: None,
-            cand_ahead: flag("ASTRAL_Q4_CAND_AHEAD")?,
             cand_ask: None,
             route_log: match flag("ASTRAL_Q4_ROUTE_LOG")? {
                 true => Some(DeviceBuffer::zeroed(ctx, ROUTE_LOG_VISITS * lmax * s.moe.top_k as usize)?),
@@ -1148,7 +1086,6 @@ impl Session {
             router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
-        let pf_overlap = astral_core::settings::var_os("ASTRAL_Q4_PF_OVERLAP").is_some_and(|v| v == "1");
         let pin = SessionPin {
             emb: PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?,
             ple: PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?,
@@ -1184,12 +1121,10 @@ impl Session {
             qsa,
             ple_conv,
             ple_history,
-            pf_overlap,
             pf_last_state: false,
             prefetch: None,
             staged: None,
             share_reads: [(0, 0.0, 0.0); SEGS_MAX],
-            dfeed_tail: astral_core::settings::var_os("ASTRAL_Q4_DFEED_TAIL").is_some_and(|v| v == "1"),
             dfeed: DraftFeed::default(),
             pin,
             s: sc,

@@ -123,7 +123,7 @@ impl Session {
 
     /// Q4-21: [`Session::prefill_until`] calling `on_mark(self, o)` once the first `o` tokens are in, for each `o` of
     /// `marks` (ascending, inside the prompt, multiples of tmax), between launches: one pass, so the next launch's rows are
-    /// still built ahead (PF_OVERLAP) and nothing waits for the logits of a mark. `stop(done)` receives the exact number of
+    /// still built ahead and nothing waits for the logits of a mark. `stop(done)` receives the exact number of
     /// tokens already prefilled before each launch.
     pub fn prefill_until_marked(&mut self, tokens: &[u32], marks: &[usize], stop: impl Fn(usize) -> bool, on_mark: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<Option<Vec<f32>>> {
         if !self.prefill_chunks(tokens, marks, stop, on_mark)? {
@@ -173,8 +173,8 @@ impl Session {
         let mut run = PrefillRun::plan(tokens, marks, self.s.tmax, self.pos as usize)?;
         // Q4-21 (DFEED_TAIL): the draft is fed only the rows a proposal at the next stop (a mark or the end) reads, the last
         // window + block before it: a launch before them is not fed, the launch holding their start from there on.
-        run.need = self.draft.as_ref().filter(|_| self.dfeed_tail).map(|d| d.ctx_rows());
-        // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with DFEED_TAIL): the draft is fed only before the last mark and the end, not before
+        run.need = self.draft.as_ref().map(|d| d.ctx_rows());
+        // Q4-21 (`ASTRAL_Q4_DFEED_LAST=1`, with the window above): the draft is fed only before the last mark and the end, not before
         // the earlier marks: a request resuming from one of those finds a stale draft window, which costs acceptance (never
         // output) until its own prefill refills it.
         run.last = astral_core::settings::var_os("ASTRAL_Q4_DFEED_LAST").is_some_and(|v| v == "1");
@@ -194,7 +194,7 @@ impl Session {
         if self.pos as usize != run.start + from {
             return Err(bad(format!("prefill launch at {} on a state at {}", run.start + from, self.pos)));
         }
-        self.prefetch = run.ends.get(run.at + 1).filter(|_| self.pf_overlap).map(|&e| run.tokens[to..e].to_vec());
+        self.prefetch = run.ends.get(run.at + 1).map(|&e| run.tokens[to..e].to_vec());
         // Check before launch_queued settles the previous commit's deferred draft and state rows.
         let pending = self.lacks() || !self.pending.is_empty();
         self.dfeed = run.draft_feed(to, pending);

@@ -13,12 +13,11 @@ pub(super) struct Snapshot {
     pub(super) gdn: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     pub(super) ple_conv: Vec<DeviceBuffer<f32>>,
     pub(super) ple_history: Vec<i64>,
-    /// L4 (`ASTRAL_Q4_SNAP_BATCH=1`, read when the snapshot is allocated): snapshot and restore as one chunked copy launch each.
-    pub(super) batch_on: bool,
+    /// L4: snapshot and restore as one chunked copy launch each.
     pub(super) batch: Option<SnapBatch>,
 }
 
-/// L4 (`ASTRAL_Q4_SNAP_BATCH=1`): the chunk lists of [`Qwen4Ops::copy_chunks`] for the snapshot (live to copy) and the restore (copy
+/// L4: the chunk lists of [`Qwen4Ops::copy_chunks`] for the snapshot (live to copy) and the restore (copy
 /// to live), built for the buffer addresses in `key` and rebuilt when they change.
 pub(super) struct SnapBatch {
     pub(super) key: Vec<u64>,

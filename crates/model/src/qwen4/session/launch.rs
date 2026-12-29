@@ -85,9 +85,9 @@ fn hc_step(
 ) -> Result<()> {
     let (h, stn) = (sp.hidden, sp.hc.streams);
     let shw = (h * stn) as usize;
-    // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the previous step's inject already left this step's normalised streams in `n`.
+    // Q4-21: the previous step's inject already left this step's normalised streams in `n`.
     let ready = std::mem::take(&mut s.n_ready);
-    // Q4-21 (ASTRAL_Q4_HC_LAZY=1): the previous inject left x and its rows' 1 / rms (hinv), and n holds nothing.
+    // Q4-21: the previous inject left x and its rows' 1 / rms (hinv), and n holds nothing.
     let lazy = std::mem::take(&mut s.n_lazy) && ready;
     let want = std::mem::take(&mut s.mixq_want);
     (s.mixq_fill, s.mixq_qx) = (None, false);
@@ -107,12 +107,12 @@ fn hc_step(
     } else {
         mm(ops, st, &hc.dz, &s.n, &mut s.dz, nt as usize, &s.zero_ids)?;
     }
-    if nt > 16 && s.hc_mma {
+    if nt > 16 {
         // Q4-21 (P1): the dot products of the mix on tensor cores.
         let r = sp.hc.lowrank;
         ops.q4.hc_prep(st, &s.dz, hc.dz.n as usize, &mut s.hca, Some(&mut s.inj), r, stn, nt)?;
-        if s.hc_fuse && stn == 4 {
-            // Q4-21 (ASTRAL_Q4_MIX_Q=1): quantise inp in the same kernel where layer_forward asked for it.
+        if stn == 4 {
+            // Q4-21: quantise inp in the same kernel where layer_forward asked for it.
             match want {
                 Some(MixQ::Ws) => {
                     let (up, hca, x, xb, hinv, nw, n, inp) = (&hc.up, &s.hca, &s.x, s.xb.as_ref().filter(|_| xbf), &s.hinv, &hc.norm, &s.n, &mut s.inp);
@@ -156,20 +156,16 @@ fn hc_step(
         }
     }
     debug_assert!(hc.inject);
-    if lazy && !(nt > 16 && s.hc_mma && s.hc_fuse && stn == 4) {
+    if lazy && !(nt > 16 && stn == 4) {
         return Err(bad("qwen4 hc_step: lazy normalised streams without the fused mix".to_string()));
     }
     sub(s)?;
     if qsa_state_only {
         return Ok(());
     }
-    let nx = next.filter(|_| s.hc_irms);
-    // Q4-21 (ASTRAL_Q4_HC_LAZY=1): only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
-    let lazy_ok = nx.is_some_and(|nx| {
-        s.hc_lazy
-            && nt > 16
-            && s.hc_mma
-            && s.hc_fuse
+    // Q4-21: only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
+    let lazy_ok = next.is_some_and(|nx| {
+        nt > 16
             && stn == 4
             && h == 2048
             && ops.gemv.p1_prefill().0
@@ -178,7 +174,7 @@ fn hc_step(
             && nx.dz.k == stn * h
             && Gemv::tf32_fits(&nx.dz, nx.dz.k)
     });
-    // Q4-21 (ASTRAL_Q4_COMB_INJ=1): the MoE's deferred combine, fused into the lazy inject or run here into `o`.
+    // Q4-21: the MoE's deferred combine, fused into the lazy inject or run here into `o`.
     if let Some((k, off, sgw)) = s.comb_defer.take() {
         let sg = s.sgu.view(off, s.sgu.len() - off)?;
         let eps = sp.rms_eps as f32;
@@ -193,7 +189,7 @@ fn hc_step(
         }
         if s.comb_rms
             && nt <= 8
-            && let Some(nx) = nx
+            && let Some(nx) = next
             && ops.q4.moe_combine_inject_rms(st, &mut s.x, &s.y, &s.rw, k, &s.sy, &sg, sgw, &s.inj, &nx.norm, &mut s.n, stn, h, eps, nt)?
         {
             (s.n_ready, s.n_lazy) = (true, false);
@@ -201,7 +197,7 @@ fn hc_step(
         }
         ops.q4.moe_combine(st, &s.y, &s.rw, k, &s.sy, &sg, sgw, &mut s.o, h, nt)?;
     }
-    if let Some(nx) = nx {
+    if let Some(nx) = next {
         let eps = sp.rms_eps as f32;
         let done = lazy_ok
             && match s.xb.as_mut().filter(|_| xbf) {
@@ -257,15 +253,15 @@ pub(super) fn layer_forward(
         mm(ops, st, &p.key, &s.em, &mut s.n, t, &s.zero_ids)?;
         mm(ops, st, &p.value, &s.em, &mut s.value, t, &s.zero_ids)?;
         let xbf = s.xbf;
-        // L4 (ASTRAL_Q4_REC_DIRECT=1): the gate writes the conv input straight into the record.
+        // L4: the gate writes the conv input straight into the record.
         let mut kept = None;
-        let (line, copy_to): (&mut DeviceBuffer<f32>, Option<&mut DeviceBuffer<f32>>) = match (lz.as_mut().and_then(|z| z.ple.take()), ple_rec) {
+        let line: &mut DeviceBuffer<f32> = match (lz.as_mut().and_then(|z| z.ple.take()), ple_rec) {
             (Some((cur, prev)), _) => {
                 kept = Some(prev);
-                (cur, None)
+                cur
             }
-            (None, Some(r)) if s.rec_direct => (r, None),
-            (None, other) => (&mut s.line, other),
+            (None, Some(r)) => r,
+            (None, None) => &mut s.line,
         };
         match s.xb.as_ref().filter(|_| xbf) {
             Some(xb) => ops.q4.ple_gate(st, &s.n, xb, &s.value, &p.nk, &p.nq, &p.nc, &mut s.y, &mut *line, stn, h, eps, nt)?,
@@ -275,18 +271,14 @@ pub(super) fn layer_forward(
             (Some(z), Some(prev)) => z.k.ple_conv(st, &mut s.y, &*line, prev, z.tab, StateOff::of(cst, z.base)?, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt, z.segs)?,
             _ => ops.q4.ple_conv(st, &mut s.y, &*line, cst, &p.conv, stn * h, sp.ple.conv_kernel, sp.ple.dilation, nt)?,
         }
-        // LQ-PW05: a state-only verify keeps the conv input (in this phase: ASTRAL_Q4_SCRATCH_ALIAS reuses `line` later).
-        if let Some(r) = copy_to {
-            r.copy_range_from_async(0, &*line, 0, t * shw, st)?;
-        }
         match s.xb.as_mut().filter(|_| xbf) {
             Some(xb) => ops.q4.add(st, xb, &s.y, t * shw)?,
             None => ops.q4.add(st, &mut s.x, &s.y, t * shw)?,
         }
     }
-    // Q4-21 (ASTRAL_Q4_MIX_Q=1): the attention step's mix quantises for the mixer's input projection where mm takes the per-32
+    // Q4-21: the attention step's mix quantises for the mixer's input projection where mm takes the per-32
     // int8 GEMM (and the step takes the fused mix: hc_step quantises only there).
-    let fused_mix = s.mix_q && nt > 16 && s.hc_mma && s.hc_fuse && stn == 4 && ops.gemv.p1_prefill().0;
+    let fused_mix = nt > 16 && stn == 4 && ops.gemv.p1_prefill().0;
     let first = match &l.mixer {
         Mixer::Gdn { wqkvz, .. } => wqkvz,
         Mixer::Qsa { wqkvi, .. } => wqkvi,
@@ -299,16 +291,16 @@ pub(super) fn layer_forward(
             let qkvw = shape.qkv_width() as usize;
             let (vh, zw) = (g.value_heads as usize, (g.value_heads * g.value_dim) as usize);
             let row = qkvw + zw;
-            // L4 (ASTRAL_Q4_REC_DIRECT=1): in a state-only verify the projections write the record, and the step reads it there (KV-3: a
+            // L4: in a state-only verify the projections write the record, and the step reads it there (KV-3: a
             // lazy one's too, and its prepared rows).
             let mut prepared = None;
-            let (qkvz, abuf, copy_to): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, _) = match (lz.as_mut().and_then(|z| z.gdn.take()), gdn_rec) {
+            let (qkvz, abuf): (&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>) = match (lz.as_mut().and_then(|z| z.gdn.take()), gdn_rec) {
                 (Some((LazyGdn { qkvz, ab, qkv, beta, g }, prev)), _) => {
                     prepared = Some((qkv, beta, g, prev));
-                    (qkvz, ab, None)
+                    (qkvz, ab)
                 }
-                (None, Some((q, ab))) if s.rec_direct => (q, ab, None),
-                (None, other) => (&mut s.qkvz, &mut s.ab, other),
+                (None, Some((q, ab))) => (q, ab),
+                (None, None) => (&mut s.qkvz, &mut s.ab),
             };
             // L1 (ASTRAL_Q4_PAR=1): wab on the second lane beside wqkvz.
             let par = s.par.as_ref().filter(|_| t <= 8);
@@ -323,12 +315,6 @@ pub(super) fn layer_forward(
             match par {
                 Some(p) => p.join(st)?,
                 None => mm(ops, st, wab, &s.inp, &mut *abuf, t, &s.zero_ids)?,
-            }
-            // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates. Copied here, in the
-            // GDN phase: under ASTRAL_Q4_SCRATCH_ALIAS=1 the MoE phase reuses this memory.
-            if let Some((q, ab)) = copy_to {
-                q.copy_range_from_async(0, &*qkvz, 0, t * row, st)?;
-                ab.copy_range_from_async(0, &*abuf, 0, t * 2 * vh, st)?;
             }
             let (a, b) = (abuf.view(0, abuf.len())?, abuf.view(vh, abuf.len() - vh)?);
             match (lz.as_ref(), prepared) {
@@ -356,7 +342,7 @@ pub(super) fn layer_forward(
                 GateKind::Sigmoid => NormGate::Sigmoid,
                 GateKind::Silu => NormGate::Silu,
             };
-            if s.preq && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(out, nt) {
+            if nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(out, nt) {
                 let core = &s.core;
                 return ops.gemv.launch_s8_with(st, out, nt, &mut s.o, |qa| ops.q4.gated_norm_q8(st, core, &z, row, norm, qa, g.value_heads, g.value_dim, eps, gate, nt));
             }
@@ -432,7 +418,7 @@ pub(super) fn layer_forward(
                     }
                 }
             }
-            if s.preq && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(wo, nt) {
+            if nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(wo, nt) {
                 let (attn, gate) = (&s.attn, &s.gate);
                 return ops.gemv.launch_s8_with(st, wo, nt, &mut s.o, |qa| ops.q4.mul_sigmoid_q8(st, attn, gate, qa, heads * hd, nt));
             }
@@ -444,7 +430,7 @@ pub(super) fn layer_forward(
     if qsa_state_only {
         return Ok(());
     }
-    // Q4-21 (ASTRAL_Q4_MIX_Q=1): the MLP step's mix quantises into the P1 MoE's qx where the MoE would quantize(inp) (MOE_NOREP).
+    // Q4-21: the MLP step's mix quantises into the P1 MoE's qx where the MoE would quantize(inp) (MOE_NOREP).
     let moe_p1 = nt > 8 && ops.gemv.p1_prefill().1 && (ops.gemv.iq_mma() || (l.moe.gate_up.ty == GemvType::Nvfp4 && l.moe.down.ty == GemvType::Nvfp4));
     if moe_p1 && let Some(q) = &s.p1 {
         q.check_consumers(&ops.gemv, &l.moe, s.route_visit)?;
@@ -464,7 +450,7 @@ pub(super) fn layer_forward(
             mm(ops, &p.lane, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
         }
         // The router stays on the GEMV (P0) under P1, so P1 moves the routing only through its input; Q4-21
-        // (ASTRAL_Q4_P1_ROUTER=1) moves a prefill's router onto the tensor cores too.
+        // moves a prefill's router onto the tensor cores too.
         // L1 (v3.0.425, ASTRAL_Q4_ROUTER_FUSE=1): at most 8 tokens, the router GEMV, its top-k and (IQ_DQ gate_up) quantize(inp) in
         // one launch, the same bits as the separate kernels below.
         let fuse_router = t <= 8 && s.router_cnt.is_some() && l.moe.router.n == ex && ops.gemv.bf16_warp_rows(&l.moe.router, nt);
@@ -478,7 +464,7 @@ pub(super) fn layer_forward(
             let cnt = s.router_cnt.as_mut().ok_or_else(|| bad("router counter missing".into()))?;
             ops.q4.router_fused(st, &l.moe.router, &s.inp, &mut s.rl, k, m.norm_topk_prob, &mut s.ids, &mut s.rw, nt, cnt, qx)?;
         } else {
-            if s.p1_router && t > 16 {
+            if t > 16 {
                 mm(ops, st, &l.moe.router, &s.inp, &mut s.rl, t, &s.zero_ids)?;
             } else {
                 ops.gemv.launch_ids(st, &l.moe.router, &s.inp, l.moe.router.k, &mut s.rl, &s.zero_ids.view(0, t)?)?;
@@ -534,7 +520,7 @@ pub(super) fn layer_forward(
             let (id, nd) = if td > MMA { (&q.items128, ni128) } else { (&q.items, ni) };
             let xrows = if norep {
                 ops.q4.div_u32(st, &q.idx, &mut q.xtok, k, tk as u32)?;
-                // Q4-21 (ASTRAL_Q4_MIX_Q=1): hc_step's mix already wrote quantize(inp) into qx.
+                // Q4-21: hc_step's mix already wrote quantize(inp) into qx.
                 if !std::mem::take(&mut s.mixq_qx) {
                     ops.gemv.quantize(st, &s.inp, h, t as u32, &mut q.qx)?;
                 }
@@ -544,16 +530,11 @@ pub(super) fn layer_forward(
                 tk as u32
             };
             let xi = if norep { &q.xtok } else { &q.idx };
-            // Q4-21 (ASTRAL_Q4_IQ_SWQ=1): SwiGLU and its quantisation in the gate_up kernel's epilogue (the same bits).
-            let fused = q.swq8 && s.iq_swq && ops.gemv.launch_mma_swq(st, &l.moe.gate_up, &q.qx, xrows, &mut q.qa, tk as u32, ig, ng, xi, &q.idx, tk as u32)?;
+            // Q4-21: SwiGLU and its quantisation in the gate_up kernel's epilogue (the same bits).
+            let fused = ops.gemv.launch_mma_swq(st, &l.moe.gate_up, &q.qx, xrows, &mut q.qa, tk as u32, ig, ng, xi, &q.idx, tk as u32)?;
             if !fused {
                 ops.gemv.launch_mma(st, &l.moe.gate_up, &q.qx, xrows, &mut s.gu, tk as u32, ig, ng, xi, &q.idx, tk as u32)?;
-            }
-            if !fused && q.swq8 {
                 ops.qw.swiglu_q8(st, &s.gu, 2 * inter as usize, &mut q.qa, tk as u32)?;
-            } else if !fused {
-                ops.q4.swiglu(st, &s.gu, 2 * inter as usize, inter, &mut s.act, tk as u32)?;
-                ops.gemv.quantize(st, &s.act, inter, tk as u32, &mut q.qa)?;
             }
             ops.gemv.launch_mma(st, &l.moe.down, &q.qa, tk as u32, &mut s.y, tk as u32, id, nd, &q.idx, &q.idx, tk as u32)?;
         } else {
@@ -588,9 +569,9 @@ pub(super) fn layer_forward(
                 ops.gemv.launch_ids(st, &l.moe.down, &s.act, inter, &mut s.y, &ids)?;
             }
         }
-        // Q4-21 (ASTRAL_Q4_QX_SHARE=1): where mm would take the per-32 int8 GEMM (it quantises inp with Gemv::quantize first), the
+        // Q4-21: where mm would take the per-32 int8 GEMM (it quantises inp with Gemv::quantize first), the
         // routed experts' activations already hold those int8 rows and scales (norep: quantize(inp), t rows): the same bits.
-        let qx_share = s.qx_share && norep && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(&l.moe.shared_gu, nt);
+        let qx_share = norep && nt > 8 && ops.gemv.p1_prefill().0 && ops.gemv.s8_per32(&l.moe.shared_gu, nt);
         if let Some(p) = s.par.as_ref().filter(|_| t <= 8) {
             p.join(st)?;
         } else {
@@ -603,9 +584,9 @@ pub(super) fn layer_forward(
             ops.q4.swiglu(st, &s.sgu, sgw, si, &mut s.sact, nt)?;
             mm(ops, st, &l.moe.shared_down, &s.sact, &mut s.sy, t, &s.zero_ids)?;
         }
-        // Q4-21 (ASTRAL_Q4_COMB_INJ=1; at most 8 tokens: ASTRAL_Q4_COMB_RMS=1): hc_step combines (in its inject where that runs, else before
+        // Q4-21 (more than 16 tokens; at most 8 with ASTRAL_Q4_COMB_RMS=1): hc_step combines (in its inject where that runs, else before
         // injecting).
-        if (s.comb_inj && nt > 16) || (s.comb_rms && nt <= 8) {
+        if nt > 16 || (s.comb_rms && nt <= 8) {
             s.comb_defer = Some((k, 2 * si as usize, sgw));
             return Ok(());
         }
@@ -628,25 +609,22 @@ impl Session {
                 gdn.push((z(conv)?, z(ssm)?));
             }
             let ple_conv = self.ple_conv.iter().map(z).collect::<Result<Vec<_>>>()?;
-            let batch_on = astral_core::settings::var_os("ASTRAL_Q4_SNAP_BATCH").is_some_and(|v| v == "1");
-            self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new(), batch_on, batch: None });
+            self.snap = Some(Snapshot { gdn, ple_conv, ple_history: Vec::new(), batch: None });
         }
         let Session { gdn, ple_conv, ple_history, stream, snap, ops, ctx, .. } = self;
         let snap = snap.as_mut().expect("allocated above");
-        if snap.batch_on {
-            if let Some(key) = snap_pairs(gdn, ple_conv, snap) {
-                if snap.batch.as_ref().is_none_or(|b| b.key != key) {
-                    let (sv, rs) = (snap_chunks(&key, true), snap_chunks(&key, false));
-                    let n = u32::try_from(sv.len() / 3).map_err(|_| bad("snapshot chunks".into()))?;
-                    snap.batch = Some(SnapBatch { key, save: DeviceBuffer::from_slice(ctx, &sv)?, restore: DeviceBuffer::from_slice(ctx, &rs)?, n });
-                }
-                let b = snap.batch.as_ref().expect("built above");
-                ops.q4.copy_chunks(stream, &b.save, b.n)?;
-                snap.ple_history.clone_from(ple_history);
-                return Ok(());
+        if let Some(key) = snap_pairs(gdn, ple_conv, snap) {
+            if snap.batch.as_ref().is_none_or(|b| b.key != key) {
+                let (sv, rs) = (snap_chunks(&key, true), snap_chunks(&key, false));
+                let n = u32::try_from(sv.len() / 3).map_err(|_| bad("snapshot chunks".into()))?;
+                snap.batch = Some(SnapBatch { key, save: DeviceBuffer::from_slice(ctx, &sv)?, restore: DeviceBuffer::from_slice(ctx, &rs)?, n });
             }
-            snap.batch = None;
+            let b = snap.batch.as_ref().expect("built above");
+            ops.q4.copy_chunks(stream, &b.save, b.n)?;
+            snap.ple_history.clone_from(ple_history);
+            return Ok(());
         }
+        snap.batch = None;
         for (m, (c2, s2)) in gdn.iter().zip(&mut snap.gdn) {
             let MixState::Gdn { conv, ssm } = m else {
                 return Err(bad("a QSA state among the GDN slots".into()));
@@ -675,7 +653,7 @@ impl Session {
             }
         }
         *poisoned = true;
-        // L4 (ASTRAL_Q4_SNAP_BATCH=1): the chunk list the snapshot used, if the buffers are still those (no fault arm).
+        // L4: the chunk list the snapshot used, if the buffers are still those (no fault arm).
         let batch = snap.batch.as_ref().filter(|b| *fault == TxnFault::None && snap_pairs(gdn, ple_conv, snap).is_some_and(|k| k == b.key));
         if let Some(b) = batch {
             ops.q4.copy_chunks(stream, &b.restore, b.n)?;
@@ -706,7 +684,7 @@ impl Session {
     /// per row), a prefill launch's on up to `readers` threads; the bytes are the same whichever thread read them.
     pub(super) fn upload(&mut self, tokens: &[u32]) -> Result<()> {
         self.drop_cands();
-        // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): a prefill launch may find its rows built while the previous launch ran; they are used
+        // Q4-21: a prefill launch may find its rows built while the previous launch ran; they are used
         // only for the same tokens after the same PLE history, so the bytes copied are those built here otherwise.
         let st = match self.staged.take() {
             Some(s) if s.tokens == tokens && s.hist_in == self.ple_history => s,
@@ -878,7 +856,7 @@ impl Session {
                 self.launch_kernels(t, nl, trace, teacher, dump, skip_taps)?;
             }
         }
-        // Q4-21 (ASTRAL_Q4_PF_OVERLAP=1): the next prefill launch's rows are built while this one runs (a failure is left to
+        // Q4-21: the next prefill launch's rows are built while this one runs (a failure is left to
         // its own upload to report).
         if let Some(next) = self.prefetch.take() {
             self.staged = self.prepare(&next, &self.ple_history).ok();
@@ -995,10 +973,6 @@ impl Session {
         // read them on the host or past the layers (no loop, teacher, dump, trace or MTP), and every kernel on that path has a 16-bit form.
         s.xbf = s.xb.is_some()
             && t > 16
-            && s.hc_lazy
-            && s.hc_irms
-            && s.hc_mma
-            && s.hc_fuse
             && stn == 4
             && h == 2048
             && ops.q4.fast_small()
@@ -1084,7 +1058,7 @@ impl Session {
                 (None, Some(t), Some(tp)) if !skip_taps => TapDst::Device { buf: &mut tp.cat, col: t.slot as usize * h as usize, stride: tp.stride },
                 _ => TapDst::None,
             };
-            // Q4-21 (ASTRAL_Q4_HC_IRMS=1): the MLP inject also normalises the next visit's attention streams, unless that visit
+            // Q4-21: the MLP inject also normalises the next visit's attention streams, unless that visit
             // starts with a PLE inject or the loop / teacher machinery may rewrite the streams in between.
             let next_attn = plan.visits.get(vi + 1).filter(|n| !n.ple_inject && lw.is_none() && teacher.is_none()).map(|n| &w.layers[n.weight_layer as usize].attn_hc);
             // LQ-PW05: a verify in state-only mode keeps the inputs of this visit's in-place state updates (the GDN ones are
