@@ -1286,10 +1286,9 @@ fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -
         Some(Value::Array(ts)) => return Some(ts.iter().find(|t| *t != "null").map_or("null".into(), |t| id_text(t).to_lowercase())),
         _ => {}
     }
-    if let Some(r) = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)) {
-        if let Some(t) = local_ref(r, root).and_then(|target| schema_type(target, root, seen)) {
-            return Some(t);
-        }
+    let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
+    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
+        return Some(t);
     }
     if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
         return Some(t);
