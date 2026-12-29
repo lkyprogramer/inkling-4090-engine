@@ -63,7 +63,7 @@ pub(super) fn q4_hc_pack_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) ->
     let (s, h, r, rows, k, tmax) = (4usize, 2048usize, 256usize, 260usize, 8192usize, 16usize);
     // Every 9th value 2^-13 to 2^-21 of the others: both sides of the least exponent, and zeros.
     let mut bf = |n: usize| -> Vec<u16> {
-        let scale = |i: usize| if i % 9 == 0 { 2f32.powi(-13 - (i / 9 % 9) as i32) } else { 1.0 };
+        let scale = |i: usize| if i.is_multiple_of(9) { 2f32.powi(-13 - (i / 9 % 9) as i32) } else { 1.0 };
         rng.vec_f32(n, 2.0).iter().enumerate().map(|(i, v)| ((v * scale(i)).to_bits() >> 16) as u16).collect()
     };
     let (down, up) = (bf(rows * k), bf(s * h * r));
