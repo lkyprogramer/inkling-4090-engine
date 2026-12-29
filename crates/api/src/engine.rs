@@ -520,6 +520,7 @@ pub struct Engine {
     tx: Arc<JobQueue>,
     pub capacity: u32,
     pub draft: bool,
+    pub draft_kind: Option<astral_model::inkling::DraftKind>,
     pub k: usize,
     request_log: Option<RequestLog>,
     worker: Mutex<Option<WorkerHandle>>,
@@ -548,6 +549,7 @@ impl Engine {
                 tx,
                 capacity: 8192,
                 draft: false,
+                draft_kind: None,
                 k: 0,
                 request_log: None,
                 worker: Mutex::new(None),
@@ -561,12 +563,12 @@ impl Engine {
     /// Loads the model on a new engine thread and returns once it is ready to serve.
     pub fn start(cfg: EngineConfig) -> Result<Arc<Engine>> {
         let queue = cfg.queue;
-        Self::start_with(
+        Self::start_with_draft_kind(
             queue,
             move || {
                 let s = load(&cfg)?;
-                let (capacity, draft) = (s.capacity(), s.spec_enabled());
-                Ok((s, capacity, draft, cfg.k))
+                let (capacity, draft_kind) = (s.capacity(), s.spec_draft_kind());
+                Ok((s, capacity, draft_kind, cfg.k))
             },
             |mut s, rx| run(&mut s, rx),
         )
@@ -577,6 +579,21 @@ impl Engine {
     pub(crate) fn start_with<B: 'static>(
         queue: usize,
         load: impl FnOnce() -> Result<(B, u32, bool, usize)> + Send + 'static,
+        serve: impl FnOnce(B, JobReceiver) + Send + 'static,
+    ) -> Result<Arc<Engine>> {
+        Self::start_with_draft_kind(
+            queue,
+            move || {
+                let (b, capacity, draft, k) = load()?;
+                Ok((b, capacity, draft.then_some(astral_model::inkling::DraftKind::DSpark), k))
+            },
+            serve,
+        )
+    }
+
+    fn start_with_draft_kind<B: 'static>(
+        queue: usize,
+        load: impl FnOnce() -> Result<(B, u32, Option<astral_model::inkling::DraftKind>, usize)> + Send + 'static,
         serve: impl FnOnce(B, JobReceiver) + Send + 'static,
     ) -> Result<Arc<Engine>> {
         let request_log = astral_core::settings::var_os("ASTRAL_REQUEST_LOG")
@@ -592,23 +609,23 @@ impl Engine {
         }
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_done = done.clone();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, bool, usize)>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, Option<astral_model::inkling::DraftKind>, usize)>>();
         let handle = std::thread::Builder::new()
             .name("astral-engine".into())
             .spawn(move || {
                 let _notify = NotifyDone(worker_done);
-                let (b, capacity, draft, k) = match load() {
+                let (b, capacity, draft_kind, k) = match load() {
                     Ok(x) => x,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((capacity, draft, k)));
+                let _ = ready_tx.send(Ok((capacity, draft_kind, k)));
                 serve(b, rx);
             })
             .map_err(|e| AstralError::Invalid(format!("engine thread: {e}")))?;
-        let (capacity, draft, k) = match ready_rx.recv() {
+        let (capacity, draft_kind, k) = match ready_rx.recv() {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -622,7 +639,8 @@ impl Engine {
         Ok(Arc::new(Engine {
             tx,
             capacity,
-            draft,
+            draft: draft_kind.is_some(),
+            draft_kind,
             k,
             request_log,
             worker: Mutex::new(Some(WorkerHandle { handle, done })),
@@ -939,6 +957,18 @@ mod room_tests {
         assert_eq!(e.request_room(8100, false), (false, 91));
         assert_eq!(e.request_room(8100, true), (true, 84));
         assert_eq!(e.request_room(8192, false), (false, 0));
+    }
+
+    #[test]
+    fn start_with_draft_kind_propagates_detected_kind() {
+        use astral_model::inkling::DraftKind;
+
+        for kind in [None, Some(DraftKind::DSpark), Some(DraftKind::DFlash2)] {
+            let engine = Engine::start_with_draft_kind(2, move || Ok(((), 4096, kind, 6)), |(), _rx| {}).unwrap();
+            assert_eq!(engine.draft, kind.is_some());
+            assert_eq!(engine.draft_kind, kind);
+            assert_eq!(engine.k, 6);
+        }
     }
 }
 

@@ -339,6 +339,14 @@ pub fn serve(cfg: ServerConfig) -> Result<()> {
     serve_with_shutdown(cfg, Shutdown::new(), resolve_shutdown_timeout(None)?)
 }
 
+fn format_serve_draft_banner(draft_kind: Option<astral_model::inkling::DraftKind>, draft: bool, k: usize) -> String {
+    match draft_kind {
+        Some(kind) => format!("{}, k = {k}", kind.label()),
+        None if draft => format!("{}, k = {k}", astral_model::inkling::DraftKind::DSpark.label()),
+        None => "no draft".into(),
+    }
+}
+
 /// Serves until the supplied shutdown handle is triggered, then drains pending requests.
 pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
     let shutdown_timeout = resolve_shutdown_timeout(Some(shutdown_timeout))?;
@@ -346,7 +354,7 @@ pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
     ic.cap = Cap::new(&ic.tok, engine.capacity as usize);
-    let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
+    let what = format_serve_draft_banner(engine.draft_kind, engine.draft, engine.k);
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
     let app = App {
         engine,
@@ -4511,5 +4519,15 @@ mod tests {
         post(&qwen_app);
         let super::Proto::Qwen4(q) = &qwen_app.proto else { unreachable!() };
         assert_eq!(q.cache_counts(), (0, 0), "POST /tokenize must not insert into Qwen4Chat caches");
+    }
+
+    #[test]
+    fn serve_draft_banner_reports_dflash2_dspark_and_no_draft() {
+        use astral_model::inkling::DraftKind;
+
+        assert_eq!(super::format_serve_draft_banner(Some(DraftKind::DFlash2), true, 6), "DFlash2 draft, k = 6");
+        assert_eq!(super::format_serve_draft_banner(Some(DraftKind::DSpark), true, 6), "DSpark draft, k = 6");
+        assert_eq!(super::format_serve_draft_banner(None, true, 5), "DSpark draft, k = 5");
+        assert_eq!(super::format_serve_draft_banner(None, false, 6), "no draft");
     }
 }

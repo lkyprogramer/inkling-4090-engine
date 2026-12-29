@@ -659,6 +659,31 @@ impl Exec<'_> {
     }
 }
 
+/// Speculative draft checkpoint kind loaded by [`Session::enable_spec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftKind {
+    /// Native DSpark (`mtp.safetensors`) draft.
+    DSpark,
+    /// DFlash2 (`dflash_config`) block-diffusion draft.
+    DFlash2,
+}
+
+impl DraftKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DSpark => "DSpark draft",
+            Self::DFlash2 => "DFlash2 draft",
+        }
+    }
+}
+
+fn format_draft_load_log(kind: DraftKind, bytes: usize, k: usize) -> String {
+    match kind {
+        DraftKind::DFlash2 => format!("dflash2 draft: {:.2} GB, k = {k}", bytes as f64 / 1e9),
+        DraftKind::DSpark => format!("dspark draft: {:.2} GB, k = {k}", bytes as f64 / 1e9),
+    }
+}
+
 /// One sequence on the GPU: batched prefill, then one token per decode step.
 pub struct Session {
     pub w: Weights,
@@ -1188,8 +1213,9 @@ impl Session {
         Ok(Some(next))
     }
 
-    /// Enables DSpark speculative decoding with the draft of the native checkpoint in `dir`
-    /// (`config.json` with `mtp_config`, `mtp.safetensors`), verifying `k` drafts per round.
+    /// Enables speculative decoding with the draft checkpoint in `dir` — auto-detecting a DFlash2
+    /// checkpoint (`dflash_config`) or the native DSpark draft (`config.json` with `mtp_config`,
+    /// `mtp.safetensors`) — verifying `k` drafts per round.
     pub fn enable_spec(&mut self, dir: &std::path::Path, k: usize) -> Result<()> {
         validate_verify_attention(astral_core::settings::var_os("ASTRAL_SMALL_MMA").is_some(), split_prefill())?;
         let ctx = self.stream.context().clone();
@@ -1208,7 +1234,6 @@ impl Session {
         let mut sp = Spec::new(&ctx, dw, dops, k, self.s.tmax, self.capacity, c.n_slots(), c.kv_width(), c.dim, self.w.output.n as usize)?;
         if let Some(cfg) = df2_cfg {
             let df = crate::dflash2::Df2::load(&ctx, dir, cfg, &self.w, &self.ops, &sp.ops, k, self.s.tmax, sp.capacity)?;
-            eprintln!("dflash2 draft: {:.2} GB", df.bytes as f64 / 1e9);
             sp.df2 = Some(Box::new(df));
         }
         // Check the target writes of this draft, including any separately installed alternative.
@@ -1233,7 +1258,11 @@ impl Session {
             let f = astral_core::private::append(std::path::Path::new(&p)).map_err(|e| bad(format!("ASTRAL_SPEC_LOG {}: {e}", p.to_string_lossy())))?;
             sp.log = Some(std::io::BufWriter::new(f));
         }
-        eprintln!("dspark draft: {:.2} GB, k = {k}", sp.w.bytes as f64 / 1e9);
+        let (kind, bytes) = match &sp.df2 {
+            Some(df) => (DraftKind::DFlash2, df.bytes),
+            None => (DraftKind::DSpark, sp.w.bytes),
+        };
+        eprintln!("{}", format_draft_load_log(kind, bytes, k));
         self.spec = Some(Box::new(sp));
         self.spec_epoch += 1;
         Ok(())
@@ -1542,6 +1571,11 @@ impl Session {
     /// Whether [`Session::enable_spec`] was called.
     pub fn spec_enabled(&self) -> bool {
         self.spec.is_some()
+    }
+
+    /// Detected draft kind when [`Session::enable_spec`] was called.
+    pub fn spec_draft_kind(&self) -> Option<DraftKind> {
+        self.spec.as_deref().map(|sp| if sp.df2.is_some() { DraftKind::DFlash2 } else { DraftKind::DSpark })
     }
 
     /// Context capacity in positions.
@@ -2834,5 +2868,13 @@ mod prefill_tests {
 
         // Constraint: total GPU memory for all per-nv worklist tables under 64 KiB for k <= 16.
         assert!(total_bytes < 64 * 1024, "per-nv dense worklists used {total_bytes} bytes (>= 64 KiB)");
+    }
+
+    #[test]
+    fn draft_kind_labels_and_load_logs_match_checkpoint_type() {
+        assert_eq!(DraftKind::DSpark.label(), "DSpark draft");
+        assert_eq!(DraftKind::DFlash2.label(), "DFlash2 draft");
+        assert_eq!(format_draft_load_log(DraftKind::DSpark, 610_000_000, 6), "dspark draft: 0.61 GB, k = 6");
+        assert_eq!(format_draft_load_log(DraftKind::DFlash2, 1_120_000_000, 6), "dflash2 draft: 1.12 GB, k = 6");
     }
 }

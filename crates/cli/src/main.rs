@@ -523,6 +523,7 @@ fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool
             args::Arg::Option("--shutdown-timeout") => shutdown_timeout = Some(p.take_value("--shutdown-timeout").and_then(parse_shutdown_timeout).map_err(bad)?),
             args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
             args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
+            args::Arg::Option("--dflash2") => return Err(bad("unknown option --dflash2; use --draft <dir> (auto-detects DFlash2 checkpoints)".into())),
             args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
     }
@@ -907,6 +908,8 @@ mod tests {
             (vec!["model_dir", "extra_model"], "unexpected argument"),
             (vec!["model_dir", "--port"], "needs a value"),
             (vec!["model_dir", "--no-draft=1"], "does not take a value"),
+            (vec!["model_dir", "--dflash2", "df2_dir"], "--draft <dir>"),
+            (vec!["model_dir", "--dflash2=df2_dir"], "--draft <dir>"),
             (vec!["model_dir", "--bogus"], "unknown option --bogus"),
         ] {
             let (cmd, msg) = usage_msg(parse_serve_args_with(&strs(&argv), |_| true));

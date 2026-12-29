@@ -114,8 +114,8 @@ pub struct CommandSpec {
 const HELP_FLAG: FlagSpec = FlagSpec { flag: "-h, --help", description: "Print help for this command", default: None };
 
 const SERVE_FLAGS: &[FlagSpec] = &[
-    FlagSpec { flag: "--checkpoint <dir>", description: "Checkpoint directory for tokenizer and DSpark draft", default: Some("<model> if directory") },
-    FlagSpec { flag: "--draft <dir>", description: "Override DSpark draft directory", default: Some("checkpoint dir") },
+    FlagSpec { flag: "--checkpoint <dir>", description: "Checkpoint directory for tokenizer and default DSpark draft", default: Some("<model> if directory") },
+    FlagSpec { flag: "--draft <dir>", description: "Override draft directory (auto-detects DSpark and DFlash2 checkpoints)", default: Some("checkpoint dir") },
     FlagSpec { flag: "--draft-alt <dir>", description: "Alternate draft directory for long contexts", default: Some("none") },
     FlagSpec { flag: "--alt-from <n>", description: "Context length threshold to switch to --draft-alt", default: Some("4096") },
     FlagSpec { flag: "--no-draft", description: "Disable speculative decoding draft", default: None },

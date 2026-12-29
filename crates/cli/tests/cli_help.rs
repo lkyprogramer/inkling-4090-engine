@@ -98,6 +98,7 @@ fn serve_and_serve_qwen4_help_intercept_before_positional_checks() {
         for flag in ["--checkpoint", "--draft", "--draft-alt", "--alt-from", "--no-draft", "--k", "--host", "--port", "--ctx", "--name", "--queue"] {
             assert!(text.contains(flag), "args={args:?} missing flag {flag}:\n{text}");
         }
+        assert!(text.contains("DSpark and DFlash2"), "args={args:?} missing DSpark/DFlash2 auto-detection note:\n{text}");
     }
 
     for args in [&["serve-qwen4", "--help"][..], &["serve-qwen4", "-h"][..], &["serve-qwen4", "dir/", "--help"][..], &["help", "serve-qwen4"][..]] {
@@ -151,6 +152,15 @@ fn unknown_command_and_invalid_flags_exit_two_with_short_stderr_hint() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stdout(&out).is_empty());
     assert!(stderr(&out).contains("astral --help"));
+
+    // Deprecated/nonexistent --dflash2 flag on serve gives a specific hint to use --draft <dir>
+    let out = run_astral(&["serve", "model/", "--dflash2", "df2_dir"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("--dflash2"), "stderr={err}");
+    assert!(err.contains("--draft <dir>"), "stderr={err}");
+    assert!(err.contains("astral serve --help"), "stderr={err}");
 
     // Invalid flag on serve
     let out = run_astral(&["serve", "model/", "--bogus"]);
