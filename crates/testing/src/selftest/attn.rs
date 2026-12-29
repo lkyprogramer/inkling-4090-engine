@@ -508,7 +508,7 @@ pub(super) fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -
 
 /// f16 values two to an f32, as `ASTRAL_Q4_IDX_K16=1` keeps the block keys.
 fn halves(v: &[f32]) -> Vec<f32> {
-    v.chunks_exact(2).map(|p| f32::from_bits(u32::from(astral_quant::f32_to_f16(p[0])) | u32::from(astral_quant::f32_to_f16(p[1])) << 16)).collect()
+    v.as_chunks::<2>().0.iter().map(|p| f32::from_bits(u32::from(astral_quant::f32_to_f16(p[0])) | u32::from(astral_quant::f32_to_f16(p[1])) << 16)).collect()
 }
 
 /// `ASTRAL_Q4_IDX_K16`: the block keys `idx_prep` keeps are the f32 ones rounded, and the scores and kept blocks of `idx_select` over them
