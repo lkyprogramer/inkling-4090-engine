@@ -334,11 +334,6 @@ fn boot_id() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// Loads the model and serves until the process is stopped.
-pub fn serve(cfg: ServerConfig) -> Result<()> {
-    serve_with_shutdown(cfg, Shutdown::new(), resolve_shutdown_timeout(None)?)
-}
-
 /// Serves until the supplied shutdown handle is triggered, then drains pending requests.
 pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
     let shutdown_timeout = resolve_shutdown_timeout(Some(shutdown_timeout))?;
@@ -378,11 +373,6 @@ pub struct Qwen4ServerConfig {
     pub cors_allowed_origins: Vec<String>,
     /// Names this server is addressed by beside addresses, `localhost` and `host` (`*`: any).
     pub allowed_hosts: Vec<String>,
-}
-
-/// Q4-15: loads Qwen4 and serves until the process is stopped.
-pub fn serve_qwen4(cfg: Qwen4ServerConfig) -> Result<()> {
-    serve_qwen4_with_shutdown(cfg, Shutdown::new(), resolve_shutdown_timeout(None)?)
 }
 
 /// Serves until the supplied shutdown handle is triggered, then drains pending requests.

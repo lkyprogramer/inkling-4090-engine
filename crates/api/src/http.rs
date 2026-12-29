@@ -92,13 +92,9 @@ fn head_line(r: &mut impl BufRead, room: &mut usize) -> Result<Option<String>, R
     String::from_utf8(line).map(Some).map_err(|_| ReadError::Refused(400, "the request head is not UTF-8"))
 }
 
-/// Reads one request. `Ok(None)` when the client closed the connection before sending one.
-pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, ReadError> {
-    read_request_with_timeouts(stream, HEAD_READ_TIME, READ_TIME)
-}
-
 /// Reads one request with separate deadlines for the request head (request line and headers)
 /// and for the body once valid headers finish.
+#[cfg(test)]
 pub(crate) fn read_request_with_timeouts(stream: &TcpStream, head_time: Duration, body_time: Duration) -> Result<Option<Request>, ReadError> {
     let mut pending = Vec::new();
     let whole = read_request_buffered(stream, &mut pending, head_time, body_time, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(()))?;
@@ -183,9 +179,10 @@ fn read_exact_timed<R: BufRead>(r: &mut R, dst: &mut Vec<u8>, mut remaining: usi
     Ok(())
 }
 
-/// [`read_request_with_timeouts`] with bodies of at most `max_body` bytes and carry-over buffer `pending`
-/// for persistent connections. Once the head is in, `admit` receives `Some(len)` for `Content-Length`
-/// or `None` for `Transfer-Encoding: chunked`, and `grow` reserves incremental chunk bytes.
+/// Reads one request with separate head and body deadlines, bodies of at most `max_body` bytes,
+/// and carry-over buffer `pending` for persistent connections. Once the head is in, `admit`
+/// receives `Some(len)` for `Content-Length` or `None` for `Transfer-Encoding: chunked`, and
+/// `grow` reserves incremental chunk bytes.
 pub(crate) fn read_request_buffered<G>(
     stream: &TcpStream,
     pending: &mut Vec<u8>,
@@ -782,28 +779,14 @@ pub(crate) fn respond_method_not_allowed(stream: &mut TcpStream, allow: &[&str],
     write_response(stream, 405, "application/json", body.as_bytes(), head_only, false, &extra)
 }
 
-pub fn sse_start(stream: &mut TcpStream) -> io::Result<()> {
-    sse_start_with_cors(stream, None)
-}
-
 pub(crate) fn sse_start_with_cors(stream: &mut TcpStream, cors_origin: Option<&str>) -> io::Result<()> {
     let extra = cors_headers(cors_origin);
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{extra}\r\n");
     send(stream, head.as_bytes())
 }
 
-/// A named Server-Sent Event: an `event:` line, then the data (one JSON line), in one write.
-pub fn sse_event(stream: &mut TcpStream, event: &str, data: &str) -> io::Result<()> {
-    send(stream, format!("event: {event}\ndata: {data}\n\n").as_bytes())
-}
-
 pub fn sse_send(stream: &mut TcpStream, data: &str) -> io::Result<()> {
     send(stream, format!("data: {data}\n\n").as_bytes())
-}
-
-/// An SSE comment frame (`: <comment>\n\n`), used as a keepalive on `/v1/completions`.
-pub fn sse_comment(stream: &mut TcpStream, comment: &str) -> io::Result<()> {
-    send(stream, format!(": {comment}\n\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -823,7 +806,7 @@ mod tests {
             let _ = client.shutdown(std::net::Shutdown::Write);
             client
         });
-        let r = read_request(&server);
+        let r = read_request_with_timeouts(&server, HEAD_READ_TIME, READ_TIME);
         drop(server);
         sender.join().unwrap();
         r
@@ -879,7 +862,7 @@ mod tests {
         assert!(err_403.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{err_403}");
         assert!(!err_403.contains("Access-Control-Allow-Origin"), "{err_403}");
 
-        let sse_default = capture_response(sse_start);
+        let sse_default = capture_response(|s| sse_start_with_cors(s, None));
         assert!(sse_default.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(!sse_default.contains("Access-Control-Allow-Origin"), "{sse_default}");
         assert!(!sse_default.contains("Vary: Origin"), "{sse_default}");
