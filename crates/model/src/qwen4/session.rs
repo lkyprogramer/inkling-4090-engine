@@ -445,7 +445,7 @@ impl Ahead {
             Some(k) => p.extend(k.planes().into_iter().take(1 + usize::from(up)).filter_map(AheadSpan::of)),
             None => {
                 mat(&m.dz, p);
-                p.extend(Some(&m.up).filter(|_| up).and_then(AheadSpan::of));
+                p.extend(up.then_some(&m.up).and_then(AheadSpan::of));
             }
         };
         match &tail.mixer {

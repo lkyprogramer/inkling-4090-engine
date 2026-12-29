@@ -16,9 +16,6 @@ pub const HC_K: u32 = 8192;
 const K: usize = HC_K as usize;
 const STREAMS: usize = 4;
 const R: usize = 256;
-/// Bytes of a packed row of the down and of the up matrix.
-const DOWN_ROW: usize = K / 2 * 3;
-const UP_ROW: usize = R / 2 * 3;
 
 fn invalid(m: String) -> AstralError {
     AstralError::Invalid(m)
