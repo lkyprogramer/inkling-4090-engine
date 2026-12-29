@@ -3,7 +3,7 @@
 // Part of gemv.cu, which includes it in order.
 
 // =============================================================================================
-// Native MXFP4 decode GEMV: values in the NVFP4 nibble layout (`qs`, K/2 bytes per row), one
+// Native MXFP4 decode GEMV (gemv_mx4_split below): values in the NVFP4 nibble layout (`qs`, K/2 bytes per row), one
 // E8M0 scale byte per 32 values (`es`, K/32 bytes per row: the checkpoint's own scales). Same
 // structure as gemv_fp4_smem (activations staged in shared memory, weights streamed): one scale
 // per 16-byte unit, 2^(e - 128) from the exponent bits (the extra 2^-1 undoes the doubled
@@ -17,73 +17,6 @@ __device__ __forceinline__ unsigned ld_stream_u8(const void* p) {
     unsigned short r;
     asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];\n" : "=h"(r) : "l"(p));
     return r;
-}
-
-template <unsigned U>
-__device__ __forceinline__ void gemv_mx4_smem(const u8* __restrict__ qs, const u8* __restrict__ es, const signed char* __restrict__ xq,
-                                              const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
-                                              u64 mat_es, unsigned xq_shared, const int* __restrict__ ids, unsigned n_mats) {
-    extern __shared__ uint4 smem4[];
-    const unsigned s = blockIdx.y;
-    const unsigned sx = xq_shared ? 0u : s;
-    uint4* sq = smem4;
-    float* sd = reinterpret_cast<float*>(reinterpret_cast<signed char*>(smem4) + K);
-    {
-        const uint4* gq = reinterpret_cast<const uint4*>(xq + (u64)sx * K);
-        for (unsigned i = threadIdx.x; i < (K >> 4); i += blockDim.x) sq[i] = __ldg(gq + i);
-        const float* gd = xd + (u64)sx * (K >> 5);
-        for (unsigned i = threadIdx.x; i < (K >> 5); i += blockDim.x) sd[i] = __ldg(gd + i);
-    }
-    __syncthreads();
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
-    const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (n >= N) return;
-    const unsigned e = ids ? min((unsigned)ids[s], n_mats - 1u) : s;
-    const u8* w = qs + e * mat_qs + (u64)n * (K >> 1);
-    const u8* we = es + e * mat_es + (u64)n * (K >> 5);
-    const unsigned units = K >> 5;
-    float acc = 0.0f;
-    for (unsigned base = 0; base < units; base += 32u * U) {
-        uint4 wv[U];
-        unsigned sc[U];
-#pragma unroll
-        for (unsigned i = 0; i < U; ++i) {
-            const unsigned u = base + lane + 32u * i;
-            if (u < units) {
-                wv[i] = ld_stream16(w + (u64)u * 16u);
-                sc[i] = ld_stream_u8(we + u);
-            }
-        }
-#pragma unroll
-        for (unsigned i = 0; i < U; ++i) {
-            const unsigned u = base + lane + 32u * i;
-            if (u < units) {
-                const uint4 x0 = sq[2u * u], x1 = sq[2u * u + 1u];
-                const int2 a0 = table16((int)wv[i].x, k_e2m1x2), a1 = table16((int)wv[i].y, k_e2m1x2);
-                const int2 b0 = table16((int)wv[i].z, k_e2m1x2), b1 = table16((int)wv[i].w, k_e2m1x2);
-                int t = __dp4a(a0.x, (int)x0.x, 0);
-                t = __dp4a(a1.x, (int)x0.y, t);
-                t = __dp4a(a0.y, (int)x0.z, t);
-                t = __dp4a(a1.y, (int)x0.w, t);
-                t = __dp4a(b0.x, (int)x1.x, t);
-                t = __dp4a(b1.x, (int)x1.y, t);
-                t = __dp4a(b0.y, (int)x1.z, t);
-                t = __dp4a(b1.y, (int)x1.w, t);
-                const float f = sc[i] >= 2u ? __int_as_float((int)((sc[i] - 1u) << 23)) : 0.0f;   // 2^(e - 128)
-                acc = fmaf((float)t, f * sd[u], acc);
-            }
-        }
-    }
-    acc = warp_sum_f(acc);
-    if (lane == 0) y[(u64)s * N + n] = acc;
-}
-
-extern "C" __global__ void __launch_bounds__(256) astral_gemv_mx4_s1(
-    const u8* __restrict__ qs, const u8* __restrict__ es, const signed char* __restrict__ xq, const float* __restrict__ xd,
-    float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_es, unsigned xq_shared, const int* __restrict__ ids,
-    const float* __restrict__ mat_scale, unsigned n_mats) { PDL_WAIT();
-    (void)mat_scale;
-    gemv_mx4_smem<6>(qs, es, xq, xd, y, N, K, mat_qs, mat_es, xq_shared, ids, n_mats);
 }
 
 // =============================================================================================
@@ -329,15 +262,14 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_nvfp4_wgmma2(
 #endif
 }
 
-// Native MXFP4 decode GEMV with each row's K split over WR warps (8 / WR rows per block),
-// partial sums reduced in shared memory: more blocks and fewer dependent load rounds for short,
-// wide matrices (N <= 8192, e.g. 5120 x 17408). Same parameters as astral_gemv_mx4_s1.
+// Native MXFP4 decode GEMV with each row's K split over WR warps (8 / WR rows per block). WR = 1 writes the warp's sum
+// itself; above it the partial sums are reduced in shared memory: more blocks and fewer dependent load rounds for short,
+// wide matrices (N <= 8192, e.g. 5120 x 17408).
 template <unsigned U, unsigned WR>
 __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const u8* __restrict__ es, const signed char* __restrict__ xq,
                                                const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
                                                u64 mat_es, unsigned xq_shared, const int* __restrict__ ids, unsigned n_mats) {
     extern __shared__ uint4 smem4[];
-    __shared__ float part[8];
     const unsigned s = blockIdx.y;
     const unsigned sx = xq_shared ? 0u : s;
     uint4* sq = smem4;
@@ -393,13 +325,18 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
         }
     }
     acc = warp_sum_f(acc);
-    if (lane == 0) part[warp] = acc;
-    __syncthreads();
-    if (piece == 0 && lane == 0 && n < N) {
-        float tot = 0.0f;
+    if constexpr (WR == 1u) {
+        if (lane == 0 && n < N) y[(u64)s * N + n] = acc;
+    } else {
+        __shared__ float part[8];
+        if (lane == 0) part[warp] = acc;
+        __syncthreads();
+        if (piece == 0 && lane == 0 && n < N) {
+            float tot = 0.0f;
 #pragma unroll
-        for (unsigned q = 0; q < WR; ++q) tot += part[r * WR + q];
-        y[(u64)s * N + n] = tot;
+            for (unsigned q = 0; q < WR; ++q) tot += part[r * WR + q];
+            y[(u64)s * N + n] = tot;
+        }
     }
 }
 
@@ -412,5 +349,6 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
         (void)mat_scale;                                                                                            \
         gemv_mx4_split<6, WR>(qs, es, xq, xd, y, N, K, mat_qs, mat_es, xq_shared, ids, n_mats);                     \
     }
+GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_s1, 1)
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w2, 2)
 GEMV_MX4_SPLIT_ENTRY(astral_gemv_mx4_w4, 4)

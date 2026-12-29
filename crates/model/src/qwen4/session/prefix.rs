@@ -113,7 +113,7 @@ impl Chain {
         Chain { salt, hist: Some(tokens.clone()), ck_prompt: Vec::new(), ck: None, kv: tokens }
     }
 
-    /// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
+    /// [`prefix_hit`] of a prompt with the same salt.
     fn hit(&self, prompt: &[u32], salt: u64, ck: bool) -> usize {
         if salt != self.salt {
             return 0;
@@ -242,21 +242,11 @@ impl PrefixCache {
 
     /// Q4-23 (`ASTRAL_Q4_PARK`): prompt tokens [`PrefixCache::begin`] would skip for `prompt` (continue, rewind or mark).
     pub fn hit(&self, prompt: &[u32], salt: u64) -> usize {
-        let marks = (self.marks_epoch == self.epoch).then_some(self.marks.as_slice()).unwrap_or(&[]);
-        self.hit_with_mark_positions(prompt, salt, marks.iter().map(|m| m.pos as usize))
-    }
-
-    pub(super) fn hit_with_mark_positions(&self, prompt: &[u32], salt: u64, mark_positions: impl IntoIterator<Item = usize>) -> usize {
         if salt != self.salt {
             return 0;
         }
-        let mut mark_positions = mark_positions.into_iter().peekable();
-        let mark = if mark_positions.peek().is_some() {
-            let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-            mark_positions.filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0)
-        } else {
-            0
-        };
+        let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let mark = self.marks.iter().filter(|_| self.marks_epoch == self.epoch).map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
         prefix_hit(self.hist.as_deref(), &self.ck_prompt, prompt, self.ck.is_some()).max(mark)
     }
 

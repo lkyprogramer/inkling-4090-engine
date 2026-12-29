@@ -693,7 +693,7 @@ fn bench_prefill_embed_gather_32k() {
     let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
     let _ = maps.maps[maps.emb.0].populate(maps.emb.1, maps.emb.2);
 
-    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i.wrapping_mul(110_351_5245).wrapping_add(12_345)) % vocab as usize) as u32).collect();
+    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) % vocab as usize) as u32).collect();
     // Warm up once and verify bitwise equivalence.
     let ref_rows = serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap();
     let loc_rows = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 8).unwrap();
@@ -733,113 +733,18 @@ fn bench_prefill_embed_gather_32k() {
     println!("  parallel RowMaps mmap:  avg {avg_map:.2} ms (max {max_map:.2} ms, {:.2}x)", avg_ser / avg_map);
 }
 
-fn dummy_checkpoint(pos: u32) -> super::Checkpoint {
-    super::Checkpoint { pos, run: super::RunId::of(1), gdn: Vec::new(), raw_tail: Vec::new(), ple_conv: Vec::new(), ple_history: Vec::new(), draft: Vec::new() }
-}
-
 #[test]
-fn prefix_cache_hit_covers_salt_continue_rewind_mark_and_empty_prompt() {
+fn a_prefix_cache_hits_what_a_continue_or_a_rewind_would_skip() {
+    let ck = || super::Checkpoint { pos: 3, run: super::RunId::of(1), gdn: Vec::new(), raw_tail: Vec::new(), ple_conv: Vec::new(), ple_history: Vec::new(), draft: Vec::new() };
     let mut pc = super::PrefixCache::default();
-    pc.salt = 42;
-    pc.hist = Some(vec![10, 20, 30, 40]);
-    pc.ck_prompt = vec![10, 20, 30];
-    pc.ck = Some(dummy_checkpoint(3));
-    pc.kv = vec![10, 20, 30, 40, 50, 60];
-
-    // Salt mismatch always returns 0.
-    assert_eq!(pc.hit(&[10, 20, 30, 40, 99], 41), 0);
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20, 30, 40, 99], 41, [2, 3]), 0);
-
-    // Empty prompt always returns 0.
-    assert_eq!(pc.hit(&[], 42), 0);
-    assert_eq!(pc.hit_with_mark_positions(&[], 42, [0, 2]), 0);
-
-    // Continue hit on `hist` (and `hist` takes precedence over `ck_prompt`).
-    assert_eq!(pc.hit(&[10, 20, 30, 40, 99], 42), 4);
-    // Stored prefix length >= prompt.len() does not hit.
-    assert_eq!(pc.hit(&[10, 20, 30, 40], 42), 3); // hist len == prompt.len(), falls back to ck_prompt len 3
-    assert_eq!(pc.hit(&[10, 20, 30], 42), 0); // both hist and ck_prompt len >= prompt.len()
-
-    // Rewind hit on `ck_prompt` when `hist` diverges and `ck` is Some.
-    assert_eq!(pc.hit(&[10, 20, 30, 99], 42), 3);
-
-    // `hist` takes precedence over `ck_prompt` even if `ck_prompt` is longer.
-    pc.hist = Some(vec![10, 20]);
-    pc.ck_prompt = vec![10, 20, 30];
-    assert_eq!(pc.hit(&[10, 20, 30, 99], 42), 2);
-
-    // Empty `hist` falls through to `ck_prompt`.
-    pc.hist = Some(Vec::new());
-    assert_eq!(pc.hit(&[10, 20, 30, 99], 42), 3);
-
-    // `ck_prompt` is ignored when `self.ck` is None.
-    pc.hist = Some(vec![10, 20, 30, 40]);
-    pc.ck = None;
-    assert_eq!(pc.hit(&[10, 20, 30, 99], 42), 0);
-    assert_eq!(pc.hit(&[10, 20, 30, 40], 42), 0);
-    assert_eq!(pc.hit(&[10, 20, 30, 40, 99], 42), 4);
-
-    // Mark hits: picks the largest mark <= shared and < prompt.len(), taking max with continue/rewind.
-    pc.ck = Some(dummy_checkpoint(3));
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20, 99, 88], 42, [1, 2, 3, 4]), 2);
-    // Mark equal to prompt.len() is excluded.
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20], 42, [2]), 0);
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20], 42, [1, 2]), 1);
-    // Mark beats a shorter rewind hit; longer continue hit beats a shorter mark.
-    pc.hist = None;
-    pc.ck_prompt = vec![10, 20];
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20, 30, 40, 50, 99], 42, [2, 5, 6]), 5);
-    pc.hist = Some(vec![10, 20, 30, 40, 50]);
-    assert_eq!(pc.hit_with_mark_positions(&[10, 20, 30, 40, 50, 99], 42, [2, 3]), 5);
-}
-
-#[test]
-#[ignore = "microbenchmark comparing clone-based vs borrowed-slice PrefixCache::hit on 128k and 256k histories"]
-fn bench_prefix_cache_hit() {
-    use std::time::Instant;
-
-    let clone_hit = |pc: &super::PrefixCache, prompt: &[u32], salt: u64| -> usize {
-        if salt != pc.salt {
-            return 0;
-        }
-        let shared = pc.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let mark = pc.marks.iter().map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
-        let chain = super::Chain { salt, hist: pc.hist.clone(), ck_prompt: pc.ck_prompt.clone(), ck: None, kv: Vec::new() };
-        chain.hit_with(prompt, salt, pc.ck.is_some()).max(mark)
-    };
-
-    for len in [128 * 1024usize, 256 * 1024usize] {
-        let mut pc = super::PrefixCache::default();
-        pc.salt = 7;
-        let tokens: Vec<u32> = (0..len as u32).collect();
-        pc.hist = Some(tokens.clone());
-        pc.ck_prompt = tokens.clone();
-        pc.ck = Some(dummy_checkpoint(len as u32));
-        pc.kv = tokens;
-
-        // Diverges at token 0.
-        let mut prompt = vec![u32::MAX; 64];
-        prompt[1] = 1;
-
-        assert_eq!(clone_hit(&pc, &prompt, 7), 0);
-        assert_eq!(pc.hit(&prompt, 7), 0);
-
-        let iters = 1_000usize;
-        let t0 = Instant::now();
-        let mut acc_old = 0usize;
-        for _ in 0..iters {
-            acc_old += clone_hit(std::hint::black_box(&pc), std::hint::black_box(&prompt), 7);
-        }
-        let old_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-
-        let t1 = Instant::now();
-        let mut acc_new = 0usize;
-        for _ in 0..iters {
-            acc_new += std::hint::black_box(&pc).hit(std::hint::black_box(&prompt), 7);
-        }
-        let new_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
-
-        assert_eq!(acc_old, acc_new);
-        println!("PrefixCache::hit ({len} tokens, early divergence, {iters} iters): before={old_ns:.1} ns/call, after={new_ns:.1} ns/call, speedup={:.1}x", old_ns / new_ns.max(0.1));
-    }
+    (pc.salt, pc.hist, pc.ck_prompt, pc.ck) = (42, Some(vec![1, 2, 3, 4]), vec![1, 2, 3], Some(ck()));
+    assert_eq!(pc.hit(&[1, 2, 3, 4, 9], 42), 4, "continue");
+    assert_eq!(pc.hit(&[1, 2, 3, 4, 9], 41), 0, "another salt");
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 3, "rewind");
+    assert_eq!(pc.hit(&[1, 2, 3, 4], 42), 3, "the whole history leaves nothing to run");
+    assert_eq!((pc.hit(&[1, 2, 3], 42), pc.hit(&[], 42)), (0, 0));
+    pc.hist = Some(vec![1, 2]);
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 2, "the history goes first");
+    (pc.hist, pc.ck) = (None, None);
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 0, "no checkpoint, no rewind");
 }

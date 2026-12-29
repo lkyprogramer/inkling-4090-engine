@@ -31,7 +31,7 @@ pub(super) struct CandSel {
 const CAND_PAIRS: usize = 2048;
 
 /// S4-a: a row's largest finite logit and its candidates (None: read the row whole), as [`Session::cand_rows`] returns them.
-pub(super) type RowCands = (f32, Option<Vec<(u32, f32)>>);
+pub type RowCands = (f32, Option<Vec<(u32, f32)>>);
 
 impl Session {
     /// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): the sampling candidates of the last launch's first `rows` logits rows, found on the device
@@ -41,7 +41,7 @@ impl Session {
     /// above the k-th largest); otherwise, or when no span fits, None (read the row with [`Session::logits_row`]).
     /// An empty candidate list denotes an invalid target, distinct from a full readback.
     /// The caller checks it only if sampling reaches that row in a speculative or mixed batch.
-    pub fn cand_rows(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<(f32, Option<Vec<(u32, f32)>>)>> {
+    pub fn cand_rows(&mut self, rows: usize, span: f32, top_k: usize) -> Result<Vec<RowCands>> {
         if self.s.sample_sel {
             return self.cand_rows_sel(rows, span, top_k);
         }
@@ -57,7 +57,7 @@ impl Session {
             });
         }
         let c = self.s.cand.as_mut().ok_or_else(|| bad("cand_rows: no buffer".into()))?;
-        let mut out: Vec<Option<(f32, Option<Vec<(u32, f32)>>)>> = vec![None; rows];
+        let mut out: Vec<Option<RowCands>> = vec![None; rows];
         let (mut lo, mut hi, mut cur) = (vec![0.0f32; rows], vec![span; rows], vec![span; rows]);
         let mut ready = Vec::with_capacity(rows);
         for t in 0..SAMPLE_TRIES {
