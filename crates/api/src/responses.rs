@@ -787,14 +787,14 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     };
     let echoed = echo_tools(body.json.get("tools"));
     drop(body);
-    let (prompt, anchors) = match tokenized(app, "input", || q.render_anchored_salted(&req.messages, Some(&req.tools), req.opt, salt)) {
+    let (prompt, anchors, given) = match tokenized(app, "input", || q.render_anchored_salted_with_borders(&req.messages, Some(&req.tools), req.opt, salt)) {
         Ok(p) => p,
         Err(e) => {
             e.respond(stream, cors)?;
             return Ok(crate::RequestOutcome::from_api_err(&e, None));
         }
     };
-    let parser = q.parser(req.opt, Some(&req.tools)).given(Some(&req.messages));
+    let parser = q.parser(req.opt, Some(&req.tools)).with_given(given);
     // Rendered: the messages are not held while the request waits and runs.
     req.messages = Value::Null;
     let spec_sampled = astral_core::settings::var_os("ASTRAL_Q4_SPEC_SAMPLE").is_some_and(|v| v == "1");

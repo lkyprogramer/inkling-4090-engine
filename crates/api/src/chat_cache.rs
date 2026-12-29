@@ -35,6 +35,7 @@ pub(crate) struct SegKey {
 }
 
 pub(crate) type PrefixHit = (usize, Vec<u32>, Vec<(usize, usize)>);
+pub(crate) type BorderEntry = (u64, Option<String>);
 
 enum Bucket {
     One(usize),
@@ -77,6 +78,10 @@ struct LruNode {
     ids: Vec<u32>,
     cuts: Vec<(usize, usize)>,
     prefix_keys: Vec<SegKey>,
+    /// Optional deduplicated parameter-border entries for Qwen4 non-assistant segments.
+    /// `None` means borders have not been computed for this segment yet; `Some(vec)` means
+    /// computed (empty `Vec` holds zero heap allocation).
+    borders: Option<Vec<BorderEntry>>,
     bytes: usize,
     prev: Option<usize>,
     next: Option<usize>,
@@ -114,8 +119,15 @@ impl LruShard {
         }
     }
 
-    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)], prefix_keys: &[SegKey]) -> usize {
-        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of_val(prefix_keys) + std::mem::size_of::<LruNode>()
+    fn border_bytes(borders: Option<&[BorderEntry]>) -> usize {
+        let Some(entries) = borders else {
+            return 0;
+        };
+        std::mem::size_of_val(entries) + entries.iter().map(|(_, opened)| opened.as_ref().map_or(0, String::len)).sum::<usize>()
+    }
+
+    fn entry_bytes(text: &str, ids: &[u32], cuts: &[(usize, usize)], prefix_keys: &[SegKey], borders: Option<&[BorderEntry]>) -> usize {
+        text.len() + std::mem::size_of_val(ids) + std::mem::size_of_val(cuts) + std::mem::size_of_val(prefix_keys) + Self::border_bytes(borders) + std::mem::size_of::<LruNode>()
     }
 
     fn index_prefix_keys(&mut self, slot: usize, prefix_keys: &[SegKey]) {
@@ -208,8 +220,49 @@ impl LruShard {
         true
     }
 
-    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>, prefix_keys: Vec<SegKey>) {
-        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts, &prefix_keys);
+    /// Like [`LruShard::get`], returning `(hit, cached_borders_reused)`. When a cached segment has
+    /// `borders: None` (e.g. first cached from an assistant turn), `scan` is invoked lazily to
+    /// compute and backfill border metadata within the shard budget.
+    fn get_with_borders<F, G>(&mut self, key: SegKey, text: &str, out: &mut Vec<u32>, scan: F, on_borders: G) -> (bool, bool)
+    where
+        F: FnOnce(&str) -> Vec<BorderEntry>,
+        G: FnOnce(&[BorderEntry]),
+    {
+        let Some(slot) = self.find_slot(key, text) else {
+            return (false, false);
+        };
+        let mut need_evict = false;
+        let reused_cached;
+        {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            out.extend_from_slice(&n.ids);
+            if let Some(entries) = n.borders.as_deref() {
+                on_borders(entries);
+                reused_cached = true;
+            } else {
+                let entries = scan(text);
+                on_borders(&entries);
+                let extra = Self::border_bytes(Some(&entries));
+                if n.bytes + extra <= self.budget {
+                    n.borders = Some(entries);
+                    n.bytes += extra;
+                    self.bytes += extra;
+                    need_evict = self.bytes > self.budget;
+                }
+                reused_cached = false;
+            }
+        }
+        self.move_to_front(slot);
+        if need_evict {
+            while self.bytes > self.budget && self.len > 1 {
+                self.evict_lru();
+            }
+        }
+        (true, reused_cached)
+    }
+
+    fn insert(&mut self, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>, prefix_keys: Vec<SegKey>, borders: Option<Vec<BorderEntry>>) {
+        let entry_bytes = Self::entry_bytes(&text, &ids, &cuts, &prefix_keys, borders.as_deref());
         if self.budget == 0 || entry_bytes > self.budget {
             return;
         }
@@ -219,10 +272,22 @@ impl LruShard {
                 let n = self.nodes[slot].as_mut().expect("live slot");
                 if n.cuts.is_empty() && !cuts.is_empty() {
                     let extra = std::mem::size_of_val(cuts.as_slice()) + std::mem::size_of_val(prefix_keys.as_slice());
-                    n.cuts = cuts;
-                    n.bytes += extra;
-                    self.bytes += extra;
-                    backfill = Some(prefix_keys);
+                    if n.bytes + extra <= self.budget {
+                        n.cuts = cuts;
+                        n.bytes += extra;
+                        self.bytes += extra;
+                        backfill = Some(prefix_keys);
+                    }
+                }
+                if n.borders.is_none()
+                    && let Some(b) = borders
+                {
+                    let extra = Self::border_bytes(Some(&b));
+                    if n.bytes + extra <= self.budget {
+                        n.borders = Some(b);
+                        n.bytes += extra;
+                        self.bytes += extra;
+                    }
                 }
             }
             if let Some(pks) = backfill {
@@ -248,7 +313,7 @@ impl LruShard {
             s
         };
         self.index_prefix_keys(slot, &prefix_keys);
-        self.nodes[slot] = Some(LruNode { key, text, ids, cuts, prefix_keys, bytes: entry_bytes, prev: None, next: None });
+        self.nodes[slot] = Some(LruNode { key, text, ids, cuts, prefix_keys, borders, bytes: entry_bytes, prev: None, next: None });
         match self.index.get_mut(&key) {
             Some(b) => b.push(slot),
             None => {
@@ -317,6 +382,10 @@ pub(crate) struct SegCache {
     hits: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     prefix_hits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    border_hits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    border_backfills: std::sync::atomic::AtomicUsize,
 }
 
 impl SegCache {
@@ -331,6 +400,10 @@ impl SegCache {
             hits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             prefix_hits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            border_hits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            border_backfills: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -347,6 +420,27 @@ impl SegCache {
         if hit {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        (shard_idx, key, hit)
+    }
+
+    pub(crate) fn get_with_borders<F, G>(&self, salt: u64, text: &str, out: &mut Vec<u32>, scan: F, on_borders: G) -> (usize, SegKey, bool)
+    where
+        F: FnOnce(&str) -> Vec<BorderEntry>,
+        G: FnOnce(&[BorderEntry]),
+    {
+        let (shard_idx, key) = self.key(salt, text);
+        let (hit, reused_cached) = self.shards[shard_idx].lock().map_or((false, false), |mut s| s.get_with_borders(key, text, out, scan, on_borders));
+        #[cfg(test)]
+        if hit {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if reused_cached {
+                self.border_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.border_backfills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = reused_cached;
         (shard_idx, key, hit)
     }
 
@@ -368,12 +462,16 @@ impl SegCache {
     }
 
     pub(crate) fn insert(&self, shard_idx: usize, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>) {
+        self.insert_with_borders(shard_idx, key, text, ids, cuts, None);
+    }
+
+    pub(crate) fn insert_with_borders(&self, shard_idx: usize, key: SegKey, text: String, ids: Vec<u32>, cuts: Vec<(usize, usize)>, borders: Option<Vec<BorderEntry>>) {
         let prefix_keys = match cuts.last() {
             Some(&(last_cut, _)) => self.stride_prefix_keys(key.salt, &text, last_cut.saturating_add(4)),
             None => Vec::new(),
         };
         if let Ok(mut s) = self.shards[shard_idx].lock() {
-            s.insert(key, text, ids, cuts, prefix_keys);
+            s.insert(key, text, ids, cuts, prefix_keys, borders);
         }
     }
 
@@ -408,6 +506,16 @@ impl SegCache {
     #[cfg(test)]
     pub(crate) fn prefix_hits(&self) -> usize {
         self.prefix_hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn border_hits(&self) -> usize {
+        self.border_hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn border_backfills(&self) -> usize {
+        self.border_backfills.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -770,7 +878,7 @@ mod tests {
         let short = SegKey { salt: 0, hash: 1, len: PREFIX_STRIDE };
         let collision = SegKey { salt: 0, hash: 2, len: 2 * PREFIX_STRIDE };
         let cuts = vec![(PREFIX_STRIDE, 1), (2 * PREFIX_STRIDE, 2)];
-        shard.insert(SegKey { salt: 0, hash: 3, len: text.len() }, text, vec![42, 43, 44], cuts, vec![short, collision]);
+        shard.insert(SegKey { salt: 0, hash: 3, len: text.len() }, text, vec![42, 43, 44], cuts, vec![short, collision], None);
         let mut best = None;
         shard.find_prefix(&query, &[short, collision], &mut best);
         assert_eq!(best, Some((PREFIX_STRIDE, vec![42], vec![(PREFIX_STRIDE, 1)])));
@@ -783,7 +891,7 @@ mod tests {
         let text_a = "a".repeat(PREFIX_STRIDE + 32);
         let text_b = "b".repeat(PREFIX_STRIDE + 32);
         let forged_pk: SegKey = SegKey { salt: 0, hash: 0xDEAD_BEEF_CAFE_BABE, len: PREFIX_STRIDE };
-        shard.insert(SegKey { salt: 0, hash: 1, len: text_a.len() }, text_a, vec![42; PREFIX_STRIDE + 32], vec![(PREFIX_STRIDE, PREFIX_STRIDE)], vec![forged_pk]);
+        shard.insert(SegKey { salt: 0, hash: 1, len: text_a.len() }, text_a, vec![42; PREFIX_STRIDE + 32], vec![(PREFIX_STRIDE, PREFIX_STRIDE)], vec![forged_pk], None);
 
         let mut best = None;
         shard.find_prefix(&text_b, &[forged_pk], &mut best);
@@ -808,5 +916,82 @@ mod tests {
             assert_eq!(ids, query.bytes().take(expected).map(u32::from).collect::<Vec<_>>());
         }
         assert!(cache.find_prefix(3, &query).is_none());
+    }
+
+    #[test]
+    fn border_metadata_accounted_in_entry_bytes_and_evicts_within_budget() {
+        let text_a = "a".repeat(128);
+        let text_b = "b".repeat(128);
+        let ids = vec![1u32; 32];
+        let borders_a: Vec<BorderEntry> = (0..16).map(|i| (i as u64, Some(format!("param_key_number_{i:04}")))).collect();
+        let borders_b: Vec<BorderEntry> = (0..16).map(|i| (100 + i as u64, Some(format!("other_key_number_{i:04}")))).collect();
+
+        let base_bytes = LruShard::entry_bytes(&text_a, &ids, &[], &[], None);
+        let border_extra = LruShard::border_bytes(Some(&borders_a));
+        assert!(border_extra > 0);
+        let with_borders_bytes = LruShard::entry_bytes(&text_a, &ids, &[], &[], Some(&borders_a));
+        assert_eq!(with_borders_bytes, base_bytes + border_extra);
+
+        // Budget fits two entries without borders, or one entry with borders + one without,
+        // but NOT two entries that both carry borders.
+        let budget = base_bytes + with_borders_bytes + 64;
+        assert!(2 * with_borders_bytes > budget);
+        let cache = SegCache::new(budget);
+        assert_eq!(cache.shards.len(), 1);
+
+        // Insert A with borders and B without borders: both fit within budget.
+        let (sa, ka) = cache.key(1, &text_a);
+        cache.insert_with_borders(sa, ka, text_a.clone(), ids.clone(), Vec::new(), Some(borders_a.clone()));
+        let (sb, kb) = cache.key(1, &text_b);
+        cache.insert_with_borders(sb, kb, text_b.clone(), ids.clone(), Vec::new(), None);
+        {
+            let shard = cache.shards[0].lock().unwrap();
+            assert_eq!(shard.len, 2);
+            assert_eq!(shard.bytes, with_borders_bytes + base_bytes);
+            assert!(shard.bytes <= shard.budget);
+        }
+
+        // Lazily backfilling borders onto B pushes total bytes over budget and must evict LRU (A).
+        let mut out = Vec::new();
+        let mut collected = Vec::new();
+        let (_, _, hit) = cache.get_with_borders(1, &text_b, &mut out, |_| borders_b.clone(), |e| collected.extend_from_slice(e));
+        assert!(hit);
+        assert_eq!(collected, borders_b);
+        assert_eq!(cache.border_backfills(), 1);
+        assert_eq!(cache.border_hits(), 0);
+        {
+            let shard = cache.shards[0].lock().unwrap();
+            assert_eq!(shard.len, 1, "backfilling borders past budget must evict LRU entry");
+            assert_eq!(shard.bytes, LruShard::entry_bytes(&text_b, &ids, &[], &[], Some(&borders_b)));
+            assert!(shard.bytes <= shard.budget);
+        }
+
+        // Replaying B now reuses cached borders without invoking scan.
+        let mut scanned = false;
+        let mut out2 = Vec::new();
+        let mut collected2 = Vec::new();
+        let (_, _, hit2) = cache.get_with_borders(
+            1,
+            &text_b,
+            &mut out2,
+            |_| {
+                scanned = true;
+                Vec::new()
+            },
+            |e| collected2.extend_from_slice(e),
+        );
+        assert!(hit2);
+        assert!(!scanned, "second lookup must reuse cached borders without rescanning");
+        assert_eq!(collected2, borders_b);
+        assert_eq!(cache.border_hits(), 1);
+
+        // An entry whose borders alone push it past the shard budget must not be stored.
+        let huge_borders: Vec<BorderEntry> = (0..128).map(|i| (i as u64, Some("x".repeat(64)))).collect();
+        let text_c = "c".repeat(128);
+        let (sc, kc) = cache.key(1, &text_c);
+        cache.insert_with_borders(sc, kc, text_c.clone(), ids, Vec::new(), Some(huge_borders));
+        let shard = cache.shards[0].lock().unwrap();
+        assert!(shard.bytes <= shard.budget);
+        assert_eq!(shard.len, 1, "oversized entry with borders must not evict existing valid entry");
     }
 }
