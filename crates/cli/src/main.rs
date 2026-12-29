@@ -745,39 +745,89 @@ fn write_qwen4_settings(engine: &astral_api::qwen4engine::Qwen4Config, preset: O
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedBuildDraftVocab {
+    dir: std::path::PathBuf,
+    inputs: Vec<String>,
+    out_path: Option<String>,
+    limit: usize,
+}
+
+fn parse_build_draft_vocab_args(a: &[String]) -> std::result::Result<ParsedBuildDraftVocab, CliError> {
+    use astral_api::draft_vocab::{DEFAULT_LIMIT, MIN_DISTINCT_IDS};
+
+    let bad = |m: String| usage_err("build-draft-vocab", format!("build-draft-vocab: {m}"));
+    let mut dir = None::<String>;
+    let mut inputs: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut limit = DEFAULT_LIMIT;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if dir.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                dir = Some(pos.to_string());
+            }
+            args::Arg::Option("--input") => inputs.push(p.take_value("--input").map_err(bad)?.to_string()),
+            args::Arg::Option("--out") => out_path = Some(p.take_value("--out").map_err(bad)?.to_string()),
+            args::Arg::Option("--limit") => {
+                let v = p.take_value("--limit").map_err(bad)?;
+                limit = v.parse().ok().filter(|&n| n >= MIN_DISTINCT_IDS).ok_or_else(|| bad(format!("--limit {v} (integer >= {MIN_DISTINCT_IDS})")))?;
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+
+    let dir = std::path::PathBuf::from(dir.ok_or_else(|| bad("missing checkpoint directory".into()))?);
+    Ok(ParsedBuildDraftVocab { dir, inputs, out_path, limit })
+}
+
+fn check_draft_vocab_stdin_tty(inputs: &[String], stdin_is_terminal: bool) -> std::result::Result<(), CliError> {
+    if inputs.is_empty() && stdin_is_terminal {
+        return Err(usage_err(
+            "build-draft-vocab",
+            "build-draft-vocab: refusing to read corpus from an interactive terminal; pass --input <file>, pipe text on stdin, or pass --input - to read from the terminal",
+        ));
+    }
+    Ok(())
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// `build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]`: tokenize UTF-8 corpus
 /// text with `<dir>/tokenizer-compat/tokenizer.json` and write up to `--limit` (default 65536)
 /// distinct valid token IDs in descending frequency order for `ASTRAL_Q4_DRAFT_VOCAB`.
 fn cmd_build_draft_vocab(a: &[String]) -> std::result::Result<bool, CliError> {
-    use astral_api::draft_vocab::{DraftVocabBuilder, DEFAULT_LIMIT, MIN_DISTINCT_IDS};
-    use std::io::{BufReader, BufWriter};
+    use astral_api::draft_vocab::DraftVocabBuilder;
+    use std::io::{BufReader, BufWriter, IsTerminal};
 
-    let bad = |m: String| usage_err("build-draft-vocab", format!("build-draft-vocab: {m}"));
-    let dir = std::path::PathBuf::from(a.first().ok_or_else(|| bad("missing checkpoint directory".into()))?);
-    let mut inputs: Vec<String> = Vec::new();
-    let mut out_path: Option<String> = None;
-    let mut limit = DEFAULT_LIMIT;
-    let mut i = 1;
-    while i < a.len() {
-        let val = |i: usize| a.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", a[i])));
-        match a[i].as_str() {
-            "--input" => inputs.push(val(i)?.clone()),
-            "--out" => out_path = Some(val(i)?.clone()),
-            "--limit" => {
-                let v = val(i)?;
-                limit = v.parse().ok().filter(|&n| n >= MIN_DISTINCT_IDS).ok_or_else(|| bad(format!("--limit {v} (integer >= {MIN_DISTINCT_IDS})")))?;
-            }
-            o => return Err(bad(format!("unknown option {o}"))),
-        }
-        i += 2;
-    }
+    let parsed = parse_build_draft_vocab_args(a)?;
+    check_draft_vocab_stdin_tty(&parsed.inputs, std::io::stdin().is_terminal())?;
 
-    let mut builder = DraftVocabBuilder::from_checkpoint(&dir)?;
-    if inputs.is_empty() {
+    let mut builder = DraftVocabBuilder::from_checkpoint(&parsed.dir)?;
+    if parsed.inputs.is_empty() {
         let stdin = std::io::stdin();
         builder.feed_reader(stdin.lock())?;
     } else {
-        for path in &inputs {
+        for path in &parsed.inputs {
             if path == "-" {
                 let stdin = std::io::stdin();
                 builder.feed_reader(stdin.lock())?;
@@ -788,19 +838,21 @@ fn cmd_build_draft_vocab(a: &[String]) -> std::result::Result<bool, CliError> {
         }
     }
 
-    match out_path.as_deref() {
+    match parsed.out_path.as_deref() {
         None | Some("-") => {
             let stdout = std::io::stdout();
-            let stats = builder.write_to(limit, BufWriter::new(stdout.lock()))?;
+            let stats = builder.write_to(parsed.limit, BufWriter::new(stdout.lock()))?;
             eprintln!("astral: wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {})", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
         }
         Some(path) => {
             let mut bytes = Vec::new();
-            let stats = builder.write_to(limit, &mut bytes)?;
+            let stats = builder.write_to(parsed.limit, &mut bytes)?;
             std::fs::write(path, bytes).map_err(|e| astral_core::AstralError::Invalid(format!("write output {path}: {e}")))?;
-            let models_dir = dir.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| "/path/to/models".to_string(), |p| p.display().to_string());
+            let models_dir = parsed.dir.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| "/path/to/models".to_string(), |p| p.display().to_string());
+            let quoted_models = shell_quote(&models_dir);
+            let quoted_out = shell_quote(path);
             println!("wrote {} distinct token IDs (from {} tokens, {} distinct, vocab {}) to {path}", stats.written_ids, stats.total_tokens, stats.distinct_tokens, stats.vocab_size);
-            println!("Launch with hybrid head:\n  MODELS={models_dir} DRAFT_VOCAB={path} ./examples/qwen4_rtx4090_serve.sh");
+            println!("Launch with hybrid head:\n  MODELS={quoted_models} DRAFT_VOCAB={quoted_out} ./examples/qwen4_rtx4090_serve.sh");
         }
     }
     Ok(true)
@@ -966,6 +1018,66 @@ mod tests {
             assert_eq!(cmd, "serve-qwen4", "argv={argv:?}");
             assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
         }
+    }
+
+    #[test]
+    fn build_draft_vocab_reordered_equals_repeatable_and_double_dash_match_positional_first() {
+        let a = parse_build_draft_vocab_args(&strs(&["--input=a.txt", "--limit=128", "qwen_dir", "--input", "b.txt", "--out=ids.txt"])).unwrap();
+        let b = parse_build_draft_vocab_args(&strs(&["qwen_dir", "--input", "a.txt", "--input", "b.txt", "--out", "ids.txt", "--limit", "128"])).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.dir, PathBuf::from("qwen_dir"));
+        assert_eq!(a.inputs, vec!["a.txt", "b.txt"]);
+        assert_eq!(a.out_path.as_deref(), Some("ids.txt"));
+        assert_eq!(a.limit, 128);
+
+        let dashed = parse_build_draft_vocab_args(&strs(&["--input=-", "--out=out.txt", "--", "--hyphen-dir"])).unwrap();
+        assert_eq!(dashed.dir, PathBuf::from("--hyphen-dir"));
+        assert_eq!(dashed.inputs, vec!["-"]);
+        assert_eq!(dashed.out_path.as_deref(), Some("out.txt"));
+        assert_eq!(dashed.limit, astral_api::draft_vocab::DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn build_draft_vocab_rejects_invalid_args_with_usage_error() {
+        let below_min = (astral_api::draft_vocab::MIN_DISTINCT_IDS - 1).to_string();
+        for (argv, needle) in [
+            (vec![], "missing checkpoint directory"),
+            (vec!["--input=corpus.txt", "--limit=64"], "missing checkpoint directory"),
+            (vec!["qwen_dir", "extra_dir"], "unexpected argument"),
+            (vec!["qwen_dir", "--bogus"], "unknown option --bogus"),
+            (vec!["qwen_dir", "--bogus=1"], "unknown option --bogus"),
+            (vec!["qwen_dir", "--input"], "needs a value"),
+            (vec!["qwen_dir", "--out"], "needs a value"),
+            (vec!["qwen_dir", "--limit"], "needs a value"),
+            (vec!["qwen_dir", "--limit", below_min.as_str()], "--limit"),
+            (vec!["qwen_dir", "--limit=0"], "--limit"),
+            (vec!["qwen_dir", "--limit=abc"], "--limit"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_build_draft_vocab_args(&strs(&argv)));
+            assert_eq!(cmd, "build-draft-vocab", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn build_draft_vocab_tty_guard_blocks_only_empty_inputs_on_terminal() {
+        let (cmd, msg) = usage_msg(check_draft_vocab_stdin_tty(&[], true));
+        assert_eq!(cmd, "build-draft-vocab");
+        assert!(msg.contains("--input <file>"), "msg={msg}");
+        assert!(msg.contains("--input -"), "msg={msg}");
+
+        assert!(check_draft_vocab_stdin_tty(&[], false).is_ok());
+        assert!(check_draft_vocab_stdin_tty(&strs(&["-"]), true).is_ok());
+        assert!(check_draft_vocab_stdin_tty(&strs(&["corpus.txt"]), true).is_ok());
+    }
+
+    #[test]
+    fn shell_quote_leaves_safe_paths_unquoted_and_escapes_special_chars() {
+        assert_eq!(shell_quote("/path/to/models"), "/path/to/models");
+        assert_eq!(shell_quote("ids_v1.txt"), "ids_v1.txt");
+        assert_eq!(shell_quote("/tmp/my models/ids.txt"), "'/tmp/my models/ids.txt'");
+        assert_eq!(shell_quote("/tmp/it's here/$HOME"), "'/tmp/it'\\''s here/$HOME'");
+        assert_eq!(shell_quote(""), "''");
     }
 }
 

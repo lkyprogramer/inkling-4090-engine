@@ -285,6 +285,104 @@ fn build_draft_vocab_end_to_end_and_min_id_validation() {
 }
 
 #[test]
+fn build_draft_vocab_supports_equals_reordered_options_piped_stdin_and_quoted_launch_hint() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let base = std::env::temp_dir().join(format!("astral draft vocab test {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ckpt = base.join("qwen4-nvfp4");
+    let tok_dir = ckpt.join("tokenizer-compat");
+    std::fs::create_dir_all(&tok_dir).unwrap();
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0u8..26 {
+        vocab.insert(((b'a' + i) as char).to_string(), serde_json::json!(i));
+    }
+    vocab.insert("[UNK]".into(), serde_json::json!(26));
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": { "Regex": "[\\s\\S]" },
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "[UNK]"
+        }
+    });
+    std::fs::write(tok_dir.join("tokenizer.json"), serde_json::to_vec(&tok_json).unwrap()).unwrap();
+    std::fs::write(ckpt.join("config.json"), r#"{"text_config":{"vocab_size":26}}"#).unwrap();
+
+    let corpus_a = base.join("corpus a.txt");
+    let corpus_b = base.join("corpus b.txt");
+    let out_ids = base.join("draft ids.txt");
+    std::fs::write(&corpus_a, "zzzzzaaabbb").unwrap();
+    std::fs::write(&corpus_b, "cdefghijklmnopq").unwrap();
+
+    let out = run_astral(&[
+        "build-draft-vocab",
+        &format!("--input={}", corpus_a.display()),
+        &format!("--out={}", out_ids.display()),
+        "--limit=18",
+        ckpt.to_str().unwrap(),
+        "--input",
+        corpus_b.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let out_text = stdout(&out);
+    let expected_models = format!("MODELS='{}'", base.display());
+    let expected_vocab = format!("DRAFT_VOCAB='{}'", out_ids.display());
+    assert!(out_text.contains(&expected_models), "stdout missing quoted MODELS ({expected_models}):\n{out_text}");
+    assert!(out_text.contains(&expected_vocab), "stdout missing quoted DRAFT_VOCAB ({expected_vocab}):\n{out_text}");
+
+    let ids: Vec<u32> = std::fs::read_to_string(&out_ids).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(ids.len(), 18);
+    assert_eq!(ids[0], 25); // 'z' (5x)
+
+    // Omitted --input works with non-interactive piped stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_astral"))
+        .args(["build-draft-vocab", "--limit=16", "--", ckpt.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn astral binary");
+    child.stdin.take().unwrap().write_all(b"zzzzzaaabbbcdefghijklmnopq").unwrap();
+    let piped = child.wait_with_output().expect("wait_with_output");
+    assert_eq!(piped.status.code(), Some(0), "stderr={}", stderr(&piped));
+    let piped_ids: Vec<u32> = stdout(&piped).lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(piped_ids.len(), 16);
+    assert_eq!(piped_ids[0], 25);
+
+    // Invalid build-draft-vocab CLI usage exits with code 2 and usage hint.
+    for (args, expected_err) in [
+        (&["build-draft-vocab", "--limit=16"][..], "missing checkpoint directory"),
+        (&["build-draft-vocab", ckpt.to_str().unwrap(), "extra_dir"][..], "unexpected argument"),
+        (&["build-draft-vocab", ckpt.to_str().unwrap(), "--bogus=1"][..], "unknown option --bogus"),
+        (&["build-draft-vocab", ckpt.to_str().unwrap(), "--limit=15"][..], "--limit"),
+    ] {
+        let bad = run_astral(args);
+        assert_eq!(bad.status.code(), Some(2), "args={args:?}, stderr={}", stderr(&bad));
+        assert!(stdout(&bad).is_empty(), "args={args:?} should not write stdout");
+        let err = stderr(&bad);
+        assert!(err.contains(expected_err), "args={args:?} stderr missing '{expected_err}':\n{err}");
+        assert!(err.contains("astral build-draft-vocab --help"), "args={args:?} stderr missing help hint:\n{err}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn serve_and_serve_qwen4_fail_fast_with_exit_two_on_invalid_numeric_flags() {
     for (args, expected_hint, expected_err) in [
         (&["serve", "model_dir", "--ctx", "0"][..], "astral serve --help", "--ctx"),
