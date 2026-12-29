@@ -23,7 +23,7 @@
 
 use crate::chat::Part;
 use crate::engine::{Event, Job};
-use crate::error::{opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, ApiErr, HINTS};
+use crate::error::{opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, validate_tool_strict, ApiErr, HINTS};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
@@ -354,14 +354,6 @@ fn echo_tools(tools: Option<&Value>) -> Value {
 
 /// Responses tools to chat tools: functions, and the function members of namespaces.
 fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
-    fn check_strict(tool: &Map<String, Value>, param: &str) -> Result<(), ApiErr> {
-        match tool.get("strict") {
-            None | Some(Value::Null | Value::Bool(false)) => Ok(()),
-            Some(Value::Bool(true)) => Err(ApiErr::unsupported(&format!("{param}.strict"), "strict tool schemas are not supported")),
-            Some(_) => Err(ApiErr::bad(&format!("{param}.strict"), "strict must be a boolean or null")),
-        }
-    }
-
     let mut names = Names::default();
     let mut out = Vec::new();
     let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok((out, names)) };
@@ -382,7 +374,7 @@ fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
         let name = |o: &Map<String, Value>, p: &str| o.get("name").and_then(Value::as_str).map(str::to_string).ok_or_else(|| ApiErr::bad(p, "a tool needs a name"));
         match o.get("type").and_then(Value::as_str) {
             Some("function") => {
-                check_strict(o, &param)?;
+                validate_tool_strict(o, &param)?;
                 spend(size(o), &param)?;
                 let n = name(o, &param)?;
                 let m = names.add(None, &n, &param)?;
@@ -399,7 +391,7 @@ fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
                     if mo.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "function") {
                         return Err(ApiErr::unsupported(&mp, format!("namespace member type {} is not supported (function only)", mo["type"])));
                     }
-                    check_strict(mo, &mp)?;
+                    validate_tool_strict(mo, &mp)?;
                     spend(size(mo) + prefix.map_or(0, str::len), &mp)?;
                     let n = name(mo, &mp)?;
                     let m = names.add(Some(&ns), &n, &mp)?;

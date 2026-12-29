@@ -1070,6 +1070,7 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> st
     if chat_req || o.contains_key("messages") {
         let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
         error::validate_tool_choice(o)?;
+        error::validate_chat_tools(o)?;
         return match &app.proto {
             Proto::Qwen4(q) => {
                 let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
@@ -3051,6 +3052,14 @@ mod tests {
             assert_eq!(status, 400, "tool_choice={bad_tc}: {resp}");
             assert_eq!(resp["error"]["code"], "unsupported_value", "tool_choice={bad_tc}: {resp}");
             assert_eq!(resp["error"]["param"], "tool_choice", "tool_choice={bad_tc}: {resp}");
+        }
+
+        // So are strict tools and hosted ones, which this server would only pretend to serve
+        for (tool, param) in [(json!({ "type": "function", "function": { "name": "f", "strict": true } }), "tools[0].function.strict"), (json!({ "type": "web_search" }), "tools[0].type")] {
+            let mut body = chat_base.clone();
+            body["tools"] = json!([tool]);
+            let (status, resp) = http_post(&app, "/v1/chat/completions", &body);
+            assert_eq!((status, &resp["error"]["code"], &resp["error"]["param"]), (400, &json!("unsupported_value"), &json!(param)), "{resp}");
         }
 
         // Explicit default no-op values and benign hints are accepted on both endpoints
