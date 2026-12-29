@@ -30,6 +30,7 @@ pub struct Request {
 const MAX_LINE: usize = 16 << 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEAD: usize = 64 << 10;
+const READ_BUF_CAP: usize = 64 << 10;
 
 /// The longest a client may take to send its request line and headers.
 pub(crate) const HEAD_READ_TIME: Duration = Duration::from_secs(5);
@@ -58,6 +59,7 @@ impl From<io::Error> for ReadError {
 struct Timed<'a> {
     stream: &'a TcpStream,
     until: Instant,
+    applied_timeout: Option<Duration>,
 }
 
 impl Read for Timed<'_> {
@@ -66,8 +68,23 @@ impl Read for Timed<'_> {
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buf)
+        if self.applied_timeout.is_none_or(|applied| applied > left) {
+            self.stream.set_read_timeout(Some(left))?;
+            self.applied_timeout = Some(left);
+        }
+        loop {
+            match self.stream.read(buf) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    let left = self.until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    self.stream.set_read_timeout(Some(left))?;
+                    self.applied_timeout = Some(left);
+                }
+                res => return res,
+            }
+        }
     }
 }
 
@@ -196,7 +213,7 @@ pub(crate) fn read_request_buffered<G>(
     mut grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
 ) -> Result<Option<(Request, G)>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
-    let mut r = BufReader::new(Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time }));
+    let mut r = BufReader::with_capacity(READ_BUF_CAP, Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time, applied_timeout: None }));
     let mut room = MAX_HEAD;
     let Some(line) = head_line(&mut r, &mut room)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
@@ -1357,5 +1374,117 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
         assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
         assert!(body.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn large_content_length_and_chunked_bodies_preserve_keep_alive_carryover() {
+        // Content-Length body larger than READ_BUF_CAP followed immediately by a pipelined request.
+        let cl_body: Vec<u8> = (0..(READ_BUF_CAP + 19_000)).map(|i| (i % 251) as u8).collect();
+        let next_req = b"GET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+        let mut wire = format!("POST /v1/completions HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", cl_body.len()).into_bytes();
+        wire.extend_from_slice(&cl_body);
+        wire.extend_from_slice(next_req);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(&wire).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            client
+        });
+        let mut pending = Vec::new();
+        let (first, ()) = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(first.path, "/v1/completions");
+        assert_eq!(first.body, cl_body);
+        assert!(first.keep_alive);
+        let (second, ()) = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!((second.method.as_str(), second.path.as_str(), second.keep_alive), ("GET", "/health", false));
+        assert!(second.body.is_empty());
+        assert!(pending.is_empty());
+        drop(server);
+        sender.join().unwrap();
+
+        // Chunked body spanning multiple chunks larger than READ_BUF_CAP followed by a pipelined request.
+        let chunk_a: Vec<u8> = (0..40_000).map(|i| (i % 239) as u8).collect();
+        let chunk_b: Vec<u8> = (0..40_000).map(|i| ((i + 17) % 241) as u8).collect();
+        let chunk_c: Vec<u8> = (0..123).map(|i| (i as u8).wrapping_mul(3)).collect();
+        let mut expected_chunked = Vec::with_capacity(chunk_a.len() + chunk_b.len() + chunk_c.len());
+        expected_chunked.extend_from_slice(&chunk_a);
+        expected_chunked.extend_from_slice(&chunk_b);
+        expected_chunked.extend_from_slice(&chunk_c);
+
+        let mut chunked_wire = b"POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in [&chunk_a, &chunk_b, &chunk_c] {
+            write!(chunked_wire, "{:x}\r\n", chunk.len()).unwrap();
+            chunked_wire.extend_from_slice(chunk);
+            chunked_wire.extend_from_slice(b"\r\n");
+        }
+        chunked_wire.extend_from_slice(b"0\r\n\r\n");
+        chunked_wire.extend_from_slice(next_req);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(&chunked_wire).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            client
+        });
+        let mut pending = Vec::new();
+        let (first, ()) = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(first.path, "/v1/chat/completions");
+        assert_eq!(first.body, expected_chunked);
+        assert!(first.keep_alive);
+        let (second, ()) = read_request_buffered(&server, &mut pending, HEAD_READ_TIME, READ_TIME, crate::limits::MAX_BODY, |_| Ok(()), |_, _| Ok(())).unwrap().unwrap();
+        assert_eq!((second.method.as_str(), second.path.as_str(), second.keep_alive), ("GET", "/health", false));
+        assert!(second.body.is_empty());
+        assert!(pending.is_empty());
+        drop(server);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn timed_caches_applied_timeout_and_retries_after_early_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        client.write_all(b"ab").unwrap();
+        let mut timed = Timed { stream: &server, until: Instant::now() + Duration::from_millis(80), applied_timeout: None };
+        let mut byte = [0u8; 1];
+        assert_eq!(timed.read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"a");
+        let first_applied = timed.applied_timeout.expect("first read must apply a timeout");
+        let first_sock_timeout = server.read_timeout().unwrap().expect("socket timeout must be set");
+        assert!(first_applied <= Duration::from_millis(80));
+
+        // Extending `until` skips redundant `set_read_timeout` calls.
+        timed.until = Instant::now() + Duration::from_secs(5);
+        assert_eq!(timed.read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"b");
+        assert_eq!(timed.applied_timeout, Some(first_applied));
+        assert_eq!(server.read_timeout().unwrap(), Some(first_sock_timeout));
+
+        // When data arrives after the cached 80ms timeout but before the 5s deadline, Timed retries cleanly.
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(140));
+            client.write_all(b"c").unwrap();
+            client
+        });
+        assert_eq!(timed.read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"c");
+        let retried_applied = timed.applied_timeout.unwrap();
+        assert!(retried_applied > Duration::from_secs(1), "expected refreshed timeout, got {retried_applied:?}");
+        assert!(server.read_timeout().unwrap().unwrap() > Duration::from_secs(1));
+        let mut client = sender.join().unwrap();
+
+        // Shrinking `until` below `applied_timeout` immediately lowers the socket timeout.
+        client.write_all(b"d").unwrap();
+        timed.until = Instant::now() + Duration::from_millis(50);
+        assert_eq!(timed.read(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"d");
+        assert!(timed.applied_timeout.unwrap() <= Duration::from_millis(50));
+        assert!(server.read_timeout().unwrap().unwrap() <= Duration::from_millis(200));
     }
 }
