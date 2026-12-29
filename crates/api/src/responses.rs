@@ -975,7 +975,8 @@ fn run(
             out.close_reasoning("completed");
         }
         if out.gone {
-            return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string()))); // client gone: dropping rx cancels the request
+            // Client gone: dropping rx cancels the request.
+            return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
         }
         if token.is_none() {
             break;

@@ -1572,7 +1572,8 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
                 let (size, stopped) = shown(&full[sent..], &stops);
                 let end = sent + size;
                 if send_delta(&mut live, &mut last_sent, part, &full[sent..end]).is_err() {
-                    return Ok(RequestOutcome::disconnected(streaming, Some(id))); // client gone: dropping rx cancels the request
+                    // Client gone: dropping rx cancels the request.
+                    return Ok(RequestOutcome::disconnected(streaming, Some(id)));
                 }
                 sent = end;
                 if stopped {
