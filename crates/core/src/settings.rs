@@ -188,6 +188,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_HOST_PARK_TTL", Num(0, ANY)),
     ("ASTRAL_Q4_IDX_FUSE", Flag),
     ("ASTRAL_Q4_IDX_G", Flag),
+    ("ASTRAL_Q4_IDX_K16", Flag),
     ("ASTRAL_Q4_IDX_MMA", Flag),
     ("ASTRAL_Q4_IDX_ROWS", Flag),
     ("ASTRAL_Q4_IQ_DQ", Flag),

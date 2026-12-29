@@ -506,6 +506,121 @@ pub(super) fn q4_idx_rows_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -
     Ok(())
 }
 
+/// f16 values two to an f32, as `ASTRAL_Q4_IDX_K16=1` keeps the block keys.
+fn halves(v: &[f32]) -> Vec<f32> {
+    v.chunks_exact(2).map(|p| f32::from_bits(u32::from(astral_quant::f32_to_f16(p[0])) | u32::from(astral_quant::f32_to_f16(p[1])) << 16)).collect()
+}
+
+/// `ASTRAL_Q4_IDX_K16`: the block keys `idx_prep` keeps are the f32 ones rounded, and the scores and kept blocks of `idx_select` over them
+/// those of the f32 kernels, bit for bit: over the f32 keys on tensor cores (which round them), over the rounded keys elsewhere.
+pub(super) fn q4_idx_k16_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
+    use astral_kernels::qwen4::Qwen4Ops;
+    use astral_kernels::qwen4_rows::{rows_table, IdxShape, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX};
+    let reg = KernelRegistry::load(ctx)?;
+    let stream = Stream::new(ctx)?;
+    let mut rng = Rng::new(0x16);
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let x = IdxShape { heads: 4, dim: 128, compress: 4, rotary: 64, theta: 1e4, eps: 1e-6, capacity: 4096 };
+    let (w, cap) = (5 * 128, x.capacity as usize);
+    for (rows, pos) in [(1u32, 7u32), (8, 1022), (5, 3), (37, 6), (300, 1501)] {
+        let n = rows as usize;
+        let qk = DeviceBuffer::from_slice(ctx, &rng.vec_f32(n * w, 1.0))?;
+        let (qn, kn) = (DeviceBuffer::from_slice(ctx, &rng.vec_f32(128, 1.0))?, DeviceBuffer::from_slice(ctx, &rng.vec_f32(128, 1.0))?);
+        let ring = rng.vec_f32(cap * 128, 1.0);
+        let posb = DeviceBuffer::from_slice(ctx, &[pos as i32])?;
+        for table in [false, true] {
+            if table && n > ROWS_MAX {
+                continue;
+            }
+            let run = |k16: bool| -> Result<Vec<f32>> {
+                let mut qi = DeviceBuffer::<f32>::zeroed(ctx, n * 512)?;
+                // One buffer, as in a state: the ring, then the block keys.
+                let len = if k16 { cap / 4 * 64 } else { cap / 4 * 128 };
+                let mut state = DeviceBuffer::from_slice(ctx, &[ring.as_slice(), &vec![0.0; len]].concat())?;
+                if table {
+                    let mut ops = Qwen4Rows::new(&reg)?;
+                    ops.set_idx_k16(k16);
+                    let base = state.device_ptr();
+                    let tab = DeviceBuffer::from_slice(ctx, &rows_table(&[Seg { base, pos, n: rows, ..Seg::default() }])?)?;
+                    let (raw, keys) = (StateOff::of(&state.view(0, cap * 128)?, base)?, StateOff::of(&state.view(cap * 128, len)?, base)?);
+                    ops.idx_prep(&stream, &qk, w, 0, &qn, &kn, &mut qi, raw, keys, &tab, x, rows, 1)?;
+                } else {
+                    let mut ops = Qwen4Ops::new(&reg)?;
+                    ops.set_idx_k16(k16);
+                    let mut raw = DeviceBuffer::from_slice(ctx, &ring)?;
+                    let mut keys = state.view_mut(cap * 128, len)?;
+                    ops.idx_prep(&stream, &qk, w, 0, &qn, &kn, &mut qi, &mut raw, &mut keys, &posb, x.heads, x.dim, x.compress, x.rotary, x.theta, x.eps, x.capacity, rows)?;
+                }
+                stream.synchronize()?;
+                state.to_vec_range(cap * 128, len)
+            };
+            let (full, half) = (run(false)?, run(true)?);
+            let wrote = full.iter().filter(|v| **v != 0.0).count();
+            let blocks = ((pos + rows) / 4 - pos / 4) as usize;
+            let same = bits(halves(&full)) == bits(half);
+            out.push(exact(
+                "astral_q4_idx_blocks_h",
+                format!("rows {rows} at {pos}, table {table}: vs the f32 keys rounded"),
+                same && wrote > blocks * 100,
+                Some(format!("{blocks} blocks, {wrote} values")),
+            ));
+        }
+    }
+    let (k, nb) = (512u32, 9217u32);
+    let x = IdxShape { capacity: nb * 4, ..x };
+    let keys = rng.vec_f32(nb as usize * 128, 1.0);
+    let round: Vec<f32> = keys.iter().map(|v| astral_quant::f16_to_f32(astral_quant::f32_to_f16(*v))).collect();
+    let (full, round, half) = (DeviceBuffer::from_slice(ctx, &keys)?, DeviceBuffer::from_slice(ctx, &round)?, DeviceBuffer::from_slice(ctx, &halves(&keys))?);
+    for (mode, rows, srows, heads, pos) in [
+        ("scalar", 5u32, 5u32, 4u32, 30001u32),
+        ("rt", 8, 8, 4, 36000),
+        ("rt", 37, 13, 1, 2040),
+        ("mma", 73, 73, 4, 36000),
+        ("mma", 137, 67, 4, 2000),
+        ("rt_l", 8, 8, 2, 36000),
+        ("sp_l", 8, 8, 4, 36000),
+        ("sp_l", 5, 5, 4, 9000),
+    ] {
+        for keep in [false, true] {
+            let x = IdxShape { heads, ..x };
+            let qi = DeviceBuffer::from_slice(ctx, &rng.vec_f32((rows * heads * 128) as usize, 1.0))?;
+            let posb = DeviceBuffer::from_slice(ctx, &[pos as i32])?;
+            let run = |k16: bool| -> Result<(Vec<u32>, Vec<i32>, Vec<i32>)> {
+                let buf = match (k16, mode) {
+                    (true, _) => &half,
+                    (false, "mma") => &full,
+                    (false, _) => &round,
+                };
+                let mut sc = DeviceBuffer::from_slice(ctx, &vec![-7.0f32; (srows * nb) as usize])?;
+                let mut kept = DeviceBuffer::from_slice(ctx, &vec![-1i32; Qwen4Rows::kept_rows(x, k, rows) * k as usize])?;
+                let mut nk = DeviceBuffer::from_slice(ctx, &vec![-1i32; rows as usize])?;
+                if matches!(mode, "rt_l" | "sp_l") {
+                    let mut ops = Qwen4Rows::new(&reg)?;
+                    ops.set_idx_k16(k16);
+                    ops.set_qsa_keep_all(keep);
+                    ops.set_idx_fuse(if mode == "sp_l" { Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)) } else { None })?;
+                    let tab = DeviceBuffer::from_slice(ctx, &rows_table(&[Seg { base: buf.device_ptr(), pos, n: rows, ..Seg::default() }])?)?;
+                    ops.idx_select(&stream, &qi, StateOff::of(buf, buf.device_ptr())?, &mut sc, &mut kept, &mut nk, &tab, x, k, rows, 1)?;
+                } else {
+                    let mut ops = Qwen4Ops::new(&reg)?;
+                    ops.set_idx_k16(k16);
+                    ops.set_qsa_keep_all(keep);
+                    ops.set_idx_rows(mode != "scalar");
+                    ops.set_idx_mma(mode == "mma");
+                    ops.idx_select(&stream, &qi, buf, &mut sc, &mut kept, &mut nk, &posb, heads, 128, 4, k, nb, rows)?;
+                }
+                stream.synchronize()?;
+                Ok((bits(sc.to_vec()?), kept.to_vec_range(0, (rows * k) as usize)?, nk.to_vec()?))
+            };
+            let (a, b) = (run(false)?, run(true)?);
+            let scored = b.0.iter().filter(|v| **v != (-7.0f32).to_bits()).count();
+            let case = format!("{mode} rows {rows} scores {srows} heads {heads} at {pos}, keep_all {keep}: vs the f32 kernel, bit for bit");
+            out.push(exact("astral_q4_idx_score_h", case, a == b && scored > 0, Some(format!("{scored} scores written"))));
+        }
+    }
+    Ok(())
+}
+
 /// Replay each graph at short, crossing and long positions, then return to a short history. Require the same kept
 /// blocks and counts, untouched short rows of score scratch, and bitwise equal scores wherever selection is needed.
 pub(super) fn q4_qsa_keep_all_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {

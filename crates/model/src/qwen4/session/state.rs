@@ -548,7 +548,7 @@ impl ToHost<'_> {
     /// [`ToHost::state`] after its checkpoint `hck`.
     pub(super) fn rows<'b>(&mut self, hck: HostCk, layers: &[(&'b QsaKv, &'b DeviceBuffer<f32>)], q: &QsaSpec, chain: Option<&Checkpoint>) -> Result<Option<HostParked>> {
         let n = hck.pos as usize;
-        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
+        let (kvh, hd, cmp, klen) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, idx_key_len(q.index_head_dim as usize)?);
         let (e, s) = (n * kvh * hd, n * kvh);
         let (mut kv, mut bkeys) = (Vec::with_capacity(layers.len()), Vec::with_capacity(layers.len()));
         for &(x, b) in layers {
@@ -561,7 +561,7 @@ impl ToHost<'_> {
                 return Ok(None);
             }
             kv.push(self.got[k..].to_vec());
-            let nb = (n.div_ceil(cmp) * idim).min(b.len());
+            let nb = (n.div_ceil(cmp) * klen).min(b.len());
             if !self.put(b, nb)? {
                 return Ok(None);
             }
@@ -835,7 +835,7 @@ impl Session {
             .qsa
             .iter()
             .map(|m| match m {
-                MixState::Qsa { kv, bkeys, .. } => kv.bytes() / cap * n.max(1) + 4 * (n.div_ceil(cmp) * idim).min(bkeys.len()).max(1),
+                MixState::Qsa { kv, bkeys, .. } => kv.bytes() / cap * n.max(1) + 4 * (n.div_ceil(cmp) * (bkeys.len() / (cap / cmp).max(1))).min(bkeys.len()).max(1),
                 MixState::Gdn { .. } => 0,
             })
             .sum();
@@ -867,7 +867,7 @@ impl Session {
         let ck = ck.ok_or_else(|| bad("park: no checkpoint".into()))?;
         let n = ck.pos as usize;
         let q = &self.w.spec.qsa;
-        let (kvh, hd, cmp, idim) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, q.index_head_dim as usize);
+        let (kvh, hd, cmp, klen) = (q.kv_heads as usize, q.head_dim as usize, q.compress as usize, idx_key_len(q.index_head_dim as usize)?);
         let (mut kv, mut bkeys) = (Vec::with_capacity(self.qsa.len()), Vec::with_capacity(self.qsa.len()));
         for m in &self.qsa {
             let MixState::Qsa { kv: src, bkeys: bk, .. } = m else {
@@ -875,7 +875,7 @@ impl Session {
             };
             let mut d = QsaKv::new(&self.ctx, n.max(1), kvh, hd, matches!(src, QsaKv::Fp8 { .. }))?;
             d.copy_rows(src, 0, 0, n, kvh, hd, &self.stream)?;
-            let nb = (n.div_ceil(cmp) * idim).min(bk.len());
+            let nb = (n.div_ceil(cmp) * klen).min(bk.len());
             let mut b = DeviceBuffer::<f32>::zeroed(&self.ctx, nb.max(1))?;
             b.copy_range_from_async(0, bk, 0, nb, &self.stream)?;
             kv.push(d);

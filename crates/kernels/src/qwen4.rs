@@ -23,6 +23,21 @@ pub(crate) fn qsa_keep_all() -> Result<bool> {
     }
 }
 
+/// `ASTRAL_Q4_IDX_K16=1`: the index's block keys are kept as f16, two in the place of an f32.
+pub(crate) fn idx_k16() -> Result<bool> {
+    match astral_core::settings::var_os("ASTRAL_Q4_IDX_K16") {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(invalid(format!("ASTRAL_Q4_IDX_K16={}: want 0 or 1", v.to_string_lossy()))),
+    }
+}
+
+/// The f32 places a block key of `dim` values takes in a state buffer (`dim` is a multiple of 32).
+pub fn idx_key_len(dim: usize) -> Result<usize> {
+    Ok(if idx_k16()? { dim / 2 } else { dim })
+}
+
 /// First zero-based position with more than `k` complete blocks. Only this shape constant may be captured in a graph.
 /// On overflow keep the ordinary score path.
 pub fn qsa_first_score(k: u32, c: u32) -> u32 {
@@ -158,14 +173,16 @@ pub struct Qwen4Ops {
     ple_conv_state: Function,
     gated_norm: Function,
     idx_store: Function,
-    idx_blocks: Function,
-    idx_score: IdxScore<5>,
+    /// [f32, f16]: what the block keys are kept as, here and in the scores (`k16`, [`Qwen4Ops::set_idx_k16`]).
+    idx_blocks: [Function; 2],
+    k16: bool,
+    idx_score: [IdxScore<5>; 2],
     qsa_keep_all: bool,
     /// M4-B: `astral_q4_idx_score_rt` and whether `idx_select` uses it ([`Qwen4Ops::set_idx_rows`]).
-    idx_score_rt: IdxScore<7>,
+    idx_score_rt: [IdxScore<7>; 2],
     idx_rows: bool,
     /// Q4-21: `astral_q4_idx_score_mma` and whether launches of more than 16 tokens score through it (`ASTRAL_Q4_IDX_MMA=1`, opt-in).
-    idx_score_mma: IdxScore<6>,
+    idx_score_mma: [IdxScore<6>; 2],
     idx_mma: bool,
     idx_topk: Function,
     /// Q4-21: `astral_q4_idx_topk2` (the same output, warp-aggregated histograms) and whether `idx_select` uses it
@@ -349,10 +366,11 @@ impl Qwen4Ops {
             ple_conv_state: f("astral_q4_ple_conv_state")?,
             gated_norm: f("astral_q4_gated_norm")?,
             idx_store: f("astral_q4_idx_store")?,
-            idx_blocks: f("astral_q4_idx_blocks")?,
-            idx_score: IdxScore::new(reg, "astral_q4_idx_score")?,
-            idx_score_rt: IdxScore::new(reg, "astral_q4_idx_score_rt")?,
-            idx_score_mma: IdxScore::new(reg, "astral_q4_idx_score_mma")?,
+            idx_blocks: [f("astral_q4_idx_blocks")?, f("astral_q4_idx_blocks_h")?],
+            k16: idx_k16()?,
+            idx_score: [IdxScore::new(reg, "astral_q4_idx_score")?, IdxScore::new(reg, "astral_q4_idx_score_h")?],
+            idx_score_rt: [IdxScore::new(reg, "astral_q4_idx_score_rt")?, IdxScore::new(reg, "astral_q4_idx_score_rt_h")?],
+            idx_score_mma: [IdxScore::new(reg, "astral_q4_idx_score_mma")?, IdxScore::new(reg, "astral_q4_idx_score_mma_h")?],
             qsa_keep_all: qsa_keep_all()?,
             idx_mma: false,
             idx_rows: true,
@@ -582,6 +600,20 @@ impl Qwen4Ops {
     /// `astral_q4_idx_score_rt` (the same bits) for index keys of 128 and 1, 2 or 4 index heads.
     pub fn set_idx_rows(&mut self, on: bool) {
         self.idx_rows = on;
+    }
+
+    /// `ASTRAL_Q4_IDX_K16=1`: `bkeys` of [`Qwen4Ops::idx_prep`] and [`Qwen4Ops::idx_select`] holds f16 keys, two in the place of an f32.
+    /// The tensor-core scores keep their bits (that kernel rounds its keys to f16 anyway), the others score the rounded key.
+    pub fn set_idx_k16(&mut self, on: bool) {
+        self.k16 = on;
+    }
+
+    fn key_len(&self, dim: u32) -> u32 {
+        if self.k16 {
+            dim / 2
+        } else {
+            dim
+        }
     }
 
     /// `ASTRAL_Q4_QSA_KEEP_ALL=1`: leave the score scratch untouched for queries whose complete blocks all fit.
@@ -1301,7 +1333,7 @@ impl Qwen4Ops {
     /// Indexer queries (normalised, rotated at their positions) into `qi` (`[t][ih][idim]`), the
     /// raw indexer keys into the ring `raw` (`[ring][idim]`, `ring = raw.dlen() / idim`, row =
     /// position % ring: at least `ntok + c - 1` rows, or the whole capacity), then the keys of the
-    /// blocks this launch completes into `bkeys` (`[capacity / c][idim]`). `qk` rows: `ih` query
+    /// blocks this launch completes into `bkeys` (`[capacity / c][idim]`, f32 or f16). `qk` rows: `ih` query
     /// heads then the key head, starting at column `off`.
     #[allow(clippy::too_many_arguments)]
     pub fn idx_prep(
@@ -1338,7 +1370,7 @@ impl Qwen4Ops {
         if ring < capacity.min(ntok + c - 1) {
             return Err(invalid(format!("qwen4 idx_prep: raw key ring of {ring} rows; a launch of {ntok} needs {} (or the capacity {capacity})", ntok + c - 1)));
         }
-        need("idx block keys", bkeys.dlen(), product(&[capacity / c, idim]))?;
+        need("idx block keys", bkeys.dlen(), product(&[capacity / c, self.key_len(idim)]))?;
         need("idx pos", pos.dlen(), 1)?;
         let (mut pq, mut rs, mut of, mut pqn, mut pqi, mut pr, mut pp, mut h, mut d, mut ro, mut th, mut e, mut cap) =
             (qk.dptr(), row_stride as u32, off as u32, qn.dptr(), qi.dptr(), raw.dptr(), pos.dptr(), ih, idim, rot, theta, eps, capacity);
@@ -1362,7 +1394,7 @@ impl Qwen4Ops {
         Self::go(&self.idx_store, s, Self::cfg((ih + 1, ntok, 1), idim, 0), &mut p)?;
         let (mut pr, mut pb, mut pkn, mut pp, mut n, mut cc, mut d, mut ro, mut th, mut e, mut rg) = (raw.dptr(), bkeys.dptr(), kn.dptr(), pos.dptr(), ntok, c, idim, rot, theta, eps, ring);
         let mut p = [param(&mut pr), param(&mut pb), param(&mut pkn), param(&mut pp), param(&mut n), param(&mut cc), param(&mut d), param(&mut ro), param(&mut th), param(&mut e), param(&mut rg)];
-        Self::go(&self.idx_blocks, s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
+        Self::go(&self.idx_blocks[usize::from(self.k16)], s, Self::cfg((ntok / c + 1, 1, 1), idim, 0), &mut p)
     }
 
     /// Block scores and the kept blocks of every query (`kept`: `[t][k]`, ascending; `nkept`:
@@ -1391,7 +1423,7 @@ impl Qwen4Ops {
             return Err(invalid(format!("qwen4 idx_select: nbmax {nbmax} k {k}")));
         }
         need("idx qi", qi.dlen(), nt * product(&[ih, idim]))?;
-        need("idx block keys", bkeys.dlen(), product(&[nbmax, idim]))?;
+        need("idx block keys", bkeys.dlen(), product(&[nbmax, self.key_len(idim)]))?;
         need("idx kept", kept.dlen(), nt * k as usize)?;
         need("idx nkept", nkept.dlen(), nt)?;
         let rows = (scores.dlen() / nbmax as usize).min(nt) as u32;
@@ -1404,15 +1436,16 @@ impl Qwen4Ops {
         let rt = if self.idx_rows && idim == 128 && matches!(ih, 1 | 2 | 4) { IDX_RT.min(IDX_RT_SMEM / row_bytes) } else { 0 };
         let cutoff = if self.qsa_keep_all { qsa_first_score(k, c) } else { 0 };
         let buffers = [qi.dptr(), bkeys.dptr(), scores.dptr(), pos.dptr()];
+        let h = usize::from(self.k16);
         let mut t0 = 0u32;
         while t0 < ntok {
             let g = rows.min(ntok - t0);
             if self.idx_mma && idim == 128 && ntok > 16 {
-                self.idx_score_mma.launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), buffers, [ih, idim, c, nbmax, t0, g], cutoff)?;
+                self.idx_score_mma[h].launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(64), 1), 128, 0), buffers, [ih, idim, c, nbmax, t0, g], cutoff)?;
             } else if rt > 0 {
-                self.idx_score_rt.launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), buffers, [ih, idim, c, nbmax, t0, g, rt], cutoff)?;
+                self.idx_score_rt[h].launch(s, Self::cfg((nbmax.div_ceil(64), g.div_ceil(rt), 1), 256, rt * row_bytes), buffers, [ih, idim, c, nbmax, t0, g, rt], cutoff)?;
             } else {
-                self.idx_score.launch(s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), buffers, [ih, idim, c, nbmax, t0], cutoff)?;
+                self.idx_score[h].launch(s, Self::cfg((nbmax.div_ceil(8), g, 1), 256, 0), buffers, [ih, idim, c, nbmax, t0], cutoff)?;
             }
             let (mut ps, mut nb, mut pk, mut pn, mut pp, mut cc, mut kk, mut first) = (scores.dptr(), nbmax, kept.dptr(), nkept.dptr(), pos.dptr(), c, k, t0);
             let mut p = [param(&mut ps), param(&mut nb), param(&mut pk), param(&mut pn), param(&mut pp), param(&mut cc), param(&mut kk), param(&mut first)];

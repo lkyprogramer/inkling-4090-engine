@@ -7,7 +7,7 @@
 
 use crate::ops::QAct;
 use crate::qwen::{GdnShape, GDN_D};
-use crate::qwen4::{qsa_first_score, qsa_keep_all, sparse_max_splits, sparse_workspace, IdxScore, Q4_HD, SPARSE_SB, TOPK_SEG_CAP, TOPK_SEG_S};
+use crate::qwen4::{idx_k16, qsa_first_score, qsa_keep_all, sparse_max_splits, sparse_workspace, IdxScore, Q4_HD, SPARSE_SB, TOPK_SEG_CAP, TOPK_SEG_S};
 use crate::{product, KernelRegistry};
 use astral_core::{AstralError, Result};
 use astral_gpu::{param, Dev, DevMut, DeviceBuffer, DeviceCopy, Function, LaunchConfig, Stream};
@@ -152,8 +152,10 @@ pub struct Qwen4Rows {
     ple_conv: Function,
     ple_conv_state: Function,
     idx_store: Function,
-    idx_blocks: Function,
-    idx_score: IdxScore<7>,
+    /// [f32, f16]: what the block keys are kept as (`k16`, [`Qwen4Rows::set_idx_k16`]).
+    idx_blocks: [Function; 2],
+    k16: bool,
+    idx_score: [IdxScore<7>; 2],
     qsa_keep_all: bool,
     topk_seg: Function,
     topk_merge: Function,
@@ -162,7 +164,7 @@ pub struct Qwen4Rows {
     attn_merge: Function,
     gdn_conv_prep: Function,
     gdn_recur_cs: Function,
-    idx_score_sp: IdxScore<7>,
+    idx_score_sp: [IdxScore<7>; 2],
     topk_fused: Function,
     attn_fused: Function,
     /// `ASTRAL_Q4_ATTN_SHARE=1`: `attn_fused` with the K and V bytes of a split read once for the heads of a KV head.
@@ -186,8 +188,9 @@ impl Qwen4Rows {
             ple_conv: f("astral_q4_ple_conv_l")?,
             ple_conv_state: f("astral_q4_ple_conv_state_l")?,
             idx_store: f("astral_q4_idx_store_l")?,
-            idx_blocks: f("astral_q4_idx_blocks_l")?,
-            idx_score: IdxScore::new(reg, "astral_q4_idx_score_rt_l")?,
+            idx_blocks: [f("astral_q4_idx_blocks_l")?, f("astral_q4_idx_blocks_l_h")?],
+            k16: idx_k16()?,
+            idx_score: [IdxScore::new(reg, "astral_q4_idx_score_rt_l")?, IdxScore::new(reg, "astral_q4_idx_score_rt_l_h")?],
             qsa_keep_all: qsa_keep_all()?,
             topk_seg: f("astral_q4_idx_topk_seg_l")?,
             topk_merge,
@@ -196,7 +199,7 @@ impl Qwen4Rows {
             attn_merge: f("astral_q4_attn_sparse_merge_l")?,
             gdn_conv_prep: f("astral_q4_gdn_conv_prep_l")?,
             gdn_recur_cs: f("astral_q4_gdn_recur_cs_l")?,
-            idx_score_sp: IdxScore::new(reg, "astral_q4_idx_score_sp_l")?,
+            idx_score_sp: [IdxScore::new(reg, "astral_q4_idx_score_sp_l")?, IdxScore::new(reg, "astral_q4_idx_score_sp_l_h")?],
             topk_fused,
             attn_fused: f("astral_q4_attn_sparse8_fused_l")?,
             attn_share: f("astral_q4_attn_sparse8_share_l")?,
@@ -208,6 +211,19 @@ impl Qwen4Rows {
     /// `ASTRAL_Q4_QSA_KEEP_ALL=1`: skip unneeded scores independently for each conversation in the device table.
     pub fn set_qsa_keep_all(&mut self, on: bool) {
         self.qsa_keep_all = on;
+    }
+
+    /// `ASTRAL_Q4_IDX_K16=1`: as [`crate::qwen4::Qwen4Ops::set_idx_k16`].
+    pub fn set_idx_k16(&mut self, on: bool) {
+        self.k16 = on;
+    }
+
+    fn key_len(&self, dim: u32) -> u32 {
+        if self.k16 {
+            dim / 2
+        } else {
+            dim
+        }
     }
 
     /// `ASTRAL_Q4_ATTN_SHARE=1`: a fused [`Qwen4Rows::attn_sparse8`] of 8 heads per KV head and 4 positions per block reads K and V once
@@ -411,11 +427,11 @@ impl Qwen4Rows {
         need("idx qi", qi.dlen(), n * product(&[x.heads, x.dim]))?;
         let ring = u32::try_from(raw.len / dim).map_err(|_| invalid("idx ring".into()))?;
         need("idx raw keys", ring as usize, x.capacity.min(ROWS_MAX as u32 + x.compress - 1) as usize)?;
-        need("idx block keys", bkeys.len, product(&[x.capacity / x.compress, x.dim]))?;
+        need("idx block keys", bkeys.len, product(&[x.capacity / x.compress, self.key_len(x.dim)]))?;
         need("table", tab.dlen(), TABLE_WORDS)?;
         launch!(self.idx_store, s, (x.heads + 1, rows, 1), x.dim, 0;
             a = qk.dptr(), rs = stride as u32, of = off as u32, q = qn.dptr(), i = qi.dptr(), r = raw.off, t = tab.dptr(), h = x.heads, d = x.dim, ro = x.rotary, th = x.theta, e = x.eps, cap = x.capacity, rg = ring)?;
-        launch!(self.idx_blocks, s, (rows / x.compress + 1, segs, 1), x.dim, 0;
+        launch!(self.idx_blocks[usize::from(self.k16)], s, (rows / x.compress + 1, segs, 1), x.dim, 0;
             r = raw.off, b = bkeys.off, k = kn.dptr(), t = tab.dptr(), n = rows, c = x.compress, d = x.dim, ro = x.rotary, th = x.theta, e = x.eps, rg = ring)
     }
 
@@ -454,12 +470,12 @@ impl Qwen4Rows {
         }
         let nb = x.capacity / x.compress;
         need("idx qi", qi.dlen(), n * product(&[x.heads, x.dim]))?;
-        need("idx block keys", bkeys.len, product(&[nb, x.dim]))?;
+        need("idx block keys", bkeys.len, product(&[nb, self.key_len(x.dim)]))?;
         need("idx scores", scores.dlen(), n * nb as usize)?;
         need("idx kept", kept.dlen(), Self::kept_rows(x, k, rows) * k as usize)?;
         need("idx nkept", nkept.dlen(), n)?;
         need("table", tab.dlen(), TABLE_WORDS)?;
-        let score = if self.idx_fuse.is_some() { &self.idx_score_sp } else { &self.idx_score };
+        let score = &(if self.idx_fuse.is_some() { &self.idx_score_sp } else { &self.idx_score })[usize::from(self.k16)];
         let cutoff = if self.qsa_keep_all { qsa_first_score(k, x.compress) } else { 0 };
         let cfg = LaunchConfig { grid: (nb.div_ceil(64), segs, 1), block: (256, 1, 1), shared_mem_bytes: ROWS_MAX as u32 * 4 * x.heads * x.dim };
         score.launch(s, cfg, [qi.dptr(), bkeys.off, scores.dptr(), tab.dptr()], [x.heads, x.dim, x.compress, nb, 0, rows, ROWS_MAX as u32], cutoff)?;
