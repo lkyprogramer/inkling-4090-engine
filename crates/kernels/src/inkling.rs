@@ -57,6 +57,15 @@ struct DepthIdx {
 /// 64 x 144 bytes, two f16 V tiles of 64 x 136 halves, two rows of 64 K scales.
 const ATTN_A3_SMEM: u32 = 2 * 64 * 144 + 2 * 64 * 136 * 2 + 2 * 64 * 4;
 
+/// Output target `(weight, optional normalised row y, quantised activations)` for one query of [`InklingOps::mix_rms_q8`].
+pub type MixRmsJob<'a> = (&'a dyn Dev<f32>, Option<&'a mut dyn DevMut<f32>>, &'a mut QAct);
+
+/// One `(down, gain_forget, x, msg, cd, out)` job for [`InklingOps::ctrl_multi`].
+pub type CtrlMultiJob<'a> = (&'a GemvMatrix, &'a GemvMatrix, &'a dyn Dev<f32>, &'a dyn Dev<f32>, &'a mut dyn DevMut<f32>, &'a mut dyn DevMut<f32>);
+
+/// One `(x, weight, optional normalised row y, quantised activations)` job for [`InklingOps::rms_q8_multi`].
+pub type RmsQ8Job<'a> = (&'a dyn Dev<f32>, &'a dyn Dev<f32>, Option<&'a mut dyn DevMut<f32>>, &'a mut QAct);
+
 pub struct InklingOps {
     embed: Function,
     mix: Function,
@@ -354,7 +363,7 @@ impl InklingOps {
         out: Option<&mut dyn DevMut<f32>>,
         dim: u32,
         ntok: u32,
-        outs: &mut [(&dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct)],
+        outs: &mut [MixRmsJob<'_>],
         eps: f32,
     ) -> Result<()> {
         let nq = outs.len();
@@ -676,15 +685,7 @@ impl InklingOps {
     /// cd, out)` (a looped layer's Q, K, V inputs) in two launches. All share `x_stride`,
     /// `msg_stride`, `dim` and the rank.
     #[allow(clippy::too_many_arguments)]
-    pub fn ctrl_multi(
-        &self,
-        s: &Stream,
-        jobs: &mut [(&GemvMatrix, &GemvMatrix, &dyn Dev<f32>, &dyn Dev<f32>, &mut dyn DevMut<f32>, &mut dyn DevMut<f32>)],
-        x_stride: usize,
-        msg_stride: usize,
-        dim: u32,
-        ntok: u32,
-    ) -> Result<()> {
+    pub fn ctrl_multi(&self, s: &Stream, jobs: &mut [CtrlMultiJob<'_>], x_stride: usize, msg_stride: usize, dim: u32, ntok: u32) -> Result<()> {
         #[repr(C)]
         struct Ctrl3 {
             wd: [DevicePtr; 3],
@@ -726,7 +727,7 @@ impl InklingOps {
 
     /// Up to three [`InklingOps::rms_q8`] jobs `(x, weight, y, activations)` in one launch (rows
     /// of every `x` at `t * x_stride`, `dim = qa.k`).
-    pub fn rms_q8_multi(&self, s: &Stream, jobs: &mut [(&dyn Dev<f32>, &dyn Dev<f32>, Option<&mut dyn DevMut<f32>>, &mut QAct)], x_stride: usize, ntok: u32, eps: f32) -> Result<()> {
+    pub fn rms_q8_multi(&self, s: &Stream, jobs: &mut [RmsQ8Job<'_>], x_stride: usize, ntok: u32, eps: f32) -> Result<()> {
         #[repr(C)]
         struct Rms3 {
             x: [DevicePtr; 3],
@@ -1071,6 +1072,7 @@ impl InklingOps {
     }
 
     /// `out[t][c] = sum_s w[t][s] y[t][s][c]` over `ntok` tokens.
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_combine_t(&self, s: &Stream, y: &dyn Dev<f32>, w: &dyn Dev<f32>, out: &mut dyn DevMut<f32>, dim: u32, slots: u32, ntok: u32) -> Result<()> {
         need("combine y", y.dlen(), product(&[dim, slots, ntok]))?;
         need("combine w", w.dlen(), product(&[slots, ntok]))?;

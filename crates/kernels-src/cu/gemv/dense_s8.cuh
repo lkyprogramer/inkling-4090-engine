@@ -12,7 +12,7 @@ __device__ __forceinline__ void s8_zero_acc(float (&acc)[4][NJ][4]) {
 }
 
 template <unsigned LD>
-__device__ __forceinline__ void s8_load_a(unsigned (&a)[4][4], const signed char (*as)[LD], unsigned wm, unsigned lane,
+__device__ __forceinline__ void s8_load_a(unsigned (&a)[4][4], signed char (*as)[LD], unsigned wm, unsigned lane,
                                           unsigned k_off = 0u) {
 #pragma unroll
     for (unsigned i = 0; i < 4u; ++i)
@@ -20,7 +20,7 @@ __device__ __forceinline__ void s8_load_a(unsigned (&a)[4][4], const signed char
 }
 
 template <unsigned LD>
-__device__ __forceinline__ void s8_load_b(unsigned (&b)[4][2], const u8 (*bs)[LD], unsigned wn_off, unsigned lane,
+__device__ __forceinline__ void s8_load_b(unsigned (&b)[4][2], u8 (*bs)[LD], unsigned wn_off, unsigned lane,
                                           unsigned k_off = 0u) {
 #pragma unroll
     for (unsigned jj = 0; jj < 2u; ++jj)
