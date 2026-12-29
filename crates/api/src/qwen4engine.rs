@@ -21,7 +21,8 @@ use residency::{
 };
 use serde_json::json;
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -73,7 +74,7 @@ struct Backend {
     /// first visible text (after the opening tokens a client does not show) is not held for a round (HX16).
     spec_lead: usize,
     /// `ASTRAL_Q4_DRAFT_TEMP=<r>` (default off, with ASTRAL_Q4_LAZY_DRAFT): a sampled request's drafts are drawn from the draft's own
-    /// distribution at r times the request's temperature, and accepted so that the output keeps the target's distribution ([`judge_drawn`]).
+    /// distribution at r times the request's temperature, and accepted so that the output keeps the target's distribution ([`judge_drawn_into`]).
     draft_temp: Option<f32>,
     /// Q4-23 (`ASTRAL_Q4_PARK=<MiB>`, with REUSE): other conversations' states parked on the device.
     park: Option<Park>,
@@ -94,11 +95,40 @@ struct Backend {
     sample_scratch: SampleScratch,
 }
 
+/// Fast non-cryptographic hasher for `u32` token IDs in [`SampleScratch::draft_probs`].
+#[derive(Default)]
+struct TokenHasher(u64);
+
+impl Hasher for TokenHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        let h = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// Reusable map from draft token ID to probability for [`judge_drawn_into`].
+type DraftProbs = HashMap<u32, f64, BuildHasherDefault<TokenHasher>>;
+
 /// Reused host-side sampling buffers on the engine thread.
 #[derive(Default)]
 struct SampleScratch {
     cands: Vec<(u32, f32)>,
     weights: Vec<(u32, f64)>,
+    draft_probs: DraftProbs,
+    rest: Vec<(u32, f64)>,
 }
 
 /// Q4-25: conversations whose prefix marks the queue sees.

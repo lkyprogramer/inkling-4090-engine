@@ -3,8 +3,8 @@
 
 use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
 use super::{
-    block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
-    PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
+    block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_drawn_into, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup,
+    Prefill, PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
 };
 use crate::engine::{self, Event, Job};
 use std::cell::Cell;
@@ -678,5 +678,98 @@ fn sampling_rejects_invalid_target_rows_before_drawing_or_accepting() {
     }
     for x in [f32::NAN, f32::INFINITY, -1000.0] {
         assert!(sp.dist_into(0.0, &mut vec![(7, x)], &mut scratch.weights).is_none());
+    }
+}
+
+#[test]
+fn judge_drawn_into_matches_reference_across_edge_cases_and_large_rows() {
+    let ref_judge_drawn = |w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64| -> Option<u32> {
+        let of = |v: &[(u32, f64)], t: u32| v.iter().find(|p| p.0 == t).map_or(0.0, |p| p.1);
+        if unit(seed ^ ACCEPT_SALT, pos) * of(q, d) < of(w, d) / mass {
+            return None;
+        }
+        let rest: Vec<(u32, f64)> = w.iter().map(|&(i, p)| (i, p / mass - of(q, i))).filter(|p| p.1 > 0.0).collect();
+        let rm: f64 = rest.iter().map(|p| p.1).sum();
+        Some(if rest.is_empty() { pick(w, unit(seed, pos) * mass) } else { pick(&rest, unit(seed, pos) * rm) })
+    };
+
+    let mut scratch = SampleScratch::default();
+
+    // 1. Empty q.
+    let w_small = [(5u32, 1.0f64), (6, 0.6), (7, 0.3), (8, 0.1)];
+    let mass_small: f64 = w_small.iter().map(|p| p.1).sum();
+    for pos in 0..64u64 {
+        for d in [5u32, 8, 99] {
+            let got = judge_drawn_into(&w_small, mass_small, d, &[], 11, pos, &mut scratch.draft_probs, &mut scratch.rest);
+            let want = ref_judge_drawn(&w_small, mass_small, d, &[], 11, pos);
+            assert_eq!(got, want, "empty q pos={pos} d={d}");
+        }
+    }
+
+    // 2. Duplicate IDs in q: first-match semantics must be preserved.
+    let q_dup = [(5u32, 0.15f64), (6, 0.9), (5, 0.99), (7, 0.05), (6, 0.01), (99, 0.4)];
+    for pos in 0..64u64 {
+        for d in [5u32, 6, 7, 8, 99] {
+            let got = judge_drawn_into(&w_small, mass_small, d, &q_dup, 29, pos, &mut scratch.draft_probs, &mut scratch.rest);
+            let want = ref_judge_drawn(&w_small, mass_small, d, &q_dup, 29, pos);
+            assert_eq!(got, want, "dup q pos={pos} d={d}");
+        }
+    }
+
+    // 3. Full-overlap fallback (every p / mass <= q => rest is empty).
+    let q_cover = [(5u32, 0.6f64), (6, 0.4), (7, 0.2), (8, 0.1), (99, 0.2)];
+    let mut saw_fallback = false;
+    for pos in 0..64u64 {
+        let got = judge_drawn_into(&w_small, mass_small, 99, &q_cover, 43, pos, &mut scratch.draft_probs, &mut scratch.rest);
+        let want = ref_judge_drawn(&w_small, mass_small, 99, &q_cover, 43, pos);
+        assert_eq!(got, want, "cover q pos={pos}");
+        if got.is_some() {
+            assert!(scratch.rest.is_empty());
+            saw_fallback = true;
+        }
+    }
+    assert!(saw_fallback);
+
+    // 4. Production scale: |w| = SAMPLE_CAP (4096), |q| = 16.
+    let w_large: Vec<(u32, f64)> = (0..SAMPLE_CAP as u32).map(|i| (i * 3 + 1, (-(i as f64) * 0.002).exp())).collect();
+    let mass_large: f64 = w_large.iter().map(|p| p.1).sum();
+    let q_large: Vec<(u32, f64)> = (0..16u32).map(|k| (if k < 12 { k * 300 + 1 } else { 100_000 + k }, (16 - k) as f64 / 136.0)).collect();
+    for pos in 0..64u64 {
+        for d in [1u32, 301, 100_012, 999_999] {
+            let got = judge_drawn_into(&w_large, mass_large, d, &q_large, 71, pos, &mut scratch.draft_probs, &mut scratch.rest);
+            let want = ref_judge_drawn(&w_large, mass_large, d, &q_large, 71, pos);
+            assert_eq!(got, want, "large pos={pos} d={d}");
+        }
+    }
+}
+
+#[test]
+fn judge_drawn_into_reuses_sample_scratch_capacity_after_warmup() {
+    let w: Vec<(u32, f64)> = (0..SAMPLE_CAP as u32).map(|i| (i, (-(i as f64) * 0.002).exp())).collect();
+    let mass: f64 = w.iter().map(|p| p.1).sum();
+    let q: Vec<(u32, f64)> = (0..16u32).map(|k| (k * 200, (16 - k) as f64 / 136.0)).collect();
+    let mut scratch = SampleScratch::default();
+
+    // Accepted drafts must not touch or allocate draft_probs / rest.
+    let q_accept = [(0u32, 1e-9f64)];
+    assert!(judge_drawn_into(&w, mass, 0, &q_accept, 5, 0, &mut scratch.draft_probs, &mut scratch.rest).is_none());
+    assert_eq!(scratch.draft_probs.capacity(), 0);
+    assert_eq!(scratch.rest.capacity(), 0);
+
+    // First guaranteed rejection warms both buffers (draft token not in w).
+    let first = judge_drawn_into(&w, mass, 999_999, &q, 5, 1, &mut scratch.draft_probs, &mut scratch.rest);
+    assert!(first.is_some());
+    let rest_cap = scratch.rest.capacity();
+    let map_cap = scratch.draft_probs.capacity();
+    assert!(rest_cap >= w.len() - q.len());
+    assert!(map_cap >= q.len());
+
+    // Subsequent rejections with different draft distributions of the same size must not grow either buffer.
+    for pos in 2..66u64 {
+        let q_next: Vec<(u32, f64)> = (0..16u32).map(|k| ((k * 200 + pos as u32) % SAMPLE_CAP as u32, (16 - k) as f64 / 136.0)).collect();
+        let out = judge_drawn_into(&w, mass, 999_999, &q_next, 5, pos, &mut scratch.draft_probs, &mut scratch.rest);
+        assert!(out.is_some());
+        assert_eq!(scratch.rest.capacity(), rest_cap, "rest reallocated at pos={pos}");
+        assert_eq!(scratch.draft_probs.capacity(), map_cap, "draft_probs reallocated at pos={pos}");
     }
 }

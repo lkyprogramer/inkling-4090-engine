@@ -57,7 +57,10 @@ pub(super) fn judge_targets(
         let Some(mass) = sp.row_mass(found.map(|f| &f[i]), || read(i), st, scratch)? else { return Ok(None) };
         let pos = c0 + i as u64 + 1;
         match drafts.get(i) {
-            Some(&d) => match dist.get(i).map_or_else(|| judge(&scratch.weights, mass, d, sp.seed, pos), |q| judge_drawn(&scratch.weights, mass, d, q, sp.seed, pos)) {
+            Some(&d) => match dist
+                .get(i)
+                .map_or_else(|| judge(&scratch.weights, mass, d, sp.seed, pos), |q| judge_drawn_into(&scratch.weights, mass, d, q, sp.seed, pos, &mut scratch.draft_probs, &mut scratch.rest))
+            {
                 None => acc += 1,
                 Some(x) => return Ok(Some((acc, x))),
             },
@@ -323,19 +326,46 @@ pub(super) fn judge_at(w: &[(u32, f64)], mass: f64, d: u32, take: f64, draw: f64
 
 /// [`judge`] for a draft drawn from `q` (probabilities): accepted with probability min(1, p / q) for the target's p, else replaced by a
 /// draw from what p has over q. The token at `pos` follows the target's distribution whatever q is.
-pub(super) fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64) -> Option<u32> {
-    judge_drawn_at(w, mass, d, q, unit(seed ^ ACCEPT_SALT, pos), unit(seed, pos))
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_drawn_into(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64, draft_probs: &mut DraftProbs, rest: &mut Vec<(u32, f64)>) -> Option<u32> {
+    judge_drawn_at_into(w, mass, d, q, unit(seed ^ ACCEPT_SALT, pos), unit(seed, pos), draft_probs, rest)
 }
 
-/// [`judge_drawn`] with its two uniforms, as [`judge_at`].
-pub(super) fn judge_drawn_at(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], take: f64, draw: f64) -> Option<u32> {
+/// [`judge_drawn_into`] with its two uniforms, as [`judge_at`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_drawn_at_into(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], take: f64, draw: f64, draft_probs: &mut DraftProbs, rest: &mut Vec<(u32, f64)>) -> Option<u32> {
     let of = |v: &[(u32, f64)], t: u32| v.iter().find(|p| p.0 == t).map_or(0.0, |p| p.1);
     if take * of(q, d) < of(w, d) / mass {
         return None;
     }
-    let rest: Vec<(u32, f64)> = w.iter().map(|&(i, p)| (i, p / mass - of(q, i))).filter(|p| p.1 > 0.0).collect();
-    let rm: f64 = rest.iter().map(|p| p.1).sum();
-    Some(if rest.is_empty() { pick(w, draw * mass) } else { pick(&rest, draw * rm) })
+    draft_probs.clear();
+    rest.clear();
+    for &(id, prob) in q {
+        draft_probs.entry(id).or_insert(prob);
+    }
+    let mut rm = 0.0;
+    for &(i, p) in w {
+        let r = p / mass - draft_probs.get(&i).copied().unwrap_or(0.0);
+        if r > 0.0 {
+            rest.push((i, r));
+            rm += r;
+        }
+    }
+    Some(if rest.is_empty() { pick(w, draw * mass) } else { pick(rest, draw * rm) })
+}
+
+/// Convenience wrapper over [`judge_drawn_into`] for tests.
+#[cfg(test)]
+pub(super) fn judge_drawn(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], seed: u64, pos: u64) -> Option<u32> {
+    let (mut draft_probs, mut rest) = (DraftProbs::default(), Vec::new());
+    judge_drawn_into(w, mass, d, q, seed, pos, &mut draft_probs, &mut rest)
+}
+
+/// Convenience wrapper over [`judge_drawn_at_into`] for tests.
+#[cfg(test)]
+pub(super) fn judge_drawn_at(w: &[(u32, f64)], mass: f64, d: u32, q: &[(u32, f64)], take: f64, draw: f64) -> Option<u32> {
+    let (mut draft_probs, mut rest) = (DraftProbs::default(), Vec::new());
+    judge_drawn_at_into(w, mass, d, q, take, draw, &mut draft_probs, &mut rest)
 }
 
 /// A terminal accepted draft has no observable successor. Mirror emit's budget transitions without sending tokens.
