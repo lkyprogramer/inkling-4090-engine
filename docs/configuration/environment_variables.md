@@ -4,7 +4,7 @@
 
 The defaults are the fastest measured configuration. The variables below exist for building, tuning and diagnosing.
 
-`astral settings` lists every variable with the values it takes.
+`astral settings` lists every variable with the values it takes. [Qwen4 settings by role](qwen4_settings.md) says what each `ASTRAL_Q4_*` variable does and which ones are meant to be changed.
 
 ## Presets
 
