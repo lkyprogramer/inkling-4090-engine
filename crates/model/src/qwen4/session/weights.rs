@@ -721,6 +721,8 @@ pub(super) struct Ple {
     pub(super) scale: f32,
 }
 
+// One a layer, never moved about: boxing the larger one would only add a hop.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Mixer {
     Gdn {
         /// [in_proj_qkv; in_proj_z].

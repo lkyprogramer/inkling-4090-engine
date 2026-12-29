@@ -693,7 +693,7 @@ fn bench_prefill_embed_gather_32k() {
     let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
     let _ = maps.maps[maps.emb.0].populate(maps.emb.1, maps.emb.2);
 
-    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i.wrapping_mul(110_351_5245).wrapping_add(12_345)) % vocab as usize) as u32).collect();
+    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) % vocab as usize) as u32).collect();
     // Warm up once and verify bitwise equivalence.
     let ref_rows = serial_read_range_embed_rows(&tokens, vocab, h, &set, &emb_name).unwrap();
     let loc_rows = super::launch::gather_embed_rows(&tokens, vocab, h, &set, &emb_loc, None, 8).unwrap();
