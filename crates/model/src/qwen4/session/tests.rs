@@ -732,3 +732,19 @@ fn bench_prefill_embed_gather_32k() {
     println!("  parallel read_located:  avg {avg_loc:.2} ms (max {max_loc:.2} ms, {:.2}x)", avg_ser / avg_loc);
     println!("  parallel RowMaps mmap:  avg {avg_map:.2} ms (max {max_map:.2} ms, {:.2}x)", avg_ser / avg_map);
 }
+
+#[test]
+fn a_prefix_cache_hits_what_a_continue_or_a_rewind_would_skip() {
+    let ck = || super::Checkpoint { pos: 3, run: super::RunId::of(1), gdn: Vec::new(), raw_tail: Vec::new(), ple_conv: Vec::new(), ple_history: Vec::new(), draft: Vec::new() };
+    let mut pc = super::PrefixCache::default();
+    (pc.salt, pc.hist, pc.ck_prompt, pc.ck) = (42, Some(vec![1, 2, 3, 4]), vec![1, 2, 3], Some(ck()));
+    assert_eq!(pc.hit(&[1, 2, 3, 4, 9], 42), 4, "continue");
+    assert_eq!(pc.hit(&[1, 2, 3, 4, 9], 41), 0, "another salt");
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 3, "rewind");
+    assert_eq!(pc.hit(&[1, 2, 3, 4], 42), 3, "the whole history leaves nothing to run");
+    assert_eq!((pc.hit(&[1, 2, 3], 42), pc.hit(&[], 42)), (0, 0));
+    pc.hist = Some(vec![1, 2]);
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 2, "the history goes first");
+    (pc.hist, pc.ck) = (None, None);
+    assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 0, "no checkpoint, no rewind");
+}
