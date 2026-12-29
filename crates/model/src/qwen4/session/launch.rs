@@ -164,16 +164,8 @@ fn hc_step(
         return Ok(());
     }
     // Q4-21: only where the next step takes the fused mix and the f16 BF16 GEMM for its dz.
-    let lazy_ok = next.is_some_and(|nx| {
-        nt > 16
-            && stn == 4
-            && h == 2048
-            && ops.gemv.p1_prefill().0
-            && ops.gemv.bf16_f16()
-            && nx.dz.ty == GemvType::Bf16
-            && nx.dz.k == stn * h
-            && Gemv::tf32_fits(&nx.dz, nx.dz.k)
-    });
+    let lazy_ok = next
+        .is_some_and(|nx| nt > 16 && stn == 4 && h == 2048 && ops.gemv.p1_prefill().0 && ops.gemv.bf16_f16() && nx.dz.ty == GemvType::Bf16 && nx.dz.k == stn * h && Gemv::tf32_fits(&nx.dz, nx.dz.k));
     // Q4-21: the MoE's deferred combine, fused into the lazy inject or run here into `o`.
     if let Some((k, off, sgw)) = s.comb_defer.take() {
         let sg = s.sgu.view(off, s.sgu.len() - off)?;
@@ -949,9 +941,7 @@ impl Session {
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, lazy, .. } = self;
         // KV-3: a lazy verify's kernels, tables and records (the one it writes, the one before).
         let mut lz = match lazy.as_mut() {
-            Some(Lazy { rows, attn_parts, tab, rec: [a, b], last, run: Some(segs), .. }) => {
-                Some(((&*rows, &*attn_parts), &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) }))
-            }
+            Some(Lazy { rows, attn_parts, tab, rec: [a, b], last, run: Some(segs), .. }) => Some(((&*rows, &*attn_parts), &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) })),
             _ => None,
         };
         let sp = &w.spec;
