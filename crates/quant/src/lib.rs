@@ -170,12 +170,6 @@ impl GgmlType {
             _ => return None,
         })
     }
-
-    /// Whether [`dequantize`] supports this type.
-    pub fn can_dequantize(self) -> bool {
-        use GgmlType::*;
-        matches!(self, F32 | F16 | Bf16 | Q8_0 | Nvfp4 | Mxfp4 | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S | Iq1M)
-    }
 }
 
 /// IEEE 754 half precision to f32 (exact, including subnormals, inf and NaN).

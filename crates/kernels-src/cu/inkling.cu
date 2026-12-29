@@ -80,10 +80,20 @@ extern "C" __global__ void astral_ink_embed_q8_0(const u8* __restrict__ qs, cons
 struct DepthIdx {
     unsigned v[MAX_DEPTH];
 };
-extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix(const float* __restrict__ bank, DepthIdx idx, unsigned depth,
-                                                                  unsigned row_stride, const float* __restrict__ cur,
-                                                                  const float* __restrict__ query, float* __restrict__ out,
-                                                                  unsigned dim) { PDL_WAIT();
+#define MIX_OUTS 3
+struct MixRmsOut {
+    const float* w[MIX_OUTS];
+    float* y[MIX_OUTS];
+    signed char* xq[MIX_OUTS];
+    float* xd[MIX_OUTS];
+    __half* xh[MIX_OUTS];
+};
+
+template <bool FUSE_RMS_Q8>
+__device__ __forceinline__ void ink_mix_body(const float* __restrict__ bank, DepthIdx idx, unsigned depth,
+                                             unsigned row_stride, const float* __restrict__ cur,
+                                             const float* __restrict__ query, float* __restrict__ out,
+                                             unsigned dim, MixRmsOut mo = {}, float eps = 0.0f) { PDL_WAIT();
     // blockIdx.x = query j, blockIdx.y = token t. Bank row r of token t starts at
     // bank + r * row_stride + t * dim; cur and out are token-major ([t][dim], [t][nq][dim]).
     constexpr unsigned S = MAX_DEPTH + 1;
@@ -106,6 +116,7 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix(const float* _
                 dot[s] += v.x * qi.x + v.y * qi.y + v.z * qi.z + v.w * qi.w;
             }
         }
+        if constexpr (FUSE_RMS_Q8) break;
     }
     __shared__ float part[32][2 * S];
     __shared__ float p[S];
@@ -133,120 +144,76 @@ extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix(const float* _
         if (lane < n_states) p[lane] = e / sum * inv;   // fold the RMS scale in
     }
     __syncthreads();
-    float* o = out + ((u64)t * nq + j) * dim;
-    for (unsigned i = threadIdx.x; i < d4; i += blockDim.x) {
+    const auto combine = [&](unsigned i) {
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (unsigned s = 0; s < n_states; ++s) {
             const float4 v = reinterpret_cast<const float4*>(s < depth ? bt + (u64)idx.v[s] * row_stride : ct)[i];
             acc.x = fmaf(p[s], v.x, acc.x); acc.y = fmaf(p[s], v.y, acc.y);
             acc.z = fmaf(p[s], v.z, acc.z); acc.w = fmaf(p[s], v.w, acc.w);
         }
-        reinterpret_cast<float4*>(o)[i] = acc;
+        return acc;
+    };
+    if constexpr (FUSE_RMS_Q8) {
+        const unsigned i = threadIdx.x;
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < d4) {
+            acc = combine(i);
+            if (out) reinterpret_cast<float4*>(out + ((u64)t * nq + j) * dim)[i] = acc;
+        }
+        // RMSNorm of the mixed row (as astral_ink_rms_q8: rsqrt(mean(x^2) + eps) * w).
+        const float inv = rsqrtf(block_sum(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w) / (float)dim + eps);
+        if (i < d4) {
+            const float4 w = reinterpret_cast<const float4*>(mo.w[j])[i];
+            const float4 v = make_float4(acc.x * inv * w.x, acc.y * inv * w.y, acc.z * inv * w.z, acc.w * inv * w.w);
+            const u64 o = (u64)t * dim;
+            if (mo.y[j]) reinterpret_cast<float4*>(mo.y[j] + o)[i] = v;
+            // 32-value quantisation groups = 8 neighbouring threads.
+            float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+            const float d = a * (1.0f / 127.0f);
+            const auto qz = [&](float x) { return (signed char)(a == 0.0f ? 0 : __float2int_rn(x / d)); };
+            char4 c;
+            c.x = qz(v.x); c.y = qz(v.y); c.z = qz(v.z); c.w = qz(v.w);
+            reinterpret_cast<char4*>(mo.xq[j] + o)[i] = c;
+            if ((i & 7u) == 0) mo.xd[j][(o >> 5) + (i >> 3)] = d;
+            if (mo.xh[j]) {
+                __half2* h = reinterpret_cast<__half2*>(mo.xh[j] + o) + 2 * i;
+                h[0] = __floats2half2_rn(v.x, v.y);
+                h[1] = __floats2half2_rn(v.z, v.w);
+            }
+        } else {
+            // Keep the group shuffles convergent for a partial last warp (unused lanes).
+            float a = 0.0f;
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+        }
+    } else {
+        float* o = out + ((u64)t * nq + j) * dim;
+        for (unsigned i = threadIdx.x; i < d4; i += blockDim.x) {
+            reinterpret_cast<float4*>(o)[i] = combine(i);
+        }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix(const float* __restrict__ bank, DepthIdx idx, unsigned depth,
+                                                                  unsigned row_stride, const float* __restrict__ cur,
+                                                                  const float* __restrict__ query, float* __restrict__ out,
+                                                                  unsigned dim) {
+    ink_mix_body<false>(bank, idx, depth, row_stride, cur, query, out, dim);
 }
 
 // astral_ink_mix fused with the RMSNorm + int8 quantisation that follows it (rms_q8): for query
 // j the mixed row (written to `out` when given) is normalised with weight w[j], stored to y[j]
 // (optional, [t][dim]) and quantised into (xq[j], xd[j], xh[j]) (token-major). Needs
 // blockDim >= dim / 4 (each thread holds one float4 of the row) and blockDim % 32 == 0.
-#define MIX_OUTS 3
-struct MixRmsOut {
-    const float* w[MIX_OUTS];
-    float* y[MIX_OUTS];
-    signed char* xq[MIX_OUTS];
-    float* xd[MIX_OUTS];
-    __half* xh[MIX_OUTS];
-};
 extern "C" __global__ void __launch_bounds__(1024) astral_ink_mix_rms_q8(const float* __restrict__ bank, DepthIdx idx, unsigned depth,
                                                                           unsigned row_stride, const float* __restrict__ cur,
                                                                           const float* __restrict__ query, float* __restrict__ out,
-                                                                          unsigned dim, MixRmsOut mo, float eps) { PDL_WAIT();
-    constexpr unsigned S = MAX_DEPTH + 1;
-    const unsigned j = blockIdx.x, t = blockIdx.y, nq = gridDim.x;
-    const float* q = query + (u64)j * dim;
-    const float* ct = cur + (u64)t * dim;
-    const float* bt = bank + (u64)t * dim;
-    const unsigned n_states = depth + 1;
-    const unsigned d4 = dim >> 2, i = threadIdx.x;
-    float ss[S], dot[S];
-#pragma unroll
-    for (unsigned s = 0; s < S; ++s) { ss[s] = 0.0f; dot[s] = 0.0f; }
-    if (i < d4) {
-        const float4 qi = reinterpret_cast<const float4*>(q)[i];
-#pragma unroll
-        for (unsigned s = 0; s < S; ++s) {
-            if (s < n_states) {
-                const float4 v = reinterpret_cast<const float4*>(s < depth ? bt + (u64)idx.v[s] * row_stride : ct)[i];
-                ss[s] += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-                dot[s] += v.x * qi.x + v.y * qi.y + v.z * qi.z + v.w * qi.w;
-            }
-        }
-    }
-    __shared__ float part[32][2 * S];
-    __shared__ float p[S];
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-#pragma unroll
-    for (unsigned s = 0; s < S; ++s) {
-        if (s < n_states) {
-            const float a = warp_sum(ss[s]), b = warp_sum(dot[s]);
-            if (lane == 0) { part[warp][2 * s] = a; part[warp][2 * s + 1] = b; }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        const unsigned nw = blockDim.x >> 5;
-        float sc = -INFINITY, inv = 0.0f;
-        if (lane < n_states) {
-            float a = 0.0f, b = 0.0f;
-            for (unsigned w = 0; w < nw; ++w) { a += part[w][2 * lane]; b += part[w][2 * lane + 1]; }
-            inv = rsqrtf(a / (float)dim + 1e-6f);
-            sc = b * inv * rsqrtf((float)dim);
-        }
-        const float m = warp_max(sc);
-        const float e = lane < n_states ? expf(sc - m) : 0.0f;
-        const float sum = warp_sum(e);
-        if (lane < n_states) p[lane] = e / sum * inv;
-    }
-    __syncthreads();
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (i < d4) {
-        for (unsigned s = 0; s < n_states; ++s) {
-            const float4 v = reinterpret_cast<const float4*>(s < depth ? bt + (u64)idx.v[s] * row_stride : ct)[i];
-            acc.x = fmaf(p[s], v.x, acc.x); acc.y = fmaf(p[s], v.y, acc.y);
-            acc.z = fmaf(p[s], v.z, acc.z); acc.w = fmaf(p[s], v.w, acc.w);
-        }
-        if (out) reinterpret_cast<float4*>(out + ((u64)t * nq + j) * dim)[i] = acc;
-    }
-    // RMSNorm of the mixed row (as astral_ink_rms_q8: rsqrt(mean(x^2) + eps) * w).
-    const float inv = rsqrtf(block_sum(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w) / (float)dim + eps);
-    if (i < d4) {
-        const float4 w = reinterpret_cast<const float4*>(mo.w[j])[i];
-        const float4 v = make_float4(acc.x * inv * w.x, acc.y * inv * w.y, acc.z * inv * w.z, acc.w * inv * w.w);
-        const u64 o = (u64)t * dim;
-        if (mo.y[j]) reinterpret_cast<float4*>(mo.y[j] + o)[i] = v;
-        // 32-value quantisation groups = 8 neighbouring threads.
-        float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
-        const float d = a * (1.0f / 127.0f);
-        const auto qz = [&](float x) { return (signed char)(a == 0.0f ? 0 : __float2int_rn(x / d)); };
-        char4 c;
-        c.x = qz(v.x); c.y = qz(v.y); c.z = qz(v.z); c.w = qz(v.w);
-        reinterpret_cast<char4*>(mo.xq[j] + o)[i] = c;
-        if ((i & 7u) == 0) mo.xd[j][(o >> 5) + (i >> 3)] = d;
-        if (mo.xh[j]) {
-            __half2* h = reinterpret_cast<__half2*>(mo.xh[j] + o) + 2 * i;
-            h[0] = __floats2half2_rn(v.x, v.y);
-            h[1] = __floats2half2_rn(v.z, v.w);
-        }
-    } else {
-        // Keep the group shuffles convergent for a partial last warp (unused lanes).
-        float a = 0.0f;
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
-        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
-    }
+                                                                          unsigned dim, MixRmsOut mo, float eps) {
+    ink_mix_body<true>(bank, idx, depth, row_stride, cur, query, out, dim, mo, eps);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1218,9 +1185,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_split1_kv8(
     float* __restrict__ part, const int* __restrict__ pos_p, unsigned heads, unsigned kv_heads, unsigned n_rel,
     unsigned extent, unsigned window, float scale, unsigned capacity, unsigned max_splits, unsigned rows) { attn_split_body<true, 4, true>(q, r, sink, kc, vc, rel_bias, part, pos_p, heads, kv_heads, n_rel, extent, window, scale, capacity, max_splits, rows); }
 
-extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge(const float* __restrict__ part, float* __restrict__ out,
-                                                                        const int* __restrict__ pos_p, unsigned window,
-                                                                        unsigned capacity, unsigned max_splits) { PDL_WAIT();
+template <bool FUSE_Q8>
+__device__ __forceinline__ void attn_merge_body(const float* __restrict__ part, float* __restrict__ out,
+                                                const int* __restrict__ pos_p, unsigned window,
+                                                unsigned capacity, unsigned max_splits,
+                                                const float* __restrict__ g = nullptr, signed char* __restrict__ xq = nullptr,
+                                                float* __restrict__ xd = nullptr, __half* __restrict__ xh = nullptr) { PDL_WAIT();
     // blockIdx.x = head, blockIdx.y = query token.
     constexpr unsigned HD = 128;
     const unsigned h = blockIdx.x, z = blockIdx.y, d = threadIdx.x, heads = gridDim.x;
@@ -1237,7 +1207,20 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge(const fl
         L = fmaf(ps[1], f, L);
         acc = fmaf(ps[2 + d], f, acc);
     }
-    out[((u64)z * heads + h) * HD + d] = acc / L;
+    const u64 i = ((u64)z * heads + h) * HD + d;
+    if constexpr (FUSE_Q8) {
+        const float v = acc / L * (1.0f / (1.0f + expf(-g[i])));
+        out[i] = v;
+        q8_store(v, xq, xd, (unsigned)(i >> 5), d & 31u, xh);
+    } else {
+        out[i] = acc / L;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge(const float* __restrict__ part, float* __restrict__ out,
+                                                                        const int* __restrict__ pos_p, unsigned window,
+                                                                        unsigned capacity, unsigned max_splits) {
+    attn_merge_body<false>(part, out, pos_p, window, capacity, max_splits);
 }
 
 // attn_merge fused with the output gate and its quantisation (gate_q8): v = merged *
@@ -1246,26 +1229,8 @@ extern "C" __global__ void __launch_bounds__(128) astral_ink_attn_merge_q8(const
                                                                            const int* __restrict__ pos_p, unsigned window,
                                                                            unsigned capacity, unsigned max_splits,
                                                                            const float* __restrict__ g, signed char* __restrict__ xq,
-                                                                           float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();
-    constexpr unsigned HD = 128;
-    const unsigned h = blockIdx.x, z = blockIdx.y, d = threadIdx.x, heads = gridDim.x;
-    const unsigned pos = min((unsigned)pos_p[0] + z, capacity - 1u);
-    const unsigned lo = (window && pos + 1 > window) ? pos + 1 - window : 0u;
-    const unsigned n_splits = min((pos + 1 - lo + ATT_CHUNK - 1) / ATT_CHUNK, max_splits);
-    const float* p = part + ((u64)z * heads + h) * max_splits * (HD + 2);
-    float M = 0.0f;
-    for (unsigned s = 0; s < n_splits; ++s) M = fmaxf(M, p[(u64)s * (HD + 2)]);
-    float L = expf(0.0f - M), acc = 0.0f;
-    for (unsigned s = 0; s < n_splits; ++s) {
-        const float* ps = p + (u64)s * (HD + 2);
-        const float f = expf(ps[0] - M);
-        L = fmaf(ps[1], f, L);
-        acc = fmaf(ps[2 + d], f, acc);
-    }
-    const u64 i = ((u64)z * heads + h) * HD + d;
-    const float v = acc / L * (1.0f / (1.0f + expf(-g[i])));
-    out[i] = v;
-    q8_store(v, xq, xd, (unsigned)(i >> 5), d & 31u, xh);
+                                                                           float* __restrict__ xd, __half* __restrict__ xh) {
+    attn_merge_body<true>(part, out, pos_p, window, capacity, max_splits, g, xq, xd, xh);
 }
 
 // =============================================================================================

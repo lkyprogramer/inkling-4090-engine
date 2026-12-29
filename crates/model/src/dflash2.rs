@@ -25,8 +25,6 @@
 use crate::dspark::{f32m, item, kv_half, mm_small, q8, KvBuf};
 use crate::inkling::{DevWork, Weights as TargetWeights};
 use astral_core::{AstralError, Result};
-#[allow(unused_imports)]
-use astral_gpu::DevMut;
 use astral_gpu::{Context, Dev, DeviceBuffer, Stream};
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::inkling::InklingOps;

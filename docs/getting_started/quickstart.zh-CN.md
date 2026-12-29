@@ -82,10 +82,10 @@ Astral 支持直接从 Inkling 2 Mini 原生检查点目录加载：包含 safet
 加载权重、草稿模型并完成 CUDA Graph 捕获约需半分钟；就绪后会打印：
 
 ```text
-astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, DSpark draft, k = 6)
+astral: serving inkling-2-mini on http://127.0.0.1:8000 (context 8192, draft k = 6)
 ```
 
-传入 `--no-draft` 可关闭投机解码；传入 `--dflash2 <dir>` 可改用 DFlash2 块扩散草稿模型；传入 `--ctx 205824` 可启用满血 200K 上下文（超过 `132,096` tokens 时自动开启 `FP8` 全局 K/V）。完整选项见[服务端参考](../serving/openai_compatible_server.md)。
+传入 `--no-draft` 可关闭投机解码；传入 `--draft <dir>` 可改用 DFlash2 块扩散草稿模型（自动识别草稿类型）；传入 `--ctx 205824` 可启用满血 200K 上下文（超过 `132,096` tokens 时自动开启 `FP8` 全局 K/V）。完整选项见[服务端参考](../serving/openai_compatible_server.md)。
 
 ### 3. 发送请求
 
