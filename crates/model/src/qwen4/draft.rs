@@ -26,7 +26,7 @@ use astral_gpu::{Context, Dev, DevMut, DeviceBuffer, Event, PinnedBuffer, Stream
 use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef, DF2_PARTS, DF2_TOPK, HEAD_DIM};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType};
 use astral_kernels::qwen4::Qwen4Ops;
-use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff, DRAFT_WORDS, DRAWN_WORDS, ROWS_MAX};
+use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, StateOff, DRAFT_WORDS, DRAWN_WORDS, ROWS_MAX};
 use astral_kernels::KernelRegistry;
 use astral_loader::safetensors::StTensor;
 use astral_loader::safetensors_set::SafetensorsSet;
@@ -183,13 +183,13 @@ struct RowsMode {
     /// Each layer's K and V ring, as offsets in a state.
     kc: Vec<StateOff>,
     vc: Vec<StateOff>,
-    lane: Option<FeedLane>,
+    lane: FeedLane,
     /// The graphs of a proposal with its context rows, and of the context rows alone.
     propose: Option<astral_gpu::GraphExec>,
     feed: Option<astral_gpu::GraphExec>,
 }
 
-/// `ASTRAL_Q4_DRAFT_PAR=1`: the context rows of a proposal on a stream of their own (a branch of its graph) beside the block's first kernels;
+/// The context rows of a proposal on a stream of their own (a branch of its graph) beside the block's first kernels;
 /// each layer's attention waits for that layer's rows. The same kernels into disjoint buffers: the same bits.
 struct FeedLane {
     stream: Stream,
@@ -548,11 +548,10 @@ impl GpuDraft {
         let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
         let at = DevIndex::of(&self.pos, 0)?;
         let ids = self.zero_ids.view(0, nb)?;
-        let fuse = rt.filter(|r| r.ops.fuse());
         for (l, lw) in self.layers.iter().enumerate() {
             // res = x (+ the previous layer's MLP output); hn = input_norm(res).
             let (xp, add) = if l == 0 { (self.xin.dptr(), None) } else { (self.res.dptr(), Some(&self.cbuf as &dyn Dev<f32>)) };
-            if l == 0 || fuse.is_none() {
+            if l == 0 || rt.is_none() {
                 self.ops.add_rms_q8(st, xp, nb * h, add, Some(self.res.dptr()), &lw.in_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
             }
             gv(gemv, st, &lw.aproj, &self.hn, hu, &mut self.dyn_a, &ids)?;
@@ -563,16 +562,8 @@ impl GpuDraft {
             gv(gemv, st, &lw.wqkv, &self.cin, hu, &mut self.qkv, &ids)?;
             let qp = self.qkv.dptr();
             if let Some(r) = rt {
-                if r.ops.fuse() {
-                    r.ops.head_prep3(st, qp, qkvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, false, nbu, shape, theta, eps)?;
-                } else {
-                    r.ops.head_prep(st, qp, qkvw, PrepTo::Rows(qp), Some(&lw.q_norm), true, &r.tab, false, nbu, heads, theta, eps)?;
-                    r.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, false, nbu, kvh, theta, eps)?;
-                    r.ops.head_prep(st, qp + 4 * u64::from(qw + kvw), qkvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, false, nbu, kvh, theta, eps)?;
-                }
-                if let Some(x) = &r.lane {
-                    st.wait_event(&x.ready[l])?;
-                }
+                r.ops.head_prep3(st, qp, qkvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, false, nbu, shape, theta, eps)?;
+                st.wait_event(&r.lane.ready[l])?;
             } else {
                 self.ops.head_prep(st, qp, qkvw, HeadDst::Rows { buf: &mut self.qkv, stride: qkvw }, Some(&lw.q_norm), true, at, nbu, heads, theta, eps)?;
                 self.ops.head_prep(st, qp + 4 * u64::from(qw), qkvw, HeadDst::Cache(Self::kv_ref(&self.kc[l], self.ring, kvw)), Some(&lw.k_norm), true, at, nbu, kvh, theta, eps)?;
@@ -587,12 +578,11 @@ impl GpuDraft {
             }
             gv(gemv, st, &lw.wo, &self.att, qw, &mut self.tmp, &ids)?;
             match rt {
-                Some(r) if r.ops.fuse() => r.ops.conv_rms(st, &self.tmp, &self.dyn_a, &lw.abase, &mut self.res, &lw.post_ln, &mut self.hn, nbu, hu, &r.tab, eps)?,
-                Some(r) => r.ops.conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu, &r.tab)?,
+                Some(r) => r.ops.conv_rms(st, &self.tmp, &self.dyn_a, &lw.abase, &mut self.res, &lw.post_ln, &mut self.hn, nbu, hu, &r.tab, eps)?,
                 None => self.ops.df2_conv(st, &self.tmp, &self.dyn_a, &lw.abase, 1, Some(&mut self.cbuf), None, nbu, hu)?,
             }
             // res += attention side; hn = post_norm(res).
-            if fuse.is_none() {
+            if rt.is_none() {
                 self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &lw.post_ln, Some(&mut self.hn), None, nbu, hu, eps)?;
             }
             gv(gemv, st, &lw.mproj, &self.hn, hu, &mut self.dyn_m, &ids)?;
@@ -604,15 +594,14 @@ impl GpuDraft {
             self.q4.swiglu(st, &self.gu, 2 * s.inter, s.inter as u32, &mut self.act, nbu)?;
             gv(gemv, st, &lw.wdown, &self.act, s.inter as u32, &mut self.mlp, &ids)?;
             match rt {
-                Some(r) if r.ops.fuse() => {
+                Some(r) => {
                     let (w, y) = self.layers.get(l + 1).map_or((&self.norm, &mut self.hid), |n| (&n.in_ln, &mut self.hn));
                     r.ops.conv_rms(st, &self.mlp, &self.dyn_m, &lw.mbase, &mut self.res, w, y, nbu, hu, &r.tab, eps)?
                 }
-                Some(r) => r.ops.conv(st, &self.mlp, &self.dyn_m, &lw.mbase, 1, Some(&mut self.cbuf), None, nbu, hu, &r.tab)?,
                 None => self.ops.df2_conv(st, &self.mlp, &self.dyn_m, &lw.mbase, 1, Some(&mut self.cbuf), None, nbu, hu)?,
             }
         }
-        if fuse.is_none() {
+        if rt.is_none() {
             self.ops.add_rms_q8(st, self.res.dptr(), nb * h, Some(&self.cbuf), Some(self.res.dptr()), &self.norm, Some(&mut self.hid), None, nbu, hu, eps)?;
         }
         // Rows 1..block: the target LM head, top-16, the selector's gate and its walk.
@@ -624,7 +613,7 @@ impl GpuDraft {
             None => (lm_head, s.vocab as u32),
         };
         gv(gemv, st, lm, &rows, hu, &mut self.logits, &ids)?;
-        match fuse.filter(|_| nv <= DraftRows::TOPK_MAX) {
+        match rt.filter(|_| nv <= DraftRows::TOPK_MAX) {
             Some(r) => r.ops.topk(st, &self.logits, lm.n, nv, nd as u32, (&mut self.part_v, &mut self.part_i), (&mut self.cand_v, &mut self.cand_i))?,
             None => self.ops.df2_topk(st, &self.logits, lm.n, nv, nd as u32, &mut self.part_v, &mut self.part_i, &mut self.cand_v, &mut self.cand_i)?,
         }
@@ -651,24 +640,9 @@ impl GpuDraft {
         let off = |v: &[DeviceBuffer<f32>]| v.iter().map(|b| StateOff::of(b, base)).collect::<Result<Vec<_>>>();
         let (kc, vc) = (off(&self.kc)?, off(&self.vc)?);
         let mut ops = DraftRows::new(reg)?;
-        match astral_core::settings::var("ASTRAL_Q4_DRAFT_ATTN_TC").as_deref() {
-            Err(_) | Ok("0") => {}
-            Ok("1") => {
-                ops.set_tc(true);
-                self.att_part = DeviceBuffer::zeroed(ctx, ops.part_len(ROWS_MAX as u32, self.shape()))?;
-            }
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_ATTN_TC={v} (0 or 1)"))),
-        }
-        let lane = match astral_core::settings::var("ASTRAL_Q4_DRAFT_PAR").as_deref() {
-            Err(_) | Ok("0") => None,
-            Ok("1") => Some(FeedLane::new(ctx, self.spec.layers)?),
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_PAR={v} (0 or 1)"))),
-        };
-        match astral_core::settings::var("ASTRAL_Q4_DRAFT_FUSE").as_deref() {
-            Err(_) | Ok("0") => {}
-            Ok("1") => ops.set_fuse(true),
-            Ok(v) => return Err(bad(format!("ASTRAL_Q4_DRAFT_FUSE={v} (0 or 1)"))),
-        }
+        ops.set_tc(true);
+        self.att_part = DeviceBuffer::zeroed(ctx, ops.part_len(ROWS_MAX as u32, self.shape()))?;
+        let lane = FeedLane::new(ctx, self.spec.layers)?;
         self.rows = Some(RowsMode { ops, lane, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
         Ok(true)
     }
@@ -682,26 +656,17 @@ impl GpuDraft {
         let (eps, theta) = (s.eps as f32, s.rope_theta as f32);
         let r = self.rows.as_ref().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
         let ids = self.zero_ids.view(0, n)?;
-        let lane = r.lane.as_ref();
-        if let Some(x) = lane {
-            x.start.record(st)?;
-            x.stream.wait_event(&x.start)?;
-        }
-        let st = lane.map_or(st, |x| &x.stream);
+        let lane = &r.lane;
+        lane.start.record(st)?;
+        lane.stream.wait_event(&lane.start)?;
+        let st = &lane.stream;
         gv(gemv, st, &self.fc, &cat.view(0, n * fk)?, fk as u32, &mut self.ctx_raw.view_mut(0, n * h)?, &ids)?;
         self.ops.add_rms_q8(st, self.ctx_raw.dptr(), n * h, None, None, &self.hidden_norm, Some(&mut self.ctx_n), None, nu, h as u32, eps)?;
         for (l, lw) in self.layers.iter().enumerate() {
             gv(gemv, st, &lw.wkv, &self.ctx_n.view(0, n * h)?, h as u32, &mut self.kv.view_mut(0, n * 2 * kvw as usize)?, &ids)?;
             let kp = self.kv.dptr();
-            if r.ops.fuse() {
-                r.ops.head_prep3(st, kp, 2 * kvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, true, nu, self.shape(), theta, eps)?;
-            } else {
-                r.ops.head_prep(st, kp, 2 * kvw, PrepTo::Ring(r.kc[l], self.ring), Some(&lw.k_norm), true, &r.tab, true, nu, kvh, theta, eps)?;
-                r.ops.head_prep(st, kp + 4 * u64::from(kvw), 2 * kvw, PrepTo::Ring(r.vc[l], self.ring), None, false, &r.tab, true, nu, kvh, theta, eps)?;
-            }
-            if let Some(x) = lane {
-                x.ready[l].record(st)?;
-            }
+            r.ops.head_prep3(st, kp, 2 * kvw, (r.kc[l], r.vc[l]), (&lw.q_norm, &lw.k_norm), &r.tab, true, nu, self.shape(), theta, eps)?;
+            lane.ready[l].record(st)?;
         }
         Ok(())
     }
@@ -709,7 +674,7 @@ impl GpuDraft {
     /// The context rows alone: `st` waits for all of them.
     fn feed_alone(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>) -> Result<()> {
         self.feed_kernels(gemv, st, cat)?;
-        self.rows.iter().flat_map(|r| &r.lane).flat_map(|x| &x.ready).try_for_each(|e| st.wait_event(e))
+        self.rows.iter().flat_map(|r| &r.lane.ready).try_for_each(|e| st.wait_event(e))
     }
 
     /// KV-3: captures the graphs of [`GpuDraft::propose_rows`] and [`GpuDraft::feed_rows`] when graphs are on. A failed capture

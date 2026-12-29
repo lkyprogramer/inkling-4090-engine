@@ -12,10 +12,8 @@ use super::*;
 /// graphs fit every state of the block pool.
 pub(super) struct Lazy {
     pub(super) rows: Qwen4Rows,
-    /// `ASTRAL_Q4_GDN_FUSE=1`: a GDN visit's conv and prep in one launch, its conv state updated by the recurrence's (the same bits).
-    pub(super) gdn_fuse: bool,
-    /// `ASTRAL_Q4_ATTN_FUSE=1`: the sparse attention, its merge and its gate in one launch (the same bits): its counters.
-    pub(super) attn_fuse: Option<DeviceBuffer<u32>>,
+    /// The counters of the sparse attention, which runs with its merge and its gate in one launch.
+    pub(super) attn_parts: DeviceBuffer<u32>,
     pub(super) tab: DeviceBuffer<u64>,
     tab_pin: PinnedBuffer<u64>,
     /// The rows of the last verify, and those of the next.
@@ -97,13 +95,9 @@ impl Lazy {
             Ok("1") => Ok(true),
             Ok(v) => Err(bad(format!("{k}={v} (0 or 1)"))),
         };
-        let (gdn_fuse, idx_fuse, attn_fuse) = (on("ASTRAL_Q4_GDN_FUSE")?, on("ASTRAL_Q4_IDX_FUSE")?, on("ASTRAL_Q4_ATTN_FUSE")?);
         let attn_share = on("ASTRAL_Q4_ATTN_SHARE")?;
-        if attn_share && !attn_fuse {
-            return Err(bad("ASTRAL_Q4_ATTN_SHARE needs ASTRAL_Q4_ATTN_FUSE=1".into()));
-        }
         if !on("ASTRAL_Q4_LAZY")? {
-            return if gdn_fuse || idx_fuse || attn_fuse { Err(bad("ASTRAL_Q4_GDN_FUSE, _IDX_FUSE and _ATTN_FUSE need ASTRAL_Q4_LAZY=1".into())) } else { Ok(None) };
+            return Ok(None);
         }
         let (x, kb) = (idx_shape(sp, capacity), sp.qsa.block_topk());
         let nb = (capacity / sp.qsa.compress) as usize;
@@ -124,13 +118,10 @@ impl Lazy {
         };
         let mut rows = Qwen4Rows::new(reg)?;
         rows.set_attn_share(attn_share);
-        if idx_fuse {
-            rows.set_idx_fuse(Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)))?;
-        }
+        rows.set_idx_fuse(Some((DeviceBuffer::zeroed(ctx, ROWS_MAX)?, IDX_SOLO)))?;
         Ok(Some(Self {
             rows,
-            gdn_fuse,
-            attn_fuse: if attn_fuse { Some(DeviceBuffer::zeroed(ctx, ROWS_MAX * sp.qsa.heads as usize)?) } else { None },
+            attn_parts: DeviceBuffer::zeroed(ctx, ROWS_MAX * sp.qsa.heads as usize)?,
             tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
             tab_pin: PinnedBuffer::zeroed(ctx, TABLE_WORDS)?,
             rec: [rec()?, rec()?],
@@ -158,8 +149,7 @@ pub(super) fn idx_shape(sp: &Qwen4Spec, capacity: u32) -> IdxShape {
 /// the visit's part of the record it writes and of the one before.
 pub(super) struct LazyVisit<'a> {
     pub(super) k: &'a Qwen4Rows,
-    pub(super) gdn_fuse: bool,
-    pub(super) attn_fuse: Option<&'a DeviceBuffer<u32>>,
+    pub(super) attn_parts: &'a DeviceBuffer<u32>,
     pub(super) tab: &'a DeviceBuffer<u64>,
     pub(super) base: u64,
     pub(super) segs: u32,

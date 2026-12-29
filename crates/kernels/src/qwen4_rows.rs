@@ -232,7 +232,7 @@ impl Qwen4Rows {
         self.share = on;
     }
 
-    /// `ASTRAL_Q4_IDX_FUSE=1`: [`Qwen4Rows::idx_select`] scores with the whole grid and selects in one launch (the same output): a counter
+    /// [`Qwen4Rows::idx_select`] scores with the whole grid and selects in one launch (the same output): a counter
     /// per row (zeroed), and the blocks of a row to select as one segment ([`IDX_SOLO`]). None: the three launches.
     pub fn set_idx_fuse(&mut self, f: Option<(DeviceBuffer<u32>, u32)>) -> Result<()> {
         if let Some((c, solo)) = &f {
@@ -243,7 +243,7 @@ impl Qwen4Rows {
         Ok(())
     }
 
-    /// `ASTRAL_Q4_GDN_FUSE=1`: [`Qwen4Rows::conv_silu`] and `astral_qw_gdn_prep` of its output in one launch, the same bits. The conv state
+    /// [`Qwen4Rows::conv_silu`] and `astral_qw_gdn_prep` of its output in one launch, the same bits. The conv state
     /// after the kept rows is left to [`Qwen4Rows::gdn_recur`].
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv_prep<D: Dev<f32>>(
@@ -537,7 +537,7 @@ impl Qwen4Rows {
         need("v scales", kv.vs.len, rows)
     }
 
-    /// [`crate::qwen4::Qwen4Ops::attn_sparse8`] with a rows table. `fuse` (`ASTRAL_Q4_ATTN_FUSE=1`: the rows' gates, a counter per head and row,
+    /// [`crate::qwen4::Qwen4Ops::attn_sparse8`] with a rows table. `fuse` (the rows' gates, a counter per head and row,
     /// 0 between launches): the splits, their merge and `x *= sigmoid(gate)` in one launch, the same bits.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_sparse8(
@@ -624,14 +624,13 @@ pub struct DraftRows {
     select: Function,
     attn_part: Function,
     attn_merge: Function,
-    /// `ASTRAL_Q4_DRAFT_ATTN_TC=1`: the keys once for all rows and heads, on tensor cores.
+    /// the keys once for all rows and heads, on tensor cores.
     attn_tc: [Function; 2],
     tc: bool,
-    /// `ASTRAL_Q4_DRAFT_FUSE=1`: a convolution with the residual and the norm after it, and a layer's head preparations, in one launch each.
+    /// a convolution with the residual and the norm after it, and a layer's head preparations, in one launch each.
     conv_rms: Function,
     head_prep3: Function,
     topk: [Function; 2],
-    fused: bool,
 }
 
 /// Where [`DraftRows::head_prep`] writes: rows of a buffer, or the rows' positions in a ring of so many rows.
@@ -663,23 +662,13 @@ impl DraftRows {
             conv_rms: f("astral_df2_conv_rms_l")?,
             head_prep3: f("astral_dsp_head_prep3_l")?,
             topk: [f("astral_df2_topk_part_s")?, f("astral_df2_topk_fin_s")?],
-            fused: false,
         })
     }
 
-    /// `ASTRAL_Q4_DRAFT_ATTN_TC=1`: [`DraftRows::attn`] of a whole block of rows on tensor cores (f16 queries, keys, values and weights; the
+    /// [`DraftRows::attn`] of a whole block of rows on tensor cores (f16 queries, keys, values and weights; the
     /// same values but for rounding). Its partials then take [`DraftRows::part_len`].
     pub fn set_tc(&mut self, on: bool) {
         self.tc = on;
-    }
-
-    /// `ASTRAL_Q4_DRAFT_FUSE=1`: proposals take [`DraftRows::conv_rms`], [`DraftRows::head_prep3`] and [`DraftRows::topk`] (bit for bit).
-    pub fn set_fuse(&mut self, on: bool) {
-        self.fused = on;
-    }
-
-    pub fn fuse(&self) -> bool {
-        self.fused
     }
 
     /// Blocks of 64 keys that cover the windows of ROWS_MAX rows in a row.

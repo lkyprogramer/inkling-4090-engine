@@ -316,23 +316,15 @@ pub(super) fn layer_forward(
                 Some(p) => p.join(st)?,
                 None => mm(ops, st, wab, &s.inp, &mut *abuf, t, &s.zero_ids)?,
             }
-            let (a, b) = (abuf.view(0, abuf.len())?, abuf.view(vh, abuf.len() - vh)?);
             match (lz.as_ref(), prepared) {
                 (Some(z), Some((qkv, beta, gg, prev))) => {
                     let tail = StateOff::of(cst, z.base)?;
-                    let kept = if z.gdn_fuse {
-                        z.k.gdn_conv_prep(st, shape, &*qkvz, &prev.qkvz, row, &GdnPrep { conv, ab: &*abuf, neg_a, dt_bias }, (&mut *qkv, &mut *beta, &mut *gg), z.tab, tail, nt)?;
-                        Some((&prev.qkvz, row, tail))
-                    } else {
-                        z.k.conv_silu(st, &*qkvz, &prev.qkvz, row, qkv, z.tab, tail, conv, qkvw as u32, nt)?;
-                        z.k.conv_state(st, &prev.qkvz, row, z.tab, tail, qkvw as u32, z.segs)?;
-                        ops.qw.gdn_prep(st, shape, qkv, &b, &a, 2 * vh, neg_a, dt_bias, beta, gg, nt)?;
-                        None
-                    };
+                    z.k.gdn_conv_prep(st, shape, &*qkvz, &prev.qkvz, row, &GdnPrep { conv, ab: &*abuf, neg_a, dt_bias }, (&mut *qkv, &mut *beta, &mut *gg), z.tab, tail, nt)?;
                     let new = GdnRows { qkv: &*qkv, beta: &*beta, g: &*gg };
-                    z.k.gdn_recur(st, &new, &prev.rows(), qkvw, z.tab, StateOff::of(ssm, z.base)?, &mut s.core, g.key_heads, g.value_heads, nt, z.segs, kept)?;
+                    z.k.gdn_recur(st, &new, &prev.rows(), qkvw, z.tab, StateOff::of(ssm, z.base)?, &mut s.core, g.key_heads, g.value_heads, nt, z.segs, Some((&prev.qkvz, row, tail)))?;
                 }
                 _ => {
+                    let (a, b) = (abuf.view(0, abuf.len())?, abuf.view(vh, abuf.len() - vh)?);
                     ops.qw.conv_silu(st, &*qkvz, row, &mut s.qkvc, nt, cst, conv, qkvw as u32)?;
                     ops.qw.gdn(st, shape, &mut s.qkvc, &b, &a, 2 * vh, neg_a, dt_bias, &mut s.beta, &mut s.g, ssm, &mut s.core, nt)?;
                 }
@@ -379,10 +371,7 @@ pub(super) fn layer_forward(
                 if let Some(p) = par {
                     p.join(st)?;
                 }
-                z.k.attn_sparse8(st, &s.q, off, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, z.tab, a, q.compress, nt, z.attn_fuse.map(|c| (&s.gate, c)))?;
-                if z.attn_fuse.is_none() {
-                    ops.q4.mul_sigmoid(st, &mut s.attn, &s.gate, t * (heads * hd) as usize)?;
-                }
+                z.k.attn_sparse8(st, &s.q, off, &mut s.work, &mut s.attn, &s.kept, &s.nkept, kb, z.tab, a, q.compress, nt, Some((&s.gate, z.attn_parts)))?;
                 return mm(ops, st, wo, &s.attn, &mut s.o, t, &s.zero_ids);
             }
             match kv {
@@ -960,8 +949,8 @@ impl Session {
         let Session { w, stream, ops, plan, gdn, qsa, ple_conv, s, capacity, lw, ls, pass, taps, rec, recording, mtp, ahead, lazy, .. } = self;
         // KV-3: a lazy verify's kernels, tables and records (the one it writes, the one before).
         let mut lz = match lazy.as_mut() {
-            Some(Lazy { rows, gdn_fuse, attn_fuse, tab, rec: [a, b], last, run: Some(segs), .. }) => {
-                Some(((&*rows, *gdn_fuse, attn_fuse.as_ref()), &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) }))
+            Some(Lazy { rows, attn_parts, tab, rec: [a, b], last, run: Some(segs), .. }) => {
+                Some(((&*rows, &*attn_parts), &*tab, *segs, if *last == 1 { (a, &*b) } else { (b, &*a) }))
             }
             _ => None,
         };
@@ -1075,14 +1064,13 @@ impl Session {
                 }
                 _ => (None, None),
             };
-            let visit = lz.as_mut().map(|((k, gdn_fuse, attn_fuse), tab, segs, (cur, prev))| {
+            let visit = lz.as_mut().map(|((k, attn_parts), tab, segs, (cur, prev))| {
                 if v.kind == LayerKind::Gdn {
                     gdn_rec += 1;
                 }
                 LazyVisit {
                     k,
-                    gdn_fuse: *gdn_fuse,
-                    attn_fuse: *attn_fuse,
+                    attn_parts,
                     tab,
                     base,
                     segs: *segs,
