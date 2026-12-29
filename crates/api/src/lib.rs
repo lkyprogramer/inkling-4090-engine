@@ -1281,6 +1281,38 @@ fn halted(rx: &mpsc::Receiver<Event>, clock: &OutputClock, mut gone: impl FnMut(
     }
 }
 
+#[derive(serde::Serialize)]
+struct StreamChunk<'a, C: serde::Serialize> {
+    id: &'a str,
+    object: &'a str,
+    created: u64,
+    model: &'a str,
+    choices: [C; 1],
+}
+
+#[derive(serde::Serialize)]
+enum ChatDelta<'a> {
+    #[serde(rename = "content")]
+    Content(&'a str),
+    #[serde(rename = "reasoning_content")]
+    Reasoning(&'a str),
+}
+
+#[derive(serde::Serialize)]
+struct ChatDeltaChoice<'a> {
+    index: u32,
+    delta: ChatDelta<'a>,
+    finish_reason: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct CompletionDeltaChoice<'a> {
+    index: u32,
+    text: &'a str,
+    logprobs: Option<()>,
+    finish_reason: Option<&'static str>,
+}
+
 /// `/v1/completions` (`chat_req = false`) and `/v1/chat/completions`.
 fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, caller: Caller, cors: Option<&str>, started: Instant) -> std::io::Result<RequestOutcome> {
     let t_prompt = std::time::Instant::now();
@@ -1462,13 +1494,14 @@ fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req: bool, call
         if !streaming || text.is_empty() {
             return Ok(());
         }
-        let choice = if chat_req {
-            let delta = if part == Part::Reasoning { json!({ "reasoning_content": text }) } else { json!({ "content": text }) };
-            json!({ "index": 0, "delta": delta, "finish_reason": Value::Null })
+        let res = if chat_req {
+            let delta = if part == Part::Reasoning { ChatDelta::Reasoning(text) } else { ChatDelta::Content(text) };
+            let chunk = StreamChunk { id: &id, object: chunk_object, created, model: &app.model, choices: [ChatDeltaChoice { index: 0, delta, finish_reason: None }] };
+            live.data_json(&chunk)
         } else {
-            json!({ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": Value::Null })
+            let chunk = StreamChunk { id: &id, object: chunk_object, created, model: &app.model, choices: [CompletionDeltaChoice { index: 0, text, logprobs: None, finish_reason: None }] };
+            live.data_json(&chunk)
         };
-        let res = live.data(&json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [choice] }).to_string());
         if res.is_ok() {
             *last_sent = Instant::now();
         }
@@ -4511,5 +4544,128 @@ mod tests {
         post(&qwen_app);
         let super::Proto::Qwen4(q) = &qwen_app.proto else { unreachable!() };
         assert_eq!(q.cache_counts(), (0, 0), "POST /tokenize must not insert into Qwen4Chat caches");
+    }
+
+    #[test]
+    fn sse_delta_structs_match_json_value_wire_bytes() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+
+        let samples = ["hello", "quote \"inside\" and \\ backslash", "line1\nline2\r\n\t\u{0008}\u{000c}", "café 🚀 中文 \u{2028}\u{2029}"];
+        let id = "chatcmpl-123";
+        let created = 1_700_000_000u64;
+        let model = "qwen4-test";
+
+        for text in samples {
+            let chat_content =
+                super::StreamChunk { id, object: "chat.completion.chunk", created, model, choices: [super::ChatDeltaChoice { index: 0, delta: super::ChatDelta::Content(text), finish_reason: None }] };
+            let old_chat_content = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": Value::Null }]
+            })
+            .to_string();
+            let new_chat_content = serde_json::to_string(&chat_content).unwrap();
+            assert_eq!(new_chat_content, old_chat_content);
+            assert!(!new_chat_content.contains("\"reasoning_content\""));
+
+            let chat_reasoning = super::StreamChunk {
+                id,
+                object: "chat.completion.chunk",
+                created,
+                model,
+                choices: [super::ChatDeltaChoice { index: 0, delta: super::ChatDelta::Reasoning(text), finish_reason: None }],
+            };
+            let old_chat_reasoning = json!({
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "delta": { "reasoning_content": text }, "finish_reason": Value::Null }]
+            })
+            .to_string();
+            let new_chat_reasoning = serde_json::to_string(&chat_reasoning).unwrap();
+            assert_eq!(new_chat_reasoning, old_chat_reasoning);
+            assert!(!new_chat_reasoning.contains("\"content\""));
+
+            let cmpl =
+                super::StreamChunk { id: "cmpl-456", object: "text_completion", created, model, choices: [super::CompletionDeltaChoice { index: 0, text, logprobs: None, finish_reason: None }] };
+            let old_cmpl = json!({
+                "id": "cmpl-456",
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "text": text, "logprobs": Value::Null, "finish_reason": Value::Null }]
+            })
+            .to_string();
+            let new_cmpl = serde_json::to_string(&cmpl).unwrap();
+            assert_eq!(new_cmpl, old_cmpl);
+
+            // End-to-end SSE frame check through EventStream::data_json.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(super::Duration::from_secs(2))).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut out = String::new();
+                client.read_to_string(&mut out).unwrap();
+                out
+            });
+            let halt = std::sync::atomic::AtomicBool::new(false);
+            let mut live = super::http::EventStream::new(&mut server, true, None, &halt).unwrap();
+            live.data_json(&chat_content).unwrap();
+            live.data_json(&chat_reasoning).unwrap();
+            live.data_json(&cmpl).unwrap();
+            drop(live);
+            drop(server);
+            let wire = reader.join().unwrap();
+            assert_eq!(wire, format!("data: {old_chat_content}\n\ndata: {old_chat_reasoning}\n\ndata: {old_cmpl}\n\n"));
+        }
+    }
+
+    #[test]
+    fn sse_delta_serialization_bench_10k_frames() {
+        const FRAMES: usize = 10_000;
+        let id = "chatcmpl-bench-0001";
+        let object = "chat.completion.chunk";
+        let created = 1_700_000_000u64;
+        let model = "qwen4-27b";
+        let tokens = ["hello", " \"world\"", "\nnext", " café", " 🚀"];
+
+        let old_start = super::Instant::now();
+        let mut old_bytes = 0usize;
+        for i in 0..FRAMES {
+            let text = tokens[i % tokens.len()];
+            let delta = if i % 4 == 0 { json!({ "reasoning_content": text }) } else { json!({ "content": text }) };
+            let choice = json!({ "index": 0, "delta": delta, "finish_reason": Value::Null });
+            let payload = json!({ "id": id, "object": object, "created": created, "model": model, "choices": [choice] }).to_string();
+            let frame = format!("data: {payload}\n\n");
+            old_bytes += std::hint::black_box(frame.len());
+        }
+        let old_elapsed = old_start.elapsed();
+
+        let mut buf = Vec::with_capacity(512);
+        let init_ptr = buf.as_ptr();
+        let init_cap = buf.capacity();
+        let new_start = super::Instant::now();
+        let mut new_bytes = 0usize;
+        for i in 0..FRAMES {
+            let text = tokens[i % tokens.len()];
+            let delta = if i % 4 == 0 { super::ChatDelta::Reasoning(text) } else { super::ChatDelta::Content(text) };
+            let chunk = super::StreamChunk { id, object, created, model, choices: [super::ChatDeltaChoice { index: 0, delta, finish_reason: None }] };
+            buf.clear();
+            buf.extend_from_slice(b"data: ");
+            serde_json::to_writer(&mut buf, &chunk).unwrap();
+            buf.extend_from_slice(b"\n\n");
+            assert_eq!((buf.as_ptr(), buf.capacity()), (init_ptr, init_cap), "unexpected reallocation at frame {i}");
+            new_bytes += std::hint::black_box(buf.len());
+        }
+        let new_elapsed = new_start.elapsed();
+
+        assert_eq!(new_bytes, old_bytes);
+        eprintln!("SSE delta 10k frames: old={old_elapsed:?} new={new_elapsed:?} speedup={:.2}x (bytes={new_bytes})", old_elapsed.as_secs_f64() / new_elapsed.as_secs_f64().max(1e-9));
+        assert!(new_elapsed < old_elapsed, "expected borrowed struct + reusable buffer ({new_elapsed:?}) to be faster than json!() ({old_elapsed:?})");
     }
 }

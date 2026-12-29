@@ -630,6 +630,29 @@ struct Output<'a> {
     stream: http::EventStream<'a>,
 }
 
+#[derive(serde::Serialize)]
+struct ReasoningTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+    item_id: &'a str,
+    output_index: usize,
+    content_index: u32,
+    delta: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct OutputTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+    item_id: &'a str,
+    output_index: usize,
+    content_index: u32,
+    delta: &'a str,
+    logprobs: [(); 0],
+}
+
 impl Output<'_> {
     /// A response object with `status` and the items so far.
     fn object(&self, status: &str) -> Value {
@@ -653,6 +676,18 @@ impl Output<'_> {
         self.seq += 1;
         self.last = Instant::now();
         if self.stream.event(kind, &Value::Object(ev).to_string()).is_err() {
+            self.gone = true;
+        }
+    }
+
+    /// Sends one pre-typed event (streaming); a failed write marks the client gone.
+    fn emit_json(&mut self, kind: &str, payload: &(impl serde::Serialize + ?Sized)) {
+        if !self.streaming || self.gone {
+            return;
+        }
+        self.seq += 1;
+        self.last = Instant::now();
+        if self.stream.event_json(kind, payload).is_err() {
             self.gone = true;
         }
     }
@@ -686,8 +721,10 @@ impl Output<'_> {
     }
 
     fn reasoning_event(&mut self, delta: &str) {
-        let (id, index) = (self.reasoning.id.clone(), self.reasoning.index);
-        self.emit("response.reasoning_text.delta", json!({ "item_id": id, "output_index": index, "content_index": 0, "delta": delta }));
+        let id = std::mem::take(&mut self.reasoning.id);
+        let ev = ReasoningTextDelta { kind: "response.reasoning_text.delta", sequence_number: self.seq, item_id: &id, output_index: self.reasoning.index, content_index: 0, delta };
+        self.emit_json(ev.kind, &ev);
+        self.reasoning.id = id;
     }
 
     /// Ends the reasoning item (if it started): its text goes back to the client for the next request.
@@ -727,8 +764,10 @@ impl Output<'_> {
     }
 
     fn text_event(&mut self, delta: &str) {
-        let (id, index) = (self.message.id.clone(), self.message.index);
-        self.emit("response.output_text.delta", json!({ "item_id": id, "output_index": index, "content_index": 0, "delta": delta, "logprobs": [] }));
+        let id = std::mem::take(&mut self.message.id);
+        let ev = OutputTextDelta { kind: "response.output_text.delta", sequence_number: self.seq, item_id: &id, output_index: self.message.index, content_index: 0, delta, logprobs: [] };
+        self.emit_json(ev.kind, &ev);
+        self.message.id = id;
     }
 
     fn close_message(&mut self, status: &str) {
@@ -1773,5 +1812,72 @@ mod tests {
         assert_eq!(logged.len(), 2, "{logged:?}");
         assert_eq!((logged[0].path.as_str(), logged[0].status, logged[0].error_code), ("/v1/responses", 503, Some("server_is_overloaded")));
         assert_eq!((logged[1].path.as_str(), logged[1].status, logged[1].error_code), ("/v1/responses", 503, Some("engine_unavailable")));
+    }
+
+    #[test]
+    fn responses_delta_structs_match_legacy_emit_wire_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            out
+        });
+
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        let stream = http::EventStream::new(&mut server, true, None, &halt).unwrap();
+        let mut out = Output {
+            n: "abc_7".into(),
+            streaming: true,
+            seq: 10,
+            last: Instant::now(),
+            gone: false,
+            base: json!({}),
+            items: Vec::new(),
+            reasoning: TextItem { state: ItemState::Open, id: "rs_abc_7".into(), index: 0, text: String::new(), held: String::new() },
+            message: TextItem { state: ItemState::Open, id: "msg_abc_7".into(), index: 1, text: String::new(), held: String::new() },
+            stream,
+        };
+
+        let samples = ["plain text", "quotes \"and\" \\ slashes", "line1\nline2\r\n\t\u{0008}", "café 🚀 中文 \u{2028}"];
+        let mut expected = String::new();
+        let mut seq = 10u64;
+        for delta in samples {
+            out.reasoning_event(delta);
+            assert_eq!(out.reasoning.id, "rs_abc_7");
+            let mut ev = Map::new();
+            ev.insert("type".into(), json!("response.reasoning_text.delta"));
+            ev.insert("sequence_number".into(), json!(seq));
+            if let Value::Object(f) = json!({ "item_id": "rs_abc_7", "output_index": 0, "content_index": 0, "delta": delta }) {
+                ev.extend(f);
+            }
+            expected.push_str(&format!("event: response.reasoning_text.delta\ndata: {}\n\n", Value::Object(ev)));
+            seq += 1;
+
+            out.text_event(delta);
+            assert_eq!(out.message.id, "msg_abc_7");
+            let mut ev = Map::new();
+            ev.insert("type".into(), json!("response.output_text.delta"));
+            ev.insert("sequence_number".into(), json!(seq));
+            if let Value::Object(f) = json!({ "item_id": "msg_abc_7", "output_index": 1, "content_index": 0, "delta": delta, "logprobs": [] }) {
+                ev.extend(f);
+            }
+            expected.push_str(&format!("event: response.output_text.delta\ndata: {}\n\n", Value::Object(ev)));
+            seq += 1;
+        }
+        assert_eq!(out.seq, seq);
+
+        // Once gone (or non-streaming), emit_json is a no-op and does not advance seq.
+        out.gone = true;
+        out.text_event("ignored");
+        assert_eq!(out.seq, seq);
+        assert_eq!(out.message.id, "msg_abc_7");
+
+        drop(out);
+        drop(server);
+        let wire = reader.join().unwrap();
+        assert_eq!(wire, expected);
     }
 }

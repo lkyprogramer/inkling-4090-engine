@@ -33,6 +33,7 @@ dependencies = [
  "astral-gpu",
  "astral-loader",
  "astral-model",
+ "serde",
  "serde_json",
  "tokenizers",
 ]

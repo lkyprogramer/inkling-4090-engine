@@ -457,6 +457,9 @@ fn write_parts(stream: &TcpStream, parts: &[&[u8]], start: Instant, limit: Durat
     })
 }
 
+const SSE_BUF_INIT_CAP: usize = 512;
+const SSE_BUF_MAX_RETAIN: usize = 16 * 1024;
+
 /// Own the socket mode for the whole SSE reply. Polling and writes share the same
 /// nonblocking socket, so a small frame takes one write and no socket option changes.
 pub(crate) struct EventStream<'a> {
@@ -465,6 +468,7 @@ pub(crate) struct EventStream<'a> {
     timeout: Duration,
     pub(crate) clock: crate::OutputClock,
     pub(crate) halt: &'a std::sync::atomic::AtomicBool,
+    buf: Vec<u8>,
 }
 
 impl<'a> EventStream<'a> {
@@ -473,7 +477,8 @@ impl<'a> EventStream<'a> {
         if streaming {
             raw.set_nonblocking(true)?;
         }
-        Ok(Self { raw, streaming, timeout, clock: crate::OutputClock { first: None, limit }, halt })
+        let buf = if streaming { Vec::with_capacity(SSE_BUF_INIT_CAP) } else { Vec::new() };
+        Ok(Self { raw, streaming, timeout, clock: crate::OutputClock { first: None, limit }, halt, buf })
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
@@ -481,12 +486,59 @@ impl<'a> EventStream<'a> {
         write_event(self.raw, data, self.timeout, &self.clock, self.halt)
     }
 
+    fn maybe_shrink_buf(&mut self) {
+        if self.buf.capacity() > SSE_BUF_MAX_RETAIN {
+            self.buf = Vec::with_capacity(SSE_BUF_INIT_CAP);
+        }
+    }
+
+    fn write_buf(&mut self) -> io::Result<()> {
+        debug_assert!(self.streaming);
+        let res = write_event(self.raw, &self.buf, self.timeout, &self.clock, self.halt);
+        self.maybe_shrink_buf();
+        res
+    }
+
     pub(crate) fn data(&mut self, data: &str) -> io::Result<()> {
-        self.write(format!("data: {data}\n\n").as_bytes())
+        self.buf.clear();
+        self.buf.extend_from_slice(b"data: ");
+        self.buf.extend_from_slice(data.as_bytes());
+        self.buf.extend_from_slice(b"\n\n");
+        self.write_buf()
+    }
+
+    pub(crate) fn data_json(&mut self, value: &(impl serde::Serialize + ?Sized)) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.extend_from_slice(b"data: ");
+        if let Err(e) = serde_json::to_writer(&mut self.buf, value) {
+            self.maybe_shrink_buf();
+            return Err(io::Error::other(e));
+        }
+        self.buf.extend_from_slice(b"\n\n");
+        self.write_buf()
     }
 
     pub(crate) fn event(&mut self, event: &str, data: &str) -> io::Result<()> {
-        self.write(format!("event: {event}\ndata: {data}\n\n").as_bytes())
+        self.buf.clear();
+        self.buf.extend_from_slice(b"event: ");
+        self.buf.extend_from_slice(event.as_bytes());
+        self.buf.extend_from_slice(b"\ndata: ");
+        self.buf.extend_from_slice(data.as_bytes());
+        self.buf.extend_from_slice(b"\n\n");
+        self.write_buf()
+    }
+
+    pub(crate) fn event_json(&mut self, event: &str, value: &(impl serde::Serialize + ?Sized)) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.extend_from_slice(b"event: ");
+        self.buf.extend_from_slice(event.as_bytes());
+        self.buf.extend_from_slice(b"\ndata: ");
+        if let Err(e) = serde_json::to_writer(&mut self.buf, value) {
+            self.maybe_shrink_buf();
+            return Err(io::Error::other(e));
+        }
+        self.buf.extend_from_slice(b"\n\n");
+        self.write_buf()
     }
 
     pub(crate) fn keepalive(&mut self) -> io::Result<()> {
@@ -1357,5 +1409,99 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
         assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
         assert!(body.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn event_stream_json_matches_string_wire_format_and_reuses_buffer() {
+        #[derive(serde::Serialize)]
+        struct Payload<'a> {
+            id: &'a str,
+            text: &'a str,
+            n: u64,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).unwrap();
+            out
+        });
+
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        let mut live = EventStream::new(&mut server, true, None, &halt).unwrap();
+        assert!(live.buf.capacity() >= SSE_BUF_INIT_CAP);
+        let ptr = live.buf.as_ptr();
+        let cap = live.buf.capacity();
+
+        let text = "quote \"here\" \\ slash\nline2\r\t\u{0008} café 🚀 中文";
+        let payload = Payload { id: "id-1", text, n: 42 };
+        let expected_json = serde_json::json!({ "id": "id-1", "text": text, "n": 42 }).to_string();
+
+        live.data_json(&payload).unwrap();
+        assert_eq!((live.buf.as_ptr(), live.buf.capacity()), (ptr, cap), "data_json must reuse buffer");
+
+        live.event_json("response.output_text.delta", &payload).unwrap();
+        assert_eq!((live.buf.as_ptr(), live.buf.capacity()), (ptr, cap), "event_json must reuse buffer");
+
+        live.data(&expected_json).unwrap();
+        assert_eq!((live.buf.as_ptr(), live.buf.capacity()), (ptr, cap), "data must reuse buffer");
+
+        live.event("response.output_text.delta", &expected_json).unwrap();
+        assert_eq!((live.buf.as_ptr(), live.buf.capacity()), (ptr, cap), "event must reuse buffer");
+
+        drop(live);
+        drop(server);
+        let wire = String::from_utf8(reader.join().unwrap()).unwrap();
+        let expected =
+            format!("data: {expected_json}\n\nevent: response.output_text.delta\ndata: {expected_json}\n\ndata: {expected_json}\n\nevent: response.output_text.delta\ndata: {expected_json}\n\n");
+        assert_eq!(wire, expected);
+    }
+
+    #[test]
+    fn event_stream_shrinks_buffer_after_large_frame_and_maps_serialize_errors() {
+        struct FailingSerialize;
+        impl serde::Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("serialize boom"))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        let non_streaming = EventStream::new(&mut server, false, None, &halt).unwrap();
+        assert_eq!(non_streaming.buf.capacity(), 0, "non-streaming EventStream must not pre-allocate");
+        drop(non_streaming);
+
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).unwrap();
+            out
+        });
+
+        let mut live = EventStream::new(&mut server, true, None, &halt).unwrap();
+        let err = live.data_json(&FailingSerialize).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("serialize boom"), "{err}");
+
+        let err = live.event_json("test.event", &FailingSerialize).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("serialize boom"), "{err}");
+
+        let big = "x".repeat(SSE_BUF_MAX_RETAIN + 1024);
+        live.data(&big).unwrap();
+        assert!(live.buf.capacity() <= SSE_BUF_MAX_RETAIN, "buffer should shrink after oversized frame, got {}", live.buf.capacity());
+        assert_eq!(live.buf.capacity(), SSE_BUF_INIT_CAP);
+
+        drop(live);
+        drop(server);
+        let wire = String::from_utf8(reader.join().unwrap()).unwrap();
+        assert_eq!(wire, format!("data: {big}\n\n"));
     }
 }
