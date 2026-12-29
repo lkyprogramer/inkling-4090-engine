@@ -69,7 +69,7 @@ pub fn inspect_pool(s: &Qwen4Spec, draft: Option<&DraftSpec>, input: &PoolInput)
             "slot": id, "prompt_rows": prompt, "old_rows": old,
             "prompt": layout.mapping(rows[0]), "start": layout.mapping(rows[1]), "restore": layout.mapping(rows[2]),
             "prompt_scale_bytes": if input.fp8 { prompt * s.qsa.kv_heads as usize * 2 * slots.qsa * 4 } else { 0 },
-            "prompt_block_key_bytes": prompt.div_ceil(s.qsa.compress as usize) * s.qsa.index_head_dim as usize * slots.qsa * 4,
+            "prompt_block_key_bytes": prompt.div_ceil(s.qsa.compress as usize) * idx_key_len(s.qsa.index_head_dim as usize)? * slots.qsa * 4,
         }));
     }
     let mut fixed = layout.carving(&layout.shape.fixed(), layout.fixed_blocks)?;

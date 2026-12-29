@@ -188,6 +188,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_Q4_HOST_PARK_TTL", Num(0, ANY)),
     ("ASTRAL_Q4_IDX_FUSE", Flag),
     ("ASTRAL_Q4_IDX_G", Flag),
+    ("ASTRAL_Q4_IDX_K16", Flag),
     ("ASTRAL_Q4_IDX_MMA", Flag),
     ("ASTRAL_Q4_IDX_ROWS", Flag),
     ("ASTRAL_Q4_IQ_DQ", Flag),
@@ -786,6 +787,32 @@ mod tests {
             assert_eq!(problems(&env(&all), None), Vec::<String>::new(), "{p}");
             assert_eq!(problems(&env(&all[p.values.len()..]), Some(p)), Vec::<String>::new(), "{p}");
             assert_eq!(problems(&[], Some(p)).len(), p.given.len() + 1);
+        }
+    }
+
+    /// docs/configuration/qwen4_settings.md has one row for every ASTRAL_Q4_* variable, with the newest preset's value; a fixed one has the
+    /// same value in every preset.
+    #[test]
+    fn the_page_of_qwen4_settings_matches_the_table() {
+        let page = include_str!("../../../docs/configuration/qwen4_settings.md");
+        let (mut role, mut rows) = ("", Vec::new());
+        for l in page.lines() {
+            if let Some(h) = l.strip_prefix("## ") {
+                role = h;
+            } else if let Some(r) = l.strip_prefix("| `") {
+                let c: Vec<&str> = r.split('|').map(|c| c.trim().trim_matches('`')).collect();
+                assert!(c.len() == 4 && !c[2].is_empty(), "{l}");
+                rows.push((format!("ASTRAL_Q4_{}", c[0]), role, c[1]));
+            }
+        }
+        rows.sort();
+        let value = |p: &Preset, n: &str| p.values.iter().find(|v| v.0 == n).map_or("", |v| v.1);
+        let table: Vec<&str> = SETTINGS.iter().map(|s| s.0).filter(|n| n.starts_with("ASTRAL_Q4_")).collect();
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), table);
+        for (n, role, v) in &rows {
+            assert!(["Deploy", "Rollback", "Diagnose", "Fixed"].contains(role), "{n}: {role}");
+            assert_eq!(*v, value(PRESETS.last().unwrap(), n), "{n}");
+            assert!(*role != "Fixed" || PRESETS.iter().all(|p| value(p, n) == *v), "{n} is not fixed");
         }
     }
 

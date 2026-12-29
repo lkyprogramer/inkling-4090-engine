@@ -429,7 +429,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) astral_q4_attn_sparse8_mma_
 // rounded to f16, f32 sums), relu, summed over the heads in order, then divided by sqrt(idim). idim 128. Each thread issues all
 // its loads of a tile before it stores any. grid = (ceil(nbmax / 64), ceil(rows / 64)), 128 threads.
 #define IDXM_LD 136
-__device__ __forceinline__ void idx_score_mma_body(const float* __restrict__ qi, const float* __restrict__ bkeys,
+template <typename KT>
+__device__ __forceinline__ void idx_score_mma_body(const float* __restrict__ qi, const KT* __restrict__ bkeys,
                                                    float* __restrict__ scores, const int* __restrict__ pos_p,
                                                    unsigned ih, unsigned idim, unsigned c, unsigned nbmax,
                                                    unsigned t0, unsigned rows, unsigned first_score) {
@@ -443,7 +444,19 @@ __device__ __forceinline__ void idx_score_mma_body(const float* __restrict__ qi,
     if (!idx_score_suffix(p0, first_score, r0, rn)) return;
     // The tile's last row sees the most blocks.
     if (b0 >= min((p0 + r0 + rn) / c, nbmax)) return;
-    {
+    if constexpr (sizeof(KT) == 2) {   // f16 keys go to shared memory as they are
+        uint2 v[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            v[i] = b0 + key < nbmax ? *reinterpret_cast<const uint2*>(bkeys + (u64)(b0 + key) * 128u + c4 * 4u) : make_uint2(0u, 0u);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 16u; ++i) {
+            const unsigned idx = threadIdx.x + 128u * i, key = idx >> 5, c4 = idx & 31u;
+            *reinterpret_cast<uint2*>(ksm + key * IDXM_LD + c4 * 4u) = v[i];
+        }
+    } else {
         float4 v[16];
 #pragma unroll
         for (unsigned i = 0; i < 16u; ++i) {
@@ -512,6 +525,12 @@ extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma(const 
     idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, 0u);
 }
 extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma_keep(const float* __restrict__ qi, const float* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned first_score) { PDL_WAIT();
+    idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, first_score);
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma_h(const float* __restrict__ qi, const __half* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows) { PDL_WAIT();
+    idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, 0u);
+}
+extern "C" __global__ void __launch_bounds__(128) astral_q4_idx_score_mma_h_keep(const float* __restrict__ qi, const __half* __restrict__ bkeys, float* __restrict__ scores, const int* __restrict__ pos_p, unsigned ih, unsigned idim, unsigned c, unsigned nbmax, unsigned t0, unsigned rows, unsigned first_score) { PDL_WAIT();
     idx_score_mma_body(qi, bkeys, scores, pos_p, ih, idim, c, nbmax, t0, rows, first_score);
 }
 

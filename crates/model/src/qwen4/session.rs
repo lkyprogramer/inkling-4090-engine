@@ -6,7 +6,7 @@
 //! prefill fragment planes, `weight_scale_2` as the per-expert matrix scale; gate and up share it,
 //! checked on load), every other matrix stays BF16; the embedding table and the FP8 PLE table stay
 //! in host memory and are read by rows. Every GEMV takes f32 activations and accumulates in f32,
-//! and the QSA K/V cache holds f16 (the indexer's raw and block keys stay f32; the raw keys live in
+//! and the QSA K/V cache holds f16 (the indexer's raw and block keys stay f32, the latter f16 with `ASTRAL_Q4_IDX_K16=1`; the raw keys live in
 //! a ring of one launch plus c - 1 rows and the block scores are computed in query groups under
 //! [`INDEXER_SCORE_BYTES`], so neither grows with capacity x launch size), so this session
 //! differs from the CPU reference ([`super::ref_weights`]) by f32 rounding and the f16 K/V;
@@ -76,7 +76,7 @@ use astral_core::{AstralError, Result};
 use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, PagedRange, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{GdnShape, QwenOps};
-use astral_kernels::qwen4::{sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
+use astral_kernels::qwen4::{idx_key_len, sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
 use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnPrep, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
@@ -862,7 +862,7 @@ impl StateSizes {
             conv: product(&[(g.conv_kernel - 1) as usize, qkvw])?,
             ssm: product(&[g.value_heads as usize, g.value_dim as usize, g.value_dim as usize])?,
             raw: product(&[ring, q.index_head_dim as usize])?,
-            bkeys: product(&[(capacity / q.compress) as usize, q.index_head_dim as usize])?,
+            bkeys: product(&[(capacity / q.compress) as usize, idx_key_len(q.index_head_dim as usize)?])?,
             ple: product(&[hist as usize, s.hidden as usize, s.hc.streams as usize])?.max(1),
         })
     }
