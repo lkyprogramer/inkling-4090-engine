@@ -188,48 +188,77 @@ impl StaticIds {
     }
 }
 
-fn hash_tool_view<H: Hasher>(t: &ToolView<'_>, h: &mut H) {
-    match t {
-        ToolView::AsIs(v) => hash_value(v, h),
-        ToolView::Wrapped(inner) => {
-            5u8.hash(h);
-            2usize.hash(h);
-            "type".hash(h);
-            3u8.hash(h);
-            "function".hash(h);
-            "function".hash(h);
-            hash_value(inner, h);
-        }
+fn hash_canonical_tool<H: Hasher>(t: &CanonicalTool<'_>, h: &mut H) {
+    5u8.hash(h);
+    2usize.hash(h);
+    "type".hash(h);
+    3u8.hash(h);
+    "function".hash(h);
+    "function".hash(h);
+    let inner_len = 1 + usize::from(t.description.is_some()) + usize::from(t.parameters.is_some());
+    5u8.hash(h);
+    inner_len.hash(h);
+    "name".hash(h);
+    3u8.hash(h);
+    t.name.hash(h);
+    if let Some(desc) = t.description {
+        "description".hash(h);
+        3u8.hash(h);
+        desc.hash(h);
+    }
+    if let Some(params) = t.parameters {
+        "parameters".hash(h);
+        hash_value(params, h);
     }
 }
 
-fn tool_view_eq_ordered(view: &ToolView<'_>, cached: &Value) -> bool {
-    match view {
-        ToolView::AsIs(v) => value_eq_ordered(v, cached),
-        ToolView::Wrapped(inner) => {
-            let Some(o) = cached.as_object() else { return false };
-            if o.len() != 2 {
-                return false;
-            }
-            let mut it = o.iter();
-            let Some((k0, v0)) = it.next() else { return false };
-            let Some((k1, v1)) = it.next() else { return false };
-            k0 == "type" && v0.as_str() == Some("function") && k1 == "function" && value_eq_ordered(inner, v1)
+fn canonical_tool_eq_ordered(tool: &CanonicalTool<'_>, cached: &Value) -> bool {
+    let Some(o) = cached.as_object() else { return false };
+    if o.len() != 2 {
+        return false;
+    }
+    let mut it = o.iter();
+    let Some((k0, v0)) = it.next() else { return false };
+    let Some((k1, v1)) = it.next() else { return false };
+    if k0 != "type" || v0.as_str() != Some("function") || k1 != "function" {
+        return false;
+    }
+    let Some(f) = v1.as_object() else { return false };
+    let expected_len = 1 + usize::from(tool.description.is_some()) + usize::from(tool.parameters.is_some());
+    if f.len() != expected_len {
+        return false;
+    }
+    let mut fit = f.iter();
+    let Some((fk0, fv0)) = fit.next() else { return false };
+    if fk0 != "name" || fv0.as_str() != Some(tool.name) {
+        return false;
+    }
+    if let Some(desc) = tool.description {
+        let Some((fk, fv)) = fit.next() else { return false };
+        if fk != "description" || fv.as_str() != Some(desc) {
+            return false;
         }
     }
+    if let Some(params) = tool.parameters {
+        let Some((fk, fv)) = fit.next() else { return false };
+        if fk != "parameters" || !value_eq_ordered(params, fv) {
+            return false;
+        }
+    }
+    true
 }
 
-impl ToolSpec for ToolView<'_> {
+impl ToolSpec for CanonicalTool<'_> {
     fn hash_spec<H: Hasher>(&self, h: &mut H) {
-        hash_tool_view(self, h);
+        hash_canonical_tool(self, h);
     }
 
     fn eq_ordered(&self, cached: &Value) -> bool {
-        tool_view_eq_ordered(self, cached)
+        canonical_tool_eq_ordered(self, cached)
     }
 
     fn to_owned_value(&self) -> Value {
-        ToolView::to_owned_value(self)
+        CanonicalTool::to_owned_value(self)
     }
 }
 
@@ -345,16 +374,23 @@ fn write_py_json(v: &Value, out: &mut String) {
     }
 }
 
-fn py_json_tool(t: &ToolView<'_>) -> String {
+fn py_json_tool(t: &CanonicalTool<'_>) -> String {
     let mut out = String::new();
-    match t {
-        ToolView::AsIs(v) => write_py_json(v, &mut out),
-        ToolView::Wrapped(inner) => {
-            out.push_str("{\"type\": \"function\", \"function\": ");
-            write_py_json(inner, &mut out);
-            out.push('}');
+    out.push_str("{\"type\": \"function\", \"function\": {\"name\": ");
+    if let Ok(escaped) = serde_json::to_string(t.name) {
+        out.push_str(&escaped);
+    }
+    if let Some(desc) = t.description {
+        out.push_str(", \"description\": ");
+        if let Ok(escaped) = serde_json::to_string(desc) {
+            out.push_str(&escaped);
         }
     }
+    if let Some(params) = t.parameters {
+        out.push_str(", \"parameters\": ");
+        write_py_json(params, &mut out);
+    }
+    out.push_str("}}");
     out
 }
 
@@ -739,7 +775,7 @@ impl Qwen4Chat {
         Ok(())
     }
 
-    fn tools_block(&self, out: &mut Vec<u32>, tools: &[ToolView<'_>], salt: u64) -> Result<(), String> {
+    fn tools_block(&self, out: &mut Vec<u32>, tools: &[CanonicalTool<'_>], salt: u64) -> Result<(), String> {
         let tools_cache = self.tools_cache.as_ref().filter(|_| !counting());
         let hash = if let Some(cache) = tools_cache {
             if let Ok(mut c) = cache.lock() {
@@ -867,41 +903,49 @@ fn write_arguments(a: Option<&Value>, body: &mut String) -> Result<(), String> {
     }
 }
 
-enum ToolView<'a> {
-    AsIs(&'a Value),
-    Wrapped(&'a Value),
+struct CanonicalTool<'a> {
+    name: &'a str,
+    description: Option<&'a str>,
+    parameters: Option<&'a Value>,
 }
 
-impl ToolView<'_> {
+impl CanonicalTool<'_> {
     fn to_owned_value(&self) -> Value {
-        match self {
-            ToolView::AsIs(v) => (*v).clone(),
-            ToolView::Wrapped(inner) => json!({ "type": "function", "function": inner }),
-        }
+        crate::error::canonical_function_tool(self.name, self.description, self.parameters)
     }
 }
 
-/// Zero-clone view of Python `_normalize_tools`.
-fn normalize_tools_view(tools: Option<&Value>) -> Result<Vec<ToolView<'_>>, String> {
+/// Zero-clone canonical view of validated function tools (no raw `strict` flags or unsupported tool types).
+fn normalize_tools_view(tools: Option<&Value>) -> Result<Vec<CanonicalTool<'_>>, String> {
     let Some(list) = tools.filter(|t| !t.is_null()) else { return Ok(Vec::new()) };
     let list = list.as_array().ok_or("tools must be a list")?;
     list.iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
+            let param = format!("tools[{i}]");
             let o = t.as_object().ok_or_else(|| format!("unsupported tool spec {t}"))?;
-            Ok(if o.get("type").and_then(Value::as_str) == Some("function") && o.contains_key("function") {
-                ToolView::AsIs(t)
-            } else if let Some(f) = o.get("function") {
-                ToolView::Wrapped(f)
+            let (f, f_param) = if o.contains_key("type") {
+                crate::error::validate_tool_type(o, &param, false).map_err(|e| e.message)?;
+                let fp = format!("{param}.function");
+                let f = o.get("function").and_then(Value::as_object).ok_or_else(|| "a function tool needs a function object".to_string())?;
+                (f, fp)
+            } else if !o.contains_key("function") {
+                (o, param)
             } else {
-                ToolView::Wrapped(t)
-            })
+                return Err("a tool needs a type".into());
+            };
+            crate::error::validate_tool_strict(f, &f_param).map_err(|e| e.message)?;
+            let name = crate::error::validate_tool_name(f, &format!("{f_param}.name")).map_err(|e| e.message)?;
+            let description = f.get("description").and_then(Value::as_str).filter(|d| !d.is_empty());
+            let parameters = f.get("parameters").filter(|v| !v.is_null());
+            Ok(CanonicalTool { name, description, parameters })
         })
         .collect()
 }
 
 /// Python `_normalize_tools` (owned, used by [`Qwen4Chat::parser`]).
 fn normalize_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
-    Ok(normalize_tools_view(tools)?.iter().map(ToolView::to_owned_value).collect())
+    Ok(normalize_tools_view(tools)?.iter().map(CanonicalTool::to_owned_value).collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1932,6 +1976,36 @@ mod tests {
         assert_ne!(ids1, ids2);
         // without_cache must not insert t2 into tools_cache.
         assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn invalid_tools_are_rejected_and_strict_is_not_forwarded() {
+        let chat = toy();
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+        for bad in [
+            json!("not_a_list"),
+            json!([{"type": "web_search"}]),
+            json!([{"type": "function", "function": {"name": "f", "strict": true}}]),
+            json!([{"type": "function", "function": {"name": "f", "strict": 1}}]),
+            json!([{"name": "f", "strict": true}]),
+            json!([{"type": "function", "function": {}}]),
+            json!([{}]),
+        ] {
+            assert!(chat.render(&msgs, Some(&bad), opt).is_err(), "qwen4chat accepted {bad}");
+        }
+
+        let base = json!([{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}]);
+        let want = chat.render(&msgs, Some(&base), opt).unwrap();
+        let decoded = chat.tok.decode(&want, false).unwrap();
+        assert!(!decoded.contains("strict"), "strict leaked into prompt: {decoded}");
+        for strict in [json!(false), Value::Null] {
+            let mut t = base.clone();
+            t[0]["function"]["strict"] = strict;
+            let got = chat.render(&msgs, Some(&t), opt).unwrap();
+            assert_eq!(got, want);
+        }
+        assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().hits, 2);
     }
 
     #[test]

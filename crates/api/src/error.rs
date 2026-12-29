@@ -162,6 +162,130 @@ pub(crate) fn parse_think_budget(body: &Value) -> Result<Option<usize>, ApiErr> 
     Ok(None)
 }
 
+/// The most bytes of tool names and descriptions a request may turn into: a namespace's description counts once for the
+/// namespace and once for each member it is written into.
+pub(crate) const MAX_TOOL_TEXT: usize = 4 << 20;
+
+/// Byte-size accounting for tool names and descriptions across `/v1/chat/completions` and `/v1/responses`.
+#[derive(Default)]
+pub(crate) struct ToolTextBudget(usize);
+
+impl ToolTextBudget {
+    pub(crate) fn tool_text_bytes(o: &Map<String, Value>) -> usize {
+        ["name", "description"].iter().filter_map(|k| o.get(*k).and_then(Value::as_str)).map(str::len).sum()
+    }
+
+    pub(crate) fn spend(&mut self, bytes: usize, param: &str) -> Result<(), ApiErr> {
+        self.0 = self.0.saturating_add(bytes);
+        if self.0 > MAX_TOOL_TEXT {
+            return Err(ApiErr::bad(param, format!("the tools' names and descriptions, a namespace's once per member, exceed {MAX_TOOL_TEXT} bytes")));
+        }
+        Ok(())
+    }
+}
+
+/// Supported tool entry types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolType {
+    Function,
+    Namespace,
+}
+
+/// Validates `tool["type"]`: `"function"` (and `"namespace"` when `allow_namespace` is true) only.
+pub(crate) fn validate_tool_type(tool: &Map<String, Value>, param: &str, allow_namespace: bool) -> Result<ToolType, ApiErr> {
+    match tool.get("type") {
+        Some(Value::String(s)) if s == "function" => Ok(ToolType::Function),
+        Some(Value::String(s)) if allow_namespace && s == "namespace" => Ok(ToolType::Namespace),
+        Some(Value::String(ty)) => {
+            let allowed = if allow_namespace { "function and namespace only" } else { "function only" };
+            Err(ApiErr::unsupported(&format!("{param}.type"), format!("tool type {ty:?} is not supported ({allowed}; disable hosted tools such as web search in the client)")))
+        }
+        None | Some(Value::Null) => Err(ApiErr::bad(&format!("{param}.type"), "a tool needs a type")),
+        Some(v) => Err(ApiErr::bad(&format!("{param}.type"), format!("tool type must be a string, got {v}"))),
+    }
+}
+
+/// Validates a tool's `strict` flag: absent, `null`, or `false` only (`true` returns 400 `unsupported_value`;
+/// non-booleans return 400 `invalid_value`).
+pub(crate) fn validate_tool_strict(tool: &Map<String, Value>, param: &str) -> Result<(), ApiErr> {
+    match tool.get("strict") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(ApiErr::unsupported(&format!("{param}.strict"), "strict tool schemas are not supported")),
+        Some(_) => Err(ApiErr::bad(&format!("{param}.strict"), "strict must be a boolean or null")),
+    }
+}
+
+/// Validates that a tool object has a non-empty string `name`.
+pub(crate) fn validate_tool_name<'a>(o: &'a Map<String, Value>, param: &str) -> Result<&'a str, ApiErr> {
+    match o.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => Ok(name),
+        Some(_) => Err(ApiErr::bad(param, "tool name must not be empty")),
+        None => Err(ApiErr::bad(param, "a tool needs a name")),
+    }
+}
+
+/// Canonical chat function tool definition (`{"type": "function", "function": {...}}`), without `strict` or arbitrary fields.
+pub(crate) fn canonical_function_tool(name: &str, description: Option<&str>, parameters: Option<&Value>) -> Value {
+    let mut f = Map::new();
+    f.insert("name".into(), json!(name));
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        f.insert("description".into(), json!(d));
+    }
+    if let Some(p) = parameters.filter(|v| !v.is_null()) {
+        f.insert("parameters".into(), p.clone());
+    }
+    json!({ "type": "function", "function": f })
+}
+
+/// Validates and normalizes `tools` for direct chat-template calls (accepting canonical wrapped
+/// function tools as well as bare function definitions without `type`/`function`, while rejecting
+/// non-array `tools`, unsupported `type` values, `strict: true`, non-boolean `strict`, and missing names).
+pub(crate) fn normalize_template_tools(tools: Option<&Value>) -> Result<Vec<Value>, ApiErr> {
+    let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let list = list.as_array().ok_or_else(|| ApiErr::bad("tools", "tools must be a list"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for (i, t) in list.iter().enumerate() {
+        let param = format!("tools[{i}]");
+        let o = t.as_object().ok_or_else(|| ApiErr::bad(&param, "a tool must be an object"))?;
+        let (f, f_param) = if o.contains_key("type") {
+            validate_tool_type(o, &param, false)?;
+            let fp = format!("{param}.function");
+            let f = o.get("function").and_then(Value::as_object).ok_or_else(|| ApiErr::bad(&fp, "a function tool needs a function object"))?;
+            (f, fp)
+        } else if !o.contains_key("function") {
+            (o, param)
+        } else {
+            return Err(ApiErr::bad(&format!("{param}.type"), "a tool needs a type"));
+        };
+        validate_tool_strict(f, &f_param)?;
+        let name = validate_tool_name(f, &format!("{f_param}.name"))?;
+        let desc = f.get("description").and_then(Value::as_str);
+        out.push(canonical_function_tool(name, desc, f.get("parameters")));
+    }
+    Ok(out)
+}
+
+/// Validates and normalizes `tools` for `/v1/chat/completions` into canonical function-tool definitions.
+pub(crate) fn validate_and_normalize_chat_tools(tools: Option<&Value>) -> Result<Vec<Value>, ApiErr> {
+    let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let list = list.as_array().ok_or_else(|| ApiErr::bad("tools", "tools must be a list"))?;
+    let mut budget = ToolTextBudget::default();
+    let mut out = Vec::with_capacity(list.len());
+    for (i, t) in list.iter().enumerate() {
+        let param = format!("tools[{i}]");
+        let o = t.as_object().ok_or_else(|| ApiErr::bad(&param, "a tool must be an object"))?;
+        validate_tool_type(o, &param, false)?;
+        let f_param = format!("{param}.function");
+        let f = o.get("function").and_then(Value::as_object).ok_or_else(|| ApiErr::bad(&f_param, "a function tool needs a function object"))?;
+        validate_tool_strict(f, &f_param)?;
+        budget.spend(ToolTextBudget::tool_text_bytes(f), &param)?;
+        let name = validate_tool_name(f, &format!("{f_param}.name"))?;
+        let desc = f.get("description").and_then(Value::as_str);
+        out.push(canonical_function_tool(name, desc, f.get("parameters")));
+    }
+    Ok(out)
+}
+
 /// Rejects unsupported non-default OpenAI parameters on `/v1/chat/completions` and `/v1/completions`
 /// while accepting explicit no-op defaults and benign hint fields (such as `user` and `metadata`).
 pub(crate) fn validate_openai_params(o: &Map<String, Value>, chat_req: bool) -> Result<(), ApiErr> {
@@ -196,6 +320,7 @@ pub(crate) fn validate_openai_params(o: &Map<String, Value>, chat_req: bool) -> 
     validate_parallel_tool_calls(o)?;
     if chat_req {
         validate_tool_choice(o)?;
+        validate_and_normalize_chat_tools(o.get("tools"))?;
     }
     Ok(())
 }
@@ -264,5 +389,63 @@ mod tests {
                 assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some(key)), "{key}={bad}");
             }
         }
+    }
+
+    #[test]
+    fn validate_and_normalize_chat_tools_enforces_contract_and_strips_strict() {
+        assert_eq!(validate_and_normalize_chat_tools(None), Ok(Vec::new()));
+        assert_eq!(validate_and_normalize_chat_tools(Some(&Value::Null)), Ok(Vec::new()));
+        assert_eq!(validate_and_normalize_chat_tools(Some(&json!([]))), Ok(Vec::new()));
+
+        let base = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]);
+        let expected = validate_and_normalize_chat_tools(Some(&base)).unwrap();
+        assert_eq!(expected, base.as_array().unwrap().clone());
+        for strict in [json!(false), Value::Null] {
+            let mut with_strict = base.clone();
+            with_strict[0]["function"]["strict"] = strict;
+            let got = validate_and_normalize_chat_tools(Some(&with_strict)).unwrap();
+            assert_eq!(got, expected);
+            assert!(got[0]["function"].get("strict").is_none());
+        }
+
+        let plain = json!({"type": "function", "function": {"name": "plain"}});
+        for (tools, code, param) in [
+            (json!("not_a_list"), "invalid_value", "tools"),
+            (json!({"type": "function"}), "invalid_value", "tools"),
+            (json!([42]), "invalid_value", "tools[0]"),
+            (json!([{"function": {"name": "f"}}]), "invalid_value", "tools[0].type"),
+            (json!([{"type": null, "function": {"name": "f"}}]), "invalid_value", "tools[0].type"),
+            (json!([{"type": 123, "function": {"name": "f"}}]), "invalid_value", "tools[0].type"),
+            (json!([{"type": "web_search"}]), "unsupported_value", "tools[0].type"),
+            (json!([{"type": "namespace", "name": "ns", "tools": []}]), "unsupported_value", "tools[0].type"),
+            (json!([{"type": "function"}]), "invalid_value", "tools[0].function"),
+            (json!([{"type": "function", "function": "bad"}]), "invalid_value", "tools[0].function"),
+            (json!([{"type": "function", "function": {}}]), "invalid_value", "tools[0].function.name"),
+            (json!([{"type": "function", "function": {"name": ""}}]), "invalid_value", "tools[0].function.name"),
+            (json!([{"type": "function", "function": {"name": 7}}]), "invalid_value", "tools[0].function.name"),
+            (json!([plain, {"type": "function", "function": {"name": "f", "strict": true}}]), "unsupported_value", "tools[1].function.strict"),
+            (json!([{"type": "function", "function": {"name": "f", "strict": "false"}}]), "invalid_value", "tools[0].function.strict"),
+            (json!([{"type": "function", "function": {"name": "f", "strict": 1}}]), "invalid_value", "tools[0].function.strict"),
+        ] {
+            let err = validate_and_normalize_chat_tools(Some(&tools)).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, code, Some(param)), "{tools}");
+            // validate_openai_params enforces the same rules when chat_req = true, and skips tools when chat_req = false.
+            let body = json!({"tools": tools});
+            let o = body.as_object().unwrap();
+            assert_eq!(validate_openai_params(o, true).unwrap_err(), err);
+            assert_eq!(validate_openai_params(o, false), Ok(()));
+        }
+
+        // Byte-size budget matches MAX_TOOL_TEXT.
+        let huge = "d".repeat(MAX_TOOL_TEXT + 1);
+        let err = validate_and_normalize_chat_tools(Some(&json!([{"type": "function", "function": {"name": "f", "description": huge}}]))).unwrap_err();
+        assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("tools[0]")));
     }
 }

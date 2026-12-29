@@ -1080,15 +1080,17 @@ fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> st
     if chat_req || o.contains_key("messages") {
         let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
         error::validate_tool_choice(o)?;
+        let tools = error::validate_and_normalize_chat_tools(o.get("tools"))?;
+        let tools_val = (!tools.is_empty()).then_some(Value::Array(tools));
         return match &app.proto {
             Proto::Qwen4(q) => {
                 let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
-                tokenized(app, "messages", || q.render_anchored_salted(msgs, o.get("tools"), opt, salt))
+                tokenized(app, "messages", || q.render_anchored_salted(msgs, tools_val.as_ref(), opt, salt))
             }
             Proto::Inkling(ic) => {
                 let effort = o.get("reasoning_effort").or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
                 let effort = thinking_alias(body, effort).map_err(|e| ApiErr::bad("enable_thinking", e))?;
-                tokenized(app, "messages", || ic.render_salted(msgs, o.get("tools"), effort.as_ref(), salt)).map(|ids| (ids, Vec::new()))
+                tokenized(app, "messages", || ic.render_salted(msgs, tools_val.as_ref(), effort.as_ref(), salt)).map(|ids| (ids, Vec::new()))
             }
         };
     }
@@ -3095,6 +3097,96 @@ mod tests {
         });
         let (status, events, _) = generated_response(&tok, vec![7], "stop", false, defaults_cmpl);
         assert_eq!(status, "HTTP/1.1 200 OK", "{events:?}");
+    }
+
+    #[test]
+    fn chat_tools_validation_parity_across_models_and_transports() {
+        let make_app = |qwen4: bool| {
+            let (mut app, rx) = test_app();
+            let app_mut = super::Arc::get_mut(&mut app).unwrap();
+            if qwen4 {
+                let q = crate::qwen4chat::toy();
+                app_mut.tok = q.tok.clone();
+                app_mut.proto = super::Proto::Qwen4(Box::new(q));
+            } else {
+                let tok = fixture_tokenizer();
+                let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+                let ic = super::InklingChat::with_specials(tok.clone(), tok.clone(), sp);
+                app_mut.tok = tok;
+                app_mut.proto = super::Proto::Inkling(Box::new(ic));
+            }
+            (app, rx)
+        };
+
+        let plain = json!({"type": "function", "function": {"name": "plain"}});
+        let invalid_cases = [
+            (json!("not_a_list"), "invalid_value", "tools"),
+            (json!([42]), "invalid_value", "tools[0]"),
+            (json!([{"function": {"name": "f"}}]), "invalid_value", "tools[0].type"),
+            (json!([{"type": "web_search"}]), "unsupported_value", "tools[0].type"),
+            (json!([{"type": "function"}]), "invalid_value", "tools[0].function"),
+            (json!([{"type": "function", "function": {}}]), "invalid_value", "tools[0].function.name"),
+            (json!([{"type": "function", "function": {"name": ""}}]), "invalid_value", "tools[0].function.name"),
+            (json!([plain, {"type": "function", "function": {"name": "f", "strict": true}}]), "unsupported_value", "tools[1].function.strict"),
+            (json!([{"type": "function", "function": {"name": "f", "strict": "false"}}]), "invalid_value", "tools[0].function.strict"),
+            (json!([{"type": "function", "function": {"name": "f", "strict": 1}}]), "invalid_value", "tools[0].function.strict"),
+        ];
+
+        for qwen4 in [false, true] {
+            let (app, rx) = make_app(qwen4);
+            for stream in [false, true] {
+                for (tools, code, param) in &invalid_cases {
+                    let body = json!({
+                        "model": "fixture",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "stream": stream,
+                        "tools": tools,
+                    });
+                    let wire = post(&app, "/v1/chat/completions", &body.to_string());
+                    let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+                    let resp: Value = serde_json::from_str(data).unwrap();
+                    assert!(head.starts_with("HTTP/1.1 400 "), "qwen4={qwen4} stream={stream} tools={tools}: {head}");
+                    assert!(head.to_ascii_lowercase().contains("content-type: application/json"), "expected JSON error, not SSE: {head}");
+                    assert_eq!(resp["error"]["code"], *code, "qwen4={qwen4} stream={stream} tools={tools}: {resp}");
+                    assert_eq!(resp["error"]["param"], *param, "qwen4={qwen4} stream={stream} tools={tools}: {resp}");
+                    assert!(rx.try_recv(|_| true).is_none(), "invalid tools must fail before queuing a generation job");
+                }
+            }
+
+            // Valid function tools with omitted strict, strict: false, and strict: null all succeed
+            // and render identical prompt tokens.
+            let base_tool = json!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Look up weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            });
+            let mut prompts = Vec::new();
+            for strict in [None, Some(json!(false)), Some(Value::Null)] {
+                let mut tool = base_tool.clone();
+                if let Some(s) = strict {
+                    tool["function"]["strict"] = s;
+                }
+                let body = json!({
+                    "model": "fixture",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [tool],
+                });
+                let (wire, prompt) = std::thread::scope(|s| {
+                    let running = s.spawn(|| post(&app, "/v1/chat/completions", &body.to_string()));
+                    let job = rx.recv().unwrap();
+                    let prompt = job.prompt.clone();
+                    let _ = job.tx.send(super::Event::Done { finish: "stop", cached: 0 });
+                    (running.join().unwrap(), prompt)
+                });
+                assert!(wire.starts_with("HTTP/1.1 200 OK"), "qwen4={qwen4}: {wire}");
+                prompts.push(prompt);
+            }
+            assert_eq!(prompts[0], prompts[1], "strict: false must match omitted strict on qwen4={qwen4}");
+            assert_eq!(prompts[0], prompts[2], "strict: null must match omitted strict on qwen4={qwen4}");
+        }
     }
 
     #[test]

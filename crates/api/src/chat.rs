@@ -62,13 +62,14 @@ fn effort_text(effort: Option<&Value>) -> Result<String, String> {
 fn format_tool_specs(ts: &[Value]) -> String {
     let mut specs = Vec::with_capacity(ts.len());
     for t in ts {
-        let f = t.get("function").unwrap_or(t);
+        let Some(f) = t.get("function") else { continue };
+        let Some(name) = f.get("name").and_then(Value::as_str) else { continue };
         let mut spec = Map::new();
         spec.insert("description".into(), Value::String(str_of(f, "description").unwrap_or("").into()));
-        spec.insert("name".into(), f.get("name").cloned().unwrap_or(Value::Null));
+        spec.insert("name".into(), Value::String(name.into()));
         let params = f.get("parameters").filter(|p| truthy(Some(p))).cloned().unwrap_or_else(|| Value::Object(Map::new()));
         spec.insert("parameters".into(), params);
-        spec.insert("type".into(), Value::String(str_of(t, "type").unwrap_or("function").into()));
+        spec.insert("type".into(), Value::String("function".into()));
         specs.push(Value::Object(spec));
     }
     // Match the template's tojson(sort_keys=true) for the schema, including nested properties.
@@ -130,12 +131,11 @@ fn push_frame<'a>(segs: &mut Vec<Segment<'a>>, role_tok: &'a str, role_name: Opt
 
 fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<Segment<'a>>, String> {
     let msgs = messages.as_array().ok_or("messages must be an array")?;
+    let ts = crate::error::normalize_template_tools(tools).map_err(|e| e.message)?;
     let mut segs = Vec::new();
-    if let Some(Value::Array(ts)) = tools
-        && !ts.is_empty()
-    {
+    if !ts.is_empty() {
         segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}").into()));
-        segs.push(Segment::Data(format_tool_specs(ts).into()));
+        segs.push(Segment::Data(format_tool_specs(&ts).into()));
         segs.push(Segment::Scaffolding(END_MESSAGE.into()));
     }
     let mut effort_done = false;
@@ -491,11 +491,10 @@ impl InklingChat {
         let least = messages.as_array().map_or(0, |ms| ms.iter().map(parts).sum());
         self.cap.check(least, 0, counting)?;
         let msgs = messages.as_array().ok_or("messages must be an array")?;
+        let ts = crate::error::normalize_template_tools(tools).map_err(|e| e.message)?;
         let mut out = Vec::new();
-        if let Some(Value::Array(ts)) = tools
-            && !ts.is_empty()
-        {
-            self.tools_block(&mut out, ts, counting, salt)?;
+        if !ts.is_empty() {
+            self.tools_block(&mut out, &ts, counting, salt)?;
         }
         let mut effort_done = false;
         // The function of the last call with each id so far.
@@ -861,6 +860,33 @@ mod tests {
                 assert_eq!(actual, expected_ids);
                 assert_eq!(actual.len(), 184);
             }
+        }
+    }
+
+    #[test]
+    fn invalid_tools_are_rejected_and_strict_is_not_forwarded() {
+        let chat = toy();
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+        for bad in [
+            json!("not_a_list"),
+            json!([{"type": "web_search"}]),
+            json!([{"type": "function", "function": {"name": "f", "strict": true}}]),
+            json!([{"type": "function", "function": {"name": "f", "strict": "false"}}]),
+            json!([{"type": "function", "function": {}}]),
+        ] {
+            assert!(render(&msgs, Some(&bad), None).is_err(), "render accepted {bad}");
+            assert!(chat.render(&msgs, Some(&bad), None).is_err(), "chat.render accepted {bad}");
+        }
+
+        let base = json!([{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}]);
+        let want_text = render(&msgs, Some(&base), None).unwrap();
+        let want_ids = chat.render(&msgs, Some(&base), None).unwrap();
+        assert!(!want_text.contains("strict"));
+        for strict in [json!(false), Value::Null] {
+            let mut t = base.clone();
+            t[0]["function"]["strict"] = strict;
+            assert_eq!(render(&msgs, Some(&t), None).unwrap(), want_text);
+            assert_eq!(chat.render(&msgs, Some(&t), None).unwrap(), want_ids);
         }
     }
 

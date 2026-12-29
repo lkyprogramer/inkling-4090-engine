@@ -23,7 +23,10 @@
 
 use crate::chat::Part;
 use crate::engine::{Event, Job};
-use crate::error::{opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, ApiErr, HINTS};
+use crate::error::{
+    canonical_function_tool, opt_bool, parse_sampling, parse_think_budget, parse_top_k, validate_model, validate_parallel_tool_calls, validate_tool_choice, validate_tool_name, validate_tool_strict,
+    validate_tool_type, ApiErr, ToolTextBudget, ToolType, HINTS,
+};
 use crate::http;
 use crate::qwen4chat::{Options, Qwen4Parser};
 use crate::{tokenized, App, Body, CancelOnDrop, Proto, CLIENT_CHECK};
@@ -61,9 +64,6 @@ pub(crate) fn release_sampling<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> (
 
 /// The longest tool or namespace name, in bytes: a namespace's name is part of every member's.
 const MAX_TOOL_NAME: usize = 128;
-/// The most bytes of tool names and descriptions a request may turn into: a namespace's description counts once for the
-/// namespace and once for each member it is written into.
-const MAX_TOOL_TEXT: usize = 4 << 20;
 
 /// The namespace whose members keep their bare names (Codex's default).
 const DEFAULT_NAMESPACE: &str = "functions";
@@ -312,19 +312,14 @@ impl Request {
 
 /// A chat tool definition of a Responses function tool, named `name` for the model.
 fn chat_function(t: &Map<String, Value>, name: &str, prefix: Option<&str>) -> Value {
-    let mut f = Map::new();
-    f.insert("name".into(), json!(name));
     let desc = t.get("description").and_then(Value::as_str).filter(|d| !d.is_empty());
-    match (prefix, desc) {
-        (Some(p), Some(d)) => f.insert("description".into(), json!(format!("{p}\n\n{d}"))),
-        (Some(p), None) => f.insert("description".into(), json!(p)),
-        (None, Some(d)) => f.insert("description".into(), json!(d)),
+    let merged = match (prefix, desc) {
+        (Some(p), Some(d)) => Some(format!("{p}\n\n{d}")),
+        (Some(p), None) => Some(p.to_string()),
+        (None, Some(d)) => Some(d.to_string()),
         (None, None) => None,
     };
-    if let Some(p) = t.get("parameters").filter(|v| !v.is_null()) {
-        f.insert("parameters".into(), p.clone());
-    }
-    json!({ "type": "function", "function": f })
+    canonical_function_tool(name, merged.as_deref(), t.get("parameters"))
 }
 
 /// The request's tools as the response object repeats them: only the fields this server reads. Everything here is in the prompt or
@@ -354,65 +349,41 @@ fn echo_tools(tools: Option<&Value>) -> Value {
 
 /// Responses tools to chat tools: functions, and the function members of namespaces.
 fn convert_tools(tools: Option<&Value>) -> Result<(Vec<Value>, Names), ApiErr> {
-    fn check_strict(tool: &Map<String, Value>, param: &str) -> Result<(), ApiErr> {
-        match tool.get("strict") {
-            None | Some(Value::Null | Value::Bool(false)) => Ok(()),
-            Some(Value::Bool(true)) => Err(ApiErr::unsupported(&format!("{param}.strict"), "strict tool schemas are not supported")),
-            Some(_) => Err(ApiErr::bad(&format!("{param}.strict"), "strict must be a boolean or null")),
-        }
-    }
-
     let mut names = Names::default();
     let mut out = Vec::new();
     let Some(list) = tools.filter(|v| !v.is_null()) else { return Ok((out, names)) };
     let list = list.as_array().ok_or_else(|| ApiErr::bad("tools", "tools must be a list"))?;
     // Counted before anything is copied: a namespace's description goes into each of its members.
-    let mut text = 0usize;
-    let mut spend = |bytes: usize, param: &str| {
-        text = text.saturating_add(bytes);
-        if text > MAX_TOOL_TEXT {
-            return Err(ApiErr::bad(param, format!("the tools' names and descriptions, a namespace's once per member, exceed {MAX_TOOL_TEXT} bytes")));
-        }
-        Ok(())
-    };
-    let size = |o: &Map<String, Value>| ["name", "description"].iter().filter_map(|k| o.get(*k).and_then(Value::as_str)).map(str::len).sum::<usize>();
+    let mut budget = ToolTextBudget::default();
     for (i, t) in list.iter().enumerate() {
         let param = format!("tools[{i}]");
         let o = t.as_object().ok_or_else(|| ApiErr::bad(&param, "a tool must be an object"))?;
-        let name = |o: &Map<String, Value>, p: &str| o.get("name").and_then(Value::as_str).map(str::to_string).ok_or_else(|| ApiErr::bad(p, "a tool needs a name"));
-        match o.get("type").and_then(Value::as_str) {
-            Some("function") => {
-                check_strict(o, &param)?;
-                spend(size(o), &param)?;
-                let n = name(o, &param)?;
-                let m = names.add(None, &n, &param)?;
+        match validate_tool_type(o, &param, true)? {
+            ToolType::Function => {
+                validate_tool_strict(o, &param)?;
+                budget.spend(ToolTextBudget::tool_text_bytes(o), &param)?;
+                let n = validate_tool_name(o, &param)?;
+                let m = names.add(None, n, &param)?;
                 out.push(chat_function(o, &m, None));
             }
-            Some("namespace") => {
-                spend(size(o), &param)?;
-                let ns = name(o, &param)?;
+            ToolType::Namespace => {
+                budget.spend(ToolTextBudget::tool_text_bytes(o), &param)?;
+                let ns = validate_tool_name(o, &param)?;
                 let members = o.get("tools").and_then(Value::as_array).ok_or_else(|| ApiErr::bad(&param, "a namespace needs a tools list"))?;
-                let prefix = o.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty() && Names::namespace(Some(&ns)).is_some());
+                let prefix = o.get("description").and_then(Value::as_str).filter(|d| !d.trim().is_empty() && Names::namespace(Some(ns)).is_some());
                 for (j, mt) in members.iter().enumerate() {
                     let mp = format!("{param}.tools[{j}]");
                     let mo = mt.as_object().ok_or_else(|| ApiErr::bad(&mp, "a tool must be an object"))?;
                     if mo.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "function") {
                         return Err(ApiErr::unsupported(&mp, format!("namespace member type {} is not supported (function only)", mo["type"])));
                     }
-                    check_strict(mo, &mp)?;
-                    spend(size(mo) + prefix.map_or(0, str::len), &mp)?;
-                    let n = name(mo, &mp)?;
-                    let m = names.add(Some(&ns), &n, &mp)?;
+                    validate_tool_strict(mo, &mp)?;
+                    budget.spend(ToolTextBudget::tool_text_bytes(mo) + prefix.map_or(0, str::len), &mp)?;
+                    let n = validate_tool_name(mo, &mp)?;
+                    let m = names.add(Some(ns), n, &mp)?;
                     out.push(chat_function(mo, &m, prefix));
                 }
             }
-            Some(ty) => {
-                return Err(ApiErr::unsupported(
-                    &format!("{param}.type"),
-                    format!("tool type {ty:?} is not supported (function and namespace only; disable hosted tools such as web search in the client)"),
-                ))
-            }
-            None => return Err(ApiErr::bad(&format!("{param}.type"), "a tool needs a type")),
         }
     }
     Ok((out, names))
