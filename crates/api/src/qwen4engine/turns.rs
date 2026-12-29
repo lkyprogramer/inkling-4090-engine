@@ -71,7 +71,7 @@ impl Turns {
     /// The indices in `t` whose own time a turn of `i` counts to: its own and, for a prefill, that of the prefills of its class waiting
     /// behind it. They could not have run, so they save up no time: once this one decoded, they would take every turn until they had
     /// used as much, and its client would wait out the whole of the next prefill after its first token.
-    fn billed(t: &[Turn], i: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn billed(t: &[Turn], i: usize) -> impl Iterator<Item = usize> + '_ {
         (0..t.len()).filter(move |&k| k == i || (t[i].prefill.is_some() && t[k].prefill.is_some() && t[k].class == t[i].class))
     }
 
