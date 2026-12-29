@@ -341,7 +341,7 @@ pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
     let engine = Engine::start(cfg.engine.clone())?;
     ic.cap = Cap::new(&ic.tok, engine.capacity as usize);
-    let what = if engine.draft { format!("DSpark draft, k = {}", engine.k) } else { "no draft".into() };
+    let what = if engine.draft { format!("draft k = {}", engine.k) } else { "no draft".into() };
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
     let app = App {
         engine,

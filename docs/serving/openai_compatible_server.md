@@ -12,8 +12,8 @@ astral serve <model> [options]
 
 | Option | Default | Description |
 |---|---|---|
-| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and DSpark draft. Required when `<model>` is a GGUF file |
-| `--draft <dir>` | checkpoint dir | Override DSpark draft directory |
+| `--checkpoint <dir>` | `<model>` | Native checkpoint directory: tokenizer, configuration and default DSpark draft. Required when `<model>` is a GGUF file |
+| `--draft <dir>` | checkpoint dir | Override draft directory (auto-detects DSpark and DFlash2 checkpoints) |
 | `--draft-alt <dir>` | none | Alternate draft directory for long contexts |
 | `--alt-from <n>` | `4096` | Context length threshold (prompt tokens) to switch to `--draft-alt` (requires `--draft-alt`) |
 | `--no-draft` | off | Serve without speculative decoding |
