@@ -192,7 +192,8 @@ impl GemvMatrix {
         if n == 0 || !k.is_multiple_of(64) {
             return Err(invalid(format!("gemv nvfp4 tc matrix: n {n} k {k} (k a positive multiple of 64)")));
         }
-        let (tq, ts) = astral_quant::nvfp4_head_tiles(qs, aux, n as usize, k as usize)?;
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let (tq, ts) = astral_quant::nvfp4_head_tiles_parallel(qs, aux, n as usize, k as usize, threads)?;
         Ok(Self {
             ty: GemvType::Nvfp4,
             n,

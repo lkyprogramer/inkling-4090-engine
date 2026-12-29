@@ -1130,40 +1130,147 @@ pub fn quantize_bf16_nvfp4(b: &[u8], n: usize, k: usize, threads: usize) -> Resu
     Ok(Nvfp4Planes { qs, aux, mat_scale: s2 })
 }
 
+/// Row-indexed variant of [`quantize_bf16_nvfp4`]: quantises the rows `rows` directly from a BF16 matrix
+/// `[total_rows][k]` (little-endian bytes, `k % 16 == 0`) into [`Nvfp4Planes`] across up to `threads` workers,
+/// computing `mat_scale` from the selected rows' largest magnitude. Output bytes and `mat_scale` match
+/// gathering `rows` and calling [`quantize_bf16_nvfp4`] bit for bit and do not depend on `threads`.
+pub fn quantize_bf16_nvfp4_rows(b: &[u8], total_rows: usize, k: usize, rows: &[u32], threads: usize) -> Result<Nvfp4Planes> {
+    if !k.is_multiple_of(16) || total_rows.checked_mul(k).and_then(|v| v.checked_mul(2)) != Some(b.len()) {
+        return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: {} bytes for [{total_rows}][{k}]", b.len())));
+    }
+    if let Some((i, &row)) = rows.iter().enumerate().find(|&(_, &row)| (row as usize) >= total_rows) {
+        return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: row index {row} at position {i} out of bounds for {total_rows} rows")));
+    }
+    let n = rows.len();
+    if n == 0 || k == 0 {
+        return Ok(Nvfp4Planes { qs: Vec::new(), aux: Vec::new(), mat_scale: 1.0 });
+    }
+    let (row_bytes, qs_row, aux_row) = (k * 2, k / 2, k / 16);
+    let qs_len = n.checked_mul(qs_row).ok_or_else(|| AstralError::Invalid(format!("bf16 nvfp4 quantise: plane size overflows for [{n}][{k}]")))?;
+    let aux_len = n.checked_mul(aux_row).ok_or_else(|| AstralError::Invalid(format!("bf16 nvfp4 quantise: scale plane size overflows for [{n}][{k}]")))?;
+    let chunk_rows = n.div_ceil(threads.clamp(1, 64)).max(1);
+    let lost = || AstralError::Invalid("bf16 nvfp4 quantise: a worker panicked".into());
+    let amax_rows = |row_ids: &[u32]| -> u16 {
+        row_ids.iter().fold(0u16, |m, &row| {
+            let off = (row as usize) * row_bytes;
+            m.max(amax_bf16_bits(&b[off..off + row_bytes]))
+        })
+    };
+    let max_bits = if chunk_rows >= n {
+        amax_rows(rows)
+    } else {
+        std::thread::scope(|s| {
+            let hs: Vec<_> = rows.chunks(chunk_rows).map(|chunk| s.spawn(move || amax_rows(chunk))).collect();
+            hs.into_iter().try_fold(0u16, |m, h| h.join().map(|v| m.max(v)).map_err(|_| lost()))
+        })?
+    };
+    let amax = bf16_to_f32(max_bits);
+    if !amax.is_finite() {
+        return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: largest magnitude {amax}")));
+    }
+    let s2 = modelopt_nvfp4_scale2(amax);
+    let mut qs = vec![0u8; qs_len];
+    let mut aux = vec![0u8; aux_len];
+    let quant_rows = |row_ids: &[u32], qs_chunk: &mut [u8], aux_chunk: &mut [u8]| {
+        for ((&row, qs_dst), aux_dst) in row_ids.iter().zip(qs_chunk.chunks_exact_mut(qs_row)).zip(aux_chunk.chunks_exact_mut(aux_row)) {
+            let off = (row as usize) * row_bytes;
+            quantize_bf16_rows(&b[off..off + row_bytes], qs_dst, aux_dst, s2);
+        }
+    };
+    if chunk_rows >= n {
+        quant_rows(rows, &mut qs, &mut aux);
+    } else {
+        std::thread::scope(|s| -> Result<()> {
+            let hs: Vec<_> = rows
+                .chunks(chunk_rows)
+                .zip(qs.chunks_mut(chunk_rows * qs_row))
+                .zip(aux.chunks_mut(chunk_rows * aux_row))
+                .map(|((row_chunk, qs_chunk), aux_chunk)| s.spawn(move || quant_rows(row_chunk, qs_chunk, aux_chunk)))
+                .collect();
+            for h in hs {
+                h.join().map_err(|_| lost())?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(Nvfp4Planes { qs, aux, mat_scale: s2 })
+}
+
 /// L1 (v3.0.427): [`Nvfp4Planes`] `qs` / `aux` of `[n][k]` (k % 64 == 0) in the order of gemv.cu `astral_gemv_nvfp4_tc`: per
 /// 16-row tile (rows past n zero) and 64-value group (four 16-value blocks), lane (g = lane / 4, t4 = lane % 4) holds 16
 /// bytes, per block bytes 2 t4 and 2 t4 + 1 of row g, then of row g + 8 (an NVFP4 byte j holds values j and j + 8, so these
 /// are the mma.m16n8k16 A fragment's k = 2 t4, 2 t4 + 1, 2 t4 + 8 and 2 t4 + 9); the scales as the group's four block bytes
 /// per row of the tile. Returns (values, scales) of n.div_ceil(16) * 16 * k / 2 and n.div_ceil(16) * 16 * k / 16 bytes.
 pub fn nvfp4_head_tiles(qs: &[u8], aux: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    if !k.is_multiple_of(64) || qs.len() != n * k / 2 || aux.len() != n * k / 16 {
+    nvfp4_head_tiles_parallel(qs, aux, n, k, 1)
+}
+
+/// Parallel version of [`nvfp4_head_tiles`] partitioning `n.div_ceil(16)` 16-row tiles across up to `threads`
+/// workers. Output bytes do not depend on `threads`.
+pub fn nvfp4_head_tiles_parallel(qs: &[u8], aux: &[u8], n: usize, k: usize, threads: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !k.is_multiple_of(64) || n.checked_mul(k / 2) != Some(qs.len()) || n.checked_mul(k / 16) != Some(aux.len()) {
         return Err(AstralError::Invalid(format!("nvfp4 head tiles: n {n} k {k}: {} value / {} scale bytes", qs.len(), aux.len())));
     }
     let (mtn, kgn, rb, kb) = (n.div_ceil(16), k / 64, k / 2, k / 16);
-    let (mut tq, mut ts) = (vec![0u8; mtn * 16 * rb], vec![0u8; mtn * 16 * kb]);
-    for mt in 0..mtn {
-        for kg in 0..kgn {
-            let tile = mt * kgn + kg;
-            for lane in 0..32 {
-                let (g, t4) = (lane / 4, lane % 4);
-                for blk in 0..4 {
-                    for (h, r) in [mt * 16 + g, mt * 16 + g + 8].into_iter().enumerate() {
-                        if r < n {
-                            let (src, dst) = (r * rb + (kg * 4 + blk) * 8 + 2 * t4, (tile * 32 + lane) * 16 + blk * 4 + 2 * h);
-                            tq[dst..dst + 2].copy_from_slice(&qs[src..src + 2]);
+    let tq_tile = 16usize.checked_mul(rb).ok_or_else(|| AstralError::Invalid(format!("nvfp4 head tiles: tile size overflows for n {n} k {k}")))?;
+    let ts_tile = 16usize.checked_mul(kb).ok_or_else(|| AstralError::Invalid(format!("nvfp4 head tiles: scale tile size overflows for n {n} k {k}")))?;
+    let tq_len = mtn.checked_mul(tq_tile).ok_or_else(|| AstralError::Invalid(format!("nvfp4 head tiles: output size overflows for n {n} k {k}")))?;
+    let ts_len = mtn.checked_mul(ts_tile).ok_or_else(|| AstralError::Invalid(format!("nvfp4 head tiles: scale output size overflows for n {n} k {k}")))?;
+    let (mut tq, mut ts) = (vec![0u8; tq_len], vec![0u8; ts_len]);
+    if mtn == 0 || kgn == 0 {
+        return Ok((tq, ts));
+    }
+    let pack_tiles = |mt0: usize, count: usize, tq_chunk: &mut [u8], ts_chunk: &mut [u8]| {
+        for local_mt in 0..count {
+            let mt = mt0 + local_mt;
+            for kg in 0..kgn {
+                let tile = local_mt * kgn + kg;
+                for lane in 0..32 {
+                    let (g, t4) = (lane / 4, lane % 4);
+                    for blk in 0..4 {
+                        for (h, r) in [mt * 16 + g, mt * 16 + g + 8].into_iter().enumerate() {
+                            if r < n {
+                                let (src, dst) = (r * rb + (kg * 4 + blk) * 8 + 2 * t4, (tile * 32 + lane) * 16 + blk * 4 + 2 * h);
+                                tq_chunk[dst..dst + 2].copy_from_slice(&qs[src..src + 2]);
+                            }
                         }
                     }
                 }
-            }
-            for row in 0..16 {
-                let r = mt * 16 + row;
-                if r < n {
-                    let (src, dst) = (r * kb + kg * 4, (tile * 16 + row) * 4);
-                    ts[dst..dst + 4].copy_from_slice(&aux[src..src + 4]);
+                for row in 0..16 {
+                    let r = mt * 16 + row;
+                    if r < n {
+                        let (src, dst) = (r * kb + kg * 4, (tile * 16 + row) * 4);
+                        ts_chunk[dst..dst + 4].copy_from_slice(&aux[src..src + 4]);
+                    }
                 }
             }
         }
+    };
+
+    let workers = threads.clamp(1, 16).min(mtn);
+    if workers == 1 {
+        pack_tiles(0, mtn, &mut tq, &mut ts);
+        return Ok((tq, ts));
     }
+    let chunk_tiles = mtn.div_ceil(workers);
+    let lost = || AstralError::Invalid("nvfp4 head tiles: a worker panicked".into());
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        let mut tq_rest = tq.as_mut_slice();
+        let mut ts_rest = ts.as_mut_slice();
+        for mt0 in (0..mtn).step_by(chunk_tiles) {
+            let count = (mtn - mt0).min(chunk_tiles);
+            let (tq_chunk, qr) = tq_rest.split_at_mut(count * tq_tile);
+            tq_rest = qr;
+            let (ts_chunk, sr) = ts_rest.split_at_mut(count * ts_tile);
+            ts_rest = sr;
+            handles.push(s.spawn(move || pack_tiles(mt0, count, tq_chunk, ts_chunk)));
+        }
+        for h in handles {
+            h.join().map_err(|_| lost())?;
+        }
+        Ok(())
+    })?;
     Ok((tq, ts))
 }
 
@@ -1237,6 +1344,23 @@ mod head_tile_tests {
     }
 
     #[test]
+    fn parallel_tiles_match_serial_and_round_trip() {
+        for (n, k) in [(37usize, 128usize), (1, 64), (16, 64), (17, 192), (113, 128), (0, 64)] {
+            let qs: Vec<u8> = (0..n * k / 2).map(|i| (i * 131 % 251) as u8).collect();
+            let aux: Vec<u8> = (0..n * k / 16).map(|i| (i * 7 % 0x7e) as u8).collect();
+            let (want_tq, want_ts) = nvfp4_head_tiles(&qs, &aux, n, k).unwrap();
+            for threads in [1usize, 4, 7] {
+                let (tq, ts) = nvfp4_head_tiles_parallel(&qs, &aux, n, k, threads).unwrap();
+                assert_eq!((&tq, &ts), (&want_tq, &want_ts), "n={n} k={k} threads={threads}");
+                assert_eq!(nvfp4_head_untile(&tq, &ts, n, k).unwrap(), (qs.clone(), aux.clone()), "untile n={n} k={k} threads={threads}");
+            }
+        }
+        assert!(nvfp4_head_tiles_parallel(&[0u8; 32], &[0u8; 4], 1, 32, 4).is_err());
+        assert!(nvfp4_head_tiles_parallel(&[0u8; 31], &[0u8; 4], 1, 64, 4).is_err());
+        assert!(nvfp4_head_tiles_parallel(&[0u8; 32], &[0u8; 3], 1, 64, 4).is_err());
+    }
+
+    #[test]
     fn bf16_quantise_does_not_depend_on_threads() {
         let (n, k) = (300usize, 64usize);
         let b: Vec<u8> = (0..n * k)
@@ -1247,6 +1371,47 @@ mod head_tile_tests {
             .collect();
         let (a, c) = (quantize_bf16_nvfp4(&b, n, k, 1).unwrap(), quantize_bf16_nvfp4(&b, n, k, 7).unwrap());
         assert_eq!((a.qs, a.aux, a.mat_scale.to_bits()), (c.qs, c.aux, c.mat_scale.to_bits()));
+    }
+
+    #[test]
+    fn bf16_nvfp4_rows_matches_gather_across_threads_and_validates() {
+        let (total_rows, k) = (97usize, 64usize);
+        let b: Vec<u8> = (0..total_rows * k)
+            .flat_map(|i| {
+                let row = i / k;
+                let v = if row == 11 { 0.0f32 } else { ((i * 7919 % 2003) as f32 - 1001.0) * 1e-3 };
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let rows: Vec<u32> = vec![0, 3, 11, 17, 42, 43, 60, 79, 96, 5, 11];
+        let gathered: Vec<u8> = rows.iter().flat_map(|&r| b[r as usize * k * 2..(r as usize + 1) * k * 2].iter().copied()).collect();
+        let want = quantize_bf16_nvfp4(&gathered, rows.len(), k, 1).unwrap();
+        for threads in [1usize, 4, 7] {
+            let got = quantize_bf16_nvfp4_rows(&b, total_rows, k, &rows, threads).unwrap();
+            assert_eq!((got.qs, got.aux, got.mat_scale.to_bits()), (want.qs.clone(), want.aux.clone(), want.mat_scale.to_bits()), "threads={threads}");
+        }
+        let empty = quantize_bf16_nvfp4_rows(&b, total_rows, k, &[], 4).unwrap();
+        assert_eq!((empty.qs.len(), empty.aux.len(), empty.mat_scale), (0, 0, 1.0));
+
+        // Out-of-bounds row index and invalid dimensions.
+        assert!(quantize_bf16_nvfp4_rows(&b, total_rows, k, &[0, total_rows as u32], 4).is_err());
+        assert!(quantize_bf16_nvfp4_rows(&[], 0, k, &[0], 4).is_err());
+        assert!(quantize_bf16_nvfp4_rows(&b, total_rows, 48, &[0], 4).is_err());
+        assert!(quantize_bf16_nvfp4_rows(&b[..b.len() - 2], total_rows, k, &[0], 4).is_err());
+
+        // Non-finite values in selected rows are rejected; unselected rows are ignored.
+        for bad_bits in [0x7f80u16, 0xff80, 0x7fc0] {
+            let mut bad = b.clone();
+            let sel_off = (42 * k + 7) * 2;
+            bad[sel_off..sel_off + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            assert!(quantize_bf16_nvfp4_rows(&bad, total_rows, k, &rows, 4).is_err());
+
+            let mut unsel = b.clone();
+            let unsel_off = (2 * k + 3) * 2;
+            unsel[unsel_off..unsel_off + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            let got = quantize_bf16_nvfp4_rows(&unsel, total_rows, k, &rows, 4).unwrap();
+            assert_eq!((got.qs, got.aux, got.mat_scale.to_bits()), (want.qs.clone(), want.aux.clone(), want.mat_scale.to_bits()));
+        }
     }
 }
 
@@ -1615,6 +1780,34 @@ fn bf16_q8_rows(b: &[u8], k: usize, max: u8) -> Result<usize> {
     Ok(b.len() / row_bytes)
 }
 
+fn quantize_bf16_q8_0_slice(src_chunk: &[u8], qs_chunk: &mut [u8], sc_chunk: &mut [u8], base_block: usize, max: u8) -> Result<()> {
+    let m = f32::from(max);
+    for (local_bi, ((src_blk, qs_blk), sc_blk)) in src_chunk.as_chunks::<64>().0.iter().zip(qs_chunk.as_chunks_mut::<32>().0).zip(sc_chunk.as_chunks_mut::<2>().0).enumerate() {
+        let bi = base_block + local_bi;
+        let mut g = [0f32; 32];
+        let mut amax = 0f32;
+        for (lane, (v, c)) in g.iter_mut().zip(src_blk.as_chunks::<2>().0).enumerate() {
+            let val = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
+            if !val.is_finite() {
+                return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): non-finite input at block {bi}, lane {lane}")));
+            }
+            *v = val;
+            amax = amax.max(val.abs());
+        }
+        let d = amax / m;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let dh = f32_to_f16(d);
+        if dh == 0x7c00 || !id.is_finite() {
+            return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): non-finite scale or inverse at block {bi}")));
+        }
+        *sc_blk = dh.to_le_bytes();
+        for (byte, &v) in qs_blk.iter_mut().zip(&g) {
+            *byte = ((v * id).round().clamp(-m, m) as i8) as u8;
+        }
+    }
+    Ok(())
+}
+
 /// Quantizes BF16 rows `[n][k]` (little-endian bytes, `k > 0`, `k % 32 == 0`) directly into split
 /// Q8_0 planes (`qs`: `[n][k]` int8 values, `sc`: `[n][k / 32]` f16 scales), limiting quantized
 /// values to ±`max` (`1..=127`), across up to `threads` workers. The output planes do not depend on
@@ -1629,38 +1822,9 @@ pub fn quantize_bf16_q8_0_planes_into(b: &[u8], k: usize, max: u8, threads: usiz
         return Ok(());
     }
     let bpr = k / 32;
-    let m = f32::from(max);
-    let quant_chunk = |r0: usize, src_chunk: &[u8], qs_chunk: &mut [u8], sc_chunk: &mut [u8]| -> Result<()> {
-        let base_block = r0 * bpr;
-        for (local_bi, ((src_blk, qs_blk), sc_blk)) in src_chunk.as_chunks::<64>().0.iter().zip(qs_chunk.as_chunks_mut::<32>().0).zip(sc_chunk.as_chunks_mut::<2>().0).enumerate() {
-            let bi = base_block + local_bi;
-            let mut g = [0f32; 32];
-            let mut amax = 0f32;
-            for (lane, (v, c)) in g.iter_mut().zip(src_blk.as_chunks::<2>().0).enumerate() {
-                let val = f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16);
-                if !val.is_finite() {
-                    return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): non-finite input at block {bi}, lane {lane}")));
-                }
-                *v = val;
-                amax = amax.max(val.abs());
-            }
-            let d = amax / m;
-            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-            let dh = f32_to_f16(d);
-            if dh == 0x7c00 || !id.is_finite() {
-                return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): non-finite scale or inverse at block {bi}")));
-            }
-            *sc_blk = dh.to_le_bytes();
-            for (byte, &v) in qs_blk.iter_mut().zip(&g) {
-                *byte = ((v * id).round().clamp(-m, m) as i8) as u8;
-            }
-        }
-        Ok(())
-    };
-
     let workers = threads.clamp(1, 16).min(n);
     if workers == 1 {
-        return quant_chunk(0, b, qs, sc);
+        return quantize_bf16_q8_0_slice(b, qs, sc, 0, max);
     }
     let chunk_rows = n.div_ceil(workers);
     let lost = || AstralError::Invalid("bf16 q8_0 quantise: a worker panicked".into());
@@ -1675,7 +1839,7 @@ pub fn quantize_bf16_q8_0_planes_into(b: &[u8], k: usize, max: u8, threads: usiz
             qs_rest = qr;
             let (sc_chunk, sr) = sc_rest.split_at_mut(count * sc_row);
             sc_rest = sr;
-            handles.push(s.spawn(move || quant_chunk(r0, src_chunk, qs_chunk, sc_chunk)));
+            handles.push(s.spawn(move || quantize_bf16_q8_0_slice(src_chunk, qs_chunk, sc_chunk, r0 * bpr, max)));
         }
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
     });
@@ -1692,6 +1856,73 @@ pub fn quantize_bf16_q8_0_planes(b: &[u8], k: usize, max: u8, threads: usize) ->
     let mut qs = vec![0u8; n * k];
     let mut sc = vec![0u8; n * (k / 16)];
     quantize_bf16_q8_0_planes_into(b, k, max, threads, &mut qs, &mut sc)?;
+    Ok((qs, sc))
+}
+
+/// Row-indexed variant of [`quantize_bf16_q8_0_planes_into`]: quantizes the selected row indices `rows`
+/// directly from the full BF16 slice `b` (`[total_rows][k]`) into split Q8_0 planes `(qs, sc)` across
+/// up to `threads` workers. Output planes match gathering `rows` and calling
+/// [`quantize_bf16_q8_0_planes_into`] bit for bit and do not depend on `threads`.
+pub fn quantize_bf16_q8_0_planes_rows_into(b: &[u8], k: usize, rows: &[u32], max: u8, threads: usize, qs: &mut [u8], sc: &mut [u8]) -> Result<()> {
+    let total_rows = bf16_q8_rows(b, k, max)?;
+    let n = rows.len();
+    let sc_row = k / 16;
+    if n.checked_mul(k) != Some(qs.len()) || n.checked_mul(sc_row) != Some(sc.len()) {
+        return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): plane sizes ({}, {}) do not match [{n}][{k}]", qs.len(), sc.len())));
+    }
+    if let Some((i, &row)) = rows.iter().enumerate().find(|&(_, &row)| (row as usize) >= total_rows) {
+        return Err(AstralError::Invalid(format!("bf16 q8_0 (max {max}): row index {row} at position {i} out of bounds for {total_rows} rows")));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let row_bytes = k * 2;
+    let bpr = k / 32;
+    let quant_rows = |r0: usize, row_ids: &[u32], qs_chunk: &mut [u8], sc_chunk: &mut [u8]| -> Result<()> {
+        for (local_r, ((&src_row, qs_row), sc_row_dst)) in row_ids.iter().zip(qs_chunk.chunks_exact_mut(k)).zip(sc_chunk.chunks_exact_mut(sc_row)).enumerate() {
+            let off = (src_row as usize) * row_bytes;
+            quantize_bf16_q8_0_slice(&b[off..off + row_bytes], qs_row, sc_row_dst, (r0 + local_r) * bpr, max)?;
+        }
+        Ok(())
+    };
+
+    let workers = threads.clamp(1, 16).min(n);
+    if workers == 1 {
+        return quant_rows(0, rows, qs, sc);
+    }
+    let chunk_rows = n.div_ceil(workers);
+    let lost = || AstralError::Invalid("bf16 q8_0 quantise: a worker panicked".into());
+    let results: Vec<Result<()>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut qs_rest = qs;
+        let mut sc_rest = sc;
+        for r0 in (0..n).step_by(chunk_rows) {
+            let count = (n - r0).min(chunk_rows);
+            let row_chunk = &rows[r0..r0 + count];
+            let (qs_chunk, qr) = qs_rest.split_at_mut(count * k);
+            qs_rest = qr;
+            let (sc_chunk, sr) = sc_rest.split_at_mut(count * sc_row);
+            sc_rest = sr;
+            handles.push(s.spawn(move || quant_rows(r0, row_chunk, qs_chunk, sc_chunk)));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+/// Allocates and fills split Q8_0 planes `(qs, sc)` for the selected row indices `rows` directly from
+/// BF16 matrix `b` across up to `threads` workers (see [`quantize_bf16_q8_0_planes_rows_into`]).
+pub fn quantize_bf16_q8_0_planes_rows(b: &[u8], k: usize, rows: &[u32], max: u8, threads: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let _ = bf16_q8_rows(b, k, max)?;
+    let n = rows.len();
+    let qs_len = n.checked_mul(k).ok_or_else(|| AstralError::Invalid(format!("bf16 q8_0 (max {max}): plane size overflows for [{n}][{k}]")))?;
+    let sc_len = n.checked_mul(k / 16).ok_or_else(|| AstralError::Invalid(format!("bf16 q8_0 (max {max}): scale plane size overflows for [{n}][{k}]")))?;
+    let mut qs = vec![0u8; qs_len];
+    let mut sc = vec![0u8; sc_len];
+    quantize_bf16_q8_0_planes_rows_into(b, k, rows, max, threads, &mut qs, &mut sc)?;
     Ok((qs, sc))
 }
 
@@ -1918,6 +2149,62 @@ mod nvfp4_encode_tests {
         assert!(pack_q6_rows_parallel(&[], 2, width, 1).is_err());
         assert!(quantize_modelopt_nvfp4(&[], 2, width, 1.0).is_err());
         assert!(quantize_bf16_nvfp4(&[], 1, width, 1).is_err());
+        assert!(quantize_bf16_nvfp4_rows(&[], 1, width, &[], 1).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows(&[], width, &[], 127, 1).is_err());
+    }
+
+    #[test]
+    fn bf16_q8_0_planes_rows_match_gather_across_threads_and_validate() {
+        let (total_rows, k) = (29usize, 96usize);
+        let raw: Vec<u8> = (0..total_rows * k)
+            .flat_map(|i| {
+                let row = i / k;
+                let v = if row == 5 { 0.0f32 } else { ((i * 7919 % 2003) as f32 - 1001.0) * 1.37e-2 };
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let rows: Vec<u32> = vec![0, 5, 7, 12, 19, 28, 3, 5];
+        let gathered: Vec<u8> = rows.iter().flat_map(|&r| raw[r as usize * k * 2..(r as usize + 1) * k * 2].iter().copied()).collect();
+
+        for max in [127u8, 31] {
+            let (want_qs, want_sc) = quantize_bf16_q8_0_planes(&gathered, k, max, 1).unwrap();
+            for threads in [1usize, 4, 7] {
+                let (qs, sc) = quantize_bf16_q8_0_planes_rows(&raw, k, &rows, max, threads).unwrap();
+                assert_eq!((qs, sc), (want_qs.clone(), want_sc.clone()), "max={max} threads={threads}");
+            }
+        }
+
+        // Empty row selection succeeds without spawning workers.
+        let (empty_q, empty_s) = quantize_bf16_q8_0_planes_rows(&raw, k, &[], 127, 4).unwrap();
+        assert!(empty_q.is_empty() && empty_s.is_empty());
+
+        // Out-of-bounds row index, invalid dimensions/max, and mismatched destination slices.
+        assert!(quantize_bf16_q8_0_planes_rows(&raw, k, &[0, total_rows as u32], 127, 4).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows(&[], 64, &[0], 127, 4).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows(&raw, 48, &[0], 127, 4).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows(&raw, k, &[0], 0, 4).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows(&raw, k, &[0], 128, 4).is_err());
+        let (mut qs, mut sc) = (vec![0u8; rows.len() * k], vec![0u8; rows.len() * (k / 16)]);
+        assert!(quantize_bf16_q8_0_planes_rows_into(&raw, k, &rows, 127, 4, &mut qs[..k], &mut sc).is_err());
+        assert!(quantize_bf16_q8_0_planes_rows_into(&raw, k, &rows, 127, 4, &mut qs, &mut sc[..k / 16]).is_err());
+
+        // Non-finite BF16 values in selected rows are rejected with output block/lane index; unselected rows are ignored.
+        let bpr = k / 32;
+        for bad_bits in [0x7fc0u16, 0x7f80, 0xff80] {
+            let mut bad = raw.clone();
+            // Position 3 in `rows` is source row 12; block 1, lane 6 within that row -> output block 3 * bpr + 1.
+            let idx = (12 * k + 32 + 6) * 2;
+            bad[idx..idx + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            let err = quantize_bf16_q8_0_planes_rows(&bad, k, &rows, 127, 4).unwrap_err().to_string();
+            assert!(err.contains(&format!("non-finite input at block {}, lane 6", 3 * bpr + 1)), "{err}");
+
+            let mut unsel = raw.clone();
+            let unsel_idx = (1 * k + 5) * 2;
+            unsel[unsel_idx..unsel_idx + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            let (qs, sc) = quantize_bf16_q8_0_planes_rows(&unsel, k, &rows, 127, 4).unwrap();
+            let (want_qs, want_sc) = quantize_bf16_q8_0_planes(&gathered, k, 127, 1).unwrap();
+            assert_eq!((qs, sc), (want_qs, want_sc));
+        }
     }
 
     #[test]

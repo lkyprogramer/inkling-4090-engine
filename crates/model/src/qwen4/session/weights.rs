@@ -308,6 +308,7 @@ impl Load<'_> {
         let (n, k) = (*rows as usize, *cols as usize);
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
         let p = astral_quant::quantize_bf16_nvfp4(&b, n, k, threads)?;
+        drop(b);
         let m = GemvMatrix::upload_head_tc(self.ctx, n as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
         self.bytes += m.bytes();
         Ok(m)
@@ -334,15 +335,14 @@ impl Load<'_> {
             in_q8[t as usize] = true;
         }
         let rest: Vec<u32> = (0..n as u32).filter(|&t| !in_q8[t as usize]).collect();
-        let gather = |set: &[u32]| -> Vec<u8> { set.iter().flat_map(|&t| b[t as usize * k * 2..(t as usize + 1) * k * 2].iter().copied()).collect() };
-        let (ba, bb) = (gather(&ids), gather(&rest));
-        drop(b);
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
-        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&ba, k, 127, threads)?;
-        drop(ba);
+        let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes_rows(&b, k, &ids, 127, threads)?;
         let q8 = GemvMatrix::upload(self.ctx, GemvType::Q8_0, ids.len() as u32, k as u32, 1, &qs, &sc, None)?;
-        let p = astral_quant::quantize_bf16_nvfp4(&bb, rest.len(), k, threads)?;
+        drop((qs, sc));
+        let p = astral_quant::quantize_bf16_nvfp4_rows(&b, n, k, &rest, threads)?;
+        drop(b);
         let nv = GemvMatrix::upload_head_tc(self.ctx, rest.len() as u32, k as u32, &p.qs, &p.aux, p.mat_scale)?;
+        drop(p);
         let m = GemvMatrix::upload_head_split(self.ctx, n as u32, q8, nv, ids)?;
         self.bytes += m.bytes();
         Ok(m)
