@@ -101,6 +101,40 @@ pub(crate) fn validate_tool_choice(o: &Map<String, Value>) -> Result<(), ApiErr>
     }
 }
 
+/// Validates a function tool's `strict`: absent, `null` or `false` only (`true` returns 400 `unsupported_value`; non-booleans
+/// return 400 `invalid_value`).
+pub(crate) fn validate_tool_strict(tool: &Map<String, Value>, param: &str) -> Result<(), ApiErr> {
+    match tool.get("strict") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(ApiErr::unsupported(&format!("{param}.strict"), "strict tool schemas are not supported")),
+        Some(_) => Err(ApiErr::bad(&format!("{param}.strict"), "strict must be a boolean or null")),
+    }
+}
+
+/// Validates the `tools` of a chat request: function tools with a name and without `strict: true`. A bare definition (no `type`,
+/// or its fields beside it) passes, as the templates take it, and nothing is rewritten: an accepted tool's prompt stays as it is.
+pub(crate) fn validate_chat_tools(o: &Map<String, Value>) -> Result<(), ApiErr> {
+    let Some(tools) = o.get("tools").filter(|v| !v.is_null()) else { return Ok(()) };
+    for (i, tool) in tools.as_array().ok_or_else(|| ApiErr::bad("tools", "tools must be a list"))?.iter().enumerate() {
+        let param = format!("tools[{i}]");
+        let tool = tool.as_object().ok_or_else(|| ApiErr::bad(&param, "a tool must be an object"))?;
+        match tool.get("type") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(ty)) if ty == "function" => {}
+            Some(ty) => return Err(ApiErr::unsupported(&format!("{param}.type"), format!("tool type {ty} is not supported (function only)"))),
+        }
+        let (f, at) = match tool.get("function") {
+            Some(f) => (f.as_object().ok_or_else(|| ApiErr::bad(&format!("{param}.function"), "function must be an object"))?, format!("{param}.function")),
+            None => (tool, param),
+        };
+        validate_tool_strict(f, &at)?;
+        if f.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Err(ApiErr::bad(&format!("{at}.name"), "a tool needs a name"));
+        }
+    }
+    Ok(())
+}
+
 /// Validates `parallel_tool_calls`: absent, `null`, or `true` only (`false` returns 400 `unsupported_value`;
 /// non-booleans return 400 `invalid_value`).
 pub(crate) fn validate_parallel_tool_calls(o: &Map<String, Value>) -> Result<(), ApiErr> {
@@ -214,6 +248,27 @@ mod tests {
         for bad in [json!("false"), json!(0), json!(1), json!({})] {
             let err = validate_parallel_tool_calls(json!({"parallel_tool_calls": bad}).as_object().unwrap()).unwrap_err();
             assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("parallel_tool_calls")));
+        }
+    }
+
+    #[test]
+    fn validate_chat_tools_names_the_field() {
+        let f = json!({"name": "f", "parameters": {"type": "object"}});
+        for ok in [json!(null), json!([]), json!([{"type": "function", "function": f}, {"function": f}, f]), json!([{"type": "function", "function": {"name": "f", "strict": false}}])] {
+            assert_eq!(validate_chat_tools(json!({"tools": ok}).as_object().unwrap()), Ok(()), "{ok}");
+        }
+        for (tools, code, param) in [
+            (json!("f"), "invalid_value", "tools"),
+            (json!([f, 42]), "invalid_value", "tools[1]"),
+            (json!([{"type": "web_search"}]), "unsupported_value", "tools[0].type"),
+            (json!([{"type": "function", "function": "f"}]), "invalid_value", "tools[0].function"),
+            (json!([{"type": "function", "function": {}}]), "invalid_value", "tools[0].function.name"),
+            (json!([{"type": "function"}]), "invalid_value", "tools[0].name"),
+            (json!([f, {"type": "function", "function": {"name": "f", "strict": true}}]), "unsupported_value", "tools[1].function.strict"),
+            (json!([{"type": "function", "function": {"name": "f", "strict": "false"}}]), "invalid_value", "tools[0].function.strict"),
+        ] {
+            let err = validate_chat_tools(json!({"tools": tools}).as_object().unwrap()).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, code, Some(param)), "{tools}");
         }
     }
 

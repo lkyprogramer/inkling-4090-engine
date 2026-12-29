@@ -130,6 +130,7 @@ impl QwenOps {
     }
 
     /// `out[t] = table[token[t]]` from a BF16 table of `rows x dim`.
+    #[allow(clippy::too_many_arguments)]
     pub fn embed(&self, s: &Stream, table: &impl Dev<u16>, rows: u32, dim: u32, token: &impl Dev<i32>, out: &mut impl DevMut<f32>, ntok: u32) -> Result<()> {
         need("embed table", table.dlen(), product(&[rows, dim]))?;
         need("embed token", token.dlen(), ntok as usize)?;
