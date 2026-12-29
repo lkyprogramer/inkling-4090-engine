@@ -76,6 +76,36 @@ fn interactive_requests_get_their_share_of_the_turns() {
 }
 
 #[test]
+fn a_first_token_is_not_followed_by_the_next_prefill() {
+    // Requests with long prompts that come together: 30 launches of 315 ms each, then 200 rounds of 8 ms. Once one decodes, it waits out one
+    // launch of the others at a time, not the whole of their prefills.
+    for n in [2, 3, 4] {
+        let mut x = Turns { max: 4, share: 0.65, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 4, last: None, merge: 0, side: 2 };
+        let (mut launches, mut rounds, mut vt) = (vec![30usize; n], vec![200usize; n], vec![0.0; n]);
+        let (mut now, mut ran, mut longest) = (0.0, vec![0.0; n], 0.0f64);
+        loop {
+            let ids: Vec<usize> = (0..n).filter(|&i| rounds[i] > 0).collect();
+            let t: Vec<Turn> = ids.iter().map(|&i| Turn { class: Class::Interactive, vt: vt[i], prefill: (launches[i] > 0).then_some((launches[i] * 4096, Duration::ZERO)) }).collect();
+            let Some(k) = x.next(&t) else { break };
+            let (i, prefill) = (ids[k], launches[ids[k]] > 0);
+            let ms = if prefill { 315.0 } else { 8.0 };
+            now += ms;
+            if prefill {
+                launches[i] -= 1;
+            } else {
+                rounds[i] -= 1;
+                longest = longest.max(now - ran[i]);
+            }
+            ran[i] = now;
+            let part = x.charge(Class::Interactive, prefill, ms);
+            Turns::billed(&t, k).for_each(|k| vt[ids[k]] += part);
+        }
+        assert!(longest < 400.0, "{n} requests: {longest} ms");
+        assert!(launches.iter().chain(&rounds).all(|&l| l == 0));
+    }
+}
+
+#[test]
 fn background_conversations_leave_the_pool_first() {
     // KV-1: (index, last use, background) at request 100: background ones first, oldest first; an interactive one unused for
     // more than PARK_STALE requests counts as background; the interactive ones last.
