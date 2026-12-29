@@ -98,22 +98,27 @@ pub struct Chain {
     pub(super) kv: Vec<u32>,
 }
 
+/// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
+fn prefix_hit(hist: Option<&[u32]>, ck_prompt: &[u32], prompt: &[u32], ck: bool) -> usize {
+    match hist {
+        Some(h) if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) => h.len(),
+        _ if ck && !ck_prompt.is_empty() && ck_prompt.len() < prompt.len() && prompt.starts_with(ck_prompt) => ck_prompt.len(),
+        _ => 0,
+    }
+}
+
 impl Chain {
     /// Q4-26: a shared prefix's chain: its history is the prefix (no prompt-end checkpoint).
     pub fn prefix(tokens: Vec<u32>, salt: u64) -> Self {
         Chain { salt, hist: Some(tokens.clone()), ck_prompt: Vec::new(), ck: None, kv: tokens }
     }
 
-    /// Prompt tokens a continue (`prompt` extends the held history) or a rewind (it extends the last prompt, `ck` held) skips.
+    /// [`prefix_hit`] of a prompt with the same salt.
     fn hit(&self, prompt: &[u32], salt: u64, ck: bool) -> usize {
         if salt != self.salt {
             return 0;
         }
-        match &self.hist {
-            Some(h) if !h.is_empty() && h.len() < prompt.len() && prompt.starts_with(h) => h.len(),
-            _ if ck && !self.ck_prompt.is_empty() && self.ck_prompt.len() < prompt.len() && prompt.starts_with(&self.ck_prompt) => self.ck_prompt.len(),
-            _ => 0,
-        }
+        prefix_hit(self.hist.as_deref(), &self.ck_prompt, prompt, ck)
     }
 
     /// [`Chain::hit`] with its own checkpoint.
@@ -242,8 +247,7 @@ impl PrefixCache {
         }
         let shared = self.kv.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let mark = self.marks.iter().filter(|_| self.marks_epoch == self.epoch).map(|m| m.pos as usize).filter(|&p| p <= shared && p < prompt.len()).max().unwrap_or(0);
-        let chain = Chain { salt, hist: self.hist.clone(), ck_prompt: self.ck_prompt.clone(), ck: None, kv: Vec::new() };
-        chain.hit(prompt, salt, self.ck.is_some()).max(mark)
+        prefix_hit(self.hist.as_deref(), &self.ck_prompt, prompt, self.ck.is_some()).max(mark)
     }
 
     /// Q4-23: the tokens the session's state holds when they are known and `s` is at their end (a state worth parking).
