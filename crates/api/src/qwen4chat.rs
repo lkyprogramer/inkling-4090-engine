@@ -464,6 +464,23 @@ impl Qwen4Chat {
         Ok(v)
     }
 
+    /// How a call of each of `names` starts ([`crate::engine::ToolNames`]); None without names.
+    pub(crate) fn tool_names<'a>(&self, names: impl Iterator<Item = &'a str>) -> Option<crate::engine::ToolNames> {
+        let ids = |text: &str| {
+            let mut v = Vec::new();
+            Self::enc(&self.data, &mut v, text).ok().map(|()| v)
+        };
+        let mut names = names.map(|n| ids(&format!("\n<function={n}>\n"))).collect::<Option<Vec<_>>>()?;
+        names.sort_unstable();
+        names.dedup();
+        let empty = ids("\n<function=")?;
+        let mut ends = ids(">")?;
+        ends.extend(names.iter().filter_map(|n| n.last()));
+        ends.sort_unstable();
+        ends.dedup();
+        (!names.is_empty()).then_some(crate::engine::ToolNames { tool_open: self.c.tool_open, empty, ends, names })
+    }
+
     fn enc(t: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
         if !text.is_empty() {
             out.extend_from_slice(t.encode(text, false).map_err(|e| format!("tokenize: {e}"))?.get_ids());

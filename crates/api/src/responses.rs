@@ -832,6 +832,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
             return Ok(crate::RequestOutcome::from_api_err(&err, Some(id)));
         }
     };
+    let names = q.tool_names(req.names.by_model.keys().map(String::as_str));
     let job = Job {
         prompt: prompt.clone(),
         max_tokens,
@@ -850,6 +851,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         yields,
         anchors,
         think,
+        names,
         active: None,
     };
     if let Err(e) = app.engine.submit(job) {
@@ -1094,18 +1096,26 @@ mod tests {
     /// One HTTP exchange with `handle`: a worker answers the queued job (if any) with `tokens`, then `finish` (`length` once
     /// the job's budget is used). The status line, the body and the job's prompt and budget.
     fn exchange(app: App, jobs: JobReceiver, request: &str, tokens: Vec<u32>, finish: &'static str) -> (String, String, Option<(Vec<u32>, usize)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.write_all(request.as_bytes()).unwrap();
-        let worker = std::thread::spawn(move || {
-            let job = jobs.recv().ok()?;
+        exchange_with(app, jobs, request, move |job| {
             let finish = if tokens.len() >= job.max_tokens { "length" } else { finish };
             for t in tokens.into_iter().take(job.max_tokens) {
                 if job.tx.send(Event::Token(t)).is_err() {
                     break;
                 }
             }
+            finish
+        })
+    }
+
+    /// [`exchange`] with a worker that sends the job's tokens itself and says how it ended.
+    fn exchange_with(app: App, jobs: JobReceiver, request: &str, answer: impl FnOnce(&Job) -> &'static str + Send + 'static) -> (String, String, Option<(Vec<u32>, usize)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let job = jobs.recv().ok()?;
+            let finish = answer(&job);
             let _ = job.tx.send(Event::Done { finish, cached: 3 });
             Some((job.prompt, job.max_tokens))
         });
@@ -1120,8 +1130,12 @@ mod tests {
     }
 
     fn post(body: &Value) -> String {
+        post_to("/v1/responses", body)
+    }
+
+    fn post_to(path: &str, body: &Value) -> String {
         let b = body.to_string();
-        format!("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
+        format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())
     }
 
     /// The events of a stream, each checked: its `event:` name is its type, sequence numbers count from 0.
@@ -1533,6 +1547,83 @@ mod tests {
         let (prompt, _) = job.unwrap();
         let had = [prompt, generated].concat();
         assert_eq!(&again[..had.len()], &had[..]);
+    }
+
+    #[test]
+    fn a_completed_tool_name_is_the_same_call_in_every_event() {
+        // The model ends both names early. A client may take the name, the call id and the arguments from an item's first event,
+        // its argument deltas, their end, its last event or the whole response (chat: from the chunks), so all must agree.
+        let c = toy().c;
+        let call = |name: &str, key: &str, value: &str| {
+            let markup = format!("\n<function={name}>\n<parameter={key}>\n{value}\n</parameter>\n</function>\n");
+            [vec![c.tool_open], text(&markup), vec![c.tool_close]].concat()
+        };
+        let cmd = "printf \"a\\tb\"\nls";
+        let model = [text("plan"), vec![c.think_close], call("exec", "cmd", cmd), text("\n"), call("write", "chars", "y")].concat();
+        let want = [("exec_command", json!({ "cmd": cmd }).to_string()), ("write_stdin", json!({"chars": "y"}).to_string())];
+        let schema = |key: &str| json!({"type": "object", "properties": { key: {"type": "string"} }, "required": [key]});
+        let tools = [("exec_command", schema("cmd")), ("write_stdin", schema("chars"))];
+        let run = |path: &str, body: Value| {
+            let (a, jobs) = app(None);
+            let model = model.clone();
+            let (status, wire, _) = exchange_with(a, jobs, &post_to(path, &body), move |job| {
+                assert_eq!(crate::qwen4engine::tests::send_answer(job, &model), 2);
+                "stop"
+            });
+            assert!(status.ends_with("200 OK"), "{status}: {wire}");
+            wire
+        };
+
+        let flat: Vec<Value> = tools.iter().map(|(n, s)| json!({"type": "function", "name": n, "parameters": s})).collect();
+        let body = |stream: bool| json!({"model": "qwen4", "input": "go", "tools": flat, "stream": stream});
+        let evs = events(&run("/v1/responses", body(true)));
+        let done = &evs.last().unwrap()["response"];
+        assert_eq!(done["status"], "completed", "{done}");
+        let calls: Vec<(usize, &Value)> = done["output"].as_array().unwrap().iter().enumerate().filter(|(_, o)| o["type"] == "function_call").collect();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].1["call_id"], calls[1].1["call_id"]);
+        for ((index, fc), (name, args)) in calls.into_iter().zip(&want) {
+            assert_eq!((fc["name"].as_str(), fc["arguments"].as_str()), (Some(*name), Some(args.as_str())));
+            let of = |kind: &str| evs.iter().filter(|e| e["type"] == kind && e["output_index"] == json!(index)).collect::<Vec<_>>();
+            let (added, parts) = (of("response.output_item.added"), of("response.function_call_arguments.delta"));
+            let (ended, last) = (of("response.function_call_arguments.done"), of("response.output_item.done"));
+            assert_eq!((added.len(), ended.len(), last.len()), (1, 1, 1));
+            let mut first = fc.clone();
+            (first["arguments"], first["status"]) = (json!(""), json!("in_progress"));
+            assert_eq!(added[0]["item"], first);
+            assert!(parts.iter().all(|e| e["item_id"] == fc["id"]));
+            assert_eq!(parts.iter().map(|e| e["delta"].as_str().unwrap()).collect::<String>(), *args);
+            assert_eq!((&ended[0]["item_id"], &ended[0]["arguments"]), (&fc["id"], &fc["arguments"]));
+            assert_eq!(&last[0]["item"], fc);
+        }
+        let whole: Value = serde_json::from_str(&run("/v1/responses", body(false))).unwrap();
+        assert_eq!(whole["output"], done["output"]);
+
+        let nested: Vec<Value> = tools.iter().map(|(n, s)| json!({"type": "function", "function": {"name": n, "parameters": s}})).collect();
+        let body = |stream: bool| json!({"model": "qwen4", "messages": [{"role": "user", "content": "go"}], "tools": nested, "max_tokens": 250, "stream": stream});
+        let whole: Value = serde_json::from_str(&run("/v1/chat/completions", body(false))).unwrap();
+        assert_eq!(whole["choices"][0]["finish_reason"], "tool_calls", "{whole}");
+        let calls = whole["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.iter().map(|c| (c["function"]["name"].as_str().unwrap(), c["function"]["arguments"].as_str().unwrap().to_string())).collect::<Vec<_>>(), want);
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+        let wire = run("/v1/chat/completions", body(true));
+        let mut joined: Vec<Value> = Vec::new();
+        for data in wire.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+            let chunk: Value = serde_json::from_str(data).unwrap();
+            for part in chunk["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                let i = part["index"].as_u64().unwrap() as usize;
+                if i == joined.len() {
+                    let mut part = part.clone();
+                    part.as_object_mut().unwrap().remove("index");
+                    joined.push(part);
+                } else {
+                    let more = part["function"]["arguments"].as_str().unwrap();
+                    let had = joined[i]["function"]["arguments"].as_str().unwrap().to_string();
+                    joined[i]["function"]["arguments"] = json!(had + more);
+                }
+            }
+        }
+        assert_eq!(&joined, calls);
     }
 
     #[test]

@@ -167,6 +167,7 @@ What differs from the Inkling 2 Mini server:
 |---|---|
 | `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` (or `none`); other values return `400` |
 | `thinking_token_budget` or `thinking_budget` | Positive integer on chat and Responses. The first non-null field in the order shown wins. This limits thinking tokens per request. When the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
+| Tool names | A call must name one of the request's tools. When the model ends a name early and only one tool's name starts so (`exec` for `exec_command`), the server writes the rest of that name and the model goes on with the arguments; any other unknown name fails the answer with `invalid_tool_call` |
 | Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
 | `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
 | `usage.prompt_tokens_details.cached_tokens` | The prompt prefix the engine reused instead of computing it |

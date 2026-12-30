@@ -1312,6 +1312,7 @@ fn context_length_exceeded_and_queue_full_errors() {
             yields,
             anchors: vec![],
             think: None,
+            names: None,
             active: None,
         })
         .unwrap();
@@ -1997,6 +1998,7 @@ fn head_probes_match_get_in_normal_and_fast_only_modes() {
             yields,
             anchors: vec![],
             think: None,
+            names: None,
             active: None,
         })
         .unwrap();

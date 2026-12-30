@@ -590,6 +590,9 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
             v["think_tokens"] = json!(st.think_tokens);
             v["think_forced"] = json!(st.think_forced);
         }
+        if st.names_completed > 0 {
+            v["names_completed"] = json!(st.names_completed);
+        }
         if b.turns.is_some() {
             v["merged_ms"] = json!(st.merged_ms);
             v["merged_part_ms"] = json!(st.merged_part_ms);
@@ -745,7 +748,7 @@ fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut 
         if let Some(f) = *fin {
             return if j >= accepted.len() {
                 accepted.len()
-            } else if f == "stop" || f == "budget" {
+            } else if f == "stop" || f == "budget" || f == "name" {
                 j
             } else {
                 j + 1
@@ -757,10 +760,25 @@ fn emit_round(job: &Job, st: &mut Stats, accepted: &[u32], next: u32, fin: &mut 
 
 /// Sends one token; Some(finish) when the request is over (a stop token, a stop string found by the client side ([`Job::halt`]:
 /// ended as at a stop token), a cancel or the length). v3.0.465: Some("budget") when
-/// it is the model's last token the thinking budget allows (sent; the request goes on through [`force_close`]).
+/// it is the model's last token the thinking budget allows (sent; the request goes on through [`force_close`]). Some("name") when it
+/// ends a tool name early that only one of the request's tools starts with (not sent; the request goes on through [`force_name`]).
 fn emit(job: &Job, st: &mut Stats, t: u32) -> Option<&'static str> {
     if job.stop_ids.contains(&t) || job.halt.load(Ordering::Relaxed) {
         return Some("stop");
+    }
+    if let Some(n) = &job.names {
+        use crate::engine::NameStep;
+        st.name_at = match st.name_at {
+            None => (t == n.tool_open).then_some(0),
+            Some(i) => match n.step(&st.tokens[st.tokens.len() - i..], t) {
+                NameStep::On => Some(i + 1),
+                NameStep::Over => None,
+                NameStep::Rest(r) => {
+                    st.name_rest = r.to_vec();
+                    return Some("name");
+                }
+            },
+        };
     }
     if job.cancel.load(Ordering::Relaxed) || job.tx.send(Event::Token(t)).is_err() {
         return Some("cancelled");
@@ -798,25 +816,49 @@ fn force_close(s: &mut Session, job: &Job, st: &mut Stats, t: u32, sp: Option<&S
     let Some(b) = job.think.as_ref() else { return Ok((t, None)) };
     st.think_left = None;
     st.think_forced = true;
-    if s.committed() + 1 + b.end.len() as u64 > u64::from(s.capacity) {
+    let mut seq = Vec::with_capacity(b.end.len() + 1);
+    seq.push(t);
+    seq.extend_from_slice(&b.end);
+    send_text(s, job, st, &seq, 1, sp, gpu, scratch)
+}
+
+/// The model ended a tool name early: sends the rest of the name ([`Stats::name_rest`]) and computes it, then sends the
+/// next token, as [`force_close`] does for the closing text.
+fn force_name(s: &mut Session, job: &Job, st: &mut Stats, sp: Option<&Sampling>, gpu: bool, scratch: &mut SampleScratch) -> Result<(u32, Option<&'static str>)> {
+    let rest = std::mem::take(&mut st.name_rest);
+    st.names_completed += 1;
+    send_text(s, job, st, &rest, 0, sp, gpu, scratch)
+}
+
+/// Goes on after a round that a spent thinking budget or a tool name ended at `t`; any other finish stays.
+fn go_on(s: &mut Session, job: &Job, st: &mut Stats, (t, fin): (u32, Option<&'static str>), sp: Option<&Sampling>, gpu: bool, scratch: &mut SampleScratch) -> Result<(u32, Option<&'static str>)> {
+    match fin {
+        Some("budget") => force_close(s, job, st, t, sp, gpu, scratch),
+        Some("name") => force_name(s, job, st, sp, gpu, scratch),
+        _ => Ok((t, fin)),
+    }
+}
+
+/// Computes `seq` (its first `sent` tokens are sent already, the others now) in one prefill and sends the token after it.
+#[allow(clippy::too_many_arguments)]
+fn send_text(s: &mut Session, job: &Job, st: &mut Stats, seq: &[u32], sent: usize, sp: Option<&Sampling>, gpu: bool, scratch: &mut SampleScratch) -> Result<(u32, Option<&'static str>)> {
+    let t = seq[0];
+    if s.committed() + seq.len() as u64 > u64::from(s.capacity) {
         return Ok((t, Some("length")));
     }
-    for &x in &b.end {
+    for &x in &seq[sent..] {
         if let Some(f) = emit(job, st, x) {
             return Ok((x, Some(f)));
         }
     }
-    let mut seq = Vec::with_capacity(b.end.len() + 1);
-    seq.push(t);
-    seq.extend_from_slice(&b.end);
     let stop = |_: usize| job.cancel.load(Ordering::Relaxed);
     let next = match sp {
-        None => match s.prefill_greedy_until_marked(&seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
+        None => match s.prefill_greedy_until_marked(seq, &[], stop, |_: &mut Session, _: usize| Ok(()))? {
             Some(x) => x,
             None => return Ok((t, Some("cancelled"))),
         },
         Some(sp) => {
-            if !s.prefill_launch_until(&seq, stop)? {
+            if !s.prefill_launch_until(seq, stop)? {
                 return Ok((t, Some("cancelled")));
             }
             draw_row0(s, st, sp, gpu, scratch)?
@@ -833,7 +875,7 @@ fn row_map_enabled(val: Option<&std::ffi::OsStr>) -> bool {
 #[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[test]
 fn row_map_enabled_defaults_on_with_zero_opt_out() {

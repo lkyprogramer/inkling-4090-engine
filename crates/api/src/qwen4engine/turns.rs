@@ -450,21 +450,21 @@ fn budget_activation_cannot_redirect_a_peers_finish_or_error() {
     }
 }
 
-/// KV-3: after a merged round: the closing text of a request whose thinking budget it spent ([`force_close`]); the finish of one that is over.
+/// KV-3: after a merged round: what follows a spent thinking budget or a tool name ended early ([`go_on`]); the finish of a request that is over.
 fn close_after(b: &mut Backend, run: &mut Vec<Active>, id: u64) -> Result<Option<&'static str>> {
     let fin = |a: &Active| match &a.ph {
         Phase::Decode(d) => (d.fin, d.t),
         Phase::Prefill(_) => (None, 0),
     };
     let Some((f, last)) = index(run, id).map(|i| fin(&run[i])) else { return Ok(None) };
-    if f == Some("budget") {
+    if matches!(f, Some("budget" | "name")) {
         if !activate(b, run, id) {
             return Ok(None);
         }
         settle_aside(b, run)?;
         let Some(a) = run.iter_mut().find(|a| a.id == id) else { return Ok(None) };
         if let Phase::Decode(d) = &mut a.ph {
-            let closed = force_close(&mut b.s, &a.job, &mut a.st, last, d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch);
+            let closed = go_on(&mut b.s, &a.job, &mut a.st, (last, f), d.sp.as_ref(), b.gpu_sample, &mut b.sample_scratch);
             (d.t, d.fin) = account_reads(&mut a.st, closed)?;
         }
     }

@@ -136,9 +136,7 @@ impl Decode {
         st.prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
         let td = Instant::now();
         let mut fin = emit(job, st, t);
-        if fin == Some("budget") {
-            (t, fin) = force_close(s, job, st, t, sp.as_ref(), k.gpu_sample, scratch)?;
-        }
+        (t, fin) = go_on(s, job, st, (t, fin), sp.as_ref(), k.gpu_sample, scratch)?;
         let spec = job.use_draft && s.draft().is_some() && (sp.is_none() || k.spec_sample);
         st.mode = match (sp.is_some(), spec) {
             (true, true) => "spec-sampled",
@@ -168,9 +166,7 @@ impl Decode {
             None => s.step_greedy(self.t)?,
         };
         self.fin = emit(job, st, self.t);
-        if self.fin == Some("budget") {
-            (self.t, self.fin) = force_close(s, job, st, self.t, self.sp.as_ref(), k.gpu_sample, scratch)?;
-        }
+        (self.t, self.fin) = go_on(s, job, st, (self.t, self.fin), self.sp.as_ref(), k.gpu_sample, scratch)?;
         Ok(())
     }
 
@@ -199,12 +195,13 @@ impl Decode {
         self.t = next;
         let kept = emit_round(job, st, &drafts[..acc], next, &mut self.fin);
         s.commit(kept)?;
-        let spent = (self.fin == Some("budget")).then(|| if kept < acc { drafts[kept] } else { next });
+        // The last token sent when the thinking budget ended the round.
+        let last = if kept < acc { drafts[kept] } else { next };
         st.rounds += 1;
         st.accepted += acc;
         log_round(st, c0, drafts, acc, kept, looked, tp, tv);
-        if let Some(last) = spent {
-            (self.t, self.fin) = force_close(s, job, st, last, self.sp.as_ref(), k.gpu_sample, scratch)?;
+        if self.fin.is_some() {
+            (self.t, self.fin) = go_on(s, job, st, (last, self.fin), self.sp.as_ref(), k.gpu_sample, scratch)?;
         }
         Ok(())
     }

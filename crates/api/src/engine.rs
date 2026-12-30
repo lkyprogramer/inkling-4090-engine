@@ -164,6 +164,44 @@ pub struct ThinkBudget {
     pub end: Vec<u32>,
 }
 
+/// The names a call of the model can have, as tokens: `names` holds the start of a call's text for each tool the request offers
+/// ("\n<function=NAME>\n" after `tool_open`). When the model ends a name that is none of them but the start of exactly one ("exec" for
+/// "exec_command"), the call would be refused: the rest of that name is sent and computed in the ending's place. A name that differs
+/// in any other way is left as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolNames {
+    pub tool_open: u32,
+    /// The start with an empty name, which is not completed.
+    pub empty: Vec<u32>,
+    /// The tokens that end a name.
+    pub ends: Vec<u32>,
+    pub names: Vec<Vec<u32>>,
+}
+
+/// What a token does to a call's start.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameStep<'a> {
+    /// It goes on with a name.
+    On,
+    /// It ends the name, or no single name is left to go on with.
+    Over,
+    /// It ends the name early, and only one name starts so: the rest of that name.
+    Rest(&'a [u32]),
+}
+
+impl ToolNames {
+    pub(crate) fn step(&self, start: &[u32], t: u32) -> NameStep<'_> {
+        let mut fits = self.names.iter().filter(|n| n.len() > start.len() && n.starts_with(start));
+        if let Some(n) = fits.clone().find(|n| n[start.len()] == t) {
+            return if n.len() == start.len() + 1 { NameStep::Over } else { NameStep::On };
+        }
+        match (fits.next(), fits.next()) {
+            (Some(n), None) if self.ends.contains(&t) && start.len() >= self.empty.len() && start != self.empty => NameStep::Rest(&n[start.len()..]),
+            _ => NameStep::Over,
+        }
+    }
+}
+
 /// Readiness state of the engine worker and its request queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
@@ -241,6 +279,8 @@ pub struct Job {
     pub anchors: Vec<usize>,
     /// v3.0.465: the thinking budget (Qwen4).
     pub think: Option<ThinkBudget>,
+    /// The names a tool call can have (Qwen4, a request with tools).
+    pub names: Option<ToolNames>,
     /// Tracks this job while it is dispatched to the engine worker.
     pub(crate) active: Option<ActiveJob>,
 }
@@ -272,6 +312,7 @@ impl Job {
             yields,
             anchors: Vec::new(),
             think: None,
+            names: None,
             active: None,
         }
     }
@@ -971,6 +1012,7 @@ mod queue_tests {
             yields: 0,
             anchors: Vec::new(),
             think: None,
+            names: None,
             active: None,
         }
     }

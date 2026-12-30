@@ -3,7 +3,7 @@
 
 use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
 use super::{
-    block_rows, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
+    block_rows, emit, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
     PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
 };
 use crate::engine::{self, Event, Job};
@@ -254,6 +254,7 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
             yields,
             anchors: Vec::new(),
             think,
+            names: None,
             active: None,
         };
         let mut st = Stats { think_left: Some(budget), ..Stats::default() };
@@ -273,6 +274,73 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
     assert_eq!(run(1, &[80, 2], 3), (2, None, vec![80, 2, 3], None, 0));
     assert_eq!(run(2, &[1], 80), (1, None, vec![1, 80], None, 1));
     assert_eq!(run(2, &[1, 77, 3], 4), (3, None, vec![1, 77, 3, 4], None, 1));
+}
+
+/// What the engine sends for the model's tokens `model` (without a device: a completed name is followed by the model's text after
+/// its own ending, `>` and a line break); how many names it completed. For the tests of the answer the client gets.
+pub(crate) fn send_answer(job: &Job, model: &[u32]) -> usize {
+    let (mut st, mut done, mut i) = (Stats::default(), 0, 0);
+    while i < model.len() {
+        match emit(job, &mut st, model[i]) {
+            Some("name") => {
+                for x in std::mem::take(&mut st.name_rest) {
+                    assert_eq!(emit(job, &mut st, x), None);
+                }
+                (done, i) = (done + 1, i + 2);
+            }
+            f => {
+                assert_eq!(f, None);
+                i += 1;
+            }
+        }
+    }
+    done
+}
+
+#[test]
+fn a_tool_name_ended_early_is_completed_when_only_one_starts_so() {
+    // The Codex client's tools: the model wrote "exec" for "exec_command" (3 of 359 requests) and the whole answer was refused.
+    let q = crate::qwen4chat::toy();
+    let ids = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+    let open = q.c.tool_open;
+    // A round per slice of the model's tokens (its last one the row after the accepted drafts); what force_name would send follows.
+    let run = |names: &[&str], text: &str, round: usize| {
+        let (tx, rx) = mpsc::channel();
+        let mut job = Job::new_for_test(vec![1]);
+        (job.tx, job.max_tokens, job.names) = (tx, 1000, q.tool_names(names.iter().copied()));
+        let (mut st, mut fin) = (Stats::default(), None);
+        let model: Vec<u32> = ids("ok").into_iter().chain([open]).chain(ids(text)).collect();
+        for r in model.chunks(round) {
+            let before = st.tokens.len();
+            let kept = emit_round(&job, &mut st, &r[..r.len() - 1], r[r.len() - 1], &mut fin);
+            if fin == Some("name") {
+                // The state holds exactly what was sent.
+                assert_eq!(kept, st.tokens.len() - before);
+                break;
+            }
+            assert_eq!(fin, None);
+        }
+        let rest = std::mem::take(&mut st.name_rest);
+        for &x in &rest {
+            assert_eq!(emit(&job, &mut st, x), None);
+        }
+        assert!(fin.is_none() || st.name_at.is_none());
+        drop(job);
+        let sent: Vec<u32> = rx.iter().filter_map(|e| if let Event::Token(t) = e { Some(t) } else { None }).collect();
+        assert_eq!(sent, st.tokens);
+        (fin, String::from_utf8(sent[3..].iter().map(|&t| t as u8).collect()).unwrap())
+    };
+    let codex = ["exec_command", "write_stdin", "spawn_agent", "send_input", "wait_agent"];
+    for round in [1, 2, 3, 7, 40] {
+        assert_eq!(run(&codex, "\n<function=exec>\n<parameter=cmd>", round), (Some("name"), "\n<function=exec_command>\n".into()));
+        // A right name, one that several start with, one that none starts with, an empty one, and one that only shares a start.
+        for text in ["\n<function=exec_command>\n<parameter=cmd>", "\n<function=s>\n", "\n<function=shell>\n", "\n<function=>\n", "\n<function=exec_cmd>\n", "\nplain>\n"] {
+            assert_eq!(run(&codex, text, round), (None, text.into()), "{text}");
+        }
+        // A tool whose name another one goes on with is itself.
+        assert_eq!(run(&["exec", "exec_command"], "\n<function=exec>\n", round), (None, "\n<function=exec>\n".into()));
+    }
+    assert!(q.tool_names([].into_iter()).is_none());
 }
 
 #[test]
@@ -317,6 +385,7 @@ fn a_round_keeps_only_the_tokens_it_sent() {
             yields,
             anchors: Vec::new(),
             think: None,
+            names: None,
             active: None,
         };
         let (mut st, mut fin) = (Stats::default(), None);

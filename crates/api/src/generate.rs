@@ -222,6 +222,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         }
         _ => None,
     };
+    let names = match &app.proto {
+        Proto::Qwen4(q) if chat_req => q.tool_names(body["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str())),
+        _ => None,
+    };
     // The request is read: nothing of it is held while it waits and runs.
     drop(whole);
     let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
@@ -243,6 +247,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         yields,
         anchors,
         think,
+        names,
         active: None,
     };
     if let Err(e) = app.engine.submit(job) {

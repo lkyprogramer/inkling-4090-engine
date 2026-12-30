@@ -58,6 +58,11 @@ pub(super) struct Stats {
     pub(super) think_left: Option<usize>,
     pub(super) think_tokens: usize,
     pub(super) think_forced: bool,
+    /// The tokens sent of a call's start while its name is open; the rest of the only name it fits, to be sent next
+    /// ([`crate::engine::ToolNames`]); and how many names were completed so.
+    pub(super) name_at: Option<usize>,
+    pub(super) name_rest: Vec<u32>,
+    pub(super) names_completed: usize,
     /// KV-2: the most requests running beside it (itself included), its own prefill and decode milliseconds, its turns, and how often
     /// and how long (ms) it waited on the host for room.
     pub(super) sessions: usize,
