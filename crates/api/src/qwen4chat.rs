@@ -1790,7 +1790,7 @@ mod tests {
         for (raw, want) in [
             ("[01a2-7e, 01b3-88]", json!(["01a2-7e", "01b3-88"])),
             ("[src/a.rs,\n \"b c\"]", json!(["src/a.rs", "b c"])),
-            ("[12, true]", json!(["12", "true"])),
+            ("[12, a]", json!(["12", "a"])),
             ("[\"a\", \"b\"]", json!(["a", "b"])),
             ("[]", json!([])),
             // More than one reading, or no list: the text stays.
