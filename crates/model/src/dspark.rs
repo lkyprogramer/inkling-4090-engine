@@ -869,6 +869,16 @@ impl Spec {
         Ok(())
     }
 
+    /// The K/V rings of the draft's layers, which later rounds overwrite (full caches only grow and are left out).
+    pub(crate) fn ring_bufs(&mut self) -> Vec<&mut DeviceBuffer<u16>> {
+        let bufs: Vec<&mut KvBuf> = match (self.df2.as_deref_mut(), self.dspark.as_mut()) {
+            (Some(df), _) => df.kv_bufs().collect(),
+            (None, Some(ds)) => ds.kc.iter_mut().chain(&mut ds.vc).collect(),
+            (None, None) => Vec::new(),
+        };
+        bufs.into_iter().filter(|b| b.ring).map(|b| &mut b.buf).collect()
+    }
+
     /// Writes the draft's context K/V for `rows` target tokens (feature rows `0..rows`) at
     /// positions `pos..`; `verify` selects the matching `rows`-row work item, else `work_pf`
     /// (uploaded by the caller for `rows`).

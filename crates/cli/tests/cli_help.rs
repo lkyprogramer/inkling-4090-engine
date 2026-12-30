@@ -74,6 +74,7 @@ fn help_all_lists_all_33_commands_and_kbench_modes() {
         "cmp-prefill",
         "ls-diag",
         "t45-diff",
+        "prefix-check",
         "settings",
         "kbench",
     ];

@@ -49,6 +49,7 @@ pub enum CommandId {
     CmpPrefill,
     LsDiag,
     T45Diff,
+    PrefixCheck,
     Settings,
 
     // Kernel benchmarks (Dev)
@@ -638,6 +639,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         submodes: &[],
     },
     CommandSpec {
+        id: CommandId::PrefixCheck,
+        name: "prefix-check",
+        category: Category::Dev,
+        group: Group::Verification,
+        summary: "Inkling prefix reuse vs cold prefill, bit for bit, over a synthetic conversation",
+        usage: "astral prefix-check <model> <draft dir> <k> <n> <ids...|@file>",
+        notes: "",
+        flags: HELP_ONLY_FLAGS,
+        submodes: &[],
+    },
+    CommandSpec {
         id: CommandId::Settings,
         name: "settings",
         category: Category::Dev,
@@ -790,13 +802,14 @@ mod tests {
         CommandId::CmpPrefill,
         CommandId::LsDiag,
         CommandId::T45Diff,
+        CommandId::PrefixCheck,
         CommandId::Settings,
         CommandId::Kbench,
     ];
 
     #[test]
     fn registry_and_dispatch_ids_stay_synchronized() {
-        assert_eq!(COMMANDS.len(), 34, "expected 34 dispatched commands");
+        assert_eq!(COMMANDS.len(), 35, "expected 35 dispatched commands");
         assert_eq!(ALL_COMMAND_IDS.len(), COMMANDS.len());
 
         let mut seen_ids = HashSet::new();
@@ -819,7 +832,7 @@ mod tests {
         let core: Vec<&str> = COMMANDS.iter().filter(|c| c.category == Category::Core).map(|c| c.name).collect();
         let dev_count = COMMANDS.iter().filter(|c| c.category == Category::Dev).count();
         assert_eq!(core, vec!["serve", "serve-qwen4", "build-draft-vocab", "hw", "selftest", "version"]);
-        assert_eq!(dev_count, 28);
+        assert_eq!(dev_count, 29);
     }
 
     #[test]

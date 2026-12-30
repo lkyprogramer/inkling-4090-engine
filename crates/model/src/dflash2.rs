@@ -322,6 +322,11 @@ impl Df2 {
         })
     }
 
+    /// The K and V caches of all layers.
+    pub(crate) fn kv_bufs(&mut self) -> impl Iterator<Item = &mut KvBuf> {
+        self.kc.iter_mut().chain(&mut self.vc)
+    }
+
     /// Context K/V for `rows` target tokens (feature rows `0..rows` of `feats`, `[4][tmax][d]`) at
     /// positions `pos..`; `verify` selects the fixed small-row path, else `work_pf` (uploaded by the
     /// caller for `rows`).

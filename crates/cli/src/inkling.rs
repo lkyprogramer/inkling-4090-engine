@@ -1031,6 +1031,138 @@ pub(super) fn cmd_dump_verify_logits(path: &str, dir: &str, k: &str, manifest: &
     Ok(true)
 }
 
+/// One turn of `prefix-check`: what the request starts with, and what came out.
+struct PrefixTurn {
+    name: &'static str,
+    prompt: Vec<u32>,
+    draft: bool,
+    salt: u64,
+    /// Stop the prefill after this many blocks (a client that left).
+    cancel: Option<usize>,
+}
+
+/// Prompt tokens reused, the bits of the logits after the prefill, and the tokens generated.
+type PrefixOut = (usize, Vec<u32>, Vec<u32>);
+
+fn prefix_turn(s: &mut astral_model::inkling::Session, t: &PrefixTurn, n: usize) -> Result<PrefixOut> {
+    let cached = s.begin_request(&t.prompt, t.draft, t.salt)?;
+    let rest = &t.prompt[cached..];
+    let asked = std::cell::Cell::new(0usize);
+    // A block asks up to three times: before the target, before the draft, before it counts.
+    let stop = || {
+        asked.set(asked.get() + 1);
+        t.cancel.is_some_and(|c| asked.get() > c * if t.draft { 3 } else { 2 })
+    };
+    let first = if t.draft { s.spec_begin_cancellable(rest, stop)? } else { s.prefill_cancellable(rest, false, stop)? };
+    let Some(mut next) = first else { return Ok((cached, Vec::new(), Vec::new())) };
+    let logits = s.logits()?.iter().map(|x| x.to_bits()).collect();
+    let mut out = vec![next];
+    while out.len() < n {
+        if t.draft {
+            let r = s.spec_next()?;
+            if r.is_empty() {
+                break;
+            }
+            out.extend(r);
+        } else {
+            next = s.step(next)?;
+            out.push(next);
+        }
+    }
+    Ok((cached, logits, out))
+}
+
+/// `prefix-check <gguf> <draft dir> <k> <n> <ids... | @file>`: a conversation of growing prompts (at least 60,000 ids; each turn
+/// adds the generated tokens and new ones), then edits, a resend, a cancelled prefill, turns without the draft and another
+/// client, first with prefix reuse, then twice from position 0. Passes when the logits after every prefill and all generated
+/// tokens are the same bits, and the reuse arm reused what it should.
+pub(super) fn cmd_prefix_check(path: &str, dir: &str, k: &str, n: &str, ids: &[String]) -> Result<bool> {
+    let bad = |m: &str| astral_core::AstralError::Invalid(m.into());
+    let k: usize = k.parse().map_err(|_| bad("k must be a number"))?;
+    let n: usize = n.parse().map_err(|_| bad("n must be a number"))?;
+    let ids = read_ids(ids)?;
+    if ids.len() < 60_000 || n < 8 {
+        return Err(bad("prefix-check: need 60000 ids and n >= 8"));
+    }
+    let cap = astral_core::settings::var("ASTRAL_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(81_920u32);
+    let mut s = load_session(path, cap)?;
+    s.enable_spec(std::path::Path::new(dir), k)?;
+    s.set_sampling(Some((1.0, 1.0, 11)))?;
+    s.set_prefix_points(4);
+    let (mut turns, mut want): (Vec<PrefixTurn>, Vec<PrefixOut>) = (Vec::new(), Vec::new());
+    let mut run = |s: &mut astral_model::inkling::Session, t: PrefixTurn, least: usize| -> Result<Vec<u32>> {
+        let t0 = std::time::Instant::now();
+        let o = prefix_turn(s, &t, n)?;
+        println!("{:<14} prompt {:>6} reused {:>6} (at least {least}) {:.2} s", t.name, t.prompt.len(), o.0, t0.elapsed().as_secs_f64());
+        if o.0 < least || (least == 0 && o.0 != 0) {
+            return Err(bad(&format!("prefix-check: {} reused {} tokens, expected {least}", t.name, o.0)));
+        }
+        let mut next = t.prompt.clone();
+        next.extend(&o.2);
+        turns.push(t);
+        want.push(o);
+        Ok(next)
+    };
+    let turn = |name, prompt: &[u32], draft| PrefixTurn { name, prompt: prompt.to_vec(), draft, salt: 0, cancel: None };
+    let block = |len: usize| (len - 1) / 2048 * 2048;
+    // Steps of a tool loop: some shorter than a block, some of several, one that ends on a block boundary.
+    let mut at = 5000;
+    let mut p = ids[..at].to_vec();
+    let mut before = 0;
+    for add in [700usize, 90, 2600, 9000, 30, 1500, 12_000, 400] {
+        let next = run(&mut s, turn("grow", &p, true), before)?;
+        before = block(p.len());
+        p = next;
+        p.extend(&ids[at..at + add]);
+        at += add;
+    }
+    let pad = p.len().next_multiple_of(2048) - p.len();
+    p.extend(&ids[at..at + pad]);
+    at += pad;
+    run(&mut s, turn("boundary", &p, true), before)?;
+    before = block(p.len());
+    run(&mut s, turn("resend", &p, true), before)?;
+    // A client that leaves during the prefill, then asks again.
+    let mut long = p.clone();
+    long.extend(&ids[at..at + 9000]);
+    run(&mut s, PrefixTurn { cancel: Some(2), ..turn("cancelled", &long, true) }, before)?;
+    run(&mut s, turn("again", &long, true), before)?;
+    // An edit near the end, one near the start, and a shorter prompt.
+    let mut edit = long.clone();
+    let mark = long.len() - 200;
+    edit[mark] ^= 1;
+    run(&mut s, turn("edit late", &edit, true), 2048)?;
+    let mut early = long.clone();
+    early[4500] ^= 1;
+    run(&mut s, turn("edit early", &early, true), 4096)?;
+    run(&mut s, turn("edit first", &{ let mut e = long.clone(); e[3] ^= 1; e }, true), 0)?;
+    run(&mut s, turn("no draft", &long[..20_000], false), 0)?;
+    run(&mut s, turn("no draft more", &long[..23_000], false), block(20_000))?;
+    // The state kept without the draft can not serve a request with it.
+    run(&mut s, turn("draft again", &long[..26_000], true), 0)?;
+    run(&mut s, turn("then without", &long[..29_000], false), block(26_000))?;
+    run(&mut s, PrefixTurn { salt: 7, ..turn("other client", &long[..29_000], false) }, 0)?;
+    let mut ok = true;
+    for arm in ["cold", "cold again"] {
+        s.set_prefix_points(0);
+        let (mut logits, mut tokens, mut seen) = (0, 0, 0);
+        for (t, w) in turns.iter().zip(&want).filter(|(t, _)| t.cancel.is_none()) {
+            let o = prefix_turn(&mut s, t, n)?;
+            seen += 1;
+            logits += usize::from(o.1 == w.1);
+            tokens += usize::from(o.2 == w.2);
+            if o.0 != 0 || o.1 != w.1 || o.2 != w.2 {
+                let same = o.2.iter().zip(&w.2).take_while(|(a, b)| a == b).count();
+                println!("{arm}: {} (prompt {}) reused {}, logits same {}, tokens same {same} of {}", t.name, t.prompt.len(), o.0, o.1 == w.1, w.2.len());
+            }
+        }
+        println!("{arm}: logits the same in {logits} of {seen} turns, tokens in {tokens}");
+        ok &= logits == seen && tokens == seen;
+    }
+    println!("prefix-check: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(ok)
+}
+
 /// `spec-generate <gguf> <native checkpoint dir> <k> <n> <ids... | @file>`: greedy generation
 /// with DSpark speculative decoding (k drafts verified per round), then the same with plain
 /// decoding for comparison (skipped with ASTRAL_SPEC_NO_CHECK=1).

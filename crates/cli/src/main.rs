@@ -214,6 +214,10 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             need_args(spec, rest, 4)?;
             Ok(cmd_t45_diff(&rest[0], &rest[1], &rest[2], &rest[3..])?)
         }
+        CommandId::PrefixCheck => {
+            need_args(spec, rest, 5)?;
+            Ok(cmd_prefix_check(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
+        }
         CommandId::SpecGenerate => {
             need_args(spec, rest, 5)?;
             Ok(cmd_spec_generate(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)

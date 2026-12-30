@@ -18,6 +18,7 @@ use astral_loader::{Gguf, TensorInfo};
 use astral_quant::GgmlType;
 use std::sync::Arc;
 
+mod prefix;
 mod probe;
 pub mod visits;
 mod weight_layout;
@@ -696,6 +697,8 @@ pub struct Session {
     request_trace: Option<RequestTrace>,
     /// The current sampling is not greedy ([`Session::set_sampling`]).
     sampled: bool,
+    /// States kept for prefix reuse ([`Session::begin_request`]); none by default.
+    prefix: prefix::Prefix,
 }
 
 /// Floats of attention workspace: decode at full capacity, or `tmax` tokens over 512 positions.
@@ -920,6 +923,7 @@ impl Session {
             probe_w: None,
             request_trace: None,
             sampled: false,
+            prefix: prefix::Prefix::default(),
             w,
         };
         me.capture_graph()?;
@@ -1178,7 +1182,8 @@ impl Session {
                 obs.finish(None);
                 block_index += 1;
             }
-            next = s.next.to_vec()?[0] as u32;
+            self.keep_point(ingest_draft)?;
+            next = self.s.next.to_vec()?[0] as u32;
             done += t;
         }
         if astral_core::settings::var_os("ASTRAL_RECAPTURE").is_some() {
@@ -1331,10 +1336,15 @@ impl Session {
         if self.spec.is_none() {
             return Err(bad("spec_begin: speculative decoding is not enabled".into()));
         }
-        if self.spec_alt.is_some() && (self.pos as usize + prompt.len() >= self.alt_from) != self.alt_on {
+        self.choose_draft(self.pos as usize + prompt.len());
+        self.spec_begin_active(prompt, cancelled)
+    }
+
+    /// Makes the draft for a context of `total` tokens the active one.
+    fn choose_draft(&mut self, total: usize) {
+        if self.spec_alt.is_some() && (total >= self.alt_from) != self.alt_on {
             self.spec_swap();
         }
-        self.spec_begin_active(prompt, cancelled)
     }
 
     /// [`Session::spec_begin`] with the active draft, whatever the context length.
@@ -1663,6 +1673,7 @@ impl Session {
         }
         self.stream.synchronize()?;
         self.pos = 0;
+        self.prefix.clear();
         Ok(())
     }
 }

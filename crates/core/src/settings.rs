@@ -84,6 +84,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_HC_TILE", Flag),
     ("ASTRAL_HOST_MOE_GROUP", Set),
     ("ASTRAL_IGNORE_EOS", Flag),
+    ("ASTRAL_INK_PREFIX", Num(0, 64)),
     ("ASTRAL_KV8", Set),
     ("ASTRAL_LM_HEAD_Q8", Set),
     ("ASTRAL_LS_DIAG", Set),

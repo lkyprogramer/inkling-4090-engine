@@ -820,6 +820,7 @@ fn load(cfg: &EngineConfig) -> Result<Session> {
             s.spec_swap();
         }
     }
+    s.enable_prefix();
     Ok(s)
 }
 
@@ -849,35 +850,40 @@ fn run_job(s: &mut Session, job: &Job) -> Result<()> {
         return Ok(());
     }
     let mut n = 0usize;
-    let mut reset = false;
+    let mut cached = 0usize;
+    let mut ready = false;
     let result = (|| {
-        s.reset()?;
-        reset = true;
         let use_draft = job.use_draft && s.spec_enabled();
+        cached = s.begin_request(&job.prompt, use_draft, job.salt)?;
+        ready = true;
         if let Some(trace) = &job.trace {
             s.attach_request_trace(trace.clone(), use_draft);
         }
         s.set_sampling(job.sampling)?;
-        run_tokens(s, job, use_draft, &mut n)
+        run_tokens(s, job, use_draft, cached, &mut n)
     })();
+    if result.is_err() {
+        s.forget_prefix();
+    }
     if let Some(trace) = &job.trace {
         s.detach_request_trace();
         trace.record(
             "request_end",
             json!({
                 "phase": "worker", "finish": result.as_ref().ok().copied().unwrap_or("error"),
-                "committed_end": if reset { s.pos } else { 0 }, "worker_enqueued_tokens": n,
+                "committed_end": if ready { s.pos } else { 0 }, "worker_enqueued_tokens": n, "cached": cached,
             }),
         );
     }
     let finish = result?;
     if finish != "cancelled" {
-        let _ = job.tx.send(Event::Done { finish, cached: 0 });
+        let _ = job.tx.send(Event::Done { finish, cached });
     }
     Ok(())
 }
 
-fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Result<&'static str> {
+/// Generates for `job`, whose first `cached` prompt tokens the session already holds.
+fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, cached: usize, n: &mut usize) -> Result<&'static str> {
     // Emits one token; false when the request is over (stop token, length or a cancel).
     let mut emit = |t: u32| -> Option<&'static str> {
         if job.stop_ids.contains(&t) || job.halt.load(Ordering::Relaxed) {
@@ -893,7 +899,7 @@ fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Res
         None
     };
     let finish = if use_draft {
-        let Some(first) = s.spec_begin_cancellable(&job.prompt, || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
+        let Some(first) = s.spec_begin_cancellable(&job.prompt[cached..], || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
         let mut fin = emit(first);
         while fin.is_none() {
             let r = s.spec_next()?;
@@ -910,7 +916,7 @@ fn run_tokens(s: &mut Session, job: &Job, use_draft: bool, n: &mut usize) -> Res
         }
         fin
     } else {
-        let Some(mut t) = s.prefill_cancellable(&job.prompt, false, || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
+        let Some(mut t) = s.prefill_cancellable(&job.prompt[cached..], false, || job.cancel.load(Ordering::Relaxed))? else { return Ok("cancelled") };
         let mut fin = emit(t);
         while fin.is_none() {
             if s.pos >= s.capacity() {
