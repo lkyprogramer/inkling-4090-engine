@@ -1135,7 +1135,19 @@ pub(super) fn cmd_prefix_check(path: &str, dir: &str, k: &str, n: &str, ids: &[S
     let mut early = long.clone();
     early[4500] ^= 1;
     run(&mut s, turn("edit early", &early, true), 4096)?;
-    run(&mut s, turn("edit first", &{ let mut e = long.clone(); e[3] ^= 1; e }, true), 0)?;
+    run(
+        &mut s,
+        turn(
+            "edit first",
+            &{
+                let mut e = long.clone();
+                e[3] ^= 1;
+                e
+            },
+            true,
+        ),
+        0,
+    )?;
     run(&mut s, turn("no draft", &long[..20_000], false), 0)?;
     run(&mut s, turn("no draft more", &long[..23_000], false), block(20_000))?;
     // The state kept without the draft can not serve a request with it.
