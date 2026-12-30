@@ -1343,13 +1343,28 @@ fn whole_number(raw: &str) -> Option<Value> {
     i64::try_from(n).map(|n| json!(n)).or_else(|_| u64::try_from(n).map(|n| json!(n))).ok()
 }
 
+/// A list of strings the model wrote without their quotes, `[a1-b2, "c"]`: every item a JSON string or one plain word. The text is not JSON,
+/// so the client would refuse the call. Anything that could be read in two ways stays text.
+fn bare_words(raw: &str) -> Option<Value> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:".contains(c);
+    let item = |s: &str| match serde_json::from_str::<Value>(s) {
+        Ok(v @ Value::String(_)) => Some(v),
+        _ => (!s.is_empty() && s.chars().all(plain)).then(|| json!(s)),
+    };
+    raw.trim().strip_prefix('[')?.strip_suffix(']')?.split(',').map(|s| item(s.trim())).collect::<Option<Vec<_>>>().map(Value::Array)
+}
+
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
 fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
     let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
-    let Ok(v) = serde_json::from_str::<Value>(raw) else { return json!(raw) };
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        let items = schema.and_then(|s| s.get("items")).filter(|_| kind.as_deref() == Some("array"));
+        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new())).as_deref() == Some("string");
+        return strings.then(|| bare_words(raw)).flatten().unwrap_or_else(|| json!(raw));
+    };
     let ok = match kind.as_deref() {
         None => true,
         Some("integer") => {
@@ -1766,6 +1781,31 @@ mod tests {
             assert_eq!(decode_value(raw, Some(&int), &root), want, "{raw}");
         }
         assert_eq!(decode_value("1.5", Some(&json!({"type": "number"})), &root), json!(1.5));
+    }
+
+    #[test]
+    fn a_list_of_unquoted_words_is_a_list_of_strings() {
+        let strings = json!({"type": "array", "items": {"type": "string"}});
+        let root = Value::Null;
+        for (raw, want) in [
+            ("[01a2-7e, 01b3-88]", json!(["01a2-7e", "01b3-88"])),
+            ("[src/a.rs,\n \"b c\"]", json!(["src/a.rs", "b c"])),
+            ("[12, true]", json!(["12", "true"])),
+            ("[\"a\", \"b\"]", json!(["a", "b"])),
+            ("[]", json!([])),
+            // More than one reading, or no list: the text stays.
+            ("[a b, c]", json!("[a b, c]")),
+            ("[a, ]", json!("[a, ]")),
+            ("[\"a, b\", c]", json!("[\"a, b\", c]")),
+            ("['a']", json!("['a']")),
+            ("[[a], b]", json!("[[a], b]")),
+            ("a, b", json!("a, b")),
+        ] {
+            assert_eq!(decode_value(raw, Some(&strings), &root), want, "{raw}");
+        }
+        for other in [json!({"type": "array", "items": {"type": "integer"}}), json!({"type": "array"}), json!({"type": "object"}), json!({"type": "string"})] {
+            assert_eq!(decode_value("[a, b]", Some(&other), &root), json!("[a, b]"), "{other}");
+        }
     }
 
     #[test]
