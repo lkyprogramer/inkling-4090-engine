@@ -189,113 +189,36 @@ __device__ __forceinline__ void g4h_frag_fp4(unsigned (&a)[4][4], const unsigned
     }
 }
 
-// H: 0 f32 accumulation, 1 f16 per 64-k stage (K22-N2), 2 f16 per 32-k half stage (K22-N2c).
-template <int WT, int H = 0>
-__device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,
-                                          float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
-                                          const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
-                                          const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,
-                                          const float* __restrict__ mat_scale, unsigned n_mats) {
-    __shared__ __align__(128) G4Stage<WT> sm[G4_STAGES];
-    __shared__ unsigned xrow[G4_TOK];
-    constexpr unsigned AROW = G4Stage<WT>::AROW;
-    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
-    const unsigned row0 = blockIdx.x * G4_ROWS;
+struct G4Item {
+    unsigned e, start, count, npairs;
+};
+
+__device__ __forceinline__ G4Item g4_decode_item(const unsigned* __restrict__ items, unsigned idx_len, unsigned n_mats) {
     const unsigned* it = items + 3u * blockIdx.y;
     const unsigned e = min(it[0], n_mats - 1u);
     const unsigned start = min(it[1], idx_len);
     const unsigned count = min(min(it[2], (unsigned)G4_TOK), idx_len - start);
-    if (count == 0 || row0 >= N) return;
-    if (tid < G4_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    __syncthreads();
-    const unsigned npairs = (count + 15u) / 16u;   // pairs of n-tiles with real tokens
-    const unsigned kb32 = K >> 5;
-    const u8* wbase = qs + e * mat_qs;
-    const u8* abase = aux + e * mat_aux;
-    const unsigned KT = K / 64u;
+    return {e, start, count, (count + 15u) / 16u};
+}
 
-    auto load = [&](unsigned stage, unsigned kt) {
-        G4Stage<WT>& S = sm[stage];
-        const unsigned k0 = kt * 64u;
-        constexpr unsigned CPR = AROW / 16u;   // 16-byte chunks per A row
-        for (unsigned c = tid; c < G4_ROWS * CPR; c += blockDim.x) {
-            const unsigned r = c / CPR, part = c % CPR;
-            const u8* src = WT == 2 ? wbase + (u64)(row0 + r) * K + k0 + part * 16u : wbase + (u64)(row0 + r) * (K >> 1) + (k0 >> 1) + part * 16u;
-            cp_async16(S.a + r * AROW + part * 16u, src);
-        }
-        if (tid < G4_ROWS) {
-            const u8* src = WT == 2 ? abase + ((u64)(row0 + tid) * kb32 + (k0 >> 5)) * 2u : abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4);
-            cp_async4(S.da + tid * 4u, src);
-        }
-        for (unsigned c = tid; c < G4_TOK * 8u; c += blockDim.x) {
-            const unsigned j = c >> 3, part = c & 7u;
-            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xrow[j] * K + k0 + part * 8u);
-        }
-    };
-
-    float acc[16][4];
+__device__ __forceinline__ void g4_mma_f32_step(float (&acc)[16][4], const unsigned (&a)[4], const __half* b, unsigned ks, unsigned lm_q,
+                                                unsigned lm_r, unsigned npairs) {
 #pragma unroll
-    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-    load(0, 0);
-    cp_async_commit();
-    const unsigned rl = warp * 16u + g, rh = rl + 8u;
-    const __half2 k14 = __float2half2_rn(16384.0f), k8 = __float2half2_rn(256.0f);
-    // ldmatrix.x4 lane roles: matrix q = lane / 8 -> (n-tile offset q / 2, k half q % 2), row lane % 8.
-    const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
-    for (unsigned kt = 0; kt < KT; ++kt) {
-        if (kt + 1 < KT) load((kt + 1) % G4_STAGES, kt + 1);
-        cp_async_commit();
-        cp_async_wait<1>();
-        __syncthreads();
-        const G4Stage<WT>& S = sm[kt % G4_STAGES];
-        if constexpr (H) {
-            static_assert(WT == 3, "K22-N2 f16 accumulation is wired for NVFP4 only");
-            unsigned fh[4][4];
-            g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            if constexpr (H == 2) g4h_stage_halves(acc, fh, S.b, lm_q, lm_r, npairs);
-            else g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
-        } else {
-#pragma unroll
-        for (unsigned ks = 0; ks < 4; ++ks) {
-            unsigned a[4];
-            if constexpr (WT == 2) {
-                const unsigned kb = ks >> 1;
-                const __half2 dl = __half2half2(reinterpret_cast<const __half*>(S.da)[rl * 2u + kb]);
-                const __half2 dh = __half2half2(reinterpret_cast<const __half*>(S.da)[rh * 2u + kb]);
-                const unsigned char* al = S.a + rl * AROW + ks * 16u + 2u * t;
-                const unsigned char* ah = S.a + rh * AROW + ks * 16u + 2u * t;
-                a[0] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(al)), dl);
-                a[1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah)), dh);
-                a[2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(al + 8)), dl);
-                a[3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah + 8)), dh);
-            } else {
-                const unsigned wl = *reinterpret_cast<const unsigned*>(S.a + rl * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
-                const unsigned wh = *reinterpret_cast<const unsigned*>(S.a + rh * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
-                const unsigned short sl = (unsigned short)((unsigned)S.da[rl * 4u + ks] << 7), sh = (unsigned short)((unsigned)S.da[rh * 4u + ks] << 7);
-                const __half2 dl = __hmul2(__half2half2(__ushort_as_half(sl)), k8), dh = __hmul2(__half2half2(__ushort_as_half(sh)), k8);
-                a[0] = hmul2u(hmul2u(nib2_to_h2(wl & 0x0f0fu), k14), dl);
-                a[1] = hmul2u(hmul2u(nib2_to_h2(wh & 0x0f0fu), k14), dh);
-                a[2] = hmul2u(hmul2u(nib2_to_h2((wl >> 4) & 0x0f0fu), k14), dl);
-                a[3] = hmul2u(hmul2u(nib2_to_h2((wh >> 4) & 0x0f0fu), k14), dh);
-            }
-#pragma unroll
-            for (unsigned np = 0; np < 8; ++np) {
-                if (np < npairs) {
-                    const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
-                    const unsigned chunk = ks * 2u + (lm_q & 1u);
-                    unsigned b0, b1, b2, b3;
-                    ldsm_x4(b0, b1, b2, b3, S.b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
-                    mma_f16(acc[2 * np], a, b0, b1);
-                    mma_f16(acc[2 * np + 1], a, b2, b3);
-                }
-            }
+    for (unsigned np = 0; np < 8; ++np) {
+        if (np < npairs) {
+            const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
+            const unsigned chunk = ks * 2u + (lm_q & 1u);
+            unsigned b0, b1, b2, b3;
+            ldsm_x4(b0, b1, b2, b3, b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
+            mma_f16(acc[2 * np], a, b0, b1);
+            mma_f16(acc[2 * np + 1], a, b2, b3);
         }
-        }
-        __syncthreads();
     }
-    cp_async_wait<0>();
-    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
-    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
+}
+
+__device__ __forceinline__ void g4_store_y(float* __restrict__ y, const unsigned* __restrict__ yidx, const float (&acc)[16][4],
+                                           unsigned N, unsigned y_rows, unsigned start, unsigned count, unsigned r_lo, unsigned r_hi,
+                                           unsigned t, float ms) {
 #pragma unroll
     for (unsigned nt = 0; nt < 16; ++nt) {
         const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
@@ -310,6 +233,95 @@ __device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* _
             yr[r_hi] = acc[nt][3] * ms;
         }
     }
+}
+
+// Staged double-buffered NVFP4 MMA4 K-loop shared by gemm_mma4 and situ_mma4_body.
+// Callers pass sm and xrow by reference so situ_mma4_body can alias sm[0] for its SiTU scratchpad.
+template <int H, typename WRow>
+__device__ __forceinline__ void g4_nvfp4_accum(float (&acc)[16][4], G4Stage<3> (&sm)[G4_STAGES], unsigned (&xrow)[G4_TOK],
+                                               const u8* __restrict__ wbase, const u8* __restrict__ abase,
+                                               const __half* __restrict__ xh, const unsigned* __restrict__ xidx, unsigned K,
+                                               unsigned x_rows, const G4Item& item, unsigned rl, unsigned rh, WRow wrow) {
+    constexpr unsigned AROW = G4Stage<3>::AROW;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, t = lane & 3u;
+    if (tid < G4_TOK) xrow[tid] = min(xidx[item.start + min(tid, item.count - 1u)], x_rows - 1u);
+    __syncthreads();
+    const unsigned KT = K / 64u;
+    auto load = [&](unsigned stage, unsigned kt) {
+        G4Stage<3>& S = sm[stage];
+        const unsigned k0 = kt * 64u;
+        constexpr unsigned CPR = AROW / 16u;   // 16-byte chunks per A row
+        for (unsigned c = tid; c < G4_ROWS * CPR; c += blockDim.x) {
+            const unsigned r = c / CPR, part = c % CPR;
+            cp_async16(S.a + r * AROW + part * 16u, wbase + (u64)wrow(r) * (K >> 1) + (k0 >> 1) + part * 16u);
+        }
+        if (tid < G4_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)wrow(tid) * (K >> 4) + (k0 >> 4));
+        for (unsigned c = tid; c < G4_TOK * 8u; c += blockDim.x) {
+            const unsigned j = c >> 3, part = c & 7u;
+            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xrow[j] * K + k0 + part * 8u);
+        }
+    };
+
+#pragma unroll
+    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    load(0, 0);
+    cp_async_commit();
+    const __half2 k14 = __float2half2_rn(16384.0f), k8 = __float2half2_rn(256.0f);
+    // ldmatrix.x4 lane roles: matrix q = lane / 8 -> (n-tile offset q / 2, k half q % 2), row lane % 8.
+    const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
+    for (unsigned kt = 0; kt < KT; ++kt) {
+        if (kt + 1 < KT) load((kt + 1) % G4_STAGES, kt + 1);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+        const G4Stage<3>& S = sm[kt % G4_STAGES];
+        if constexpr (H) {
+            unsigned fh[4][4];
+            g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
+            if constexpr (H == 2) g4h_stage_halves(acc, fh, S.b, lm_q, lm_r, item.npairs);
+            else g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, item.npairs, 0u);
+        } else {
+#pragma unroll
+            for (unsigned ks = 0; ks < 4; ++ks) {
+                unsigned a[4];
+                const unsigned wl = *reinterpret_cast<const unsigned*>(S.a + rl * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+                const unsigned wh = *reinterpret_cast<const unsigned*>(S.a + rh * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
+                const unsigned short sl = (unsigned short)((unsigned)S.da[rl * 4u + ks] << 7),
+                                     sh = (unsigned short)((unsigned)S.da[rh * 4u + ks] << 7);
+                const __half2 dl = __hmul2(__half2half2(__ushort_as_half(sl)), k8),
+                              dh = __hmul2(__half2half2(__ushort_as_half(sh)), k8);
+                a[0] = hmul2u(hmul2u(nib2_to_h2(wl & 0x0f0fu), k14), dl);
+                a[1] = hmul2u(hmul2u(nib2_to_h2(wh & 0x0f0fu), k14), dh);
+                a[2] = hmul2u(hmul2u(nib2_to_h2((wl >> 4) & 0x0f0fu), k14), dl);
+                a[3] = hmul2u(hmul2u(nib2_to_h2((wh >> 4) & 0x0f0fu), k14), dh);
+                g4_mma_f32_step(acc, a, S.b, ks, lm_q, lm_r, item.npairs);
+            }
+        }
+        __syncthreads();
+    }
+    cp_async_wait<0>();
+}
+
+// H: 0 f32 accumulation, 1 f16 per 64-k stage (K22-N2), 2 f16 per 32-k half stage (K22-N2c).
+template <int WT, int H = 0>
+__device__ __forceinline__ void gemm_mma4(const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,
+                                          float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
+                                          const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
+                                          const unsigned* __restrict__ yidx, unsigned idx_len, unsigned x_rows, unsigned y_rows,
+                                          const float* __restrict__ mat_scale, unsigned n_mats) {
+    static_assert(WT == 3, "gemm_mma4 is NVFP4 only; Q8_0 uses q8_mma4_body");
+    __shared__ __align__(128) G4Stage<3> sm[G4_STAGES];
+    __shared__ unsigned xrow[G4_TOK];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
+    const unsigned row0 = blockIdx.x * G4_ROWS;
+    const G4Item item = g4_decode_item(items, idx_len, n_mats);
+    if (item.count == 0 || row0 >= N) return;
+    const unsigned rl = warp * 16u + g, rh = rl + 8u;
+    float acc[16][4];
+    g4_nvfp4_accum<H>(acc, sm, xrow, qs + item.e * mat_qs, aux + item.e * mat_aux, xh, xidx, K, x_rows, item, rl, rh,
+                      [&](unsigned r) { return row0 + r; });
+    const float ms = (mat_scale ? mat_scale[item.e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
+    g4_store_y(y, yidx, acc, N, y_rows, item.start, item.count, row0 + rl, row0 + rh, t, ms);
 }
 
 // =============================================================================================
@@ -336,16 +348,13 @@ __device__ __forceinline__ void q8_mma4_body(
     __shared__ __align__(128) G4QStage sm[G4_STAGES];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G4_ROWS;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)G4_TOK), idx_len - start);
+    const G4Item item = g4_decode_item(items, idx_len, n_mats);
+    const unsigned e = item.e, start = item.start, count = item.count, npairs = item.npairs;
     if (count == 0 || row0 >= N) return;
     // Activation chunk c = tid + 256 i holds token row c / 8 = tid / 8 + 32 i (rows past count repeat the last).
     unsigned xr[4];
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i) xr[i] = min(xidx[start + min((tid >> 3) + 32u * i, count - 1u)], x_rows - 1u);
-    const unsigned npairs = (count + 15u) / 16u;   // pairs of n-tiles with real tokens
     const unsigned kb32 = K >> 5;
     const u8* wbase = qs + e * mat_qs;
     const u8* abase = aux + e * mat_aux;
@@ -428,17 +437,7 @@ __device__ __forceinline__ void q8_mma4_body(
             a[1] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah)), dh);
             a[2] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(al + 8)), dl);
             a[3] = hmul2u(i8x2_to_h2(*reinterpret_cast<const unsigned short*>(ah + 8)), dh);
-#pragma unroll
-            for (unsigned np = 0; np < 8; ++np) {
-                if (np < npairs) {
-                    const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
-                    const unsigned chunk = ks * 2u + (lm_q & 1u);
-                    unsigned b0, b1, b2, b3;
-                    ldsm_x4(b0, b1, b2, b3, S.b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
-                    mma_f16(acc[2 * np], a, b0, b1);
-                    mma_f16(acc[2 * np + 1], a, b2, b3);
-                }
-            }
+            g4_mma_f32_step(acc, a, S.b, ks, lm_q, lm_r, npairs);
         }
         }
         __syncthreads();
@@ -447,21 +446,7 @@ __device__ __forceinline__ void q8_mma4_body(
     }
     cp_async_wait<0>();
     const float ms = mat_scale ? mat_scale[e] : 1.0f;
-    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
-#pragma unroll
-    for (unsigned nt = 0; nt < 16; ++nt) {
-        const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-        if (j0 < count) {
-            float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-            yr[r_lo] = acc[nt][0] * ms;
-            yr[r_hi] = acc[nt][2] * ms;
-        }
-        if (j1 < count) {
-            float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-            yr[r_lo] = acc[nt][1] * ms;
-            yr[r_hi] = acc[nt][3] * ms;
-        }
-    }
+    g4_store_y(y, yidx, acc, N, y_rows, start, count, row0 + rl, row0 + rh, t, ms);
 }
 // K22-N2: the f32-accumulating (default) and f16-accumulating (ASTRAL_F16ACC=1) entries.
 extern "C" __global__ void __launch_bounds__(256, 2) astral_gemm_q8_0_mma4(
@@ -524,97 +509,28 @@ __device__ __forceinline__ void situ_mma4_body(
     __shared__ __align__(128) G4Stage<3> sm[G4_STAGES];
     __shared__ unsigned xrow[G4_TOK];
     static_assert(sizeof(G4Stage<3>) * G4_STAGES >= G4_TOK * G4S_LD * sizeof(float), "SiTU tile must fit the stage buffers");
-    constexpr unsigned AROW = G4Stage<3>::AROW;
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned f0 = blockIdx.x * 64u;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)G4_TOK), idx_len - start);
-    if (count == 0 || f0 >= n_ff) return;
-    if (tid < G4_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    __syncthreads();
-    const unsigned npairs = (count + 15u) / 16u;
-    const u8* wbase = qs + e * mat_qs;
-    const u8* abase = aux + e * mat_aux;
-    const unsigned KT = K / 64u;
-    auto wrow = [&](unsigned r) { return r < 64u ? f0 + r : n_ff + f0 + (r - 64u); };   // tile row -> weight row
-    auto load = [&](unsigned stage, unsigned kt) {
-        G4Stage<3>& S = sm[stage];
-        const unsigned k0 = kt * 64u;
-        constexpr unsigned CPR = AROW / 16u;
-        for (unsigned c = tid; c < G4_ROWS * CPR; c += blockDim.x) {
-            const unsigned r = c / CPR, part = c % CPR;
-            cp_async16(S.a + r * AROW + part * 16u, wbase + (u64)wrow(r) * (K >> 1) + (k0 >> 1) + part * 16u);
-        }
-        if (tid < G4_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)wrow(tid) * (K >> 4) + (k0 >> 4));
-        for (unsigned c = tid; c < G4_TOK * 8u; c += blockDim.x) {
-            const unsigned j = c >> 3, part = c & 7u;
-            cp_async16(S.b + j * 64u + ((part ^ (j & 7u)) * 8u), xh + (u64)xrow[j] * K + k0 + part * 8u);
-        }
-    };
-
-    float acc[16][4];
-#pragma unroll
-    for (unsigned nt = 0; nt < 16; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-    load(0, 0);
-    cp_async_commit();
+    const G4Item item = g4_decode_item(items, idx_len, n_mats);
+    if (item.count == 0 || f0 >= n_ff) return;
     const unsigned rl = warp * 8u + g, rh = 64u + warp * 8u + g;   // gate / up tile rows of feature f0 + rl
-    const __half2 k14 = __float2half2_rn(16384.0f), k8 = __float2half2_rn(256.0f);
-    const unsigned lm_q = lane >> 3, lm_r = lane & 7u;
-    for (unsigned kt = 0; kt < KT; ++kt) {
-        if (kt + 1 < KT) load((kt + 1) % G4_STAGES, kt + 1);
-        cp_async_commit();
-        cp_async_wait<1>();
-        __syncthreads();
-        const G4Stage<3>& S = sm[kt % G4_STAGES];
-        if constexpr (H) {
-            unsigned fh[4][4];
-            g4h_frag_fp4<AROW>(fh, S.a, S.da, rl, rh, t);
-            if constexpr (H == 2) g4h_stage_halves(acc, fh, S.b, lm_q, lm_r, npairs);
-            else g4h_stage<4>(acc, fh, S.b, lm_q, lm_r, npairs, 0u);
-        } else {
-#pragma unroll
-        for (unsigned ks = 0; ks < 4; ++ks) {
-            unsigned a[4];
-            const unsigned wl = *reinterpret_cast<const unsigned*>(S.a + rl * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
-            const unsigned wh = *reinterpret_cast<const unsigned*>(S.a + rh * AROW + ks * 8u + (t >> 1) * 4u) >> ((t & 1u) * 16u);
-            const unsigned short sl = (unsigned short)((unsigned)S.da[rl * 4u + ks] << 7), sh = (unsigned short)((unsigned)S.da[rh * 4u + ks] << 7);
-            const __half2 dl = __hmul2(__half2half2(__ushort_as_half(sl)), k8), dh = __hmul2(__half2half2(__ushort_as_half(sh)), k8);
-            a[0] = hmul2u(hmul2u(nib2_to_h2(wl & 0x0f0fu), k14), dl);
-            a[1] = hmul2u(hmul2u(nib2_to_h2(wh & 0x0f0fu), k14), dh);
-            a[2] = hmul2u(hmul2u(nib2_to_h2((wl >> 4) & 0x0f0fu), k14), dl);
-            a[3] = hmul2u(hmul2u(nib2_to_h2((wh >> 4) & 0x0f0fu), k14), dh);
-#pragma unroll
-            for (unsigned np = 0; np < 8; ++np) {
-                if (np < npairs) {
-                    const unsigned tok = (np * 2u + (lm_q >> 1)) * 8u + lm_r;
-                    const unsigned chunk = ks * 2u + (lm_q & 1u);
-                    unsigned b0, b1, b2, b3;
-                    ldsm_x4(b0, b1, b2, b3, S.b + tok * 64u + ((chunk ^ (tok & 7u)) * 8u));
-                    mma_f16(acc[2 * np], a, b0, b1);
-                    mma_f16(acc[2 * np + 1], a, b2, b3);
-                }
-            }
-        }
-        }
-        __syncthreads();
-    }
-    cp_async_wait<0>();
+    float acc[16][4];
+    g4_nvfp4_accum<H>(acc, sm, xrow, qs + item.e * mat_qs, aux + item.e * mat_aux, xh, xidx, K, x_rows, item, rl, rh,
+                      [&](unsigned r) { return r < 64u ? f0 + r : n_ff + f0 + (r - 64u); });
     __syncthreads();   // the stage buffers now hold the SiTU tile
-    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
+    const float ms = (mat_scale ? mat_scale[item.e] : 1.0f) * (H ? G4H_FP4_SHIFT : 1.0f);
     float* sv = reinterpret_cast<float*>(&sm[0]);
 #pragma unroll
     for (unsigned nt = 0; nt < 16; ++nt) {
         const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-        if (j0 < count) sv[j0 * G4S_LD + rl] = situ_g(acc[nt][0] * ms, acc[nt][2] * ms, beta, lb);
-        if (j1 < count) sv[j1 * G4S_LD + rl] = situ_g(acc[nt][1] * ms, acc[nt][3] * ms, beta, lb);
+        if (j0 < item.count) sv[j0 * G4S_LD + rl] = situ_g(acc[nt][0] * ms, acc[nt][2] * ms, beta, lb);
+        if (j1 < item.count) sv[j1 * G4S_LD + rl] = situ_g(acc[nt][1] * ms, acc[nt][3] * ms, beta, lb);
     }
     __syncthreads();
     // One warp per (token, 32-feature block), as astral_ink_situ_q8 quantises.
-    for (unsigned task = warp; task < count * 2u; task += 8u) {
+    for (unsigned task = warp; task < item.count * 2u; task += 8u) {
         const unsigned j = task >> 1, b = task & 1u;
-        const u64 p = min(yidx[start + j], y_rows - 1u);
+        const u64 p = min(yidx[item.start + j], y_rows - 1u);
         q8_store_g(sv[j * G4S_LD + b * 32u + lane], oq + p * n_ff, od + p * (n_ff >> 5), (f0 >> 5) + b, lane, oh ? oh + p * n_ff : nullptr);
     }
 }
