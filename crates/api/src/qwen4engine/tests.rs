@@ -4,7 +4,7 @@
 use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
 use super::{
     block_rows, emit, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
-    PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
+    PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, LOOKUP_AHEAD, SAMPLE_CAP,
 };
 use crate::engine::{self, Event, Job};
 use std::cell::Cell;
@@ -177,6 +177,23 @@ fn lookup_follows_the_tokens_sent_and_its_minimum() {
     let mut l = Lookup::new(2, 4, 7, &prompt, 64);
     assert_eq!(l.propose(&[1, 2, 3, 5, 6]), Some(vec![1, 2, 3, 4, 1, 2, 3]));
     assert_eq!(l.propose(&[1, 2, 3, 5, 6, 7, 8, 7, 8]), None);
+}
+
+#[test]
+fn a_lookup_made_ahead_proposes_the_same() {
+    // Few distinct tokens: n-grams recur.
+    let prompt: Vec<u32> = (0..3 * LOOKUP_AHEAD as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 20) % 7).collect();
+    assert!(Lookup::ahead(4, 1, 7, &prompt[..LOOKUP_AHEAD - 1], 64).is_none(), "a short prompt's table is made in place");
+    let mut ahead = Lookup::ahead(4, 1, 7, &prompt, 2 * prompt.len()).unwrap().join().unwrap();
+    let mut here = Lookup::new(4, 1, 7, &prompt, 2 * prompt.len());
+    let (mut out, mut hits) = (Vec::new(), 0);
+    for i in 0..200u32 {
+        out.push(if i % 50 == 49 { 1_000 + i } else { i * i % 7 });
+        let want = here.propose(&out);
+        hits += usize::from(want.is_some());
+        assert_eq!(ahead.propose(&out), want, "after {} tokens", out.len());
+    }
+    assert!(hits > 20, "{hits} proposals");
 }
 
 #[test]
@@ -559,7 +576,7 @@ fn rows_of_a_merged_verify() {
 fn trace_prefill_left(prompt_len: usize, start: usize, anchors: Vec<usize>, pc: Option<PrefixCache>, tmax: usize) -> Vec<usize> {
     let mut job = Job::new_for_test(vec![1u32; prompt_len]);
     job.anchors = anchors.clone();
-    let mut pf = Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() };
+    let mut pf = Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now(), lk: None };
     let mut seen = Vec::new();
     loop {
         seen.push(pf.left(job.prompt.len()));
@@ -592,7 +609,7 @@ fn pf_last_state_200k_api_anchor_ends_its_own_run() {
     let mut job = Job::new_for_test(vec![1; len]);
     job.anchors = vec![step];
     let anchors = spaced(job.anchors.iter().copied(), 1_024);
-    let mut pf = Prefill { anchors, next: 0, start: 0, run: None, rest: false, endp: None, t0: Instant::now() };
+    let mut pf = Prefill { anchors, next: 0, start: 0, run: None, rest: false, endp: None, t0: Instant::now(), lk: None };
     let pc = Some(PrefixCache::with_marks(8_192, step).with_end(256).with_end_inner(true).with_end_inner_min(65_536));
     let (anchor, marks) = pf.next_segment(&pc, &job);
     assert_eq!(anchor, 0..step);

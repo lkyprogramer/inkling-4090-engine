@@ -146,7 +146,6 @@ pub struct GdnRows<'a, D: Dev<f32>> {
 }
 
 pub struct Qwen4Rows {
-    conv_silu: Function,
     conv_state: Function,
     gdn_recur: Function,
     ple_conv: Function,
@@ -182,7 +181,6 @@ impl Qwen4Rows {
         let topk_fused = f("astral_q4_idx_topk_fused_l")?;
         topk_fused.set_max_dynamic_shared(FUSE_SMEM)?;
         Ok(Self {
-            conv_silu: f("astral_q4_conv_silu_l")?,
             conv_state: f("astral_q4_conv_state_l")?,
             gdn_recur: f("astral_q4_gdn_recur_l")?,
             ple_conv: f("astral_q4_ple_conv_l")?,
@@ -243,7 +241,7 @@ impl Qwen4Rows {
         Ok(())
     }
 
-    /// [`Qwen4Rows::conv_silu`] and `astral_qw_gdn_prep` of its output in one launch, the same bits. The conv state
+    /// Causal 4-tap conv + SiLU and `astral_qw_gdn_prep` of its output in one launch, the same bits. The conv state
     /// after the kept rows is left to [`Qwen4Rows::gdn_recur`].
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv_prep<D: Dev<f32>>(
@@ -276,35 +274,6 @@ impl Qwen4Rows {
         launch!(self.gdn_conv_prep, s, (2 * kh + vh, rows, 1), GDN_D, 0;
             a = src.dptr(), p = prev.dptr(), st = stride as u32, q = out.0.dptr(), t = tab.dptr(), o = state.off, w = x.conv.dptr(), pb = x.ab.dptr() + u64::from(vh) * 4, pa = x.ab.dptr(),
             abs = 2 * vh, na = x.neg_a.dptr(), dt = x.dt_bias.dptr(), be = out.1.dptr(), g = out.2.dptr(), k = kh, h = vh)
-    }
-
-    /// The causal 4-tap conv + SiLU of the new rows of `src` (after the kept rows of `prev`, after the state) into `dst`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv_silu(
-        &self,
-        s: &Stream,
-        src: &impl Dev<f32>,
-        prev: &impl Dev<f32>,
-        stride: usize,
-        dst: &mut impl DevMut<f32>,
-        tab: &impl Dev<u64>,
-        state: StateOff,
-        w: &impl Dev<f32>,
-        channels: u32,
-        rows: u32,
-    ) -> Result<()> {
-        let (c, n) = (channels as usize, rows as usize);
-        if n == 0 || n > ROWS_MAX || stride < c {
-            return Err(invalid(format!("qwen4 rows conv: {n} rows of {channels}, stride {stride}")));
-        }
-        need("conv src", src.dlen(), (n - 1) * stride + c)?;
-        need("conv kept rows", prev.dlen(), ROWS_MAX * stride)?;
-        need("conv dst", dst.dlen(), n * c)?;
-        need("conv state", state.len, 3 * c)?;
-        need("conv weight", w.dlen(), 4 * c)?;
-        need("table", tab.dlen(), TABLE_WORDS)?;
-        launch!(self.conv_silu, s, (channels.div_ceil(128), rows, 1), 128, 0;
-            a = src.dptr(), b = prev.dptr(), st = stride as u32, d = dst.dptr(), t = tab.dptr(), o = state.off, ww = w.dptr(), ch = channels)
     }
 
     /// The conv state after the kept rows of `prev`, for each of `segs` conversations.
@@ -619,7 +588,6 @@ pub fn draft_table(block: &[DraftRow], feed: &[DraftRow], draws: &[(f32, f32)]) 
 /// KV-3 (`ASTRAL_Q4_LAZY_DRAFT`): the draft's kernels that read a position or the context ring, with a [`draft_table`] on the device: one
 /// proposal holds the rows of several conversations, each with its own ring (given by its offset in the state).
 pub struct DraftRows {
-    head_prep: Function,
     conv: Function,
     select: Function,
     attn_part: Function,
@@ -631,12 +599,6 @@ pub struct DraftRows {
     conv_rms: Function,
     head_prep3: Function,
     topk: [Function; 2],
-}
-
-/// Where [`DraftRows::head_prep`] writes: rows of a buffer, or the rows' positions in a ring of so many rows.
-pub enum PrepTo {
-    Rows(u64),
-    Ring(StateOff, u32),
 }
 
 /// The draft's attention: heads, key / value heads, window, rows of the ring.
@@ -652,7 +614,6 @@ impl DraftRows {
     pub fn new(reg: &KernelRegistry) -> Result<Self> {
         let f = |n: &str| reg.function("dspark", n);
         Ok(Self {
-            head_prep: f("astral_dsp_head_prep_l")?,
             conv: f("astral_df2_conv_l")?,
             select: f("astral_df2_select_l")?,
             attn_part: reg.function("qwen4", "astral_q4d_attn_part_l")?,
@@ -687,41 +648,6 @@ impl DraftRows {
     fn part(tab: &impl Dev<u64>, feed: bool) -> Result<u64> {
         need("draft table", tab.dlen(), DRAFT_WORDS)?;
         Ok(tab.dptr() + if feed { 16 * ROWS_MAX as u64 } else { 0 })
-    }
-
-    /// [`crate::dspark::DsparkOps::head_prep`] with the table's positions (`feed`: of its context rows); `src` holds at least `rows` rows.
-    #[allow(clippy::too_many_arguments)]
-    pub fn head_prep(
-        &self,
-        s: &Stream,
-        src: u64,
-        stride: u32,
-        to: PrepTo,
-        w: Option<&DeviceBuffer<f32>>,
-        rope: bool,
-        tab: &impl Dev<u64>,
-        feed: bool,
-        rows: u32,
-        heads: u32,
-        theta: f32,
-        eps: f32,
-    ) -> Result<()> {
-        const HD: u32 = crate::dspark::HEAD_DIM;
-        if rows == 0 || rows as usize > ROWS_MAX || heads == 0 || heads * HD > stride {
-            return Err(invalid(format!("draft head_prep: {rows} rows x {heads} heads, stride {stride}")));
-        }
-        if let Some(w) = w {
-            need("draft head_prep w", w.dlen(), HD as usize)?;
-        }
-        let (dst, ds, ring) = match to {
-            PrepTo::Rows(p) => (p, stride, 0),
-            PrepTo::Ring(o, ring) => {
-                need("draft ring", o.len, product(&[ring, heads, HD]))?;
-                (o.off, heads * HD, ring)
-            }
-        };
-        launch!(self.head_prep, s, (rows, heads, 1), 64, 0;
-            p = src, st = stride, d = dst, dd = ds, ww = w.map_or(0, |w| w.dptr()), r = u32::from(rope), t = Self::part(tab, feed)?, c = u32::from(ring > 0), n = ring, th = theta, e = eps)
     }
 
     /// [`crate::dspark::DsparkOps::df2_conv`] with every conversation's first row the first.
@@ -809,7 +735,7 @@ impl DraftRows {
         launch!(self.topk[1], s, (rows, 1, 1), 256, 0; a = pv.dptr(), b = pi.dptr(), c = cv.dptr(), d = ci.dptr())
     }
 
-    /// A layer's [`DraftRows::head_prep`] launches in one, bit for bit: `src` holds rows of `heads` queries (`feed`: 0 of them), the keys and the
+    /// A layer's Q/K/V head preparations in one launch, bit for bit: `src` holds rows of `heads` queries (`feed`: 0 of them), the keys and the
     /// values of `stride` floats; the queries stay in place, the keys and values go to the rings.
     #[allow(clippy::too_many_arguments)]
     pub fn head_prep3(

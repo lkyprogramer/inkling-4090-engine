@@ -3,6 +3,7 @@
 
 use super::*;
 use residency::{choose_start, room_balance, Charge, Lane, Start, StartCheck};
+use std::collections::HashSet;
 
 /// A branch one row past a 1K checkpoint. The host holds the entire 18K history.
 /// Optionally add a resident continuation (no checkpoint) and a shared 1K copy.
@@ -247,4 +248,33 @@ fn enough_skips_host_lanes_when_not_fresh_and_signals_short_in_single_pass() {
     assert!(!w.b.turns.as_ref().unwrap().short.get());
     assert!(!residency::enough(&w.b, &w.run, miss.class, need, Some(&miss)));
     assert!(!w.b.turns.as_ref().unwrap().short.get());
+}
+
+#[test]
+fn enough_answers_as_the_plan_does() {
+    let mut seen = HashSet::new();
+    for blocks in 35..=42 {
+        // The last one: a background conversation, which may leave the device once it has a host copy.
+        for (resident, bg) in [(0, false), (ROWS / 2, false), (ROWS, false), (ROWS, true)] {
+            for (class, salt) in [(Class::Background, 0), (Class::Background, 1), (Class::Interactive, 0)] {
+                let (mut w, mut job) = branch(blocks, resident, true);
+                (job.class, job.salt) = (class, salt);
+                w.b.park.as_mut().unwrap().lanes.iter_mut().for_each(|(_, l)| l.bg |= bg);
+                let need = w.b.s.pool_need(job.prompt.len() + residency::ROWS_AHEAD);
+                let plan = |copied| choose_start(&w.b, &w.run, &job, copied, |_, _, _| {}).map(|p| p.0);
+                let now = plan(class == Class::Background);
+                let case = format!("{blocks} blocks, {resident} resident rows (background {bg}), {class:?}, salt {salt}: {now:?}");
+                assert_eq!(residency::enough(&w.b, &w.run, class, need, Some(&job)), now.is_some(), "{case}");
+                // It asks for copies when only they are missing.
+                let short = class == Class::Background && now.is_none() && plan(false).is_some();
+                assert_eq!(w.b.turns.as_ref().unwrap().short.get(), short, "{case}");
+                let cold = need <= residency::room(&w.b, &w.run, class, class == Class::Background, None);
+                seen.insert((now.is_some(), cold, short));
+            }
+        }
+    }
+    // Room for a cold start, only for the parked conversation's continuation, after copies, and none.
+    for case in [(true, true, false), (true, false, false), (false, false, true), (false, false, false)] {
+        assert!(seen.contains(&case), "{case:?} not met: {seen:?}");
+    }
 }

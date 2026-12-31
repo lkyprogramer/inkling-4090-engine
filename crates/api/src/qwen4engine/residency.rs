@@ -1527,7 +1527,8 @@ fn enough_prompt(b: &Backend, run: &[Active], class: Class, need: usize, job: Op
     false
 }
 
-/// Background requests wait for copies to be written between turns when needed.
+/// Whether a request of `need` pool bytes has room (for `job`: what its prompt and [`ROWS_AHEAD`] need); with a job the same answer as
+/// whether [`choose_start`] finds it a start. Background requests wait for copies to be written between turns when needed.
 pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<&Job>) -> bool {
     enough_prompt(b, run, class, need, job.map(|j| (&*j.prompt, j.salt)))
 }

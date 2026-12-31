@@ -24,12 +24,53 @@ pub struct Request {
     pub client: Option<u64>,
     /// Optional client-supplied `x-request-id` header (sanitized and capped at 64 chars).
     pub request_id: Option<String>,
+    /// Optional client-supplied `Access-Control-Request-Headers` tokens (strict RFC 9110 tokens, bounded).
+    pub cors_request_headers: Option<String>,
 }
 
 /// Limits of a request's head: the bytes of one line, the header lines and the bytes of all lines.
 const MAX_LINE: usize = 16 << 10;
 const MAX_HEADERS: usize = 128;
 const MAX_HEAD: usize = 64 << 10;
+const DEFAULT_CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id";
+const CORS_PREFLIGHT_MAX_AGE_SECS: u32 = 600;
+const MAX_CORS_REQUEST_HEADERS: usize = 64;
+const MAX_CORS_REQUEST_HEADERS_LEN: usize = 4096;
+
+/// RFC 9110 Section 5.6.2 `tchar` byte check.
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+/// Returns true when `s` is a non-empty RFC 9110 HTTP token (`1*tchar`).
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_tchar)
+}
+
+/// Appends valid, deduplicated `Access-Control-Request-Headers` tokens within fixed count and byte bounds.
+fn append_cors_request_headers(headers: &mut Vec<String>, total_len: &mut usize, raw: &str) {
+    for token in raw.split(',').map(str::trim) {
+        if headers.len() >= MAX_CORS_REQUEST_HEADERS {
+            break;
+        }
+        if !is_http_token(token) || headers.iter().any(|existing| existing.eq_ignore_ascii_case(token)) {
+            continue;
+        }
+        let sep = if headers.is_empty() { 0 } else { 2 };
+        if *total_len + sep + token.len() > MAX_CORS_REQUEST_HEADERS_LEN {
+            continue;
+        }
+        *total_len += sep + token.len();
+        headers.push(token.to_string());
+    }
+}
+
+fn sanitize_cors_request_headers(raw: &str) -> Option<String> {
+    let mut headers = Vec::new();
+    let mut total_len = 0;
+    append_cors_request_headers(&mut headers, &mut total_len, raw);
+    (!headers.is_empty()).then(|| headers.join(", "))
+}
 
 /// The longest a client may take to send its request line and headers.
 pub(crate) const HEAD_READ_TIME: Duration = Duration::from_secs(5);
@@ -210,6 +251,8 @@ pub(crate) fn read_request_buffered<G>(
     let mut conn_keep_alive = false;
     let (mut origin, mut content_type, mut content_encoding, mut host) = (None, None, None::<String>, None);
     let (mut priority, mut subagent, mut client, mut request_id) = (None, None, None, None);
+    let mut cors_req_headers = Vec::new();
+    let mut cors_req_headers_len = 0usize;
     let keep = |v: &str| v.chars().take(64).collect::<String>();
     let mut headers = 0;
     loop {
@@ -292,6 +335,8 @@ pub(crate) fn read_request_buffered<G>(
             if !cleaned.is_empty() {
                 request_id = Some(cleaned);
             }
+        } else if k.eq_ignore_ascii_case("access-control-request-headers") {
+            append_cors_request_headers(&mut cors_req_headers, &mut cors_req_headers_len, v);
         }
     }
     // RFC 9112 6.3: reject conflicting Transfer-Encoding and Content-Length to prevent request smuggling.
@@ -394,7 +439,8 @@ pub(crate) fn read_request_buffered<G>(
         pending.extend_from_slice(&cur_inner[pos..]);
     }
     stream.set_read_timeout(None)?;
-    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, content_encoding, keep_alive, priority, subagent, client, request_id }, held)))
+    let cors_request_headers = (!cors_req_headers.is_empty()).then(|| cors_req_headers.join(", "));
+    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, content_encoding, keep_alive, priority, subagent, client, request_id, cors_request_headers }, held)))
 }
 
 /// The longest the first `got` bytes of a body may have taken when the next ones come.
@@ -640,9 +686,11 @@ pub(crate) fn respond_opt_body(stream: &mut TcpStream, status: u16, content_type
     write_response(stream, status, content_type, body, head_only, false, &extra)
 }
 
-pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str) -> io::Result<()> {
+pub(crate) fn respond_preflight(stream: &mut TcpStream, cors_origin: &str, requested_headers: Option<&str>) -> io::Result<()> {
+    let sanitized = requested_headers.and_then(sanitize_cors_request_headers);
+    let allow_headers = sanitized.as_deref().unwrap_or(DEFAULT_CORS_ALLOW_HEADERS);
     let extra = format!(
-        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"
+        "Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin, Access-Control-Request-Headers\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nAccess-Control-Allow-Headers: {allow_headers}\r\nAccess-Control-Max-Age: {CORS_PREFLIGHT_MAX_AGE_SECS}\r\n"
     );
     write_response(stream, 200, "text/plain", b"", false, false, &extra)
 }
@@ -895,8 +943,62 @@ mod tests {
         assert!(sse_origin.contains("\r\nAccess-Control-Expose-Headers: x-request-id\r\n"), "{sse_origin}");
         assert!(sse_origin.contains("\r\nVary: Origin\r\n"), "{sse_origin}");
 
-        let preflight = capture_response(|s| respond_preflight(s, "https://ui.example"));
+        let preflight = capture_response(|s| respond_preflight(s, "https://ui.example", None));
+        assert!(preflight.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight}");
+        assert!(preflight.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight}");
+        assert!(preflight.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight}");
         assert!(preflight.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight}");
+        assert!(preflight.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight}");
+
+        let preflight_reflected = capture_response(|s| respond_preflight(s, "https://ui.example", Some("authorization, content-type, x-stainless-lang, bad header, x-injected\r\nEvil: 1")));
+        assert!(preflight_reflected.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight_reflected}");
+        assert!(preflight_reflected.contains("\r\nAccess-Control-Allow-Headers: authorization, content-type, x-stainless-lang\r\n"), "{preflight_reflected}");
+        assert!(preflight_reflected.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight_reflected}");
+        assert!(!preflight_reflected.contains("Evil:"), "{preflight_reflected}");
+
+        let preflight_all_invalid = capture_response(|s| respond_preflight(s, "https://ui.example", Some("bad header, x:y, \x07")));
+        assert!(preflight_all_invalid.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight_all_invalid}");
+    }
+
+    #[test]
+    fn access_control_request_headers_are_combined_sanitized_and_bounded() {
+        let single = read(b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: a\r\nOrigin: https://ui.example\r\nAccess-Control-Request-Headers: authorization, content-type, x-stainless-lang\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(single.cors_request_headers.as_deref(), Some("authorization, content-type, x-stainless-lang"));
+
+        let repeated = read(
+            b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: a\r\nOrigin: https://ui.example\r\nAccess-Control-Request-Headers: authorization, content-type\r\naccess-control-request-headers: Content-Type, x-stainless-os, openai-organization\r\n\r\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repeated.cors_request_headers.as_deref(), Some("authorization, content-type, x-stainless-os, openai-organization"));
+
+        let malformed =
+            read(b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: a\r\nAccess-Control-Request-Headers: , valid-header, bad header, x\x07ctrl, x:colon, x/slash, x\x7fdel, caf\xc3\xa9, x-ok_2\r\n\r\n")
+                .unwrap()
+                .unwrap();
+        assert_eq!(malformed.cors_request_headers.as_deref(), Some("valid-header, x-ok_2"));
+
+        let only_invalid = read(b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: a\r\nAccess-Control-Request-Headers: bad header, a:b, \x00\r\n\r\n").unwrap().unwrap();
+        assert_eq!(only_invalid.cors_request_headers, None);
+
+        // Token count cap.
+        let many_tokens = (0..80).map(|i| format!("x-h-{i}")).collect::<Vec<_>>().join(", ");
+        let wire = format!("OPTIONS /v1/models HTTP/1.1\r\nHost: a\r\nAccess-Control-Request-Headers: {many_tokens}\r\n\r\n");
+        let capped_count = read(wire.as_bytes()).unwrap().unwrap();
+        let parsed: Vec<&str> = capped_count.cors_request_headers.as_deref().unwrap().split(", ").collect();
+        assert_eq!(parsed.len(), MAX_CORS_REQUEST_HEADERS);
+        assert_eq!(parsed[0], "x-h-0");
+        assert_eq!(parsed[MAX_CORS_REQUEST_HEADERS - 1], "x-h-63");
+
+        // Total byte length cap.
+        let long_tokens = (0..40).map(|i| format!("x-{i:02}-{}", "a".repeat(150))).collect::<Vec<_>>().join(", ");
+        let wire = format!("OPTIONS /v1/models HTTP/1.1\r\nHost: a\r\nAccess-Control-Request-Headers: {long_tokens}\r\n\r\n");
+        let capped_len = read(wire.as_bytes()).unwrap().unwrap();
+        let joined = capped_len.cors_request_headers.as_deref().unwrap();
+        assert!(joined.len() <= MAX_CORS_REQUEST_HEADERS_LEN, "len={}", joined.len());
+        assert!(!joined.is_empty());
     }
 
     #[test]

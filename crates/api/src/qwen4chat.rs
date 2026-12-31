@@ -14,6 +14,7 @@
 use crate::chat::{Part, TokenDecoder};
 pub use crate::chat_cache::without_cache;
 use crate::chat_cache::{cache_budget_from_env, counting, hash_value, value_eq_ordered, SegCache, ToolSpec, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET};
+use crate::error::ApiErr;
 use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -68,20 +69,16 @@ impl Effort {
         }
     }
 
-    /// The release's THINKING_MAPPING: `(enable_thinking, reasoning_effort)` to the effective effort; a
-    /// conflict or an unknown value is an error (`"none"` is taken as `"off"`).
+    /// Resolves `(enable_thinking, reasoning_effort)` to the effective effort (`"none"` is taken as `"off"`):
+    /// an explicit `reasoning_effort` overrides `enable_thinking`; otherwise `enable_thinking: false` selects `off`
+    /// and absent/`true` selects `high`. Unknown values return an error.
     pub fn resolve(enable_thinking: Option<bool>, effort: Option<&str>) -> Result<Self, String> {
-        let e = match effort {
-            None => None,
-            Some(s) => Some(Effort::parse(s).ok_or_else(|| format!("reasoning_effort {s:?}: Qwen4 takes xhigh, high, low or off"))?),
-        };
-        match (enable_thinking, e) {
-            (None, None) | (Some(true), None) => Ok(Effort::High),
-            (None, Some(e)) => Ok(e),
-            (Some(false), None) | (Some(false), Some(Effort::Off)) => Ok(Effort::Off),
-            (Some(true), Some(Effort::Off)) => Err("conflicting thinking settings: enable_thinking true with reasoning_effort off".into()),
-            (Some(true), Some(e)) => Ok(e),
-            (Some(false), Some(e)) => Err(format!("conflicting thinking settings: enable_thinking false with reasoning_effort {}", e.name())),
+        if let Some(s) = effort {
+            return Effort::parse(s).ok_or_else(|| format!("reasoning_effort {s:?}: Qwen4 takes xhigh, high, low or off"));
+        }
+        match enable_thinking {
+            Some(false) => Ok(Effort::Off),
+            None | Some(true) => Ok(Effort::High),
         }
     }
 }
@@ -97,22 +94,25 @@ pub struct Options {
 impl Options {
     /// From a request body: `reasoning_effort`, `enable_thinking` and `preserve_thinking`, each also read from
     /// `chat_template_kwargs`.
-    pub fn from_body(body: &Value) -> Result<Self, String> {
+    pub(crate) fn from_body(body: &Value) -> Result<Self, ApiErr> {
         let get = |k: &str| match body.get(k) {
             None | Some(Value::Null) => body.get("chat_template_kwargs").and_then(|o| o.get(k)).filter(|v| !v.is_null()),
             v => v,
         };
-        let flag = |k: &str| match get(k) {
+        let flag = |k: &'static str| match get(k) {
             None => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(*b)),
-            Some(v) => Err(format!("{k} must be a boolean, got {v}")),
+            Some(v) => Err(ApiErr::bad(k, format!("{k} must be a boolean, got {v}"))),
         };
+        let enable_thinking = flag("enable_thinking")?;
+        let preserve_thinking = flag("preserve_thinking")?.unwrap_or(true);
         let effort = match get("reasoning_effort") {
             None => None,
             Some(Value::String(s)) => Some(s.as_str()),
-            Some(v) => return Err(format!("reasoning_effort must be a string, got {v}")),
+            Some(v) => return Err(ApiErr::bad("reasoning_effort", format!("reasoning_effort must be a string, got {v}"))),
         };
-        Ok(Self { effort: Effort::resolve(flag("enable_thinking")?, effort)?, preserve_thinking: flag("preserve_thinking")?.unwrap_or(true) })
+        let effort = Effort::resolve(enable_thinking, effort).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
+        Ok(Self { effort, preserve_thinking })
     }
 }
 
@@ -1295,8 +1295,14 @@ fn local_ref<'a>(r: &str, root: &'a Value) -> Option<&'a Value> {
     root.pointer(r.strip_prefix('#')?)
 }
 
-/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
-fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -> Option<String> {
+/// How deep [`schema_type`] goes. JSON itself nests at most 128 deep here, but a flat list of definitions can chain any number of
+/// references, and the walk is recursive.
+const SCHEMA_DEPTH: usize = 256;
+
+/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends;
+/// `depth` levels at most, so a long chain of references ends too (without a type).
+fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>, depth: usize) -> Option<String> {
+    let depth = depth.checked_sub(1)?;
     let o = s.as_object()?;
     match o.get("type") {
         Some(Value::String(t)) => return Some(t.to_lowercase()),
@@ -1304,15 +1310,15 @@ fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -
         _ => {}
     }
     let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
-    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
+    if let Some(t) = target.and_then(|s| schema_type(s, root, seen, depth)) {
         return Some(t);
     }
-    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
+    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen, depth))) {
         return Some(t);
     }
     for k in ["anyOf", "oneOf"] {
         if let Some(Value::Array(cs)) = o.get(k) {
-            return cs.iter().filter_map(|c| schema_type(c, root, seen)).find(|t| t != "null");
+            return cs.iter().filter_map(|c| schema_type(c, root, seen, depth)).find(|t| t != "null");
         }
     }
     if o.contains_key("properties") {
@@ -1373,13 +1379,13 @@ fn bare_words(raw: &str) -> Option<Value> {
 
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
 fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
-    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
+    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new(), SCHEMA_DEPTH));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         let items = schema.and_then(|s| s.get("items")).filter(|_| kind.as_deref() == Some("array"));
-        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new())).as_deref() == Some("string");
+        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new(), SCHEMA_DEPTH)).as_deref() == Some("string");
         return strings.then(|| bare_words(raw)).flatten().unwrap_or_else(|| json!(raw));
     };
     let ok = match kind.as_deref() {
@@ -1682,11 +1688,25 @@ mod tests {
         assert_eq!(Effort::resolve(Some(false), None), Ok(Effort::Off));
         assert_eq!(Effort::resolve(None, Some("low")), Ok(Effort::Low));
         assert_eq!(Effort::resolve(None, Some("none")), Ok(Effort::Off));
-        assert!(Effort::resolve(Some(true), Some("off")).is_err());
-        assert!(Effort::resolve(Some(false), Some("high")).is_err());
+        assert_eq!(Effort::resolve(Some(true), Some("off")), Ok(Effort::Off));
+        assert_eq!(Effort::resolve(Some(true), Some("none")), Ok(Effort::Off));
+        assert_eq!(Effort::resolve(Some(false), Some("high")), Ok(Effort::High));
         assert!(Effort::resolve(None, Some("medium")).is_err());
         let o = Options::from_body(&json!({"chat_template_kwargs": {"enable_thinking": false, "preserve_thinking": false}})).unwrap();
         assert_eq!(o, Options { effort: Effort::Off, preserve_thinking: false });
+        assert_eq!(Options::from_body(&json!({"enable_thinking": false, "reasoning_effort": "high"})).unwrap().effort, Effort::High);
+        assert_eq!(Options::from_body(&json!({"enable_thinking": true, "reasoning_effort": "none"})).unwrap().effort, Effort::Off);
+        for (body, param) in [
+            (json!({"enable_thinking": "false"}), "enable_thinking"),
+            (json!({"enable_thinking": "false", "reasoning_effort": "high"}), "enable_thinking"),
+            (json!({"preserve_thinking": "true"}), "preserve_thinking"),
+            (json!({"chat_template_kwargs": {"preserve_thinking": 1}}), "preserve_thinking"),
+            (json!({"reasoning_effort": 0.5}), "reasoning_effort"),
+            (json!({"reasoning_effort": "medium"}), "reasoning_effort"),
+        ] {
+            let err = Options::from_body(&body).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some(param)), "{body}");
+        }
     }
 
     #[test]
@@ -1847,6 +1867,21 @@ mod tests {
         // A reference to another document: its parameters are unknown, so none is refused, and the known ones keep their types.
         let root = json!({"properties": {"s": {"type": "string"}}, "allOf": [{"$ref": "https://example.com/args.json"}]});
         assert_eq!(call(root, &(p("s", "1") + &p("t", "1"))), Some(json!({"s": "1", "t": 1})));
+    }
+
+    #[test]
+    fn a_long_chain_of_references_ends_on_a_server_thread() {
+        // `links` definitions, each only a reference to the next, the last one a string: as deep in the walk as the list is long.
+        let call = |links: usize| {
+            let mut defs: Map<String, Value> = (0..links).map(|i| (i.to_string(), json!({"$ref": format!("#/$defs/{}", i + 1)}))).collect();
+            defs.insert(links.to_string(), json!({"type": "string"}));
+            let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/0"}}}}}]);
+            let run = move || parse_call("\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n", &tools).map(|(_, args)| args["x"].clone());
+            // The stack of the server's connection threads.
+            std::thread::Builder::new().stack_size(2 << 20).spawn(run).unwrap().join().unwrap()
+        };
+        assert_eq!(call(10), Some(json!("1")));
+        assert_eq!(call(20_000), Some(json!(1)), "no type found: the value as it reads");
     }
 
     #[test]

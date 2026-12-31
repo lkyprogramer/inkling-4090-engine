@@ -144,7 +144,14 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         },
         Some(v) => return fail_api(stream, ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")), None),
     };
-    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req, salt) {
+    let asked_think = match &app.proto {
+        Proto::Qwen4(_) if chat_req => match error::parse_think_budget(body) {
+            Ok(asked) => asked,
+            Err(e) => return fail_api(stream, e, None),
+        },
+        _ => None,
+    };
+    let PreparedPrompt { ids: prompt, anchors, qwen4: qwen4_opt } = match prompt_ids_anchored(app, body, chat_req, salt) {
         Ok(p) => p,
         Err(e) => return fail_api(stream, e, None),
     };
@@ -195,10 +202,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     };
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
-        Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
-            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages"))),
-            Err(e) => return fail_api(stream, ApiErr::bad("reasoning_effort", e), None),
-        },
+        Proto::Qwen4(q) => {
+            let opt = qwen4_opt.unwrap_or(qwen4chat::Options { effort: qwen4chat::Effort::High, preserve_thinking: true });
+            Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages")))
+        }
     };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -210,16 +217,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     // v3.0.465: the thinking budget of a Qwen4 chat request.
     let think = match &app.proto {
-        Proto::Qwen4(q) if chat_req => {
-            let asked = match error::parse_think_budget(body) {
-                Ok(b) => b,
-                Err(e) => return fail_api(stream, e, Some(id)),
-            };
-            match think_budget(q, asked, &prompt) {
-                Ok(t) => t,
-                Err(e) => return fail_api(stream, ApiErr::new(500, "server_error", None, e), Some(id)),
-            }
-        }
+        Proto::Qwen4(q) if chat_req => match think_budget(q, asked_think, &prompt) {
+            Ok(t) => t,
+            Err(e) => return fail_api(stream, ApiErr::new(500, "server_error", None, e), Some(id)),
+        },
         _ => None,
     };
     let names = match &app.proto {
@@ -450,8 +451,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         if send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..]).is_err() {
             return Ok(RequestOutcome::disconnected(streaming, Some(id)));
         }
-        let mut fin_delta = json!({});
-        if !tool_calls.is_empty() {
+        if chat_req && !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
                 .iter()
                 .enumerate()
@@ -461,10 +461,14 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
                     c
                 })
                 .collect();
-            fin_delta = json!({ "tool_calls": calls });
+            let tool_chunk =
+                json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": { "tool_calls": calls }, "finish_reason": Value::Null }] });
+            if live.data(&tool_chunk.to_string()).is_err() {
+                return Ok(RequestOutcome::disconnected(streaming, Some(id)));
+            }
         }
         let last = if chat_req {
-            json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": fin_delta, "finish_reason": finish }] })
+            json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }] })
         } else {
             json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish }] })
         };

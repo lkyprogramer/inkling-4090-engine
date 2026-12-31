@@ -157,11 +157,20 @@ fn tool_frame_http_and_sse() {
                 assert_eq!(status.split_whitespace().nth(1).unwrap(), "200", "{context}");
                 assert_eq!(choice["finish_reason"], expected, "{context}");
                 if expected == "tool_calls" {
-                    let calls = choice[field]["tool_calls"].as_array().unwrap();
+                    let calls = if stream {
+                        assert_eq!(choice["delta"], json!({}), "{context}");
+                        assert!(events.len() >= 2, "{context}");
+                        let tool_choice = &events[events.len() - 2]["choices"][0];
+                        assert!(tool_choice["finish_reason"].is_null(), "{context}");
+                        tool_choice["delta"]["tool_calls"].as_array().unwrap()
+                    } else {
+                        choice["message"]["tool_calls"].as_array().unwrap()
+                    };
                     assert_eq!(calls.len(), 2, "{context}");
                     assert_eq!(calls[0]["id"], "call_ab_1_0", "{context}");
                     assert_eq!(calls[0]["function"]["name"], "noop", "{context}");
                     assert_eq!(calls[0]["function"]["arguments"], r#"{"x":"中文"}"#, "{context}");
+                    assert_eq!(calls[0]["index"], if stream { json!(0) } else { Value::Null }, "{context}");
                     assert_eq!(calls[1]["function"]["name"], "second", "{context}");
                     assert_eq!(calls[1]["function"]["arguments"], "{}", "{context}");
                     assert_eq!(calls[1]["index"], if stream { json!(1) } else { Value::Null }, "{context}");
@@ -173,6 +182,25 @@ fn tool_frame_http_and_sse() {
             }
         }
     }
+
+    let valid_tokens = batch(SECOND, true);
+    let body = json!({ "model": "fixture", "stream": true, "stream_options": { "include_usage": true }, "messages": [{ "role": "user", "content": "hello" }] });
+    let (status, events, _) = generated_response(&tok, valid_tokens.clone(), "stop", true, body);
+    let context = format!("valid with include_usage: {events:?}");
+    assert_eq!(status.split_whitespace().nth(1).unwrap(), "200", "{context}");
+    assert!(events.len() >= 3, "{context}");
+    let tool_choice = &events[events.len() - 3]["choices"][0];
+    assert!(tool_choice["finish_reason"].is_null(), "{context}");
+    let calls = tool_choice["delta"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{context}");
+    assert_eq!(calls[0]["index"], json!(0), "{context}");
+    assert_eq!(calls[1]["index"], json!(1), "{context}");
+    let finish_choice = &events[events.len() - 2]["choices"][0];
+    assert_eq!(finish_choice["delta"], json!({}), "{context}");
+    assert_eq!(finish_choice["finish_reason"], "tool_calls", "{context}");
+    let usage_event = events.last().unwrap();
+    assert_eq!(usage_event["choices"], json!([]), "{context}");
+    assert_eq!(usage_event["usage"]["completion_tokens"], valid_tokens.len(), "{context}");
 }
 
 #[test]
@@ -506,7 +534,9 @@ fn enable_thinking_alias() {
     assert_eq!(eff(json!({"reasoning_effort": "none", "enable_thinking": true})).unwrap(), Some(json!("none")));
     assert_eq!(eff(json!({"reasoning_effort": null, "enable_thinking": false})).unwrap(), Some(json!("none")));
     assert_eq!(eff(json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), None);
+    assert_eq!(eff(json!({"enable_thinking": null, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), Some(json!("none")));
     assert!(eff(json!({"enable_thinking": "false"})).is_err());
+    assert!(eff(json!({"enable_thinking": "false", "reasoning_effort": "high"})).is_err());
 }
 
 #[test]
@@ -1124,11 +1154,28 @@ fn json_content_type_with_charset_and_explicit_cors_allowlist() {
     let preflight_ok = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\n\r\n", false);
     assert!(preflight_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_ok}");
-    assert!(preflight_ok.contains("\r\nVary: Origin\r\n"), "{preflight_ok}");
+    assert!(preflight_ok.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight_ok}");
+    assert!(preflight_ok.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight_ok}");
 
-    let preflight_denied = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n", false);
+    let preflight_sdk = raw_exchange(
+        allow.clone(),
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\nAccess-Control-Request-Headers: authorization, content-type, x-stainless-lang, x-stainless-os, openai-organization\r\n\r\n",
+        false,
+    );
+    assert!(preflight_sdk.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Headers: authorization, content-type, x-stainless-lang, x-stainless-os, openai-organization\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight_sdk}");
+
+    let preflight_denied = raw_exchange(
+        allow.clone(),
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Headers: authorization, content-type, x-stainless-lang\r\n\r\n",
+        false,
+    );
     assert!(preflight_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{preflight_denied}");
     assert!(!preflight_denied.contains("Access-Control-Allow-"), "{preflight_denied}");
 
@@ -2923,4 +2970,341 @@ fn a_stream_is_counted_and_logged_by_how_it_ended() {
     assert!(text.contains("vllm:e2e_request_latency_seconds_count 2\n"), "{text}");
     let codes: Vec<_> = logged.lock().unwrap().iter().map(|e| (e.status, e.error_code)).collect();
     assert_eq!(codes, [(200, None), (200, None), (200, Some("server_error")), (200, Some("client_disconnected"))]);
+}
+
+#[test]
+fn active_keep_alive_request_during_drain_returns_503_engine_unavailable() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    let logs = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = logs.clone();
+    super::Arc::get_mut(&mut app).unwrap().logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |entry| sink.lock().unwrap().push(entry)));
+
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(1), &counters, Some(stop)))
+    };
+
+    let mut socket = super::TcpStream::connect(addr).unwrap();
+    socket.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+
+    socket.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let (h1, b1) = read_http_response(&mut reader);
+    assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("Connection: keep-alive\r\n"), "{h1}");
+    assert_eq!(b1, b"ok");
+    wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 1 && counters.reading.load(Ordering::Relaxed) == 0);
+    // Allow the handler thread to pass its post-log check and enter wait_for_request.
+    std::thread::sleep(super::Duration::from_millis(20));
+
+    // Begin draining and immediately send a follow-up request on the reused keep-alive socket.
+    let payload = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", payload.len()).into_bytes();
+    req.extend_from_slice(payload);
+    app.engine.begin_drain();
+    socket.write_all(&req).unwrap();
+
+    let (h2, b2) = read_http_response(&mut reader);
+    assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+    assert!(h2.contains("Connection: close\r\n"), "{h2}");
+    assert!(!h2.contains("Retry-After:"), "drain 503 must omit Retry-After: {h2}");
+    let req_id = header_value(&h2, "x-request-id").expect("missing x-request-id header").to_string();
+    assert!(!req_id.is_empty());
+    let v: Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(v["error"]["code"], "engine_unavailable", "{v}");
+    assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0, "socket must close after drain 503");
+
+    wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 2);
+    let metrics = app.metrics.render(0, 0);
+    assert!(metrics.contains("astral_http_requests_total{route=\"unknown\",status_class=\"5xx\"} 1\n"), "{metrics}");
+    {
+        let entries = logs.lock().unwrap();
+        let last = entries.last().unwrap();
+        assert_eq!(last.status, 503);
+        assert_eq!(last.error_code, Some("engine_unavailable"));
+        assert_eq!(last.request_id.as_deref(), Some(req_id.as_str()));
+    }
+
+    drop((reader, socket));
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn active_keep_alive_request_returns_503_when_read_quotas_saturated() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    for saturate_client_reads in [false, true] {
+        let (mut app, _jobs) = test_app();
+        let logs = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = logs.clone();
+        let config = super::Arc::get_mut(&mut app).unwrap();
+        if saturate_client_reads {
+            config.limits.client_reads = super::limits::Tally::new(1);
+        }
+        config.logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |entry| sink.lock().unwrap().push(entry)));
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 8,
+            reading: if saturate_client_reads { 4 } else { 1 },
+            bodies: 4,
+            fast_reading: 2,
+            head_time: super::Duration::from_secs(3),
+            body_time: super::Duration::from_secs(5),
+            fast_head_time: super::Duration::from_millis(250),
+        };
+        let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        let mut socket = super::TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+
+        socket.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (h1, _) = read_http_response(&mut reader);
+        assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("Connection: keep-alive\r\n"), "{h1}");
+        wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 1 && counters.reading.load(Ordering::Relaxed) == 0 && app.limits.client_reads.held() == 0);
+
+        // Saturate either global reading slots or per-IP client_reads with an idle connection.
+        let holder = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || if saturate_client_reads { app.limits.client_reads.held() == 1 } else { counters.reading.load(Ordering::Relaxed) == 1 });
+
+        // Send a follow-up request on the reused keep-alive connection.
+        socket.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (h2, b2) = read_http_response(&mut reader);
+        assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "client_reads={saturate_client_reads}: {h2}");
+        assert!(h2.contains("Connection: close\r\n"), "client_reads={saturate_client_reads}: {h2}");
+        assert!(h2.lines().any(|l| l == "Retry-After: 1"), "client_reads={saturate_client_reads}: {h2}");
+        let req_id = header_value(&h2, "x-request-id").expect("missing x-request-id header").to_string();
+        assert!(!req_id.is_empty());
+        let v: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "client_reads={saturate_client_reads}: {v}");
+        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0, "socket must close after overload 503");
+
+        wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 2);
+        let metrics = app.metrics.render(0, 0);
+        assert!(metrics.contains("astral_http_requests_total{route=\"unknown\",status_class=\"5xx\"} 1\n"), "client_reads={saturate_client_reads}: {metrics}");
+        {
+            let entries = logs.lock().unwrap();
+            let last = entries.last().unwrap();
+            assert_eq!(last.status, 503);
+            assert_eq!(last.error_code, Some("server_is_overloaded"));
+            assert_eq!(last.request_id.as_deref(), Some(req_id.as_str()));
+        }
+
+        drop((holder, reader, socket));
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0 && app.limits.client_reads.held() == 0);
+        stop.store(true, Ordering::Release);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn client_reads_saturation_falls_back_to_fast_probe_lane() {
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    super::Arc::get_mut(&mut app).unwrap().limits.client_reads = super::limits::Tally::new(1);
+
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = super::ListenLimits {
+        open: 8,
+        reading: 4,
+        bodies: 4,
+        fast_reading: 2,
+        head_time: super::Duration::from_secs(3),
+        body_time: super::Duration::from_secs(5),
+        fast_head_time: super::Duration::from_millis(250),
+    };
+    let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+    };
+
+    // Saturate ASTRAL_CLIENT_READS from loopback while normal open and reading slots remain free.
+    let holder = super::TcpStream::connect(addr).unwrap();
+    wait_for(super::Duration::from_secs(2), || app.limits.client_reads.held() == 1 && counters.reading.load(Ordering::Relaxed) == 1);
+
+    // GET and HEAD probes on /health, /ready, and /metrics succeed via the reserved fast_reading lane.
+    for path in ["/health", "/ready", "/metrics"] {
+        for method in ["GET", "HEAD"] {
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let resp = send_raw(addr, req.as_bytes());
+            let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{method} {path}: {head}");
+            assert!(head.contains("Connection: close\r\n"), "{method} {path}: {head}");
+            if method == "HEAD" {
+                assert!(body.is_empty(), "{method} {path}: {body}");
+            }
+        }
+    }
+
+    // Non-probe routes from the same saturated IP are still rejected with 503 server_is_overloaded.
+    for raw in [
+        b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+    ] {
+        let resp = send_raw(addr, raw);
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(head.contains("Connection: close\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Retry-After: 1"), "{head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "{v}");
+    }
+
+    drop(holder);
+    wait_for(super::Duration::from_secs(2), || {
+        app.limits.client_reads.held() == 0 && counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0 && counters.fast_reading.load(Ordering::Relaxed) == 0
+    });
+
+    // Normal routes succeed again once client_reads is released.
+    let models = send_raw(addr, b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(models.starts_with("HTTP/1.1 200 OK\r\n"), "{models}");
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn thinking_param_validation_and_precedence_across_models_and_routes() {
+    let parse_err = |wire: &str| -> (String, Value) {
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no HTTP body: {wire}"));
+        let status = head.lines().next().unwrap().to_string();
+        (status, serde_json::from_str(body).unwrap_or_else(|e| panic!("bad JSON ({e}): {body}")))
+    };
+    let assert_400 = |wire: &str, code: &str, param: &str| {
+        let (status, body) = parse_err(wire);
+        assert!(status.starts_with("HTTP/1.1 400"), "{wire}");
+        assert_eq!(body["error"]["code"], json!(code), "{wire}");
+        assert_eq!(body["error"]["param"], json!(param), "{wire}");
+    };
+    let make_inkling_app = || {
+        let ic = crate::chat::toy();
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = ic.tok.clone();
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
+        });
+        (app, jobs, tok)
+    };
+    let make_qwen4_app = || {
+        let q = crate::qwen4chat::toy();
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = q.tok.clone();
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Qwen4(Box::new(q)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
+        });
+        (app, jobs, tok)
+    };
+    let run_ok_prompt = |app: &super::Arc<super::App>, jobs: &super::engine::JobReceiver, tok: &tokenizers::Tokenizer, path: &str, body: Value| -> String {
+        let raw = body.to_string();
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(app, path, &raw));
+            let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+            let prompt = tok.decode(&job.prompt, false).unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            prompt
+        })
+    };
+
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+
+    // 1. Inkling chat: invalid reasoning_effort reports param "reasoning_effort" (not "messages"),
+    //    and non-boolean enable_thinking is rejected even when reasoning_effort is present.
+    let (ink_app, ink_jobs, ink_tok) = make_inkling_app();
+    for bad_effort in [json!("bogus"), json!(true), json!(1.5), json!(-0.1)] {
+        let wire = post(&ink_app, "/v1/chat/completions", &json!({"messages": msgs, "reasoning_effort": bad_effort}).to_string());
+        assert_400(&wire, "invalid_value", "reasoning_effort");
+    }
+    let wire = post(&ink_app, "/v1/chat/completions", &json!({"messages": msgs, "enable_thinking": "false", "reasoning_effort": "high"}).to_string());
+    assert_400(&wire, "invalid_value", "enable_thinking");
+
+    // Inkling precedence: explicit reasoning_effort wins over enable_thinking.
+    let p_high = run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": false, "reasoning_effort": "high"}));
+    assert!(p_high.contains("Thinking effort level: 0.9"), "{p_high}");
+    let p_none = run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": true, "reasoning_effort": "none"}));
+    assert!(p_none.contains("Thinking effort level: 0"), "{p_none}");
+
+    // 2. Qwen4 chat: exact error.param for enable_thinking, preserve_thinking, and reasoning_effort.
+    let (q4_app, q4_jobs, q4_tok) = make_qwen4_app();
+    for (body, param) in [
+        (json!({"messages": msgs, "enable_thinking": "false"}), "enable_thinking"),
+        (json!({"messages": msgs, "enable_thinking": "false", "reasoning_effort": "high"}), "enable_thinking"),
+        (json!({"messages": msgs, "preserve_thinking": "true"}), "preserve_thinking"),
+        (json!({"messages": msgs, "chat_template_kwargs": {"preserve_thinking": 0}}), "preserve_thinking"),
+        (json!({"messages": msgs, "reasoning_effort": "medium"}), "reasoning_effort"),
+        (json!({"messages": msgs, "reasoning_effort": 0.5}), "reasoning_effort"),
+    ] {
+        let wire = post(&q4_app, "/v1/chat/completions", &body.to_string());
+        assert_400(&wire, "invalid_value", param);
+    }
+
+    // Qwen4 precedence: explicit reasoning_effort wins over enable_thinking (no conflict error).
+    let q_high = run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": false, "reasoning_effort": "high"}));
+    assert!(q_high.contains("Reasoning effort is set to high."), "{q_high}");
+    let q_off = run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": true, "reasoning_effort": "none"}));
+    assert!(q_off.contains("Reasoning effort is set to off."), "{q_off}");
+
+    // 3. A thinking budget is read on Qwen4 chat only; elsewhere the field is ignored, as before.
+    for key in ["thinking_budget", "thinking_token_budget"] {
+        for bad in [json!("8"), json!(0), json!(-1), json!(true)] {
+            let mut body = json!({"messages": msgs});
+            body[key] = bad;
+            assert_400(&post(&q4_app, "/v1/chat/completions", &body.to_string()), "invalid_value", key);
+        }
+    }
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_budget": 16}));
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/completions", json!({"prompt": [1], "thinking_token_budget": 16}));
+    // Null thinking budgets remain accepted on Inkling and /v1/completions.
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_budget": null, "thinking_token_budget": null}));
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/completions", json!({"prompt": [1], "thinking_budget": null, "thinking_token_budget": null}));
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/completions", json!({"prompt": [1], "thinking_budget": null, "thinking_token_budget": null}));
+    // Qwen4 chat still accepts positive thinking budgets.
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_token_budget": 16}));
 }

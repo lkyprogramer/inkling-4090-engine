@@ -76,7 +76,7 @@ use astral_core::{AstralError, Result};
 use astral_gpu::{BlockPool, Context, Dev, DeviceBuffer, DeviceCopy, Event, PagedRange, PinnedBuffer, Stream};
 use astral_kernels::ops::{Gemv, GemvMatrix, GemvType, QAct};
 use astral_kernels::qwen::{GdnShape, QwenOps};
-use astral_kernels::qwen4::{idx_key_len, sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
+use astral_kernels::qwen4::{idx_k16, idx_key_len, sparse_max_splits, sparse_workspace, AheadSpan, AheadSpans, NormGate, Qwen4Ops, AHEAD_SPANS};
 use astral_kernels::qwen4_rows::{rows_table, AttnShape, DraftRow, GdnPrep, GdnRows, IdxShape, Kv8, Qwen4Rows, Seg, StateOff, IDX_SOLO, ROWS_MAX, SEGS_MAX, TABLE_WORDS};
 use astral_kernels::KernelRegistry;
 use astral_kvcache::{Commit, StateTxn, TxnError};
@@ -779,6 +779,8 @@ pub struct Session {
     mtp: Option<MtpDraft>,
     /// Q4-17b: the trunk's QSA K / V are FP8 (`ASTRAL_Q4_KV=fp8`); the MTP draft's stay f16.
     kv8: bool,
+    /// `ASTRAL_Q4_IDX_K16=1`: the indexer's block keys are kept as f16 (2 bytes per value).
+    idx_k16: bool,
     /// Q4-17R: the L2 weight read-ahead (`ASTRAL_Q4_AHEAD`).
     ahead: Option<Ahead>,
     /// Q4-20: the captured one-token launch (`ASTRAL_Q4_GRAPH=1`).
@@ -899,6 +901,7 @@ impl Session {
             Ok("fp8") => true,
             v => return Err(bad(format!("ASTRAL_Q4_KV={v:?}: want f16 or fp8"))),
         };
+        let idx_k16 = idx_k16()?;
         let plan = match &lw {
             None => ExecutionPlan::trunk(&s, None),
             Some(l) => ExecutionPlan::looped(&s, l.core.clone(), l.passes),
@@ -1138,6 +1141,7 @@ impl Session {
             fault: TxnFault::None,
             score_bytes,
             kv8,
+            idx_k16,
             lw,
             ls,
             pass,
@@ -1321,12 +1325,12 @@ impl Session {
     pub fn state_ledger(&self) -> Result<Vec<(&'static str, u64, u64)>> {
         let sp = &self.w.spec;
         let n = memory::StateCounts::of_plan(sp, &self.plan).map_err(bad)?;
-        let mut planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some(), self.kv8);
+        let mut planned = memory::session_state(sp, n, u64::from(self.capacity), self.s.tmax as u64, self.score_bytes, self.snap.is_some(), self.kv8, self.idx_k16);
         if self.rec.is_some() {
             planned.push(memory::Item { name: "txn_record", bytes: memory::record_bytes(sp, n, self.s.lmax as u64), estimate: false });
         }
         if self.mtp.is_some() {
-            planned.push(memory::Item { name: "mtp_state", bytes: memory::mtp_state_bytes(sp, u64::from(self.capacity), self.s.tmax as u64), estimate: false });
+            planned.push(memory::Item { name: "mtp_state", bytes: memory::mtp_state_bytes(sp, u64::from(self.capacity), self.s.tmax as u64, self.idx_k16), estimate: false });
         }
         let b = |x: usize| x as u64;
         let mut got: Vec<(&'static str, u64)> = Vec::new();

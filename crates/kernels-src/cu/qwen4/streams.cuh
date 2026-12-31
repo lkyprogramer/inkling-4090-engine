@@ -8,32 +8,6 @@
 #define PDL_WAIT() do {} while (0)
 #endif
 
-typedef unsigned long long u64;
-typedef unsigned short u16;
-typedef unsigned char u8;
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-// Sum over the block (blockDim.x a multiple of 32, at most 1024); every thread gets the total.
-__device__ float block_sum(float v) {
-    __shared__ float part[32];
-    __shared__ float total;
-    v = warp_sum(v);
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    __syncthreads();
-    if (lane == 0) part[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float t = lane < (blockDim.x >> 5) ? part[lane] : 0.0f;
-        t = warp_sum(t);
-        if (lane == 0) total = t;
-    }
-    __syncthreads();
-    return total;
-}
-__device__ __forceinline__ float bf16f(u16 b) { return __uint_as_float((unsigned)b << 16); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 

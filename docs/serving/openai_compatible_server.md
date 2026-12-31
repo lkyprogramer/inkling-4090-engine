@@ -24,7 +24,7 @@ astral serve <model> [options]
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
 | `--queue <n>` | `64` | Maximum waiting requests (at least 1). A full queue returns `503` |
 | `--shutdown-timeout <secs>` | `30` | Positive whole seconds to drain. Overrides `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` |
-| `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent |
+| `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent. For allowed origins, `OPTIONS` preflights reflect validated `Access-Control-Request-Headers` (falling back to the default header list when absent), emit `Vary: Origin, Access-Control-Request-Headers`, and cache for 600 seconds (`Access-Control-Max-Age: 600`), allowing browser OpenAI SDKs to send `x-stainless-*` and similar headers |
 | `--allowed-host <name>` | none | Name clients may address the server by, beside addresses, `localhost` and `--host`; repeatable, or a comma-separated list in `ASTRAL_ALLOWED_HOSTS`; `*` takes any. A request with another name in its `Host` header gets `403` (except `/health`, `/ready` and `/metrics`), so that a web page cannot reach the server by rebinding its own name |
 
 ## Endpoints
@@ -63,8 +63,9 @@ astral serve <model> [options]
 | `stream_options.include_usage` | both | Boolean; emits a final chunk with token usage |
 | `stop` | both | String or list of up to 16 strings of up to 256 bytes; the text stops before the first match |
 | `ignore_eos` | both | Boolean; keep generating past the end-of-answer token |
-| `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs` |
-| `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs`: `false` means effort `none` when no effort is given (an explicit `reasoning_effort` wins); effort `none` can still produce some reasoning |
+| `reasoning_effort` | chat | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99]; top level, else `chat_template_kwargs`. Invalid types, unknown values or out-of-range numbers return `400` (`invalid_value`) with `param: "reasoning_effort"` |
+| `enable_thinking` | chat | Boolean or null, top level or in `chat_template_kwargs` (validated even when `reasoning_effort` is present; non-booleans return `400` `invalid_value` with `param: "enable_thinking"`): `false` means effort `none` (or `off` on Qwen4) when no effort is given; an explicit `reasoning_effort` always wins on both Inkling and Qwen4. Effort `none` on Inkling can still produce some reasoning |
+| `thinking_token_budget` / `thinking_budget` | chat (Qwen4), `/v1/responses` | Positive integer (first non-null in order wins); invalid values return `400` (`invalid_value`) naming the field. Ignored on Inkling and `/v1/completions` |
 | `tools` | chat | Function tools with a name; calls come back in `tool_calls`. Other tool types and `strict: true` return `400` with `unsupported_value`, on `/v1/responses` too. For Inkling a message's `name`, or the function name a tool result takes from its call, may have at most 256 bytes. On `/v1/responses` tool and namespace names may have at most 128 bytes, and all names and descriptions together 4 MiB, a namespace's description counted once more for each member |
 | `tool_choice` | chat | Absent, `null`, or `"auto"` only (enforced on both Inkling and Qwen4); other values return `400` with `unsupported_value` |
 | `speculative` | both | Boolean; `false` turns speculative decoding off for this request |
@@ -133,7 +134,7 @@ Once SSE headers have been sent, a generation error can arrive within an HTTP 20
 - **Request framing**: Supports `Content-Length` and `Transfer-Encoding: chunked` (strict hex chunk sizes, CRLF verification, bounded trailer skipping). Requests with both `Transfer-Encoding` and `Content-Length` are rejected with `400`; unsupported transfer codings return `501`.
 - **`Expect: 100-continue`**: After request headers and admission checks pass, the server immediately writes `HTTP/1.1 100 Continue\r\n\r\n` before reading the body. Unsupported `Expect` values return `417 Expectation Failed`.
 - **`Content-Encoding`**: Only uncompressed request bodies (absent or `identity`) are supported. Compressed bodies (`gzip`, `br`, `deflate`, etc.) are rejected with `415 Unsupported Media Type` before JSON parsing.
-- **Persistent connections (`keep-alive`)**: Non-streaming `200` responses can keep HTTP/1.1 connections open unless the client sends `Connection: close`, capped at **100 requests per connection** and a **5-second idle read timeout** between requests. Expect the connection to close for SSE, errors, draining, reserved probes or a response whose status prefix was sent early.
+- **Persistent connections (`keep-alive`)**: Non-streaming `200` responses can keep HTTP/1.1 connections open unless the client sends `Connection: close`, capped at **100 requests per connection** and a **5-second idle read timeout** between requests. Idle keep-alive sockets release read quotas and close cleanly on idle timeout or drain; if a follow-up request arrives on a reused connection while draining or when read quotas are exhausted, the server responds with `503` (`engine_unavailable`, or `server_is_overloaded` with `Retry-After: 1`) and `Connection: close`. Expect the connection to close for SSE, errors, draining, reserved probes or a response whose status prefix was sent early.
 - **Head and body limits**:
   - Request head: max `16 KiB` per line, `128` header lines, `64 KiB` total head bytes (and the same caps for chunked trailers); larger heads return `431`.
   - Request body: default `8 MiB` per request (`ASTRAL_MAX_BODY_MIB`; larger bodies return `413`), and `64 MiB` across all concurrently read/parsed bodies (`ASTRAL_BODIES_MIB`; exhaustion returns `503`).
@@ -143,7 +144,7 @@ Once SSE headers have been sent, a generation error can arrive within an HTTP 20
   - Response write: `120s` (`1s` on the reserved fast-probe lane).
   - Keep-alive idle between requests: `5s`.
 
-`ASTRAL_CLIENT_READS` limits concurrent reads per peer IP. `ASTRAL_CLIENT_REQUESTS` limits concurrent generation and tokenization requests per peer IP across routes. Both are unlimited by default. With `ASTRAL_TRUST_AUTH_CLIENT_KEY=1`, the request limit uses a hash of the Authorization header when present and falls back to the peer IP. Enable this only behind an authenticating gateway that controls the header. A direct client could otherwise rotate headers to evade the limit. [Cache isolation](#shared-caches) is configured separately.
+`ASTRAL_CLIENT_READS` limits concurrent normal-lane reads per peer IP; when saturated (for example behind a shared reverse-proxy IP), new connections fall back to the reserved fast-probe lane so `GET` and `HEAD` on `/health`, `/ready` and `/metrics` still succeed while non-probe routes receive `503` (`server_is_overloaded`) with `Retry-After: 1`. `ASTRAL_CLIENT_REQUESTS` limits concurrent generation and tokenization requests per peer IP across routes. Both are unlimited by default. With `ASTRAL_TRUST_AUTH_CLIENT_KEY=1`, the request limit uses a hash of the Authorization header when present and falls back to the peer IP. Enable this only behind an authenticating gateway that controls the header. A direct client could otherwise rotate headers to evade the limit. [Cache isolation](#shared-caches) is configured separately.
 
 ## Current limitations
 
@@ -165,8 +166,9 @@ What differs from the Inkling 2 Mini server:
 
 | Item | Qwen4 |
 |---|---|
-| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` (or `none`); other values return `400` |
-| `thinking_token_budget` or `thinking_budget` | Positive integer on chat and Responses. The first non-null field in the order shown wins. This limits thinking tokens per request. When the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
+| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` (or `none`), top level or in `chat_template_kwargs`; overrides `enable_thinking` when both are sent. Other values or non-strings return `400` (`invalid_value`) with `param: "reasoning_effort"` |
+| `preserve_thinking` | Boolean or null (default `true`), top level or in `chat_template_kwargs`: when `false`, drops reasoning from assistant turns before the last user turn. Non-booleans return `400` (`invalid_value`) with `param: "preserve_thinking"` |
+| `thinking_token_budget` or `thinking_budget` | Positive integer on Qwen4 chat and Responses. The first non-null field in the order shown wins. This limits thinking tokens per request. When the open reasoning has spent them, the server writes Qwen's closing text and the answer follows. `ASTRAL_Q4_THINKING_BUDGET=<n>` applies to chat and Responses requests that send none |
 | Tool names | A call must name one of the request's tools. When the model ends a name early and only one tool's name starts so (`exec` for `exec_command`), the server writes the rest of that name and the model goes on with the arguments; any other unknown name fails the answer with `invalid_tool_call` |
 | Sampling | With `ASTRAL_Q4_DEFAULT_SAMPLING=1`, a chat request without `temperature`, `top_p` or `top_k` uses the release's 1.0, 0.95 and 20; an explicit `temperature: 0` stays greedy, and `/v1/completions` stays greedy by default |
 | `POST /v1/responses`, `GET /v1/codex/models` | With `ASTRAL_RESPONSES=1`: the stateless part of the Responses API that Codex uses, on the same template, parser and queue; `ASTRAL_CODEX_CATALOG=<file>` serves the file as the Codex model catalog |
@@ -224,7 +226,7 @@ For concurrent sessions, `own_ms[1]` includes each full merged decode round expe
 
 ### Graceful shutdown and draining
 
-During model loading, `SIGINT` or `SIGTERM` exits immediately with status `128 + signal`. Once listening, both servers start draining and stop accepting connections on the first signal. No marker file is required. Requests that still reach admission during the drain receive `503` on `/ready`, generation and tokenization routes. New TCP connections may fail outright.
+During model loading, `SIGINT` or `SIGTERM` exits immediately with status `128 + signal`. Once listening, both servers start draining and stop accepting connections on the first signal. No marker file is required. Requests that still reach admission during the drain receive `503` (`engine_unavailable`) on `/ready`, generation and tokenization routes, as well as on follow-up requests sent over reused keep-alive connections (truly idle keep-alive sockets close cleanly). New TCP connections may fail outright.
 
 Active handlers and the engine worker share a drain deadline. Set a positive number of seconds with `--shutdown-timeout`, then `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` if the flag is absent (default `30`). On normal shutdown the server closes the queue and joins the worker. At timeout it requests cancellation and allows a short additional wait. A stuck worker may be detached, so a complete log flush is not guaranteed. A second signal forces immediate exit with status `128 + signal`.
 

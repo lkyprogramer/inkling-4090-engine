@@ -225,6 +225,7 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
         CommandId::Settings => {
             if let Some(which) = rest.first() {
                 let p = settings::preset(which)?;
+                println!("# preset {p} ({} values, --ctx {} --tmax {})", p.values.len(), p.ctx, p.tmax);
                 p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
                 if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
                     println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid (build with `astral build-draft-vocab`, or override ASTRAL_Q4_HEAD=nvfp4)");

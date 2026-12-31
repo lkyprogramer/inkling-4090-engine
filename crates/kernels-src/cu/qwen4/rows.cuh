@@ -204,28 +204,6 @@ S16_ENTRIES_LB(astral_q4_moe_combine_inject_inv_2048,
 // what they change: a step needs no snapshot, and a commit no restore and no second pass. The operations on each value and their
 // order are those of astral_qw_conv_silu / _conv_state / _gdn_recur and astral_q4_ple_conv / _state: the same bits.
 
-// astral_qw_conv_silu: the inputs before row 0 are the kept rows of prev, before those the state. grid = (ceil(channels / 128), T).
-extern "C" __global__ void astral_q4_conv_silu_l(const float* __restrict__ src, const float* __restrict__ prev, unsigned stride,
-                                                 float* __restrict__ dst, const void* __restrict__ tab, u64 state_off,
-                                                 const float* __restrict__ w, unsigned channels) { PDL_WAIT();
-    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
-    if (c >= channels) return;
-    const SegT& g = seg_at(tab, reinterpret_cast<const RowT*>(tab)[r].seg);
-    const float* state = reinterpret_cast<const float*>(g.base + state_off);
-    const int t = (int)(r - g.r0), k = (int)g.k;
-    float x[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int i = t - 3 + j;
-        x[j] = i >= 0 ? src[(u64)(g.r0 + (unsigned)i) * stride + c] : k + i >= 0 ? prev[(u64)(g.k0 + (unsigned)(k + i)) * stride + c] : state[c * 3u + (unsigned)(3 + k + i)];
-    }
-    const float* wc = w + (u64)c * 4;
-    float o = x[0] * wc[0];
-    o = fmaf(x[1], wc[1], o);
-    o = fmaf(x[2], wc[2], o);
-    o = fmaf(x[3], wc[3], o);
-    dst[(u64)r * channels + c] = silu(o);
-}
 // The state after the kept rows. grid = (ceil(channels / 128), conversations).
 extern "C" __global__ void astral_q4_conv_state_l(const float* __restrict__ prev, unsigned stride, const void* __restrict__ tab, u64 state_off,
                                                   unsigned channels) { PDL_WAIT();
@@ -242,7 +220,7 @@ extern "C" __global__ void astral_q4_conv_state_l(const float* __restrict__ prev
 #pragma unroll
     for (int j = 0; j < 3; ++j) state[j] = x[j];
 }
-// ASTRAL_Q4_GDN_FUSE=1: astral_q4_conv_silu_l and astral_qw_gdn_prep of its output in one launch, the same bits. Block b of row r convolves
+// ASTRAL_Q4_GDN_FUSE=1: causal 4-tap conv + SiLU and astral_qw_gdn_prep of its output in one launch, the same bits. Block b of row r convolves
 // channels 128 b .. (one head of 128: kh of q, kh of k, vh of v) and normalises a q or k head in place of storing it first; the first
 // block of the v heads writes beta and g. grid = (2 kh + vh, T), 128 threads, vh <= 128.
 extern "C" __global__ void __launch_bounds__(128) astral_q4_gdn_conv_prep_l(const float* __restrict__ src, const float* __restrict__ prev, unsigned stride,

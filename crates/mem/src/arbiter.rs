@@ -113,10 +113,6 @@ impl BudgetArbiter {
     pub fn pool_used(&self, pool: PoolId) -> usize {
         self.accounts[pool.0].used
     }
-
-    pub fn pool_name(&self, pool: PoolId) -> &str {
-        &self.accounts[pool.0].name
-    }
 }
 
 #[cfg(test)]

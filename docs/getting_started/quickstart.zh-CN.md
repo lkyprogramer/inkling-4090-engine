@@ -17,7 +17,7 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 ### 2. 启动服务端
 
-若要运行经实测验证的生产级 RTX 4090 配置（`--preset qwen4-rtx4090@1`：`206,848` 上下文、`5,120 MiB` CUDA VMM 虚拟内存块池支撑 `4` 个活跃会话、6-bit 稠密层与 DFlash2 草稿、`IQ3_S` 路由专家、`FP8` K/V、零快照 `Lazy` 跨会话合并 Verify、`30,720 MiB` 主机锁页驻留池及 `/v1/responses` 接口），直接使用 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh)：
+若要运行默认生产级 RTX 4090 配置（`--preset qwen4-rtx4090`，解析至 `qwen4-rtx4090@3`：`120` 项锁定参数、`206,848` 上下文、`5,840 MiB` CUDA VMM 虚拟内存块池支撑 `4` 个活跃会话、6-bit 稠密层与 DFlash2 草稿、`IQ3_S` 路由专家、`FP8` K/V、零快照 `Lazy` 跨会话合并 Verify、`30,720 MiB` 主机锁页驻留池及 `/v1/responses` 接口），直接使用 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh)。注意 `qwen4-rtx4090@3` 启用了 `ASTRAL_Q4_IDX_K16=1`，注意力索引改用舍入到 `f16` 的键打分，输出可能与 `@2`/`@1` 不同；如需复现历史 `@1` 基准基线，可传入 `PRESET=qwen4-rtx4090@1`（或传入 `PRESET=qwen4-rtx4090@2` 使用逐位一致的 `@2`）：
 
 首次启动只需指定 `MODELS`（未设置 `DRAFT_VOCAB` 时，脚本会自动回退到 `ASTRAL_Q4_HEAD=nvfp4`）：
 
@@ -34,7 +34,7 @@ MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve
 
 脚本默认从 `$MODELS` 目录下读取 `qwen4-nvfp4/`、`qwen4-dflash2/`、`qwen4-gsq-rco/` 与 `swift-attn/`（模型来源与目录约定见 [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh) 头部注释、[RTX 4090 基准评测](../benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)与[底层架构报告](../design/rtx4090-architecture-and-systems-report.zh-CN.md)）。脚本后的附加命令行参数（如 `--host`、`--port`、`--name`）会原样透传给 `astral serve-qwen4`。
 
-也可以直接通过命令行调用锁定预设：
+也可以直接通过命令行调用锁定预设（不带版本号的 `qwen4-rtx4090` 会解析至 `qwen4-rtx4090@3`，包含 `120` 项参数与 `5,840 MiB` KV 池；传入 `--preset qwen4-rtx4090@1` 可锁定历史基准基线）：
 
 ```bash
 ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
