@@ -448,8 +448,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         if send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..]).is_err() {
             return Ok(RequestOutcome::disconnected(streaming, Some(id)));
         }
-        let mut fin_delta = json!({});
-        if !tool_calls.is_empty() {
+        if chat_req && !tool_calls.is_empty() {
             let calls: Vec<Value> = tool_calls
                 .iter()
                 .enumerate()
@@ -459,10 +458,14 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
                     c
                 })
                 .collect();
-            fin_delta = json!({ "tool_calls": calls });
+            let tool_chunk =
+                json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": { "tool_calls": calls }, "finish_reason": Value::Null }] });
+            if live.data(&tool_chunk.to_string()).is_err() {
+                return Ok(RequestOutcome::disconnected(streaming, Some(id)));
+            }
         }
         let last = if chat_req {
-            json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": fin_delta, "finish_reason": finish }] })
+            json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }] })
         } else {
             json!({ "id": id, "object": chunk_object, "created": created, "model": app.model, "choices": [{ "index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish }] })
         };

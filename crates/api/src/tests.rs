@@ -157,11 +157,20 @@ fn tool_frame_http_and_sse() {
                 assert_eq!(status.split_whitespace().nth(1).unwrap(), "200", "{context}");
                 assert_eq!(choice["finish_reason"], expected, "{context}");
                 if expected == "tool_calls" {
-                    let calls = choice[field]["tool_calls"].as_array().unwrap();
+                    let calls = if stream {
+                        assert_eq!(choice["delta"], json!({}), "{context}");
+                        assert!(events.len() >= 2, "{context}");
+                        let tool_choice = &events[events.len() - 2]["choices"][0];
+                        assert!(tool_choice["finish_reason"].is_null(), "{context}");
+                        tool_choice["delta"]["tool_calls"].as_array().unwrap()
+                    } else {
+                        choice["message"]["tool_calls"].as_array().unwrap()
+                    };
                     assert_eq!(calls.len(), 2, "{context}");
                     assert_eq!(calls[0]["id"], "call_ab_1_0", "{context}");
                     assert_eq!(calls[0]["function"]["name"], "noop", "{context}");
                     assert_eq!(calls[0]["function"]["arguments"], r#"{"x":"中文"}"#, "{context}");
+                    assert_eq!(calls[0]["index"], if stream { json!(0) } else { Value::Null }, "{context}");
                     assert_eq!(calls[1]["function"]["name"], "second", "{context}");
                     assert_eq!(calls[1]["function"]["arguments"], "{}", "{context}");
                     assert_eq!(calls[1]["index"], if stream { json!(1) } else { Value::Null }, "{context}");
@@ -173,6 +182,25 @@ fn tool_frame_http_and_sse() {
             }
         }
     }
+
+    let valid_tokens = batch(SECOND, true);
+    let body = json!({ "model": "fixture", "stream": true, "stream_options": { "include_usage": true }, "messages": [{ "role": "user", "content": "hello" }] });
+    let (status, events, _) = generated_response(&tok, valid_tokens.clone(), "stop", true, body);
+    let context = format!("valid with include_usage: {events:?}");
+    assert_eq!(status.split_whitespace().nth(1).unwrap(), "200", "{context}");
+    assert!(events.len() >= 3, "{context}");
+    let tool_choice = &events[events.len() - 3]["choices"][0];
+    assert!(tool_choice["finish_reason"].is_null(), "{context}");
+    let calls = tool_choice["delta"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{context}");
+    assert_eq!(calls[0]["index"], json!(0), "{context}");
+    assert_eq!(calls[1]["index"], json!(1), "{context}");
+    let finish_choice = &events[events.len() - 2]["choices"][0];
+    assert_eq!(finish_choice["delta"], json!({}), "{context}");
+    assert_eq!(finish_choice["finish_reason"], "tool_calls", "{context}");
+    let usage_event = events.last().unwrap();
+    assert_eq!(usage_event["choices"], json!([]), "{context}");
+    assert_eq!(usage_event["usage"]["completion_tokens"], valid_tokens.len(), "{context}");
 }
 
 #[test]
