@@ -22,6 +22,8 @@ pub enum GemvType {
     Iq3Xxs,
     Iq3S,
     Iq4Xs,
+    /// The one k-quant among them: a scale and an offset per 32. Its prefill needs the int8 raw-block kernels ([`IqS8Policy`]).
+    Q4K,
 }
 
 impl GemvType {
@@ -51,6 +53,7 @@ impl GemvType {
             GemvType::Iq3Xxs => 98,
             GemvType::Iq3S => 110,
             GemvType::Iq4Xs => 136,
+            GemvType::Q4K => 144,
             _ => return None,
         })
     }
@@ -66,6 +69,7 @@ impl GemvType {
             G::Iq3Xxs => GemvType::Iq3Xxs,
             G::Iq3S => GemvType::Iq3S,
             G::Iq4Xs => GemvType::Iq4Xs,
+            G::Q4K => GemvType::Q4K,
             _ => return None,
         })
     }

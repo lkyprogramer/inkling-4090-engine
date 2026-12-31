@@ -450,6 +450,7 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         GgmlType::Iq3S => iq_blocks(bytes, &mut out, iq::dequant_iq3_s),
         GgmlType::Iq1M => iq_blocks(bytes, &mut out, iq::dequant_iq1_m),
         GgmlType::Iq4Xs => iq_blocks(bytes, &mut out, iq::dequant_iq4_xs),
+        GgmlType::Q4K => iq_blocks(bytes, &mut out, iq::dequant_q4_k),
         other => return Err(AstralError::Unsupported(format!("dequantize {}", other.name()))),
     }
     Ok(out)
@@ -574,7 +575,7 @@ mod tests {
         assert!(dequantize(GgmlType::Q8_0, &[0u8; 34], 32).is_ok());
         assert!(dequantize(GgmlType::Q8_0, &[0u8; 33], 32).is_err());
         assert!(dequantize(GgmlType::Nvfp4, &[0u8; 36], 32).is_err(), "NVFP4 blocks are 64 elements");
-        assert!(dequantize(GgmlType::Q4K, &[0u8; 144], 256).is_err(), "unsupported types error, not garbage");
+        assert!(dequantize(GgmlType::Q5K, &[0u8; 176], 256).is_err(), "unsupported types error, not garbage");
     }
 
     #[test]

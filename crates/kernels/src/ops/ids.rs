@@ -205,7 +205,7 @@ impl Gemv {
         unsafe { f.launch(cfg, stream, &mut params) }
     }
 
-    /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): an IQ3_XXS / IQ3_S / IQ4_XS launch of 1 to 64 slots with int8 activations
+    /// L1 (v3.0.425, B class, `ASTRAL_Q4_IQ_DQ=1`): an IQ3_XXS / IQ3_S / IQ4_XS / Q4_K launch of 1 to 64 slots with int8 activations
     /// (`astral_gemv_<iq>_dq`): slot `s` reads quantised row `s / xdiv` of `x` ([`Gemv::quantize`] or a SwiGLU that quantises;
     /// `x.k == m.k`). Not the bits of [`Gemv::launch_ids`]: the activations' int8 rounding, as the prefill int8 kernels.
     pub fn launch_ids_dq(&self, stream: &Stream, m: &GemvMatrix, x: &QAct, xdiv: u32, y: &mut impl DevMut<f32>, ids: &impl Dev<i32>) -> Result<()> {
@@ -214,6 +214,7 @@ impl Gemv {
             GemvType::Iq3Xxs => 0,
             GemvType::Iq3S => 1,
             GemvType::Iq4Xs => 2,
+            GemvType::Q4K => 3,
             t => return Err(invalid(format!("launch_ids_dq: {t:?} has no int8-activation GEMV"))),
         };
         if !(1..=64).contains(&slots) || xdiv == 0 || x.k != m.k || x.slots == 0 || (slots - 1) / xdiv >= x.slots {

@@ -379,6 +379,10 @@ impl Load<'_> {
     /// the checkpoint ([`BASE_EXPERTS`]) is loaded as [`Self::experts`] loads it.
     fn experts_iq(&mut self, src: &LayerExperts, base: &str, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
         let g = self.experts_gguf.as_ref().ok_or_else(|| bad("no experts GGUF".into()))?;
+        let q4k = [src.gate_up.as_ref().map(|x| x.2), src.down.as_ref().map(|x| x.1)].contains(&Some(GemvType::Q4K));
+        if q4k && !astral_kernels::ops::IqS8Policy::from_settings().eligible(GemvType::Q4K, 64, 256) {
+            return Err(bad("Q4_K experts need ASTRAL_Q4_IQ_S8=1, ASTRAL_Q4_IQ_T128=1 and ASTRAL_Q4_IQ_RAW=1".into()));
+        }
         let gate_up = match &src.gate_up {
             None => None,
             Some((gt, ut, ty)) => {

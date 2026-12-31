@@ -436,7 +436,7 @@ pub(super) fn iq_swq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Res
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x5A9);
     let (mats, inter, k, slots) = (8usize, 512usize, 2048usize, 2200usize);
-    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M, GemvType::Iq4Xs] {
+    for ty in [GemvType::Iq3S, GemvType::Iq3Xxs, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M, GemvType::Iq4Xs, GemvType::Q4K] {
         g.set_iq_w8(true);
         let ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
         let raw = random_ggml(&mut rng, ty, mats, 2 * inter, k);

@@ -342,6 +342,10 @@ pub(super) fn random_ggml(rng: &mut Rng, ty: GemvType, n_mats: usize, n: usize, 
                         }
                     } else {
                         b[..2].copy_from_slice(&d.to_le_bytes());
+                        if t == GemvType::Q4K {
+                            // The offsets' own f16 scale: offsets of up to half the largest weight.
+                            b[2..4].copy_from_slice(&astral_quant::f32_to_f16(0.02 + (rng.next_u64() % 100) as f32 * 1e-3).to_le_bytes());
+                        }
                     }
                     b
                 })
@@ -545,7 +549,7 @@ pub(super) fn q4_iq_s8_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
     Ok(())
 }
 
-/// Q4-21 ASTRAL_Q4_IQ_LB: IQ2_XS, IQ2_S and IQ1_M (a scale per 16, two k16 mma per 32-group), and IQ4_XS, on the raw-block int8 kernels vs the
+/// Q4-21 ASTRAL_Q4_IQ_LB: IQ2_XS, IQ2_S and IQ1_M (a scale per 16, two k16 mma per 32-group), IQ4_XS and Q4_K, on the raw-block int8 kernels vs the
 /// CPU decoders on the int8 activations they read, on 4 and 8 warps, at both expert shapes (items of 128, clamped ids, per-expert
 /// scales), and a split-K grid (few items).
 pub(super) fn q4_iq_lb_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
@@ -559,7 +563,7 @@ pub(super) fn q4_iq_lb_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1B16);
     let mats = 8usize;
-    for ty in [GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M, GemvType::Iq4Xs] {
+    for ty in [GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq1M, GemvType::Iq4Xs, GemvType::Q4K] {
         for (n, k, slots) in [(1024usize, 2048usize, 1100usize), (2048, 512, 1100), (1024, 2048, 9)] {
             let mut ids: Vec<i32> = (0..slots).map(|_| (rng.next_u64() % mats as u64) as i32).collect();
             ids[5] = -1;
@@ -628,6 +632,7 @@ pub(super) fn iq_ggml(t: GemvType) -> astral_quant::GgmlType {
         GemvType::Iq3Xxs => G::Iq3Xxs,
         GemvType::Iq3S => G::Iq3S,
         GemvType::Iq4Xs => G::Iq4Xs,
+        GemvType::Q4K => G::Q4K,
         t => panic!("{t:?} is not an IQ type"),
     }
 }
@@ -641,7 +646,7 @@ pub(super) fn q4_iq_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resu
     let gemv = Gemv::new(&reg)?;
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A3);
-    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S, GemvType::Iq4Xs];
+    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S, GemvType::Iq4Xs, GemvType::Q4K];
     for ty in types {
         for (n, k) in [(1024usize, 2048usize), (2048, 512)] {
             let mats = 3usize;
@@ -718,7 +723,7 @@ pub(super) fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -
     let stream = Stream::new(ctx)?;
     let mut rng = Rng::new(0x1A4);
     let mats = 16usize;
-    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S, GemvType::Iq4Xs];
+    let types = [GemvType::Iq1M, GemvType::Iq2Xxs, GemvType::Iq2Xs, GemvType::Iq2S, GemvType::Iq3Xxs, GemvType::Iq3S, GemvType::Iq4Xs, GemvType::Q4K];
     // Token t, slot j: expert 0 at j = 0, then 7 distinct others shifted by t.
     let verify = |t: usize| -> Vec<i32> { (0..t * 8).map(|s| if s % 8 == 0 { 0 } else { 1 + ((s % 8 - 1 + s / 8) % (mats - 1)) as i32 }).collect() };
     for ty in types {

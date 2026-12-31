@@ -358,6 +358,7 @@ impl Gemv {
         // Select the input before split-K can zero y. Only Q8_0 and NVFP4 have a generic int8 fallback.
         let input = match (self.iq_s8_index(m), x.h.as_ref()) {
             (Some(si), _) => Some(Mma64Input::IqS8(si)),
+            _ if m.ty == GemvType::Q4K => return Err(invalid(format!("launch_mma: Q4_K needs the int8 raw-block kernels and n % 64 == 0 (n {} k {})", m.n, m.k))),
             (_, Some(h)) if m.n.is_multiple_of(64) && (fi >= 2 || (m.k.is_multiple_of(64) && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none())) => Some(Mma64Input::F16(h.device_ptr())),
             _ if fi >= 2 => return Err(invalid(format!("launch_mma: {:?} outside IQ S8 needs f16 activations and n % 64 == 0 (n {} k {})", m.ty, m.n, m.k))),
             _ => None,

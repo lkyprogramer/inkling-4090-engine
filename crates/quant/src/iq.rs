@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Synthetic Minds LTD
 //! CPU reference decoders of the IQ formats an ISTA GSQ-RCO GGUF uses for its routed experts (Q4-17Q H1): IQ1_M,
-//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, and IQ4_XS of Unsloth's UD-IQ3_S; 256 elements a block. Written from llama.cpp/ggml's
+//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, and IQ4_XS and Q4_K of Unsloth's UD-IQ3_S; 256 elements a block. Written from llama.cpp/ggml's
 //! `dequantize_row_*` (ggml-quants.c, MIT License, Copyright (c) 2023-2026 The ggml authors) with the same f32
 //! operations in the same order, so the outputs are bit-identical to them; the fixtures in `fixtures/` are real blocks
 //! of the GGUF decoded by llama.cpp's own functions (tools/q4/iq_fixture.py). Every GPU kernel for these formats is
@@ -169,6 +169,20 @@ pub fn dequant_iq4_xs(b: &[u8; 136], y: &mut [f32; QK_K]) {
     }
 }
 
+/// `dequantize_row_q4_K`, one 144-byte block: d, dmin (f16), 12 bytes of 6-bit scales and offsets of the 8 groups of 32, 128 value bytes
+/// (of 64 elements the first 32 in the low nibbles, the others in the high ones). A weight is d s q - dmin m.
+pub fn dequant_q4_k(b: &[u8; 144], y: &mut [f32; QK_K]) {
+    let (d, dmin) = (f16_to_f32(u16_at(b, 0)), f16_to_f32(u16_at(b, 2)));
+    let s = &b[4..16];
+    for g in 0..QK_K / 32 {
+        let (sc, m) = if g < 4 { (s[g] & 63, s[g + 4] & 63) } else { ((s[g + 4] & 0xf) | (s[g - 4] >> 6) << 4, (s[g + 4] >> 4) | (s[g] >> 6) << 4) };
+        let (d1, m1) = (d * f32::from(sc), dmin * f32::from(m));
+        for j in 0..32 {
+            y[32 * g + j] = d1 * f32::from((b[16 + 32 * (g / 2) + j] >> (4 * (g % 2))) & 0xf) - m1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,7 +205,23 @@ mod tests {
         }
     }
 
-    /// Real blocks of the ISTA IQ3_S GGUF (IQ4_XS: of Unsloth's UD-IQ3_S) against llama.cpp's `dequantize_row_*` (532d674), bit for bit.
+    /// A group with scale 0 keeps its offset, in the first four groups and in the last four (whose high bits sit elsewhere).
+    #[test]
+    fn q4_k_offset_without_scale() {
+        let mut b = [0x55u8; 144];
+        b[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d 1
+        b[2..4].copy_from_slice(&0x3800u16.to_le_bytes()); // dmin 0.5
+        b[4..16].fill(0);
+        b[4 + 5] = 7 | 2 << 6; // offset of group 1, and the high bits of group 5's
+        b[4 + 9] = 3 << 4; // group 5: scale 0, offset 2 << 4 | 3
+        let mut y = [1f32; QK_K];
+        dequant_q4_k(&b, &mut y);
+        for (g, want) in [0.0, -3.5, 0.0, 0.0, 0.0, -17.5, 0.0, 0.0].into_iter().enumerate() {
+            assert!(y[32 * g..32 * (g + 1)].iter().all(|&v| v == want), "group {g}: {} vs {want}", y[32 * g]);
+        }
+    }
+
+    /// Real blocks of the ISTA IQ3_S GGUF (IQ4_XS, Q4_K: of Unsloth's UD-IQ3_S) against llama.cpp's `dequantize_row_*` (532d674), bit for bit.
     #[test]
     fn real_blocks_match_llama_cpp_bit_for_bit() {
         for (name, ty) in [
@@ -202,6 +232,7 @@ mod tests {
             ("iq3_xxs", GgmlType::Iq3Xxs),
             ("iq3_s", GgmlType::Iq3S),
             ("iq4_xs", GgmlType::Iq4Xs),
+            ("q4_k", GgmlType::Q4K),
         ] {
             let (b, want) = fixture(name);
             let got = dequantize(ty, &b, want.len()).unwrap();
