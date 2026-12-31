@@ -21,6 +21,7 @@ pub enum GemvType {
     Iq2S,
     Iq3Xxs,
     Iq3S,
+    Iq4Xs,
 }
 
 impl GemvType {
@@ -49,6 +50,7 @@ impl GemvType {
             GemvType::Iq2S => 82,
             GemvType::Iq3Xxs => 98,
             GemvType::Iq3S => 110,
+            GemvType::Iq4Xs => 136,
             _ => return None,
         })
     }
@@ -63,6 +65,7 @@ impl GemvType {
             G::Iq2S => GemvType::Iq2S,
             G::Iq3Xxs => GemvType::Iq3Xxs,
             G::Iq3S => GemvType::Iq3S,
+            G::Iq4Xs => GemvType::Iq4Xs,
             _ => return None,
         })
     }

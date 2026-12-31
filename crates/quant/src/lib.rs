@@ -449,6 +449,7 @@ pub fn dequantize(ty: GgmlType, bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         GgmlType::Iq3Xxs => iq_blocks(bytes, &mut out, iq::dequant_iq3_xxs),
         GgmlType::Iq3S => iq_blocks(bytes, &mut out, iq::dequant_iq3_s),
         GgmlType::Iq1M => iq_blocks(bytes, &mut out, iq::dequant_iq1_m),
+        GgmlType::Iq4Xs => iq_blocks(bytes, &mut out, iq::dequant_iq4_xs),
         other => return Err(AstralError::Unsupported(format!("dequantize {}", other.name()))),
     }
     Ok(out)

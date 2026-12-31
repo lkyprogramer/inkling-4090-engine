@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Synthetic Minds LTD
 //! CPU reference decoders of the IQ formats an ISTA GSQ-RCO GGUF uses for its routed experts (Q4-17Q H1): IQ1_M,
-//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, 256 elements a block. Written from llama.cpp/ggml's
+//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, and IQ4_XS of Unsloth's UD-IQ3_S; 256 elements a block. Written from llama.cpp/ggml's
 //! `dequantize_row_*` (ggml-quants.c, MIT License, Copyright (c) 2023-2026 The ggml authors) with the same f32
 //! operations in the same order, so the outputs are bit-identical to them; the fixtures in `fixtures/` are real blocks
 //! of the GGUF decoded by llama.cpp's own functions (tools/q4/iq_fixture.py). Every GPU kernel for these formats is
@@ -150,6 +150,25 @@ pub fn dequant_iq1_m(b: &[u8; 56], y: &mut [f32; QK_K]) {
     }
 }
 
+/// ggml's `kvalues_iq4nl`: the values of IQ4_XS (and IQ4_NL) by nibble.
+const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// `dequantize_row_iq4_xs`, one 136-byte block: d, a u16 of high scale bits (2 for each 32 elements), 4 bytes of low scale
+/// nibbles, 128 value bytes (of 32 elements the first 16 in the low nibbles, the others in the high ones).
+pub fn dequant_iq4_xs(b: &[u8; 136], y: &mut [f32; QK_K]) {
+    let d = f16_to_f32(u16_at(b, 0));
+    let sh = u32::from(u16_at(b, 2));
+    for ib in 0..QK_K / 32 {
+        let ls = (u32::from(b[4 + ib / 2]) >> (4 * (ib % 2))) & 0xf | ((sh >> (2 * ib)) & 3) << 4;
+        let dl = d * (ls as i32 - 32) as f32;
+        for j in 0..16 {
+            let q = b[8 + 16 * ib + j];
+            y[32 * ib + j] = dl * f32::from(KVALUES_IQ4NL[usize::from(q & 0xf)]);
+            y[32 * ib + 16 + j] = dl * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,10 +191,18 @@ mod tests {
         }
     }
 
-    /// Real blocks of the ISTA IQ3_S GGUF against llama.cpp's `dequantize_row_*` (532d674), bit for bit.
+    /// Real blocks of the ISTA IQ3_S GGUF (IQ4_XS: of Unsloth's UD-IQ3_S) against llama.cpp's `dequantize_row_*` (532d674), bit for bit.
     #[test]
     fn real_blocks_match_llama_cpp_bit_for_bit() {
-        for (name, ty) in [("iq1_m", GgmlType::Iq1M), ("iq2_xxs", GgmlType::Iq2Xxs), ("iq2_xs", GgmlType::Iq2Xs), ("iq2_s", GgmlType::Iq2S), ("iq3_xxs", GgmlType::Iq3Xxs), ("iq3_s", GgmlType::Iq3S)] {
+        for (name, ty) in [
+            ("iq1_m", GgmlType::Iq1M),
+            ("iq2_xxs", GgmlType::Iq2Xxs),
+            ("iq2_xs", GgmlType::Iq2Xs),
+            ("iq2_s", GgmlType::Iq2S),
+            ("iq3_xxs", GgmlType::Iq3Xxs),
+            ("iq3_s", GgmlType::Iq3S),
+            ("iq4_xs", GgmlType::Iq4Xs),
+        ] {
             let (b, want) = fixture(name);
             let got = dequantize(ty, &b, want.len()).unwrap();
             assert_eq!(got.len(), 8 * QK_K, "{name}");

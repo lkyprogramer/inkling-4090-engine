@@ -10,7 +10,7 @@ pub struct IqS8Policy {
     pub s8: bool,
     pub t128: bool,
     pub raw: bool,
-    /// IQ2_XS, IQ2_S and IQ1_M have only raw-block kernels (t128r / t128w / t128s).
+    /// IQ2_XS, IQ2_S and IQ1_M have only raw-block kernels (t128r / t128w / t128s); IQ4_XS too, but it needs no switch of its own.
     pub lb: bool,
 }
 
@@ -36,6 +36,7 @@ impl IqS8Policy {
             GemvType::Iq2Xs if raw_lb => Some(3),
             GemvType::Iq2S if raw_lb => Some(4),
             GemvType::Iq1M if raw_lb => Some(5),
+            GemvType::Iq4Xs if self.t128 && self.raw => Some(6),
             _ => None,
         }
     }
@@ -521,6 +522,11 @@ mod tests {
             assert!(!all.eligible(ty, 80, 256));
             assert!(!all.eligible(ty, 64, 320));
         }
+        assert_eq!(all.index(Iq4Xs, 64, 256), Some(6));
+        for (lb, t128, raw) in [(false, true, true), (true, false, true), (true, true, false), (false, false, false)] {
+            assert_eq!(IqS8Policy { lb, t128, raw, ..all }.eligible(Iq4Xs, 1024, 2048), t128 && raw);
+        }
+        assert!(!disabled.eligible(Iq4Xs, 64, 256) && !all.eligible(Iq4Xs, 80, 256) && !all.eligible(Iq4Xs, 64, 320));
         for ty in [F32, Bf16, Q8_0, Nvfp4] {
             assert!(!all.eligible(ty, 64, 256));
         }

@@ -3,7 +3,7 @@
 // Part of gemv.cu, which includes it in order.
 
 // Q4-17Q H2a: routed experts as raw GGUF IQ blocks (256 elements a block; aux unused; F = 4 IQ1_M, 5 IQ2_XXS,
-// 6 IQ2_XS, 7 IQ2_S, 8 IQ3_XXS, 9 IQ3_S, GemvType's order). One warp per output row as gemv<WT>; a lane takes the
+// 6 IQ2_XS, 7 IQ2_S, 8 IQ3_XXS, 9 IQ3_S, 10 IQ4_XS, GemvType's order). One warp per output row as gemv<WT>; a lane takes the
 // 16-element units u = lane, lane + 32, ... (block u / 16, 32-element group (u / 2) % 8, half u % 2), sums the 16
 // grid values (signed integers; IQ1_M's shifted by 1/8) times x in element order, then acc = fmaf(scale, p, acc) with
 // the unit's scale as dequantize_row_* computes it. Decode, verify and prefill all call this kernel, so a row's bits
@@ -17,6 +17,7 @@ template <> struct IqBlock<6> { static constexpr unsigned B = 74; };
 template <> struct IqBlock<7> { static constexpr unsigned B = 82; };
 template <> struct IqBlock<8> { static constexpr unsigned B = 98; };
 template <> struct IqBlock<9> { static constexpr unsigned B = 110; };
+template <> struct IqBlock<10> { static constexpr unsigned B = 136; };
 
 // Every IQ block size is even and a row starts at a block, so all u16 fields are 2-byte aligned: one 16-bit load
 // each (H2c step 1; the values, and so every output, are those of the byte-wise reads they replace).
@@ -33,6 +34,24 @@ __device__ __forceinline__ float iq_gs(u64 g, unsigned j, unsigned signs, unsign
     const float v = __uint_as_float(__byte_perm(word, 0x4b000000u, 0x7440u | (j & 3u))) - 8388608.0f;
     return __uint_as_float(__float_as_uint(v) ^ (((signs >> sj) & 1u) << 31));
 }
+
+// IQ4_XS (136 bytes: f16 d, u16 high scale bits, 4 bytes of low scale nibbles, 128 value bytes; a row's blocks are 8-byte aligned).
+// Its 16 values (ggml's kvalues_iq4nl: -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113) for nibble h (0 low, 1 high) of
+// the 4 bytes of w, as 4 signed bytes: the low 3 bits pick a byte of the negative and of the positive half, bit 3 the half.
+__device__ __forceinline__ unsigned iq4nl4(unsigned w, unsigned h) {
+    const unsigned a = (w >> (4u * h)) & 0x0f0f0f0fu;
+    const unsigned hi = ((a >> 3) & 0x01010101u) * 0xffu;
+    unsigned s = a & 0x07070707u;
+    s = (s | (s >> 4)) & 0x00ff00ffu;
+    s = (s | (s >> 8)) & 0xffffu;
+    return (__byte_perm(0xbfad9881u, 0xf6eaddcfu, s) & ~hi) | (__byte_perm(0x26190d01u, 0x71594535u, s) & hi);
+}
+// The scale of 32-group g from the u16 of high bits and the byte of low nibbles: d (s - 32), s of 6 bits.
+__device__ __forceinline__ float iq4_xs_scale(unsigned d, unsigned sh, unsigned sl, unsigned g) {
+    const unsigned s = ((sl >> (4u * (g & 1u))) & 0xfu) | (((sh >> (2u * g)) & 3u) << 4);
+    return iq_f16(d) * (float)((int)s - 32);
+}
+__device__ __forceinline__ unsigned iq4_xs_word(const u8* b, unsigned g, unsigned i) { return __ldg(reinterpret_cast<const unsigned*>(b + 8u + 16u * g) + i); }
 
 // The 16 weights (w, unscaled) and the scale of half h of 32-element group g of block b.
 template <int F>
@@ -100,6 +119,14 @@ __device__ __forceinline__ float iq_unit(const u8* b, unsigned g, unsigned h, fl
             }
         }
         return scale;
+    } else if constexpr (F == 10) {  // IQ4_XS: elements 0-15 of a 32-group in the low nibbles, 16-31 in the high ones
+#pragma unroll
+        for (unsigned q = 0; q < 4; ++q) {
+            const unsigned v = iq4nl4(iq4_xs_word(b, g, q), h) ^ 0x80808080u;
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) w[4u * q + j] = iq_u8f((v >> (8u * j)) & 0xffu) - 128.0f;
+        }
+        return iq4_xs_scale(iq_u16(b, 0), iq_u16(b, 2), __ldg(b + 4u + (g >> 1)), g);
     } else {  // IQ3_S
         const unsigned sb = __ldg(b + 106u + (g >> 1));
         const float scale = iq_f16(iq_u16(b, 0)) * (float)(1u + 2u * ((g & 1u) ? sb >> 4 : sb & 0xfu));
@@ -166,6 +193,7 @@ GEMV_IQ_ENTRY(astral_gemv_iq2_xs, 6)
 GEMV_IQ_ENTRY(astral_gemv_iq2_s, 7)
 GEMV_IQ_ENTRY(astral_gemv_iq3_xxs, 8)
 GEMV_IQ_ENTRY(astral_gemv_iq3_s, 9)
+GEMV_IQ_ENTRY(astral_gemv_iq4_xs, 10)
 
 // Q4-17Q H2b step 1: gemv_iq's arithmetic for r <= 4 slots (sl) of expert e that share each block decode: per slot the
 // same lane split, order and reduction, so each output is astral_gemv_iq*'s bit for bit (C0 against H2a).
@@ -254,6 +282,7 @@ GEMV_IQ_GROUP_ENTRIES(iq2_xs, 6)
 GEMV_IQ_GROUP_ENTRIES(iq2_s, 7)
 GEMV_IQ_GROUP_ENTRIES(iq3_xxs, 8)
 GEMV_IQ_GROUP_ENTRIES(iq3_s, 9)
+GEMV_IQ_GROUP_ENTRIES(iq4_xs, 10)
 
 // L1 (v3.0.421): iq_slots4's arithmetic with R rows a warp and the x of up to P slots held in registers across those rows
 // (one x load per slot and unit instead of one per row and slot), in passes of P slots, under __launch_bounds__(256, MB):
@@ -345,6 +374,7 @@ GEMV_IQ_MRX_ENTRIES(iq2_xs, 6)
 GEMV_IQ_MRX_ENTRIES(iq2_s, 7)
 GEMV_IQ_MRX_ENTRIES(iq3_xxs, 8)
 GEMV_IQ_MRX_ENTRIES(iq3_s, 9)
+GEMV_IQ_MRX_ENTRIES(iq4_xs, 10)
 
 // L1 (v3.0.425, B class, ASTRAL_Q4_IQ_DQ=1): the routed-expert IQ3_XXS / IQ3_S GEMV of a verify or decode (1 to 64 slots) with
 // int8 activations, astral_quantize_x_q8's per-32 values and scales (as the prefill int8 kernels): each unit's 16 weights decode
@@ -355,7 +385,7 @@ GEMV_IQ_MRX_ENTRIES(iq3_s, 9)
 // error 0.54%; 40 layers 0.69 -> 0.63, 1.27 -> 1.06, 1.95 -> 1.61, 3.34 -> 2.69 ms at 1, 2, 4, 8 tokens).
 template <int F>
 __device__ __forceinline__ float iq_unit_q(const u8* b, unsigned g, unsigned h, int* wq) {
-    static_assert(F == 8 || F == 9, "iq_unit_q: IQ3_XXS and IQ3_S");
+    static_assert(F == 8 || F == 9, "iq_unit_q: IQ3_XXS and IQ3_S (IQ4_XS below)");
     float scale;
     unsigned g1[2], g2[2], sg[2];
     if constexpr (F == 8) {
@@ -392,6 +422,12 @@ __device__ __forceinline__ float iq_unit_q(const u8* b, unsigned g, unsigned h, 
         wq[2u * i + 1u] = (int)__vsub4(g2[i] ^ m2, m2);
     }
     return scale;
+}
+template <>
+__device__ __forceinline__ float iq_unit_q<10>(const u8* b, unsigned g, unsigned h, int* wq) {
+#pragma unroll
+    for (unsigned q = 0; q < 4u; ++q) wq[q] = (int)iq4nl4(iq4_xs_word(b, g, q), h);
+    return iq4_xs_scale(iq_u16(b, 0), iq_u16(b, 2), __ldg(b + 4u + (g >> 1)), g);
 }
 
 template <int F, int R, int P>
@@ -473,6 +509,7 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
     }
 GEMV_IQ_DQ_ENTRY(iq3_xxs, 8)
 GEMV_IQ_DQ_ENTRY(iq3_s, 9)
+GEMV_IQ_DQ_ENTRY(iq4_xs, 10)
 
 // L4 (v3.0.436, A class, ASTRAL_Q4_IQ_DQ3=1): astral_gemv_iq3_s_dq's outputs bit for bit with fewer integer instructions (the
 // kernel is ALU-bound, ncu window 39: 78% of the ALU pipe from L2). (1) The signs without the emulated __vcmpne4 / __vsub4: bit j

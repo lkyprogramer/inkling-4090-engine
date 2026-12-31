@@ -36,8 +36,8 @@ fn invalid(msg: String) -> AstralError {
 
 /// `astral_gemv_{f32,bf16,q8_0,nvfp4}(qs, aux, x, y, N, K, mat_qs, mat_aux, x_stride, ids, mat_scale, n_mats)`.
 pub struct Gemv {
-    /// [`GemvType`]'s order: f32, bf16, q8_0, nvfp4, then the six IQ types (Q4-17Q H2a).
-    f: [Function; 10],
+    /// [`GemvType`]'s order: f32, bf16, q8_0, nvfp4, then the seven IQ types (Q4-17Q H2a).
+    f: [Function; 11],
     /// L1 (v3.0.427): `astral_gemv_nvfp4_tc` for [`GemvMatrix::tc_head`] matrices.
     head_tc: Function,
     head_scatter: Function,
@@ -64,7 +64,7 @@ pub struct Gemv {
     mma2: [Function; 2],
     mma3: [Function; 2],
     /// Q4-17Q H2b step 2: `astral_gemm_<iq>_mma` in [`GemvType`]'s IQ order (f16 activations only).
-    mma_iq: [Function; 6],
+    mma_iq: [Function; 7],
     /// Q4-21: `astral_gemm_{iq2_xxs,iq3_xxs,iq3_s}_s8` and whether [`Gemv::launch_mma`] runs those IQ experts on them
     /// (`ASTRAL_Q4_IQ_S8=1`, opt-in: int8 activations).
     iq_s8_fn: [Function; 3],
@@ -73,12 +73,12 @@ pub struct Gemv {
     iq_s8_t128_fn: [Function; 3],
     /// Q4-21 (ASTRAL_Q4_IQ_RAW=1, with ASTRAL_Q4_IQ_T128): `astral_gemm_*_s8_t128r`, the raw blocks copied to shared memory by
     /// coalesced cp.async before decoding (the same bits).
-    iq_s8_t128r_fn: [Function; 6],
+    iq_s8_t128r_fn: [Function; 7],
     /// Q4-21 (`ASTRAL_Q4_IQ_W8=1`, with IQ_RAW): `astral_gemm_*_s8_t128w`, the t128r kernels on 8 warps (256 threads; the same bits).
-    iq_s8_t128w_fn: [Function; 6],
+    iq_s8_t128w_fn: [Function; 7],
     iq_w8: bool,
     /// Q4-21 (`ASTRAL_Q4_IQ_SWQ`): `astral_gemm_*_s8_t128s`, t128w on a gate_up matrix with SwiGLU + quantise in the epilogue.
-    iq_s8_t128s_fn: [Function; 6],
+    iq_s8_t128s_fn: [Function; 7],
     /// Q4-17Q H2b step 2 (default on; `ASTRAL_Q4_IQ_MMA=0` turns it off): whether P1 prefill runs IQ experts on
     /// [`Gemv::launch_mma`] (lossy, as P1) rather than the sorted GEMV.
     iq_mma: bool,
@@ -132,18 +132,18 @@ pub struct Gemv {
     sort_slots: Function,
     sorted: Function,
     /// Q4-17Q H2b step 1: `astral_gemv_<iq>_grouped` / `_sorted` in [`GemvType`]'s IQ order (bits of `astral_gemv_<iq>`).
-    grouped_iq: [Function; 6],
+    grouped_iq: [Function; 7],
     /// L1 (v3.0.421): `astral_gemv_<iq>_mrx{0,1,2}` and whether [`Gemv::launch_ids_grouped`] uses them (`ASTRAL_Q4_IQ_MRX=1`).
-    grouped_iq_mrx: [[Function; 3]; 6],
+    grouped_iq_mrx: [[Function; 3]; 7],
     iq_mrx: bool,
-    /// L1 (v3.0.425, B class): `astral_gemv_iq3_xxs_dq` / `_iq3_s_dq` and whether the MoE may use them (`ASTRAL_Q4_IQ_DQ=1`).
-    dq_iq: [Function; 2],
+    /// L1 (v3.0.425, B class): `astral_gemv_iq3_xxs_dq` / `_iq3_s_dq` / `_iq4_xs_dq` and whether the MoE may use them (`ASTRAL_Q4_IQ_DQ=1`).
+    dq_iq: [Function; 3],
     iq_dq: bool,
     /// L4 (v3.0.436, A class): `astral_gemv_iq3_s_dq3{a,b,c}` (the dq bits, fewer instructions) and whether
     /// [`Gemv::launch_ids_dq`] uses them for IQ3_S (`ASTRAL_Q4_IQ_DQ3=1`).
     dq3_iq3s: [Function; 3],
     iq_dq3: bool,
-    sorted_iq: [Function; 6],
+    sorted_iq: [Function; 7],
     moe_sort: bool,
     /// Q4-14d: `astral_gemm_bf16_tf32`, `astral_moe_mma_items` and which P1 prefill paths are on ([`Gemv::set_p1_prefill`]).
     tf32: Function,
@@ -243,6 +243,7 @@ impl Gemv {
                 f("astral_gemv_iq2_s")?,
                 f("astral_gemv_iq3_xxs")?,
                 f("astral_gemv_iq3_s")?,
+                f("astral_gemv_iq4_xs")?,
             ],
             fq: [f("astral_gemv_q8_0_dp4a")?, f("astral_gemv_nvfp4_dp4a")?],
             fq_r1: f("astral_gemv_nvfp4_dp4a_r1")?,
@@ -272,6 +273,7 @@ impl Gemv {
                 f("astral_gemm_iq2_xs_s8_t128r")?,
                 f("astral_gemm_iq2_s_s8_t128r")?,
                 f("astral_gemm_iq1_m_s8_t128r")?,
+                f("astral_gemm_iq4_xs_s8_t128r")?,
             ],
             iq_s8_t128w_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128w")?,
@@ -280,6 +282,7 @@ impl Gemv {
                 f("astral_gemm_iq2_xs_s8_t128w")?,
                 f("astral_gemm_iq2_s_s8_t128w")?,
                 f("astral_gemm_iq1_m_s8_t128w")?,
+                f("astral_gemm_iq4_xs_s8_t128w")?,
             ],
             iq_s8_t128s_fn: [
                 f("astral_gemm_iq2_xxs_s8_t128s")?,
@@ -288,9 +291,18 @@ impl Gemv {
                 f("astral_gemm_iq2_xs_s8_t128s")?,
                 f("astral_gemm_iq2_s_s8_t128s")?,
                 f("astral_gemm_iq1_m_s8_t128s")?,
+                f("astral_gemm_iq4_xs_s8_t128s")?,
             ],
             iq_w8: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_W8").as_deref(), Ok("1")),
-            mma_iq: [f("astral_gemm_iq1_m_mma")?, f("astral_gemm_iq2_xxs_mma")?, f("astral_gemm_iq2_xs_mma")?, f("astral_gemm_iq2_s_mma")?, f("astral_gemm_iq3_xxs_mma")?, f("astral_gemm_iq3_s_mma")?],
+            mma_iq: [
+                f("astral_gemm_iq1_m_mma")?,
+                f("astral_gemm_iq2_xxs_mma")?,
+                f("astral_gemm_iq2_xs_mma")?,
+                f("astral_gemm_iq2_s_mma")?,
+                f("astral_gemm_iq3_xxs_mma")?,
+                f("astral_gemm_iq3_s_mma")?,
+                f("astral_gemm_iq4_xs_mma")?,
+            ],
             mma4: f("astral_gemm_nvfp4_mma4")?,
             mma4_situ: f("astral_gemm_nvfp4_mma4_situ")?,
             mma5: f("astral_gemm_nvfp4_mma5")?,
@@ -357,13 +369,14 @@ impl Gemv {
                 f("astral_gemv_iq2_s_grouped")?,
                 f("astral_gemv_iq3_xxs_grouped")?,
                 f("astral_gemv_iq3_s_grouped")?,
+                f("astral_gemv_iq4_xs_grouped")?,
             ],
             grouped_iq_mrx: {
                 let v = |t: &str| -> Result<[Function; 3]> { Ok([f(&format!("astral_gemv_{t}_mrx0"))?, f(&format!("astral_gemv_{t}_mrx1"))?, f(&format!("astral_gemv_{t}_mrx2"))?]) };
-                [v("iq1_m")?, v("iq2_xxs")?, v("iq2_xs")?, v("iq2_s")?, v("iq3_xxs")?, v("iq3_s")?]
+                [v("iq1_m")?, v("iq2_xxs")?, v("iq2_xs")?, v("iq2_s")?, v("iq3_xxs")?, v("iq3_s")?, v("iq4_xs")?]
             },
             iq_mrx: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_MRX").as_deref(), Ok("1")),
-            dq_iq: [f("astral_gemv_iq3_xxs_dq")?, f("astral_gemv_iq3_s_dq")?],
+            dq_iq: [f("astral_gemv_iq3_xxs_dq")?, f("astral_gemv_iq3_s_dq")?, f("astral_gemv_iq4_xs_dq")?],
             iq_dq: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_DQ").as_deref(), Ok("1")),
             dq3_iq3s: [f("astral_gemv_iq3_s_dq3a")?, f("astral_gemv_iq3_s_dq3b")?, f("astral_gemv_iq3_s_dq3c")?],
             iq_dq3: matches!(astral_core::settings::var("ASTRAL_Q4_IQ_DQ3").as_deref(), Ok("1")),
@@ -374,6 +387,7 @@ impl Gemv {
                 f("astral_gemv_iq2_s_sorted")?,
                 f("astral_gemv_iq3_xxs_sorted")?,
                 f("astral_gemv_iq3_s_sorted")?,
+                f("astral_gemv_iq4_xs_sorted")?,
             ],
             moe_sort: true,
             iq_mma: !matches!(astral_core::settings::var("ASTRAL_Q4_IQ_MMA").as_deref(), Ok("0")),
@@ -559,7 +573,7 @@ impl Gemv {
         self.iq_mrx = on;
     }
 
-    /// L1 (v3.0.425, B class): with `on` [`Gemv::iq_dq`] admits IQ3_XXS / IQ3_S matrices (`ASTRAL_Q4_IQ_DQ=1`).
+    /// L1 (v3.0.425, B class): with `on` [`Gemv::iq_dq`] admits IQ3_XXS / IQ3_S / IQ4_XS matrices (`ASTRAL_Q4_IQ_DQ=1`).
     pub fn set_iq_dq(&mut self, on: bool) {
         self.iq_dq = on;
     }
@@ -570,9 +584,9 @@ impl Gemv {
         self.iq_dq3 = on;
     }
 
-    /// Whether [`Gemv::launch_ids_dq`] takes `m` (an IQ3_XXS / IQ3_S matrix) under [`Gemv::set_iq_dq`].
+    /// Whether [`Gemv::launch_ids_dq`] takes `m` (an IQ3_XXS / IQ3_S / IQ4_XS matrix) under [`Gemv::set_iq_dq`].
     pub fn iq_dq(&self, m: &GemvMatrix) -> bool {
-        self.iq_dq && matches!(m.ty, GemvType::Iq3Xxs | GemvType::Iq3S)
+        self.iq_dq && matches!(m.ty, GemvType::Iq3Xxs | GemvType::Iq3S | GemvType::Iq4Xs)
     }
 
     /// The [`Gemv::set_moe_group`] setting.

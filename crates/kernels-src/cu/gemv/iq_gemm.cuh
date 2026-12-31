@@ -43,7 +43,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     // H16 (Q4-21 ASTRAL_Q4_IQ_LB=1: IQ1_M, IQ2_XS, IQ2_S, raw blocks only): a scale per 16 weights, so each 32-group's product is two
     // k16 int8 mma (bytes 0 - 15 / 16 - 31 of the same ldmatrix fragments), each with its own scale.
     constexpr bool H16 = F == 4 || F == 6 || F == 7;
-    static_assert(!H16 || RAW, "IQ1_M / IQ2_XS / IQ2_S int8: raw blocks only");
+    static_assert((!H16 && F != 10) || RAW, "IQ1_M / IQ2_XS / IQ2_S / IQ4_XS int8: raw blocks only");
     __shared__ __align__(16) float ssc[2][G2_ROWS][H16 ? 4 : 2];
     __shared__ __align__(16) float sxd[2][2][TOK];   // [stage][32-group][token]
     __shared__ __align__(8) unsigned sgrid[512];   // IQ3_S: 512 entries; IQ3_XXS: 256; IQ2_XXS: 256 x 8 bytes
@@ -64,7 +64,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     if (kt0 >= KT_ALL) return;
     const unsigned KT = min(kt_per_split, KT_ALL - kt0);
     for (unsigned i = tid; i < TOK; i += blockDim.x) xrow[i] = min(xidx[start + min(i, count - 1u)], x_rows - 1u);
-    if constexpr (!H16)
+    if constexpr (!H16 && F != 10)   // IQ4_XS takes its 16 values from two byte permutes (iq4nl4)
     for (unsigned i = tid; i < 512u; i += blockDim.x) {
         if constexpr (F == 9) sgrid[i] = iq3s_grid[i];
         else if constexpr (F == 8) { if (i < 256u) sgrid[i] = iq3xxs_grid[i]; }
@@ -98,6 +98,14 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             const u8* s = reinterpret_cast<const u8*>(&sraw[dr * RW]) + ((unsigned)(size_t)b & 3u);
             auto s16 = [&](unsigned i) { return (unsigned)*reinterpret_cast<const unsigned short*>(s + i); };
             auto s32 = [&](unsigned i) { return s16(i) | (s16(i + 2u) << 16); };
+            if constexpr (F == 10) {   // d and the 6-bit scale, then the group's 16 value bytes
+                w.w0 = s16(0) | (((((unsigned)s[4u + (gi >> 1)] >> (4u * (gi & 1u))) & 0xfu) | (((s16(2) >> (2u * gi)) & 3u) << 4)) << 16);
+                w.w1 = s32(8u + 16u * gi);
+                w.w2 = s32(12u + 16u * gi);
+                w.w3 = s32(16u + 16u * gi);
+                w.w4 = s32(20u + 16u * gi);
+                return w;
+            }
             w.w0 = s16(0);
             w.w1 = s32(2u + 8u * gi);
             w.w2 = s32(6u + 8u * gi);
@@ -146,7 +154,12 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     auto decode = [&](unsigned buf, const Raw& w) {
         unsigned o[NP];
         float sc;
-        if constexpr (F == 9) {   // IQ3_S: 8 quads, 9-bit grid index (high bit from qh), sign nibbles
+        if constexpr (F == 10) {   // IQ4_XS: values 0-15 in the low nibbles, 16-31 in the high ones
+            const unsigned v[4] = {w.w1, w.w2, w.w3, w.w4};
+#pragma unroll
+            for (unsigned p = 0; p < NP; ++p) o[p] = iq4nl4(v[p & 3u], p >> 2);
+            sc = iq_f16(w.w0 & 0xffffu) * (float)((int)(w.w0 >> 16) - 32);
+        } else if constexpr (F == 9) {   // IQ3_S: 8 quads, 9-bit grid index (high bit from qh), sign nibbles
 #pragma unroll
             for (unsigned p = 0; p < NP; ++p) {
                 const unsigned idx = (((p < 4u ? w.w1 : w.w2) >> (8u * (p & 3u))) & 0xffu) | (((w.w3 >> p) & 1u) << 8);
@@ -455,6 +468,8 @@ GEMM_IQ_S8_ENTRY_R(astral_gemm_iq3_s_s8_t128r, 9, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_xs_s8_t128r, 6, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq2_s_s8_t128r, 7, 128u, true)
 GEMM_IQ_S8_ENTRY_R(astral_gemm_iq1_m_s8_t128r, 4, 128u, true)
+// IQ4_XS: a scale per 32 as IQ3_S, raw blocks only.
+GEMM_IQ_S8_ENTRY_R(astral_gemm_iq4_xs_s8_t128r, 10, 128u, true)
 // Q4-21 (ASTRAL_Q4_IQ_W8=1, with IQ_RAW): the t128r kernels on 8 warps (see gemm_iq_s8's NW); 256 threads.
 #define GEMM_IQ_S8_ENTRY_W(NAME, F, TOK)                                                                                         \
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                                    \
@@ -471,6 +486,7 @@ GEMM_IQ_S8_ENTRY_W(astral_gemm_iq3_s_s8_t128w, 9, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_xs_s8_t128w, 6, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq2_s_s8_t128w, 7, 128u)
 GEMM_IQ_S8_ENTRY_W(astral_gemm_iq1_m_s8_t128w, 4, 128u)
+GEMM_IQ_S8_ENTRY_W(astral_gemm_iq4_xs_s8_t128w, 10, 128u)
 // Q4-21 (ASTRAL_Q4_IQ_SWQ=1, with IQ_W8): the t128w kernels on a gate_up matrix with SwiGLU + per-32 quantisation in the epilogue
 // (see gemm_iq_s8's SWQ): oq / od / oh are the down GEMM's activations (rows y_rows of N / 2); no split K.
 #define GEMM_IQ_S8_ENTRY_S(NAME, F)                                                                                              \
@@ -488,6 +504,7 @@ GEMM_IQ_S8_ENTRY_S(astral_gemm_iq3_s_s8_t128s, 9)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_xs_s8_t128s, 6)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq2_s_s8_t128s, 7)
 GEMM_IQ_S8_ENTRY_S(astral_gemm_iq1_m_s8_t128s, 4)
+GEMM_IQ_S8_ENTRY_S(astral_gemm_iq4_xs_s8_t128s, 10)
 
 #define GEMM_IQ_MMA_ENTRY(NAME, F)                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                         \
@@ -505,3 +522,4 @@ GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_xs_mma, 6)
 GEMM_IQ_MMA_ENTRY(astral_gemm_iq2_s_mma, 7)
 GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_xxs_mma, 8)
 GEMM_IQ_MMA_ENTRY(astral_gemm_iq3_s_mma, 9)
+GEMM_IQ_MMA_ENTRY(astral_gemm_iq4_xs_mma, 10)
