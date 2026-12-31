@@ -126,7 +126,8 @@ impl Session {
         let nbmax = (self.capacity / c) as usize;
         let (kvh, hd, idim) = (q.kv_heads as usize, q.head_dim as usize, q.index_head_dim as usize);
         let z = |n: usize| DeviceBuffer::<f32>::zeroed(&self.ctx, n.max(1));
-        let state = MixState::Qsa { kv: QsaKv::new(&self.ctx, self.capacity as usize, kvh, hd, false)?, raw: z(ring * idim)?, bkeys: z(nbmax * idx_key_len(idim)?)? };
+        let bkey_len = if self.idx_k16 { idim / 2 } else { idim };
+        let state = MixState::Qsa { kv: QsaKv::new(&self.ctx, self.capacity as usize, kvh, hd, false)?, raw: z(ring * idim)?, bkeys: z(nbmax * bkey_len)? };
         let m = MtpDraft {
             w,
             norm,
