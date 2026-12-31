@@ -24,7 +24,7 @@ pub(crate) fn qsa_keep_all() -> Result<bool> {
 }
 
 /// `ASTRAL_Q4_IDX_K16=1`: the index's block keys are kept as f16, two in the place of an f32.
-pub(crate) fn idx_k16() -> Result<bool> {
+pub fn idx_k16() -> Result<bool> {
     match astral_core::settings::var_os("ASTRAL_Q4_IDX_K16") {
         None => Ok(false),
         Some(v) if v == "0" => Ok(false),
