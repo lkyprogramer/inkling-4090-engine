@@ -32,7 +32,7 @@ fn branch(blocks: usize, resident: usize, shared: bool) -> (World, Job) {
     let mut chain = pc.take_chain().unwrap();
     let h = park.park_direct(&mut b.s, &chain).unwrap().unwrap();
     drop(chain.take_checkpoint());
-    park.lanes.put(Lane { chain, state: Tier::Host(h), used: 0, at: Instant::now(), bg: true });
+    park.lanes.put(Lane { chain, state: Tier::Host(h), used: 0, at: Instant::now(), bg: true, lk: None });
     b.s.reset().unwrap();
     if resident != 0 {
         let tokens = prefix[..resident].to_vec();
@@ -40,7 +40,7 @@ fn branch(blocks: usize, resident: usize, shared: bool) -> (World, Job) {
         b.s.launch(&tokens).unwrap();
         let fresh = b.s.fresh_state().unwrap().unwrap();
         let slot = b.s.swap_state(fresh).unwrap();
-        park.lanes.put(Lane { chain: Chain::prefix(tokens, 0), state: Tier::Slot(slot), used: 0, at: Instant::now(), bg: false });
+        park.lanes.put(Lane { chain: Chain::prefix(tokens, 0), state: Tier::Slot(slot), used: 0, at: Instant::now(), bg: false, lk: None });
     }
     let mut peer = Job::new_for_test(vec![4; 16 * ROWS]);
     peer.class = Class::Background;

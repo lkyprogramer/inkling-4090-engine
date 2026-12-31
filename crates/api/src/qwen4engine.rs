@@ -85,6 +85,10 @@ struct Backend {
     /// v3.0.455 P0 (`ASTRAL_Q4_LOOKUP=<n>`, default off; `ASTRAL_Q4_LOOKUP_MIN=<k>`, default 1): a round's drafts from the prompt
     /// lookup ([`Lookup`]) in place of the draft's proposal when the last n tokens recur with at least k tokens after them.
     lookup: Option<(usize, usize)>,
+    /// Reusable prompt lookup table for the conversation currently held on `s`.
+    lk: Option<Lookup>,
+    /// Bounded background CPU worker for building long-prompt lookup tables during prefill.
+    lookup_builder: Option<LookupBuilder>,
     /// Q4-25: the prefix marks of the last [`KNOWN`] conversations (prompt and tokens held), published to the queue for the
     /// waiting jobs' costs.
     known: VecDeque<Vec<u64>>,
@@ -496,6 +500,7 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
     if turns.is_some() {
         eprintln!("astral: up to {sessions} requests take turns (at most {} of them background; interactive ones get {share}% of the time beside those)", sessions - 1);
     }
+    let lookup_builder = lookup.map(|_| LookupBuilder::new());
     Ok(Backend {
         s,
         block,
@@ -508,6 +513,8 @@ fn load(cfg: &Qwen4Config) -> Result<Backend> {
         log_tokens,
         log_rounds,
         lookup,
+        lk: None,
+        lookup_builder,
         known: VecDeque::new(),
         turns,
         sample_scratch: SampleScratch::default(),
@@ -530,6 +537,10 @@ struct Active {
     since: Option<Instant>,
     /// KV-2: its prefill is set up; else ([`come`]) that waits for its state to arrive ([`open_turn`]).
     opened: bool,
+    /// Cached lookup table from the resumed conversation lane, consumed when prefill starts.
+    lk_seed: Option<Lookup>,
+    /// Ready or background-building prompt lookup handle collected in [`Decode::start`].
+    lk: Option<LookupHandle>,
 }
 
 enum Phase {
@@ -558,8 +569,20 @@ impl Active {
             ..Stats::default()
         };
         let ph = Phase::Prefill(Prefill::new(b.park.as_ref(), &job, 0));
-        Active { job, st, ph, io0: io_read_bytes(), began: false, id: 0, place: Place::Here, vt: 0.0, since: None, opened: true }
+        Active { job, st, ph, io0: io_read_bytes(), began: false, id: 0, place: Place::Here, vt: 0.0, since: None, opened: true, lk_seed: None, lk: None }
     }
+}
+
+/// Starts building (or reusing) the prompt lookup table when prefill begins, offloading large unindexed
+/// prompts/suffixes to the background CPU worker so `Decode::start` and `merged_round` do not stall.
+fn start_lookup(b: &Backend, a: &mut Active) {
+    let cached = a.lk_seed.take();
+    let spec = a.job.use_draft && b.s.draft().is_some() && (a.job.sampling.is_none() || b.spec_sample);
+    let reused = b.pc.as_ref().map(|_| a.st.reused);
+    a.lk = b.lookup.filter(|_| spec).map(|(n, min)| {
+        let limit = (a.job.prompt.len() + a.job.max_tokens).min(b.s.capacity as usize);
+        prepare_lookup(b.lookup_builder.as_ref(), cached, reused, n, min, b.block - 1, &a.job.prompt, limit, &a.job.cancel)
+    });
 }
 
 /// Whether `job` is over before it starts (nothing to compute, or its client left).
@@ -644,7 +667,7 @@ fn advance_inner(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> 
             Launched::More => return Ok(None),
             Launched::Stopped => return Ok(Some("cancelled")),
             Launched::Done => {
-                let d = Decode::start(&mut b.s, &mut b.pc, &mut b.sample_scratch, job, st, k, p.t0)?;
+                let d = Decode::start(&mut b.s, &mut b.pc, &mut b.sample_scratch, job, st, k, p.t0, a.lk.take())?;
                 let r = (d.fin, d.td);
                 a.ph = Phase::Decode(d);
                 r
@@ -671,6 +694,10 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
         }
         st.marks = pc.marks();
     }
+    b.lk = match (&result, &mut a.ph) {
+        (Ok(f), Phase::Decode(d)) if *f != "cancelled" => d.lk.take(),
+        _ => None,
+    };
     st.pool_n = b.park.as_ref().map_or(0, |p| p.pool.len());
     st.io_read = a.io0.zip(io_read_bytes()).map(|(a, z)| z.saturating_sub(a));
     trace_end(b, job, result.as_ref().ok().copied().unwrap_or("error"), st, if a.began { b.s.committed() } else { 0 });

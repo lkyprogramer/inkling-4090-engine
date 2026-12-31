@@ -3,8 +3,8 @@
 
 use super::residency::{first_out, first_to_go, longest_prefix, oldest, PARK_STALE};
 use super::{
-    block_rows, emit, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, round_log_json, share_rows, spaced, target_limit, unit, Class, Lookup, Prefill,
-    PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, SAMPLE_CAP,
+    block_rows, emit, emit_round, host_cands, host_cands_into, judge, judge_drawn, judge_targets, log_round, pick, prepare_lookup, round_log_json, share_rows, spaced, target_limit, unit, Class,
+    Lookup, LookupBuilder, LookupHandle, Prefill, PrefillRun, PrefixCache, Round, SampleScratch, Sampling, Stats, Turn, Turns, ACCEPT_SALT, LOOKUP_BG_THRESHOLD, SAMPLE_CAP,
 };
 use crate::engine::{self, Event, Job};
 use std::cell::Cell;
@@ -181,19 +181,231 @@ fn lookup_follows_the_tokens_sent_and_its_minimum() {
 
 #[test]
 fn lookup_table_stays_half_empty() {
-    // Past half the slots new n-grams are left out, and a miss still ends (1024 slots: at most 512 n-grams).
+    // Dynamic power-of-two growth keeps at most half the slots used without dropping n-grams.
     let prompt: Vec<u32> = (0..4000).collect();
     let mut l = Lookup::new(2, 1, 7, &prompt, 10);
     assert_eq!(l.keys.len(), 8192);
     assert_eq!(l.propose(&[4001]), None);
     assert_eq!(l.used, 3999);
+    assert!(2 * l.used <= l.keys.len());
     let mut l = Lookup::new(2, 1, 7, &[], 10);
+    assert_eq!(l.keys.len(), 1024);
     let out: Vec<u32> = (0..2000).collect();
     assert_eq!(l.propose(&out), None);
-    assert_eq!((l.keys.len(), l.used), (1024, 512));
+    assert_eq!(l.used, 1998);
+    assert_eq!(l.keys.len(), 4096);
+    assert!(2 * l.used <= l.keys.len());
     let mut more = out.clone();
     more.extend([0, 1]);
     assert_eq!(l.propose(&more), Some(vec![2, 3, 4, 5, 6, 7, 8]));
+    // Late n-grams inserted after rehashing are retained too.
+    more.extend([1500, 1501]);
+    assert_eq!(l.propose(&more), Some(vec![1502, 1503, 1504, 1505, 1506, 1507, 1508]));
+}
+
+#[test]
+fn lookup_short_prompt_with_full_capacity_limit_does_not_preallocate_full_table() {
+    // Regression test: a 100-token prompt with limit = 262,144 must allocate at most 4,096 slots
+    // (1,024 slots with u32 vals = 12 KiB) instead of full-capacity 524,288 slots (8 MiB).
+    let prompt: Vec<u32> = (0..100).collect();
+    let l = Lookup::new(8, 1, 7, &prompt, 262_144);
+    assert!(l.keys.len() <= 4_096, "allocated {} slots for 100-token prompt", l.keys.len());
+    assert_eq!(l.keys.len(), 1_024);
+    assert_eq!(l.vals.len(), l.keys.len());
+    let table_bytes = l.keys.len() * std::mem::size_of::<u64>() + l.vals.len() * std::mem::size_of::<u32>();
+    assert!(table_bytes <= 32 * 1024, "table allocated {table_bytes} bytes");
+}
+
+/// Baseline synchronous Lookup with full-capacity preallocation for exact behavioral parity checks.
+struct BaselineLookup {
+    n: usize,
+    min: usize,
+    cap: usize,
+    p0: usize,
+    seq: Vec<u32>,
+    keys: Vec<u64>,
+    vals: Vec<usize>,
+    used: usize,
+    built: usize,
+}
+
+impl BaselineLookup {
+    fn new(n: usize, min: usize, cap: usize, prompt: &[u32], limit: usize) -> Self {
+        let slots = (2 * limit.max(prompt.len())).next_power_of_two().max(1024);
+        Self { n, min, cap, p0: prompt.len(), seq: prompt.to_vec(), keys: vec![0; slots], vals: vec![0; slots], used: 0, built: 0 }
+    }
+
+    fn hash(g: &[u32]) -> u64 {
+        let mut h = 0x243F_6A88_85A3_08D3u64;
+        for &t in g {
+            h = (h ^ u64::from(t)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
+        h ^= h >> 32;
+        h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        (h ^ (h >> 32)) | 1
+    }
+
+    fn insert(&mut self, at: usize) {
+        let h = Self::hash(&self.seq[at..at + self.n]);
+        let mask = self.keys.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            if self.keys[i] == h {
+                self.vals[i] = at;
+                return;
+            }
+            if self.keys[i] == 0 {
+                if 2 * (self.used + 1) <= self.keys.len() {
+                    (self.keys[i], self.vals[i]) = (h, at);
+                    self.used += 1;
+                }
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn find(&self, h: u64) -> Option<usize> {
+        let mask = self.keys.len() - 1;
+        let mut i = (h as usize) & mask;
+        loop {
+            match self.keys[i] {
+                0 => return None,
+                k if k == h => return Some(self.vals[i]),
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    fn propose(&mut self, out: &[u32]) -> Option<Vec<u32>> {
+        if let Some(new) = out.get(self.seq.len() - self.p0..) {
+            self.seq.extend_from_slice(new);
+        }
+        let (n, end) = (self.n, self.seq.len());
+        if end <= n {
+            return None;
+        }
+        while self.built + n < end {
+            self.insert(self.built);
+            self.built += 1;
+        }
+        let tail = &self.seq[end - n..];
+        let at = self.find(Self::hash(tail)).filter(|&p| self.seq[p..p + n] == *tail)?;
+        let (from, to) = (at + n, (at + n + self.cap).min(end));
+        (to - from >= self.min).then(|| self.seq[from..to].to_vec())
+    }
+}
+
+#[test]
+fn lookup_dynamic_growth_reuse_rewind_and_bg_build_match_baseline() {
+    let builder = LookupBuilder::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (n, min, cap, limit) = (4, 1, 7, 65_536);
+
+    let check_rounds = |got: &mut Lookup, prompt: &[u32], steps: &[Vec<u32>]| {
+        let mut base = BaselineLookup::new(n, min, cap, prompt, limit);
+        let mut out = Vec::new();
+        for chunk in steps {
+            out.extend_from_slice(chunk);
+            assert_eq!(got.propose(&out), base.propose(&out));
+        }
+    };
+
+    // 1. Short prompt with output long enough to trigger multiple rehashes (1024 -> 2048 -> 4096).
+    let short_prompt: Vec<u32> = (0..100).map(|i| (i * 13) % 500).collect();
+    let handle = prepare_lookup(Some(&builder), None, None, n, min, cap, &short_prompt, limit, &cancel);
+    assert!(matches!(handle, LookupHandle::Ready(_)));
+    let mut lk = handle.into_lookup().unwrap();
+    assert_eq!(lk.keys.len(), 1024);
+    let mut rehash_steps = Vec::new();
+    for i in 0..1600u32 {
+        // Periodically repeat earlier n-grams so both hits and misses are verified across rehashes.
+        if i % 200 == 150 {
+            rehash_steps.push(short_prompt[10..14].to_vec());
+        } else {
+            rehash_steps.push(vec![10_000 + i]);
+        }
+    }
+    check_rounds(&mut lk, &short_prompt, &rehash_steps);
+    assert!(lk.keys.len() >= 4096, "expected dynamic growth, got {}", lk.keys.len());
+
+    // 2. Cold long prompt (> LOOKUP_BG_THRESHOLD) offloaded to background CPU worker.
+    let mut cold_prompt: Vec<u32> = (0..(LOOKUP_BG_THRESHOLD + 2000) as u32).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) % 20_000).collect();
+    // Plant a known recurring pattern in the prompt.
+    let motif = [42_001u32, 42_002, 42_003, 42_004, 42_005, 42_006, 42_007, 42_008, 42_009];
+    cold_prompt[500..509].copy_from_slice(&motif);
+    cold_prompt[5000..5009].copy_from_slice(&[42_001, 42_002, 42_003, 42_004, 99_001, 99_002, 99_003, 99_004, 99_005]);
+    let handle = prepare_lookup(Some(&builder), None, Some(0), n, min, cap, &cold_prompt, limit, &cancel);
+    assert!(matches!(handle, LookupHandle::Pending(_)));
+    let mut turn1_lk = handle.into_lookup().unwrap();
+    let turn1_steps = vec![vec![42_001, 42_002, 42_003, 42_004], vec![99_001, 99_002], vec![77_001, 77_002, 77_003, 77_004]];
+    check_rounds(&mut turn1_lk, &cold_prompt, &turn1_steps);
+
+    // 3. Multi-turn continuation (small suffix <= LOOKUP_BG_THRESHOLD): reuses turn1_lk synchronously via verified reused length.
+    let mut turn2_prompt = cold_prompt.clone();
+    for step in &turn1_steps {
+        turn2_prompt.extend_from_slice(step);
+    }
+    let turn2_reused = turn2_prompt.len();
+    turn2_prompt.extend((0..300u32).map(|i| 60_000 + i));
+    let handle = prepare_lookup(Some(&builder), Some(turn1_lk), Some(turn2_reused), n, min, cap, &turn2_prompt, limit, &cancel);
+    assert!(matches!(handle, LookupHandle::Ready(_)));
+    let mut turn2_lk = handle.into_lookup().unwrap();
+    let turn2_steps = vec![vec![60_010, 60_011, 60_012, 60_013], vec![42_001, 42_002, 42_003, 42_004], vec![77_001, 77_002, 77_003, 77_004]];
+    check_rounds(&mut turn2_lk, &turn2_prompt, &turn2_steps);
+
+    // 4. Multi-turn continuation (large suffix > LOOKUP_BG_THRESHOLD): reuses turn2_lk via background extend.
+    let mut turn3_prompt = turn2_prompt.clone();
+    for step in &turn2_steps {
+        turn3_prompt.extend_from_slice(step);
+    }
+    let turn3_reused = turn3_prompt.len();
+    turn3_prompt.extend((0..(LOOKUP_BG_THRESHOLD + 500) as u32).map(|i| 80_000 + i));
+    let handle = prepare_lookup(Some(&builder), Some(turn2_lk), Some(turn3_reused), n, min, cap, &turn3_prompt, limit, &cancel);
+    assert!(matches!(handle, LookupHandle::Pending(_)));
+    let mut turn3_lk = handle.into_lookup().unwrap();
+    let turn3_steps = vec![vec![80_100, 80_101, 80_102, 80_103], vec![42_001, 42_002, 42_003, 42_004]];
+    check_rounds(&mut turn3_lk, &turn3_prompt, &turn3_steps);
+
+    // 5. Rewind to an earlier prefix: stale positions past the rewound prompt must never be served.
+    let rewound_prompt = cold_prompt[..1_000].to_vec();
+    let handle = prepare_lookup(Some(&builder), Some(turn3_lk), Some(1_000), n, min, cap, &rewound_prompt, limit, &cancel);
+    assert!(matches!(handle, LookupHandle::Ready(_)));
+    let mut rewound_lk = handle.into_lookup().unwrap();
+    // [42_001..42_004] now only occurs at 500 (followed by rewound_prompt[504..511]), NOT at 5000 (followed by 99_001..).
+    let rewind_steps = vec![vec![42_001, 42_002, 42_003, 42_004], vec![80_100, 80_101, 80_102, 80_103]];
+    assert_eq!(rewound_lk.propose(&[42_001, 42_002, 42_003, 42_004]), Some(rewound_prompt[504..511].to_vec()));
+    let mut rewound_lk2 = prepare_lookup(Some(&builder), None, None, n, min, cap, &rewound_prompt, limit, &cancel).into_lookup().unwrap();
+    check_rounds(&mut rewound_lk2, &rewound_prompt, &rewind_steps);
+
+    // 6. Mid-prefix divergence (same length, edited token): must discard stale table and rebuild cleanly.
+    let mut diverged = rewound_prompt.clone();
+    diverged[505] = 55_555;
+    let handle = prepare_lookup(Some(&builder), Some(rewound_lk), None, n, min, cap, &diverged, limit, &cancel);
+    let mut diverged_lk = handle.into_lookup().unwrap();
+    check_rounds(&mut diverged_lk, &diverged, &rewind_steps);
+}
+
+#[test]
+fn lookup_background_build_stops_promptly_on_cancel_or_drop() {
+    let builder = LookupBuilder::new();
+    let prompt: Vec<u32> = (0..50_000).collect();
+
+    // Dropping PendingLookup without waiting sets its internal cancel flag and does not block.
+    let cancel1 = Arc::new(AtomicBool::new(false));
+    let handle1 = prepare_lookup(Some(&builder), None, None, 8, 1, 7, &prompt, 262_144, &cancel1);
+    assert!(matches!(handle1, LookupHandle::Pending(_)));
+    drop(handle1);
+
+    // Pre-cancelled job_cancel causes background worker to abort and return None.
+    let cancel2 = Arc::new(AtomicBool::new(true));
+    let handle2 = prepare_lookup(Some(&builder), None, None, 8, 1, 7, &prompt, 262_144, &cancel2);
+    assert!(handle2.into_lookup().is_none());
+
+    // Subsequent normal job still completes cleanly on the same worker.
+    let cancel3 = Arc::new(AtomicBool::new(false));
+    let mut lk = prepare_lookup(Some(&builder), None, None, 4, 1, 7, &prompt, 262_144, &cancel3).into_lookup().unwrap();
+    assert_eq!(lk.propose(&[100, 101, 102, 103]), Some(vec![104, 105, 106, 107, 108, 109, 110]));
 }
 
 #[test]

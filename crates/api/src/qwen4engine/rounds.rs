@@ -124,7 +124,8 @@ pub(super) struct Decode {
 
 impl Decode {
     /// After the prefill's last launch (begun at `t0`): the first token.
-    pub(super) fn start(s: &mut Session, pc: &mut Option<PrefixCache>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(s: &mut Session, pc: &mut Option<PrefixCache>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs, t0: Instant, prebuilt: Option<LookupHandle>) -> Result<Self> {
         let sp = job.sampling.map(|(temp, top_p, seed)| Sampling { temp, top_p, top_k: job.top_k, seed });
         let mut t = match &sp {
             None => s.greedy_last()?,
@@ -145,7 +146,18 @@ impl Decode {
             (false, false) => "plain",
         };
         let limit = (job.prompt.len() + job.max_tokens).min(s.capacity as usize);
-        let lk = k.lookup.filter(|_| spec).map(|(n, min)| Lookup::new(n, min, (k.block - 1) as usize, &job.prompt, limit));
+        let lk = if spec {
+            match prebuilt.and_then(LookupHandle::into_lookup) {
+                Some(lk) => Some(lk),
+                None => k.lookup.map(|(n, min)| {
+                    let mut lk = Lookup::new(n, min, (k.block - 1) as usize, &job.prompt, limit);
+                    lk.build();
+                    lk
+                }),
+            }
+        } else {
+            None
+        };
         let lead = if spec && sp.is_some() { k.spec_lead } else { 0 };
         Ok(Decode { t, fin, sp, spec, lead, lk, td })
     }

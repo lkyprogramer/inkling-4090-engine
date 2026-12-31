@@ -84,7 +84,7 @@ fn branch(blocks: usize, hit: bool, shared: bool, full: bool, fault: bool) {
         let ht = park.host.as_mut().unwrap();
         let ck = chain.take_checkpoint();
         let h = b.s.park_host_direct(ck.as_ref(), &mut ht.hs).unwrap().unwrap();
-        park.lanes.put(residency::Lane { chain, state: Tier::Host(h), used: 0, at: Instant::now(), bg: true });
+        park.lanes.put(residency::Lane { chain, state: Tier::Host(h), used: 0, at: Instant::now(), bg: true, lk: None });
     }
     b.s.reset().unwrap();
     let mut j = Job::new_for_test(vec![4; 16 * ROWS]);
@@ -302,7 +302,7 @@ fn resident(free: usize, short: bool) {
     let salt = chain.salt;
     let fresh = b.s.fresh_state().unwrap().unwrap();
     let slot = b.s.swap_state(fresh).unwrap();
-    park.lanes.put(residency::Lane { chain, state: Tier::Slot(slot), used: 0, at: Instant::now(), bg: false });
+    park.lanes.put(residency::Lane { chain, state: Tier::Slot(slot), used: 0, at: Instant::now(), bg: false, lk: None });
 
     for token in [2, 3] {
         let mut j = Job::new_for_test(vec![token; 16 * ROWS]);

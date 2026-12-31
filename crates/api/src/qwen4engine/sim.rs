@@ -5,7 +5,7 @@
 //! rows, a copy that reads or writes memory given away meanwhile, a block or an extent lost: each ends the test.
 
 use super::shelf;
-use super::{Stats, Turns};
+use super::{Lookup, Stats, Turns};
 use crate::engine::{Class, Job};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::hostpark::{Arena, Extent, ALIGN};
@@ -704,6 +704,7 @@ struct Backend {
     pc: Option<PrefixCache>,
     park: Option<Park>,
     turns: Option<Turns>,
+    lk: Option<Lookup>,
     ended: Vec<Ended>,
     how: Vec<(&'static str, usize)>,
 }
@@ -728,6 +729,7 @@ struct Active {
     vt: f64,
     since: Option<Instant>,
     opened: bool,
+    lk_seed: Option<Lookup>,
 }
 
 enum Phase {
@@ -765,7 +767,11 @@ fn new_turn(b: &mut Backend, run: &[Active], job: Job) -> Active {
     let t = b.turns.as_mut().unwrap();
     t.ids += 1;
     let (id, vt) = (t.ids, residency::level(run, job.class));
-    Active { job, st: Stats::default(), ph: Phase::Prefill(Prefill { at: 0, stops: Vec::new() }), began: false, id, place: Place::Here, vt, since: None, opened: true }
+    Active { job, st: Stats::default(), ph: Phase::Prefill(Prefill { at: 0, stops: Vec::new() }), began: false, id, place: Place::Here, vt, since: None, opened: true, lk_seed: None }
+}
+
+fn start_lookup(_: &Backend, a: &mut Active) {
+    a.lk_seed = None;
 }
 
 fn over_already(_: &Backend, _: &Job) -> bool {
@@ -879,7 +885,7 @@ impl World {
             quarantined_back: Vec::new(),
         };
         let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1 };
-        let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), ended: Vec::new(), how: Vec::new() };
+        let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), lk: None, ended: Vec::new(), how: Vec::new() };
         World { b, rx: JobReceiver(RefCell::default()), run: Vec::new(), rng, seen: Seen::default() }
     }
 
