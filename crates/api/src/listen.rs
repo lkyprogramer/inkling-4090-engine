@@ -150,24 +150,24 @@ pub(super) fn serve_listener_with_timeout(app: Arc<App>, listener: TcpListener, 
                 break;
             }
             let Ok(mut stream) = conn else { continue };
-            let reads = match stream.peer_addr() {
-                Ok(a) => match app.limits.client_reads.take(a.ip()) {
-                    Some(r) => r,
-                    None => {
-                        reject_busy(&app, &mut stream);
-                        continue;
-                    }
-                },
-                Err(_) => continue,
-            };
-            let normal = Slot::try_acquire(&counters.open, limits.open).and_then(|open| Some((open, Slot::try_acquire(&counters.reading, limits.reading)?)));
-            let (open_slot, lane) = if let Some((open, head)) = normal {
+            let Ok(peer) = stream.peer_addr() else { continue };
+            let normal = Slot::try_acquire(&counters.open, limits.open).and_then(|open| {
+                let head = Slot::try_acquire(&counters.reading, limits.reading)?;
+                let reads = app.limits.client_reads.take(peer.ip())?;
+                Some((open, head, reads))
+            });
+            let (open_slot, reads, lane) = if let Some((open, head, reads)) = normal {
                 let reading = Some((counters.reading.clone(), limits.reading));
                 let bodies = Some((counters.bodies.clone(), limits.bodies));
                 let idle_time = limits.head_time.min(KEEP_ALIVE_IDLE_TIME);
-                (Some(open), Lane { head: Some(head), reading, bodies, head_time: limits.head_time, body_time: limits.body_time, idle_time, max_requests: MAX_KEEP_ALIVE_REQUESTS, fast: None })
+                (
+                    Some(open),
+                    Some(reads),
+                    Lane { head: Some(head), reading, bodies, head_time: limits.head_time, body_time: limits.body_time, idle_time, max_requests: MAX_KEEP_ALIVE_REQUESTS, fast: None },
+                )
             } else if let Some(fast) = Slot::try_acquire(&counters.fast_reading, limits.fast_reading) {
                 (
+                    None,
                     None,
                     Lane {
                         head: None,
@@ -189,7 +189,7 @@ pub(super) fn serve_listener_with_timeout(app: Arc<App>, listener: TcpListener, 
             let _ = std::thread::Builder::new().name("astral-http".into()).spawn(move || {
                 let _guard = guard;
                 let _open_slot = open_slot;
-                let _ = handle_connection(&app, stream, lane, Some(reads));
+                let _ = handle_connection(&app, stream, lane, reads);
             });
         }
     }
@@ -299,11 +299,38 @@ pub(super) fn respond_metrics(app: &App, stream: &mut TcpStream, cors: Option<&s
     Ok(RequestOutcome::ok(200, None))
 }
 
+fn peek_nonblocking(stream: &TcpStream) -> std::io::Result<bool> {
+    stream.set_nonblocking(true)?;
+    let res = stream.peek(&mut [0]);
+    stream.set_nonblocking(false)?;
+    match res {
+        Ok(n) => Ok(n != 0),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn reject_request(app: &App, stream: &mut TcpStream, status: u16, code: &'static str, msg: &str, retry_after: Option<u32>, started: Instant) -> std::io::Result<()> {
+    let request_id = app.mint_request_id();
+    let (res, _) = http::with_response_options(false, false, Some(request_id.clone()), || http::respond_error_typed(stream, status, code, msg, None, retry_after));
+    app.metrics.record_http_request(obs::Route::Unknown, status);
+    app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), Some(request_id), None));
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if stream.set_nonblocking(true).is_ok() {
+        let mut drain = [0u8; 4096];
+        let _ = std::io::Read::read(stream, &mut drain);
+    }
+    res
+}
+
 pub(super) fn wait_for_request(stream: &TcpStream, app: &App, idle: Duration) -> std::io::Result<bool> {
     let until = Instant::now() + idle;
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || app.engine.draining() {
+        if app.engine.draining() {
+            return peek_nonblocking(stream);
+        }
+        if remaining.is_zero() {
             return Ok(false);
         }
         stream.set_read_timeout(Some(remaining.min(Duration::from_millis(200))))?;
@@ -328,24 +355,26 @@ pub(super) fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, mu
             if pending_buf.is_empty() && !wait_for_request(&stream, app, idle_time)? {
                 return Ok(());
             }
+        }
+        let started = Instant::now();
+        if served > 0 {
             if app.engine.draining() {
-                return Ok(());
+                return reject_request(app, &mut stream, 503, "engine_unavailable", "engine draining", None, started);
             }
             if let Some((counter, limit)) = &reading {
                 head = Slot::try_acquire(counter, *limit);
                 if head.is_none() {
-                    return Ok(());
+                    return reject_request(app, &mut stream, 503, "server_is_overloaded", "server busy: too many connections", Some(OVERLOAD_RETRY_AFTER_SECS), started);
                 }
             }
             if let Ok(addr) = stream.peer_addr() {
                 reads = app.limits.client_reads.take(addr.ip());
                 if reads.is_none() {
                     drop(head.take());
-                    return Ok(());
+                    return reject_request(app, &mut stream, 503, "server_is_overloaded", "server busy: too many connections", Some(OVERLOAD_RETRY_AFTER_SECS), started);
                 }
             }
         }
-        let started = Instant::now();
         // The head in, its slot goes to the next connection; a body needs one of its own while it is read, and its bytes
         // reserved until the request it was parsed into is freed.
         let admit = |len: Option<usize>| {
@@ -385,11 +414,7 @@ pub(super) fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, mu
             Err(http::ReadError::Refused(status, msg)) => {
                 let code = http::error_code_for_status(status);
                 let retry_after = (status == 503).then_some(OVERLOAD_RETRY_AFTER_SECS);
-                let request_id = app.mint_request_id();
-                let (res, _) = http::with_response_options(false, false, Some(request_id.clone()), || http::respond_error_typed(&mut stream, status, code, msg, None, retry_after));
-                app.metrics.record_http_request(obs::Route::Unknown, status);
-                app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), Some(request_id), None));
-                return res;
+                return reject_request(app, &mut stream, status, code, msg, retry_after, started);
             }
             Err(http::ReadError::Io(e)) if served > 0 && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(()),
             Err(http::ReadError::Io(e)) => return Err(e),

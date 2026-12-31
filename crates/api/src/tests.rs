@@ -2922,3 +2922,216 @@ fn a_stream_is_counted_and_logged_by_how_it_ended() {
     let codes: Vec<_> = logged.lock().unwrap().iter().map(|e| (e.status, e.error_code)).collect();
     assert_eq!(codes, [(200, None), (200, None), (200, Some("server_error")), (200, Some("client_disconnected"))]);
 }
+
+#[test]
+fn active_keep_alive_request_during_drain_returns_503_engine_unavailable() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    let logs = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = logs.clone();
+    super::Arc::get_mut(&mut app).unwrap().logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |entry| sink.lock().unwrap().push(entry)));
+
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(1), &counters, Some(stop)))
+    };
+
+    let mut socket = super::TcpStream::connect(addr).unwrap();
+    socket.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+
+    socket.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let (h1, b1) = read_http_response(&mut reader);
+    assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("Connection: keep-alive\r\n"), "{h1}");
+    assert_eq!(b1, b"ok");
+    wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 1 && counters.reading.load(Ordering::Relaxed) == 0);
+    // Allow the handler thread to pass its post-log check and enter wait_for_request.
+    std::thread::sleep(super::Duration::from_millis(20));
+
+    // Begin draining and immediately send a follow-up request on the reused keep-alive socket.
+    let payload = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", payload.len()).into_bytes();
+    req.extend_from_slice(payload);
+    app.engine.begin_drain();
+    socket.write_all(&req).unwrap();
+
+    let (h2, b2) = read_http_response(&mut reader);
+    assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{h2}");
+    assert!(h2.contains("Connection: close\r\n"), "{h2}");
+    assert!(!h2.contains("Retry-After:"), "drain 503 must omit Retry-After: {h2}");
+    let req_id = header_value(&h2, "x-request-id").expect("missing x-request-id header").to_string();
+    assert!(!req_id.is_empty());
+    let v: Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(v["error"]["code"], "engine_unavailable", "{v}");
+    assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0, "socket must close after drain 503");
+
+    wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 2);
+    let metrics = app.metrics.render(0, 0);
+    assert!(metrics.contains("astral_http_requests_total{route=\"unknown\",status_class=\"5xx\"} 1\n"), "{metrics}");
+    {
+        let entries = logs.lock().unwrap();
+        let last = entries.last().unwrap();
+        assert_eq!(last.status, 503);
+        assert_eq!(last.error_code, Some("engine_unavailable"));
+        assert_eq!(last.request_id.as_deref(), Some(req_id.as_str()));
+    }
+
+    drop((reader, socket));
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn active_keep_alive_request_returns_503_when_read_quotas_saturated() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    for saturate_client_reads in [false, true] {
+        let (mut app, _jobs) = test_app();
+        let logs = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = logs.clone();
+        let config = super::Arc::get_mut(&mut app).unwrap();
+        if saturate_client_reads {
+            config.limits.client_reads = super::limits::Tally::new(1);
+        }
+        config.logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |entry| sink.lock().unwrap().push(entry)));
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = super::ListenLimits {
+            open: 8,
+            reading: if saturate_client_reads { 4 } else { 1 },
+            bodies: 4,
+            fast_reading: 2,
+            head_time: super::Duration::from_secs(3),
+            body_time: super::Duration::from_secs(5),
+            fast_head_time: super::Duration::from_millis(250),
+        };
+        let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+        let stop = super::Arc::new(super::AtomicBool::new(false));
+        let server = {
+            let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+            std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+        };
+
+        let mut socket = super::TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+
+        socket.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (h1, _) = read_http_response(&mut reader);
+        assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("Connection: keep-alive\r\n"), "{h1}");
+        wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 1 && counters.reading.load(Ordering::Relaxed) == 0 && app.limits.client_reads.held() == 0);
+
+        // Saturate either global reading slots or per-IP client_reads with an idle connection.
+        let holder = super::TcpStream::connect(addr).unwrap();
+        wait_for(super::Duration::from_secs(2), || if saturate_client_reads { app.limits.client_reads.held() == 1 } else { counters.reading.load(Ordering::Relaxed) == 1 });
+
+        // Send a follow-up request on the reused keep-alive connection.
+        socket.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (h2, b2) = read_http_response(&mut reader);
+        assert!(h2.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "client_reads={saturate_client_reads}: {h2}");
+        assert!(h2.contains("Connection: close\r\n"), "client_reads={saturate_client_reads}: {h2}");
+        assert!(h2.lines().any(|l| l == "Retry-After: 1"), "client_reads={saturate_client_reads}: {h2}");
+        let req_id = header_value(&h2, "x-request-id").expect("missing x-request-id header").to_string();
+        assert!(!req_id.is_empty());
+        let v: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "client_reads={saturate_client_reads}: {v}");
+        assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0, "socket must close after overload 503");
+
+        wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 2);
+        let metrics = app.metrics.render(0, 0);
+        assert!(metrics.contains("astral_http_requests_total{route=\"unknown\",status_class=\"5xx\"} 1\n"), "client_reads={saturate_client_reads}: {metrics}");
+        {
+            let entries = logs.lock().unwrap();
+            let last = entries.last().unwrap();
+            assert_eq!(last.status, 503);
+            assert_eq!(last.error_code, Some("server_is_overloaded"));
+            assert_eq!(last.request_id.as_deref(), Some(req_id.as_str()));
+        }
+
+        drop((holder, reader, socket));
+        wait_for(super::Duration::from_secs(2), || counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0 && app.limits.client_reads.held() == 0);
+        stop.store(true, Ordering::Release);
+        let _ = super::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn client_reads_saturation_falls_back_to_fast_probe_lane() {
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    super::Arc::get_mut(&mut app).unwrap().limits.client_reads = super::limits::Tally::new(1);
+
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = super::ListenLimits {
+        open: 8,
+        reading: 4,
+        bodies: 4,
+        fast_reading: 2,
+        head_time: super::Duration::from_secs(3),
+        body_time: super::Duration::from_secs(5),
+        fast_head_time: super::Duration::from_millis(250),
+    };
+    let counters = super::Arc::new(super::ListenCounters::for_app(&app));
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+    };
+
+    // Saturate ASTRAL_CLIENT_READS from loopback while normal open and reading slots remain free.
+    let holder = super::TcpStream::connect(addr).unwrap();
+    wait_for(super::Duration::from_secs(2), || app.limits.client_reads.held() == 1 && counters.reading.load(Ordering::Relaxed) == 1);
+
+    // GET and HEAD probes on /health, /ready, and /metrics succeed via the reserved fast_reading lane.
+    for path in ["/health", "/ready", "/metrics"] {
+        for method in ["GET", "HEAD"] {
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let resp = send_raw(addr, req.as_bytes());
+            let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{method} {path}: {head}");
+            assert!(head.contains("Connection: close\r\n"), "{method} {path}: {head}");
+            if method == "HEAD" {
+                assert!(body.is_empty(), "{method} {path}: {body}");
+            }
+        }
+    }
+
+    // Non-probe routes from the same saturated IP are still rejected with 503 server_is_overloaded.
+    for raw in [
+        b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+    ] {
+        let resp = send_raw(addr, raw);
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{head}");
+        assert!(head.contains("Connection: close\r\n"), "{head}");
+        assert!(head.lines().any(|l| l == "Retry-After: 1"), "{head}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error"]["code"], "server_is_overloaded", "{v}");
+    }
+
+    drop(holder);
+    wait_for(super::Duration::from_secs(2), || {
+        app.limits.client_reads.held() == 0 && counters.reading.load(Ordering::Relaxed) == 0 && counters.open.load(Ordering::Relaxed) == 0 && counters.fast_reading.load(Ordering::Relaxed) == 0
+    });
+
+    // Normal routes succeed again once client_reads is released.
+    let models = send_raw(addr, b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(models.starts_with("HTTP/1.1 200 OK\r\n"), "{models}");
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
