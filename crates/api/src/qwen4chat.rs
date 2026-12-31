@@ -1295,8 +1295,14 @@ fn local_ref<'a>(r: &str, root: &'a Value) -> Option<&'a Value> {
     root.pointer(r.strip_prefix('#')?)
 }
 
-/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
-fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -> Option<String> {
+/// How deep [`schema_type`] goes. JSON itself nests at most 128 deep here, but a flat list of definitions can chain any number of
+/// references, and the walk is recursive.
+const SCHEMA_DEPTH: usize = 256;
+
+/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends;
+/// `depth` levels at most, so a long chain of references ends too (without a type).
+fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>, depth: usize) -> Option<String> {
+    let depth = depth.checked_sub(1)?;
     let o = s.as_object()?;
     match o.get("type") {
         Some(Value::String(t)) => return Some(t.to_lowercase()),
@@ -1304,15 +1310,15 @@ fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -
         _ => {}
     }
     let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
-    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
+    if let Some(t) = target.and_then(|s| schema_type(s, root, seen, depth)) {
         return Some(t);
     }
-    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
+    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen, depth))) {
         return Some(t);
     }
     for k in ["anyOf", "oneOf"] {
         if let Some(Value::Array(cs)) = o.get(k) {
-            return cs.iter().filter_map(|c| schema_type(c, root, seen)).find(|t| t != "null");
+            return cs.iter().filter_map(|c| schema_type(c, root, seen, depth)).find(|t| t != "null");
         }
     }
     if o.contains_key("properties") {
@@ -1373,13 +1379,13 @@ fn bare_words(raw: &str) -> Option<Value> {
 
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
 fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
-    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
+    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new(), SCHEMA_DEPTH));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         let items = schema.and_then(|s| s.get("items")).filter(|_| kind.as_deref() == Some("array"));
-        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new())).as_deref() == Some("string");
+        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new(), SCHEMA_DEPTH)).as_deref() == Some("string");
         return strings.then(|| bare_words(raw)).flatten().unwrap_or_else(|| json!(raw));
     };
     let ok = match kind.as_deref() {
@@ -1861,6 +1867,21 @@ mod tests {
         // A reference to another document: its parameters are unknown, so none is refused, and the known ones keep their types.
         let root = json!({"properties": {"s": {"type": "string"}}, "allOf": [{"$ref": "https://example.com/args.json"}]});
         assert_eq!(call(root, &(p("s", "1") + &p("t", "1"))), Some(json!({"s": "1", "t": 1})));
+    }
+
+    #[test]
+    fn a_long_chain_of_references_ends_on_a_server_thread() {
+        // `links` definitions, each only a reference to the next, the last one a string: as deep in the walk as the list is long.
+        let call = |links: usize| {
+            let mut defs: Map<String, Value> = (0..links).map(|i| (i.to_string(), json!({"$ref": format!("#/$defs/{}", i + 1)}))).collect();
+            defs.insert(links.to_string(), json!({"type": "string"}));
+            let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/0"}}}}}]);
+            let run = move || parse_call("\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n", &tools).map(|(_, args)| args["x"].clone());
+            // The stack of the server's connection threads.
+            std::thread::Builder::new().stack_size(2 << 20).spawn(run).unwrap().join().unwrap()
+        };
+        assert_eq!(call(10), Some(json!("1")));
+        assert_eq!(call(20_000), Some(json!(1)), "no type found: the value as it reads");
     }
 
     #[test]
