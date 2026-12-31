@@ -213,7 +213,7 @@ fn coming_own(seed: u64) -> (World, u64) {
 
 fn coming_shared(seed: u64) -> (World, u64) {
     let mut w = two_requests(seed);
-    let prefix = w.run[1].job.prompt.clone();
+    let prefix = w.run[1].job.prompt.to_vec();
     {
         let park = w.b.park.as_mut().unwrap();
         park.pool_max = 2;
@@ -295,7 +295,7 @@ fn cancelling_one_reader_keeps_the_other_pin_and_the_prefill_checkpoint_budget()
     assert!(residency::set_aside(&mut w.b, &mut w.run, aside).unwrap());
     check_blocks(&w, 15, 9);
 
-    let job = Job::new_for_test(w.run.last().unwrap().job.prompt.clone());
+    let job = Job::new_for_test(w.run.last().unwrap().job.prompt.to_vec());
     let mut second = new_turn(&mut w.b, &w.run, job);
     let id = second.id;
     assert!(residency::begin_beside(&mut w.b, &mut w.run, &mut second).unwrap());

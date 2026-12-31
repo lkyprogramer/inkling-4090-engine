@@ -143,6 +143,17 @@ pub(crate) fn pick(w: &[Waiting]) -> Option<usize> {
     cands().min_by(|(_, a), (_, b)| a.score().total_cmp(&b.score()).then(b.waited.cmp(&a.waited))).map(|(i, _)| i)
 }
 
+/// Total order matching [`pick`]: best class first, then `FORCE` jobs by longest wait (ties: later index, matching `max_by_key`),
+/// then lowest aged score, then longest wait, then earlier index (matching `min_by`).
+fn cmp_waiting(ia: usize, a: &Waiting, ib: usize, b: &Waiting) -> std::cmp::Ordering {
+    a.class().cmp(&b.class()).then_with(|| match (a.waited >= FORCE, b.waited >= FORCE) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => b.waited.cmp(&a.waited).then(ib.cmp(&ia)),
+        (false, false) => a.score().total_cmp(&b.score()).then(b.waited.cmp(&a.waited)).then(ia.cmp(&ib)),
+    })
+}
+
 /// Q4-25: whether the running job `cur` (`left` prompt tokens still to prefill, given way `yields` times) gives way to one of
 /// `w`: one of a better class, or of the same class costing under 1/[`YIELD_RATIO`] of `left` (not when `cur` waited
 /// [`FORCE`] itself, nor with fewer than [`YIELD_MIN`] left); at most [`MAX_YIELDS`] times.
@@ -252,7 +263,7 @@ impl Drop for ActiveJob {
 }
 
 pub struct Job {
-    pub prompt: Vec<u32>,
+    pub prompt: Arc<[u32]>,
     pub max_tokens: usize,
     pub stop_ids: Vec<u32>,
     pub use_draft: bool,
@@ -281,8 +292,25 @@ pub struct Job {
     pub think: Option<ThinkBudget>,
     /// The names a tool call can have (Qwen4, a request with tools).
     pub names: Option<ToolNames>,
+    /// Monotonic queue ID assigned in [`JobQueue::submit`] for lock-free admission claim.
+    pub(crate) id: u64,
     /// Tracks this job while it is dispatched to the engine worker.
     pub(crate) active: Option<ActiveJob>,
+}
+
+/// Lightweight descriptor snapshotted under [`JobQueue::pending`] so admission can evaluate fit outside the mutex.
+#[derive(Clone, Debug)]
+pub(crate) struct JobCandidate {
+    pub id: u64,
+    pub class: Class,
+    pub salt: u64,
+    pub prompt: Arc<[u32]>,
+}
+
+impl JobCandidate {
+    pub(crate) fn from_job(job: &Job) -> Self {
+        Self { id: job.id, class: job.class, salt: job.salt, prompt: Arc::clone(&job.prompt) }
+    }
 }
 
 impl Job {
@@ -296,7 +324,7 @@ impl Job {
         let (class, marks, queued, yields) = Self::sched(Class::Interactive, &prompt, 0);
         Job {
             salt: 0,
-            prompt,
+            prompt: Arc::from(prompt),
             max_tokens: 1,
             stop_ids: vec![],
             use_draft: false,
@@ -313,6 +341,7 @@ impl Job {
             anchors: Vec::new(),
             think: None,
             names: None,
+            id: 0,
             active: None,
         }
     }
@@ -368,6 +397,7 @@ struct Pending {
     /// Weak cancellation handles of jobs currently dispatched to the worker or handler.
     dispatched: Vec<std::sync::Weak<AtomicBool>>,
     jobs: VecDeque<Job>,
+    next_id: u64,
     closed: bool,
     /// Q4-25 (`ASTRAL_SCHED=1`): jobs are picked by [`pick`] (else in order) and may give way ([`JobReceiver::should_yield`]).
     sched: bool,
@@ -386,27 +416,60 @@ impl Pending {
         self.jobs.len() < capacity || self.jobs.iter().filter(|j| !j.cancel.load(Ordering::Relaxed)).nth(capacity - 1).is_none()
     }
 
+    fn ordered_indices(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.jobs.len()).collect();
+        if self.sched && order.len() > 1 {
+            let now = Instant::now();
+            let w: Vec<Waiting> = self.jobs.iter().map(|j| j.waiting(&self.known, now)).collect();
+            order.sort_by(|&a, &b| cmp_waiting(a, &w[a], b, &w[b]));
+        }
+        order
+    }
+
+    fn dispatch(&mut self, pos: usize, running: &Arc<AtomicUsize>) -> Option<Job> {
+        let mut job = self.jobs.remove(pos)?;
+        job.active = Some(ActiveJob::new(running));
+        self.dispatched.retain(|weak| weak.strong_count() != 0);
+        self.dispatched.push(Arc::downgrade(&job.cancel));
+        Some(job)
+    }
+
     /// The next job to run: the first, or with `sched` the one [`pick`] chooses; cancelled ones are dropped.
     fn take(&mut self, running: &Arc<AtomicUsize>) -> Option<Job> {
         self.take_if(|_| true, running)
     }
 
-    /// [`Pending::take`] among the jobs `ok` allows.
-    fn take_if(&mut self, ok: impl Fn(&Job) -> bool, running: &Arc<AtomicUsize>) -> Option<Job> {
+    /// [`Pending::take`] among the jobs `ok` allows, short-circuiting on the first match in FIFO or [`pick`] order.
+    fn take_if(&mut self, mut ok: impl FnMut(&Job) -> bool, running: &Arc<AtomicUsize>) -> Option<Job> {
         self.jobs.retain(|j| !j.cancelled_in_queue());
-        let at: Vec<usize> = (0..self.jobs.len()).filter(|&i| ok(&self.jobs[i])).collect();
-        let i = if self.sched {
-            let now = Instant::now();
-            let w: Vec<Waiting> = at.iter().map(|&i| self.jobs[i].waiting(&self.known, now)).collect();
-            pick(&w)?
+        let pos = if self.sched { self.ordered_indices().into_iter().find(|&i| ok(&self.jobs[i]))? } else { self.jobs.iter().position(ok)? };
+        self.dispatch(pos, running)
+    }
+
+    /// Phase 1 of lock-free admission: reap cancelled jobs and snapshot ordered descriptors.
+    fn snapshot(&mut self) -> Vec<JobCandidate> {
+        self.jobs.retain(|j| !j.cancelled_in_queue());
+        if self.jobs.is_empty() {
+            return Vec::new();
+        }
+        if self.sched {
+            self.ordered_indices().into_iter().map(|i| JobCandidate::from_job(&self.jobs[i])).collect()
         } else {
-            0
-        };
-        let mut job = self.jobs.remove(*at.get(i)?)?;
-        job.active = Some(ActiveJob::new(running));
-        self.dispatched.retain(|weak| weak.strong_count() != 0);
-        self.dispatched.push(Arc::downgrade(&job.cancel));
-        Some(job)
+            self.jobs.iter().map(JobCandidate::from_job).collect()
+        }
+    }
+
+    /// Phase 3 of lock-free admission: claim `id` if still queued and uncancelled.
+    fn claim(&mut self, id: u64, running: &Arc<AtomicUsize>) -> Option<Job> {
+        if self.closed {
+            return None;
+        }
+        let pos = self.jobs.iter().position(|j| j.id == id)?;
+        if self.jobs[pos].cancelled_in_queue() {
+            self.jobs.remove(pos);
+            return None;
+        }
+        self.dispatch(pos, running)
     }
 }
 
@@ -427,7 +490,7 @@ impl JobQueue {
         (queue.clone(), JobReceiver(queue))
     }
 
-    fn submit(&self, job: Job) -> std::result::Result<(), SubmitError> {
+    fn submit(&self, mut job: Job) -> std::result::Result<(), SubmitError> {
         let mut p = self.pending.lock().unwrap();
         if p.closed {
             return Err(SubmitError::Stopped);
@@ -442,6 +505,8 @@ impl JobQueue {
                 return Err(SubmitError::QueueFull);
             }
         }
+        p.next_id += 1;
+        job.id = p.next_id;
         if let Some(trace) = &job.trace {
             trace.record(
                 "request_queued",
@@ -472,8 +537,24 @@ impl JobReceiver {
     }
 
     /// KV-2: the next job among those `ok` allows, if one waits now.
-    pub(super) fn try_recv(&self, ok: impl Fn(&Job) -> bool) -> Option<Job> {
+    #[cfg(test)]
+    pub(super) fn try_recv(&self, ok: impl FnMut(&Job) -> bool) -> Option<Job> {
         self.0.pending.lock().unwrap().take_if(ok, &self.0.running)
+    }
+
+    /// Two-phase admission: snapshots ordered candidates under [`JobQueue::pending`], evaluates `ok` outside the lock,
+    /// and re-locks to claim the first fitting live candidate by ID.
+    pub(super) fn try_recv_admit(&self, mut ok: impl FnMut(&JobCandidate) -> bool) -> Option<Job> {
+        let cands = self.0.pending.lock().unwrap().snapshot();
+        for cand in &cands {
+            if !ok(cand) {
+                continue;
+            }
+            if let Some(job) = self.0.pending.lock().unwrap().claim(cand.id, &self.0.running) {
+                return Some(job);
+            }
+        }
+        None
     }
 
     /// Q4-25: the prefix marks of the recent conversations, for the waiting jobs' costs.
@@ -995,7 +1076,7 @@ mod queue_tests {
 
     fn job(token: u32) -> Job {
         Job {
-            prompt: vec![token],
+            prompt: Arc::from([token]),
             salt: 0,
             max_tokens: 1,
             stop_ids: vec![],
@@ -1013,6 +1094,7 @@ mod queue_tests {
             anchors: Vec::new(),
             think: None,
             names: None,
+            id: 0,
             active: None,
         }
     }
@@ -1031,7 +1113,7 @@ mod queue_tests {
         engine.submit(job(3)).unwrap();
         assert!(!engine.ready());
         let last = rx.recv().unwrap();
-        assert_eq!(last.prompt, [3]);
+        assert_eq!(&*last.prompt, [3]);
         assert!(engine.ready());
         drop(rx);
         assert!(!engine.ready());
@@ -1048,8 +1130,8 @@ mod queue_tests {
         assert!(q.submit(job(3)).is_err());
         flag.store(true, Ordering::Relaxed);
         q.submit(job(3)).unwrap();
-        assert_eq!(rx.recv().unwrap().prompt, [1]);
-        assert_eq!(rx.recv().unwrap().prompt, [3]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [1]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [3]);
         drop(rx);
         assert!(q.submit(job(4)).is_err());
     }
@@ -1063,8 +1145,136 @@ mod queue_tests {
             q.submit(job(t)).unwrap();
         }
         assert!(rx.try_recv(|_| false).is_none());
-        assert_eq!(rx.try_recv(|j| j.prompt[0] > 1).unwrap().prompt, [2]);
-        assert_eq!((rx.recv().unwrap().prompt, rx.recv().unwrap().prompt), (vec![1], vec![3]));
+        assert_eq!(&*rx.try_recv(|j| j.prompt[0] > 1).unwrap().prompt, [2]);
+        assert_eq!((&*rx.recv().unwrap().prompt, &*rx.recv().unwrap().prompt), (&[1][..], &[3][..]));
+    }
+
+    #[test]
+    fn take_if_and_try_recv_admit_short_circuit_in_fifo_and_sched_order() {
+        // FIFO mode: stop at the first matching job without inspecting later jobs.
+        let (q, rx) = JobQueue::bounded(4);
+        for t in 1..=4 {
+            q.submit(job(t)).unwrap();
+        }
+        let mut seen = Vec::new();
+        let got = rx.try_recv(|j| {
+            seen.push(j.prompt[0]);
+            j.prompt[0] == 2
+        });
+        assert_eq!(&*got.unwrap().prompt, [2]);
+        assert_eq!(seen, [1, 2]);
+
+        let mut seen = Vec::new();
+        let got = rx.try_recv_admit(|c| {
+            seen.push(c.prompt[0]);
+            c.prompt[0] == 3
+        });
+        assert_eq!(&*got.unwrap().prompt, [3]);
+        assert_eq!(seen, [1, 3]);
+
+        // ASTRAL_SCHED=1 mode: inspect in exact `pick` priority order and stop at the first match.
+        let (q, rx) = JobQueue::bounded(6);
+        q.pending.lock().unwrap().sched = true;
+        let now = Instant::now();
+
+        // 1: background (low cost, short wait) -> lowest priority
+        let mut bg = job(10);
+        bg.class = Class::Background;
+        bg.queued = now;
+
+        // 2: interactive expensive (cost 10, waited 0s)
+        let mut it_hi = Job::new_for_test(vec![20; 10]);
+        it_hi.queued = now;
+
+        // 3: interactive cheap (cost 2, waited 0s) -> beats it_hi
+        let mut it_lo = Job::new_for_test(vec![30; 2]);
+        it_lo.queued = now;
+
+        // 4: background promoted (waited 61s >= PROMOTE and >= FORCE) -> highest priority
+        let mut bg_promoted = job(40);
+        bg_promoted.class = Class::Background;
+        bg_promoted.queued = now.checked_sub(Duration::from_secs(61)).unwrap();
+
+        for j in [bg, it_hi, it_lo, bg_promoted] {
+            q.submit(j).unwrap();
+        }
+
+        // First match is `it_lo` (prompt[0] == 30): must visit `bg_promoted` (40) then `it_lo` (30), and stop before `it_hi` (20) and `bg` (10).
+        let mut seen = Vec::new();
+        let got = rx.try_recv_admit(|c| {
+            seen.push(c.prompt[0]);
+            c.prompt[0] == 30
+        });
+        assert_eq!(got.unwrap().prompt[0], 30);
+        assert_eq!(seen, [40, 30]);
+
+        // Same short-circuiting via Pending::take_if directly.
+        let mut seen = Vec::new();
+        let got = rx.try_recv(|j| {
+            seen.push(j.prompt[0]);
+            j.prompt[0] == 20
+        });
+        assert_eq!(got.unwrap().prompt[0], 20);
+        assert_eq!(seen, [40, 20]);
+    }
+
+    #[test]
+    fn try_recv_admit_advances_when_snapshotted_job_cancels_before_claim() {
+        let (q, rx) = JobQueue::bounded(4);
+        let first = job(1);
+        let first_cancel = first.cancel.clone();
+        q.submit(first).unwrap();
+        q.submit(job(2)).unwrap();
+        q.submit(job(3)).unwrap();
+
+        let mut seen = Vec::new();
+        let got = rx.try_recv_admit(|c| {
+            seen.push(c.prompt[0]);
+            if c.prompt[0] == 1 {
+                // Client disconnects after Phase 1 snapshot and before Phase 3 claim.
+                first_cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert_eq!(&*got.unwrap().prompt, [2]);
+        assert_eq!(seen, [1, 2]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [3]);
+        assert!(rx.try_recv(|_| true).is_none());
+    }
+
+    #[test]
+    fn try_recv_admit_does_not_hold_pending_mutex_during_predicate() {
+        let (engine, rx) = Engine::test_engine_with_capacity(4);
+        engine.submit(job(1)).unwrap();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_w = entered.clone();
+        let release_w = release.clone();
+
+        let worker = std::thread::spawn(move || {
+            let claimed = rx.try_recv_admit(|c| {
+                if c.prompt[0] == 1 {
+                    entered_w.wait();
+                    release_w.wait();
+                }
+                true
+            });
+            (rx, claimed)
+        });
+
+        // Wait until the worker is inside the admission fit predicate.
+        entered.wait();
+        // Both readiness() and submit() lock JobQueue::pending; if the worker held the mutex, this would deadlock.
+        assert_eq!(engine.readiness(), Readiness::Ready);
+        assert_eq!(engine.waiting_requests(), 1);
+        engine.submit(job(2)).unwrap();
+        assert_eq!(engine.waiting_requests(), 2);
+        release.wait();
+
+        let (_rx, claimed) = worker.join().unwrap();
+        assert_eq!(&*claimed.unwrap().prompt, [1]);
+        assert_eq!(engine.waiting_requests(), 1);
     }
 
     #[test]
@@ -1075,7 +1285,7 @@ mod queue_tests {
         assert!(matches!(rx.recv_timeout(Duration::from_millis(30)), Ok(None)));
         assert!(t.elapsed() >= Duration::from_millis(30));
         q.submit(job(5)).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().prompt, [5]);
+        assert_eq!(&*rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().prompt, [5]);
     }
 
     #[test]
@@ -1090,7 +1300,7 @@ mod queue_tests {
         q.submit(cancelled).unwrap();
         flag.store(true, Ordering::Relaxed);
         q.submit(job(2)).unwrap();
-        assert_eq!(rx.recv().unwrap().prompt, [2]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [2]);
         drop(log);
         let lines = std::fs::read_to_string(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
@@ -1417,11 +1627,11 @@ mod sched_tests {
         for t in 4..8 {
             assert!(q.submit(job(t)).is_err(), "{t}");
         }
-        assert_eq!(rx.recv().unwrap().prompt, [1]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [1]);
         assert!(q.submit(job(8)).is_err());
-        assert_eq!(rx.recv().unwrap().prompt, [2]);
+        assert_eq!(&*rx.recv().unwrap().prompt, [2]);
         q.submit(job(9)).unwrap();
-        assert_eq!((rx.recv().unwrap().prompt, rx.recv().unwrap().prompt), (vec![3], vec![9]));
+        assert_eq!((&*rx.recv().unwrap().prompt, &*rx.recv().unwrap().prompt), (&[3][..], &[9][..]));
     }
 
     #[test]

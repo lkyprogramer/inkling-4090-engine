@@ -8,7 +8,7 @@ use super::{
     after_job, drop_turn, finish, hostpark, new_turn, over_already, Active, Backend, Chain, Checkpoint, Class, Context, GpuEvent, Held, HostMove, HostParked, HostStore, Job, JobReceiver, Parked,
     Phase, Prefill, PrefixCache, Session, StateSlot, Stream,
 };
-use crate::engine::prefix_marks;
+use crate::engine::{prefix_marks, JobCandidate};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::hostpark::Extent;
 use std::sync::Arc;
@@ -1465,19 +1465,71 @@ pub(super) fn choose_start(b: &Backend, run: &[Active], job: &Job, copied: bool,
     best.map(|(_, k)| Start::Lane(k)).or_else(|| fresh.then_some(Start::Cold)).map(|plan| (plan, protect))
 }
 
-/// Background requests wait for copies to be written between turns when needed.
-pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<&Job>) -> bool {
-    let (Some(t), Some(_)) = (b.turns.as_ref(), b.park.as_ref()) else { return false };
+/// O(1) available pool bytes when excluding resident lane `k` from `base` (computed for `own = None`).
+fn room_without(base: &Room, park: &Park, last: Option<Key<Lane>>, only_copies: bool, k: Key<Lane>, l: &Lane) -> usize {
+    let sub = if Some(k) != last && (!only_copies || park.copied(k)) { l.bytes() } else { 0 };
+    (base.free + (base.lanes - sub) + base.aside).saturating_sub(base.growth)
+}
+
+/// Single-pass resident-lane fit check when `!fresh`: skips `Tier::Host` lanes, checks the O(1) byte bound before
+/// calling `l.hit`, stops at the first matching resident lane that fits now, and evaluates `copied = false` in the same
+/// pass when `check_uncopied` is true.
+#[allow(clippy::too_many_arguments)]
+fn resident_fits(park: &Park, last: Option<Key<Lane>>, base_now: &Room, base_all: &Room, need: usize, prompt: &[u32], salt: u64, copied: bool, check_uncopied: bool) -> (bool, bool) {
+    let mut fits_uncopied = false;
+    for (k, l) in park.lanes.iter() {
+        if !l.on_device() {
+            continue;
+        }
+        let grow_need = need.saturating_sub(l.bytes());
+        let can_now = grow_need <= room_without(base_now, park, last, copied, k, l);
+        let can_uncopied = check_uncopied && !fits_uncopied && grow_need <= room_without(base_all, park, last, false, k, l);
+        if !can_now && !can_uncopied {
+            continue;
+        }
+        if l.hit(prompt, salt) > 0 {
+            if can_now {
+                return (true, false);
+            }
+            fits_uncopied = true;
+        }
+    }
+    (false, fits_uncopied)
+}
+
+fn enough_prompt(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<(&[u32], u64)>) -> bool {
+    let (Some(t), Some(park)) = (b.turns.as_ref(), b.park.as_ref()) else { return false };
     let copied = class == Class::Background && !t.at_once && run.iter().any(runs);
+    let base_now = room_balance(b, run, class, copied, None);
+    let room_now = base_now.available();
     // If a cold start fits we can defer prefix matching until the job is selected.
-    let fits = |only_copies| need <= room(b, run, class, only_copies, None) || job.is_some_and(|j| start_plan(b, run, j, only_copies).is_some());
-    if fits(copied) {
+    if need <= room_now {
         return true;
     }
-    if copied && fits(false) {
+    let check_short = copied && !t.short.get() && park.out.is_none();
+    let base_all = if check_short { room_balance(b, run, class, false, None) } else { Room::default() };
+    let room_all = if check_short { base_all.available() } else { room_now };
+    let cold_uncopied = check_short && need <= room_all;
+    let check_uncopied = check_short && !cold_uncopied && room_all > room_now;
+    let (fits_now, fits_uncopied) = match job {
+        Some((prompt, salt)) => {
+            let last = firm(park, run, class);
+            resident_fits(park, last, &base_now, &base_all, need, prompt, salt, copied, check_uncopied)
+        }
+        None => (false, false),
+    };
+    if fits_now {
+        return true;
+    }
+    if cold_uncopied || fits_uncopied {
         t.short.set(true);
     }
     false
+}
+
+/// Background requests wait for copies to be written between turns when needed.
+pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<&Job>) -> bool {
+    enough_prompt(b, run, class, need, job.map(|j| (&*j.prompt, j.salt)))
 }
 
 /// KV-2: takes jobs from the queue while one may run beside those running: at most [`Turns::max`], a place always left for an
@@ -1487,12 +1539,12 @@ pub(super) fn admit(b: &mut Backend, rx: &JobReceiver, run: &mut Vec<Active>) {
     let mut direct = false;
     while !run.is_empty() && run.len() < max {
         let bg = run.iter().filter(|a| a.job.class == Class::Background).count();
-        let fits = |j: &Job| {
+        let fits = |j: &JobCandidate| {
             let bgj = j.class == Class::Background;
             let need = b.s.pool_need(j.prompt.len() + ROWS_AHEAD);
-            !(bgj && bg + 1 >= max) && (!direct || need <= b.s.pool_bytes().0) && enough(b, run, j.class, need, Some(j))
+            !(bgj && bg + 1 >= max) && (!direct || need <= b.s.pool_bytes().0) && enough_prompt(b, run, j.class, need, Some((&j.prompt, j.salt)))
         };
-        let Some(job) = rx.try_recv(fits) else { return };
+        let Some(job) = rx.try_recv_admit(fits) else { return };
         if over_already(b, &job) {
             continue;
         }

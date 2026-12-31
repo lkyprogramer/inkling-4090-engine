@@ -834,7 +834,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
     };
     let names = q.tool_names(req.names.by_model.keys().map(String::as_str));
     let job = Job {
-        prompt: prompt.clone(),
+        prompt: Arc::from(prompt.as_slice()),
         max_tokens,
         stop_ids: app.proto.stop_ids(),
         use_draft,
@@ -852,6 +852,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         anchors,
         think,
         names,
+        id: 0,
         active: None,
     };
     if let Err(e) = app.engine.submit(job) {
@@ -1117,7 +1118,7 @@ mod tests {
             let job = jobs.recv().ok()?;
             let finish = answer(&job);
             let _ = job.tx.send(Event::Done { finish, cached: 3 });
-            Some((job.prompt, job.max_tokens))
+            Some((job.prompt.to_vec(), job.max_tokens))
         });
         let (server, _) = listener.accept().unwrap();
         crate::handle(&app, server).unwrap();

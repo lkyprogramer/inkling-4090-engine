@@ -214,3 +214,37 @@ fn salt_and_checkpoint_identity_filter_hits_before_ranking() {
     assert!(!seen.contains(&Start::Lane(host)));
     w.check();
 }
+
+#[test]
+fn enough_skips_host_lanes_when_not_fresh_and_signals_short_in_single_pass() {
+    // 1) When !fresh and only a Tier::Host lane matches the prefix, enough() skips host lanes and returns false.
+    let (w, job) = branch(35, 0, true);
+    let need = w.b.s.pool_need(job.prompt.len() + residency::ROWS_AHEAD);
+    assert!(need > residency::room(&w.b, &w.run, job.class, true, None));
+    assert!(!residency::enough(&w.b, &w.run, job.class, need, Some(&job)));
+    assert!(!w.b.turns.as_ref().unwrap().short.get());
+
+    // 2) Background job with an uncopied reclaimable resident lane:
+    //    - At blocks=36 with an interactive peer, room(copied=true)=6*BLOCK < need=9*BLOCK, room(copied=false)=9*BLOCK >= need.
+    //    - With a matching resident lane (3*BLOCK): grow_need=6*BLOCK <= room(copied=true, Some(resident))=6*BLOCK, so it fits NOW
+    //      without setting t.short.
+    let (mut w, job) = branch(36, ROWS / 2, true);
+    w.run[0].job.class = Class::Interactive;
+    let need = w.b.s.pool_need(job.prompt.len() + residency::ROWS_AHEAD);
+    assert!(residency::enough(&w.b, &w.run, job.class, need, Some(&job)));
+    assert!(!w.b.turns.as_ref().unwrap().short.get());
+
+    //    - With a non-matching prompt (salt=1), resident lane does not match, so copied=true fails, while cold start with copied=false
+    //      fits (room_all == 9*BLOCK >= need): enough() sets t.short = true and returns false.
+    let mut miss = job;
+    miss.salt = 1;
+    assert!(!residency::enough(&w.b, &w.run, miss.class, need, Some(&miss)));
+    assert!(w.b.turns.as_ref().unwrap().short.get());
+
+    //    - When park.out is already Some(...), enough() skips the copied=false check and leaves t.short false.
+    write_ahead(&mut w.b, &w.run).unwrap();
+    assert!(w.b.park.as_ref().unwrap().out.is_some());
+    assert!(!w.b.turns.as_ref().unwrap().short.get());
+    assert!(!residency::enough(&w.b, &w.run, miss.class, need, Some(&miss)));
+    assert!(!w.b.turns.as_ref().unwrap().short.get());
+}

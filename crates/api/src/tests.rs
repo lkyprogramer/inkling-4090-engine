@@ -72,7 +72,7 @@ fn generated_response_with(ic: super::InklingChat, tokens: Vec<u32>, finish: &'s
             }
         }
         let _ = job.tx.send(super::Event::Done { finish, cached: 0 });
-        Some((job.prompt, job.max_tokens))
+        Some((job.prompt.to_vec(), job.max_tokens))
     });
     let (server, _) = listener.accept().unwrap();
     super::handle(&app, server).unwrap();
@@ -1295,7 +1295,7 @@ fn context_length_exceeded_and_queue_full_errors() {
     let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1], 0);
     app.engine
         .submit(super::Job {
-            prompt: vec![1],
+            prompt: super::Arc::from([1]),
             salt: 0,
             max_tokens: 1,
             stop_ids: vec![],
@@ -1313,6 +1313,7 @@ fn context_length_exceeded_and_queue_full_errors() {
             anchors: vec![],
             think: None,
             names: None,
+            id: 0,
             active: None,
         })
         .unwrap();
@@ -1981,7 +1982,7 @@ fn head_probes_match_get_in_normal_and_fast_only_modes() {
     let (class, marks, queued, yields) = super::Job::sched(super::engine::Class::Interactive, &[1], 0);
     app.engine
         .submit(super::Job {
-            prompt: vec![1],
+            prompt: super::Arc::from([1]),
             salt: 0,
             max_tokens: 1,
             stop_ids: vec![],
@@ -1999,6 +2000,7 @@ fn head_probes_match_get_in_normal_and_fast_only_modes() {
             anchors: vec![],
             think: None,
             names: None,
+            id: 0,
             active: None,
         })
         .unwrap();

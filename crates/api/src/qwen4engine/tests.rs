@@ -237,7 +237,7 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
         let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1], 0);
         let think = Some(crate::engine::ThinkBudget { budget, close: 77, tool_open: 80, end: vec![76, 77, 78] });
         let job = Job {
-            prompt: vec![1],
+            prompt: Arc::from([1]),
             salt: 0,
             max_tokens: 100,
             stop_ids: vec![99],
@@ -255,6 +255,7 @@ fn a_spent_thinking_budget_ends_the_round_at_its_token() {
             anchors: Vec::new(),
             think,
             names: None,
+            id: 0,
             active: None,
         };
         let mut st = Stats { think_left: Some(budget), ..Stats::default() };
@@ -368,7 +369,7 @@ fn a_round_keeps_only_the_tokens_it_sent() {
         let (tx, rx) = mpsc::channel();
         let (class, marks, queued, yields) = Job::sched(crate::engine::Class::Interactive, &[1], 0);
         let job = Job {
-            prompt: vec![1],
+            prompt: Arc::from([1]),
             salt: 0,
             max_tokens,
             stop_ids: vec![99],
@@ -386,6 +387,7 @@ fn a_round_keeps_only_the_tokens_it_sent() {
             anchors: Vec::new(),
             think: None,
             names: None,
+            id: 0,
             active: None,
         };
         let (mut st, mut fin) = (Stats::default(), None);

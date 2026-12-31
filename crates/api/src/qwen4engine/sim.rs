@@ -6,7 +6,7 @@
 
 use super::shelf;
 use super::{Stats, Turns};
-use crate::engine::{Class, Job};
+use crate::engine::{Class, Job, JobCandidate};
 use astral_core::{AstralError, Result};
 use astral_model::qwen4::hostpark::{Arena, Extent, ALIGN};
 use astral_model::qwen4::session::{RunId, Runs};
@@ -747,9 +747,13 @@ impl Prefill {
     }
 }
 
-struct JobReceiver(RefCell<VecDeque<Job>>);
+struct JobReceiver(RefCell<VecDeque<Job>>, Cell<u64>);
 
 impl JobReceiver {
+    fn new() -> Self {
+        Self(RefCell::default(), Cell::new(0))
+    }
+
     fn put_back(&self, job: Job) {
         self.0.borrow_mut().push_front(job);
     }
@@ -758,6 +762,37 @@ impl JobReceiver {
         let mut q = self.0.borrow_mut();
         let i = q.iter().position(fits)?;
         q.remove(i)
+    }
+
+    fn try_recv_admit(&self, mut ok: impl FnMut(&JobCandidate) -> bool) -> Option<Job> {
+        let cands: Vec<JobCandidate> = {
+            let mut q = self.0.borrow_mut();
+            q.retain(|j| !j.cancelled_in_queue());
+            q.iter_mut()
+                .map(|j| {
+                    if j.id == 0 {
+                        let id = self.1.get() + 1;
+                        self.1.set(id);
+                        j.id = id;
+                    }
+                    JobCandidate::from_job(j)
+                })
+                .collect()
+        };
+        for cand in &cands {
+            if !ok(cand) {
+                continue;
+            }
+            let mut q = self.0.borrow_mut();
+            if let Some(pos) = q.iter().position(|j| j.id == cand.id) {
+                if q[pos].cancelled_in_queue() {
+                    q.remove(pos);
+                    continue;
+                }
+                return q.remove(pos);
+            }
+        }
+        None
     }
 }
 
@@ -785,7 +820,7 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
 }
 
 fn drop_turn(b: &mut Backend, a: Active, result: Result<&'static str>) {
-    b.ended.push(Ended { said: a.job.prompt, reused: 0, salt: a.job.salt, id: a.id, result: result.map_err(|e| e.to_string()) });
+    b.ended.push(Ended { said: a.job.prompt.to_vec(), reused: 0, salt: a.job.salt, id: a.id, result: result.map_err(|e| e.to_string()) });
 }
 
 fn after_job(b: &mut Backend, _: &JobReceiver) {
@@ -880,7 +915,7 @@ impl World {
         };
         let turns = Turns { max: most, share: 0.8, vt: [0.0; 2], ids: 0, short: Cell::new(false), at_once: false, pace: 1 + rng.below(4), last: None, merge: 0, side: 1 };
         let b = Backend { s, pc: Some(pc), park: Some(park), turns: Some(turns), ended: Vec::new(), how: Vec::new() };
-        World { b, rx: JobReceiver(RefCell::default()), run: Vec::new(), rng, seen: Seen::default() }
+        World { b, rx: JobReceiver::new(), run: Vec::new(), rng, seen: Seen::default() }
     }
 
     /// A request: a conversation that ended goes on (or an earlier turn of it is asked again), or a new one of one of three clients.

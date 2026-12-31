@@ -229,8 +229,9 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     // The request is read: nothing of it is held while it waits and runs.
     drop(whole);
     let (class, marks, queued, yields) = Job::sched(caller.class, &prompt, salt);
+    let prompt_len = prompt.len();
     let job = Job {
-        prompt: prompt.clone(),
+        prompt: Arc::from(prompt),
         max_tokens,
         stop_ids: if ignore_eos { Vec::new() } else { app.proto.stop_ids() },
         use_draft,
@@ -248,14 +249,15 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         anchors,
         think,
         names,
+        id: 0,
         active: None,
     };
     if let Err(e) = app.engine.submit(job) {
         return fail_api(stream, submit_error_to_api_err(e), Some(id));
     }
-    app.metrics.add_prompt_tokens(prompt.len() as u64);
+    app.metrics.add_prompt_tokens(prompt_len as u64);
     if let Some(t) = &trace {
-        t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent, "sampling_filled": filled }));
+        t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt_len, "subagent": caller.subagent, "sampling_filled": filled }));
     }
     let created = now();
     let object = if chat_req { "chat.completion" } else { "text_completion" };
@@ -340,7 +342,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
             }
             Ok(Event::Done { finish: f, cached: c }) => {
                 finish = f;
-                cached = c.min(prompt.len());
+                cached = c.min(prompt_len);
                 None
             }
             Ok(Event::Error(e)) => {
@@ -389,7 +391,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
                     halt.store(true, Ordering::Relaxed);
                     let clock = live.clock;
                     let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::disconnected(streaming, Some(id))) };
-                    cached = c.min(prompt.len());
+                    cached = c.min(prompt_len);
                     break;
                 }
             } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
@@ -435,7 +437,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     }
     // `cached_tokens` (OpenAI's field, read by clients such as pi as cache reads) is the prompt prefix the engine reused.
     let mut usage = json!({
-        "prompt_tokens": prompt.len(), "completion_tokens": completion_tokens, "total_tokens": prompt.len() + completion_tokens,
+        "prompt_tokens": prompt_len, "completion_tokens": completion_tokens, "total_tokens": prompt_len + completion_tokens,
         "prompt_tokens_details": { "cached_tokens": cached },
     });
     // Part of `completion_tokens`, counted as the Responses API does: without the marker that ends the reasoning.

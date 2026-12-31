@@ -607,7 +607,7 @@ fn trace_end(b: &Backend, job: &Job, finish: &str, st: &Stats, committed: u64) {
             }
         }
         if b.log_rounds {
-            v["prompt"] = json!(job.prompt);
+            v["prompt"] = json!(*job.prompt);
             v["max_tokens"] = json!(job.max_tokens);
             v["round_log"] = st.round_log.as_deref().map_or(serde_json::Value::Null, round_log_json);
         }
@@ -682,7 +682,7 @@ fn finish(b: &mut Backend, a: &mut Active, result: Result<&'static str>) {
         Ok(finish) => {
             let _ = job.tx.send(Event::Done { finish, cached: st.reused });
             // Q4-25: the conversation the state now holds, for the waiting jobs' costs.
-            let mut held = job.prompt.clone();
+            let mut held = job.prompt.to_vec();
             held.extend_from_slice(&st.tokens);
             held.truncate(b.s.committed() as usize);
             b.remember(prefix_marks(&held, job.salt));
