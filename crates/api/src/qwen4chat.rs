@@ -1295,26 +1295,7 @@ fn local_ref<'a>(r: &str, root: &'a Value) -> Option<&'a Value> {
     root.pointer(r.strip_prefix('#')?)
 }
 
-/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
-fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -> Option<String> {
-    let o = s.as_object()?;
-    match o.get("type") {
-        Some(Value::String(t)) => return Some(t.to_lowercase()),
-        Some(Value::Array(ts)) => return Some(ts.iter().find(|t| *t != "null").map_or("null".into(), |t| id_text(t).to_lowercase())),
-        _ => {}
-    }
-    let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
-    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
-        return Some(t);
-    }
-    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
-        return Some(t);
-    }
-    for k in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(cs)) = o.get(k) {
-            return cs.iter().filter_map(|c| schema_type(c, root, seen)).find(|t| t != "null");
-        }
-    }
+fn fallback_type(o: &serde_json::Map<String, Value>) -> Option<String> {
     if o.contains_key("properties") {
         return Some("object".into());
     }
@@ -1338,6 +1319,92 @@ fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -
         }
         .into(),
     )
+}
+
+/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
+fn schema_type(s: &Value, root: &Value) -> Option<String> {
+    enum Frame<'a> {
+        AfterRef(&'a serde_json::Map<String, Value>),
+        AllOf { o: &'a serde_json::Map<String, Value>, rest: &'a [Value] },
+        Union(&'a [Value]),
+    }
+
+    fn union_or_fallback<'a>(o: &'a serde_json::Map<String, Value>, stack: &mut Vec<Frame<'a>>, cur: &mut Option<&'a Value>, ret: &mut Option<String>) {
+        if let Some(cs) = ["anyOf", "oneOf"].into_iter().find_map(|k| o.get(k).and_then(Value::as_array)) {
+            if let Some((first, rest)) = cs.split_first() {
+                stack.push(Frame::Union(rest));
+                *cur = Some(first);
+            } else {
+                *ret = None;
+            }
+            return;
+        }
+        *ret = fallback_type(o);
+    }
+
+    fn after_ref<'a>(o: &'a serde_json::Map<String, Value>, stack: &mut Vec<Frame<'a>>, cur: &mut Option<&'a Value>, ret: &mut Option<String>) {
+        if let Some((first, rest)) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.split_first()) {
+            stack.push(Frame::AllOf { o, rest });
+            *cur = Some(first);
+            return;
+        }
+        union_or_fallback(o, stack, cur, ret);
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut cur: Option<&Value> = Some(s);
+    let mut ret: Option<String> = None;
+
+    loop {
+        if let Some(node) = cur.take() {
+            let Some(o) = node.as_object() else {
+                ret = None;
+                continue;
+            };
+            match o.get("type") {
+                Some(Value::String(t)) => {
+                    ret = Some(t.to_lowercase());
+                    continue;
+                }
+                Some(Value::Array(ts)) => {
+                    ret = Some(ts.iter().find(|t| *t != "null").map_or("null".into(), |t| id_text(t).to_lowercase()));
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(target) = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root)) {
+                stack.push(Frame::AfterRef(o));
+                cur = Some(target);
+                continue;
+            }
+            after_ref(o, &mut stack, &mut cur, &mut ret);
+        } else {
+            let Some(frame) = stack.pop() else {
+                return ret;
+            };
+            match frame {
+                Frame::AfterRef(o) if ret.is_none() => after_ref(o, &mut stack, &mut cur, &mut ret),
+                Frame::AllOf { o, rest } if ret.is_none() => {
+                    if let Some((next, rest)) = rest.split_first() {
+                        stack.push(Frame::AllOf { o, rest });
+                        cur = Some(next);
+                    } else {
+                        union_or_fallback(o, &mut stack, &mut cur, &mut ret);
+                    }
+                }
+                Frame::Union(rest) if ret.as_deref().is_none_or(|t| t == "null") => {
+                    if let Some((next, rest)) = rest.split_first() {
+                        stack.push(Frame::Union(rest));
+                        cur = Some(next);
+                    } else {
+                        ret = None;
+                    }
+                }
+                Frame::AfterRef(_) | Frame::AllOf { .. } | Frame::Union(_) => {}
+            }
+        }
+    }
 }
 
 /// A JSON number written with a point or an exponent, when it is a whole one that fits 64 bits. Read from its digits: a float
@@ -1373,13 +1440,13 @@ fn bare_words(raw: &str) -> Option<Value> {
 
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
 fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
-    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
+    let kind = schema.and_then(|s| schema_type(s, root));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         let items = schema.and_then(|s| s.get("items")).filter(|_| kind.as_deref() == Some("array"));
-        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new())).as_deref() == Some("string");
+        let strings = items.and_then(|s| schema_type(s, root)).as_deref() == Some("string");
         return strings.then(|| bare_words(raw)).flatten().unwrap_or_else(|| json!(raw));
     };
     let ok = match kind.as_deref() {
@@ -1847,6 +1914,66 @@ mod tests {
         // A reference to another document: its parameters are unknown, so none is refused, and the known ones keep their types.
         let root = json!({"properties": {"s": {"type": "string"}}, "allOf": [{"$ref": "https://example.com/args.json"}]});
         assert_eq!(call(root, &(p("s", "1") + &p("t", "1"))), Some(json!({"s": "1", "t": 1})));
+    }
+
+    #[test]
+    fn schema_type_handles_deep_ref_chain_on_2mib_stack() {
+        const DEPTH: usize = 20_000;
+        let mut defs = serde_json::Map::with_capacity(DEPTH + 1);
+        for i in 0..DEPTH {
+            defs.insert(format!("n{i}"), json!({"$ref": format!("#/$defs/n{}", i + 1)}));
+        }
+        defs.insert(format!("n{DEPTH}"), json!({"type": "string"}));
+        let root = json!({"$defs": defs});
+        let entry = json!({"$ref": "#/$defs/n0"});
+        let ty = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || schema_type(&entry, &root)).unwrap().join().unwrap();
+        assert_eq!(ty.as_deref(), Some("string"));
+    }
+
+    #[test]
+    fn schema_type_preserves_precedence_cycles_and_fallbacks() {
+        let root = json!({
+            "$defs": {
+                "Null": {"type": "null"},
+                "Str": {"type": "string"},
+                "Empty": {},
+                "SelfLoop": {"$ref": "#/$defs/SelfLoop"},
+                "CycleA": {"$ref": "#/$defs/CycleB"},
+                "CycleB": {"$ref": "#/$defs/CycleA"}
+            }
+        });
+        // Explicit `type` takes precedence over `$ref`, `allOf`, `anyOf`, `oneOf`, and fallbacks.
+        assert_eq!(schema_type(&json!({"type": "Integer", "$ref": "#/$defs/Str"}), &root).as_deref(), Some("integer"));
+        assert_eq!(schema_type(&json!({"type": ["null", "Boolean"]}), &root).as_deref(), Some("boolean"));
+        assert_eq!(schema_type(&json!({"type": ["null"]}), &root).as_deref(), Some("null"));
+        // `$ref` returning `Some("null")` stops before `allOf`; unresolved or empty `$ref` falls through.
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/Null", "allOf": [{"type": "string"}]}), &root).as_deref(), Some("null"));
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/Empty", "allOf": [{"type": "integer"}]}), &root).as_deref(), Some("integer"));
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/Missing", "properties": {}}), &root).as_deref(), Some("object"));
+        assert_eq!(schema_type(&json!({"$ref": "https://example.com/s.json", "items": {}}), &root).as_deref(), Some("array"));
+        // Cycles terminate cleanly and fall through to `allOf` / structural checks.
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/SelfLoop"}), &root), None);
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/CycleA"}), &root), None);
+        assert_eq!(schema_type(&json!({"$ref": "#/$defs/CycleA", "allOf": [{"type": "number"}]}), &root).as_deref(), Some("number"));
+        // `allOf` returns the first `Some` (including `"null"`) and falls through only if every branch is `None`.
+        assert_eq!(schema_type(&json!({"allOf": [{"$ref": "#/$defs/Empty"}, {"type": "null"}, {"type": "string"}]}), &root).as_deref(), Some("null"));
+        assert_eq!(schema_type(&json!({"allOf": [{"$ref": "#/$defs/Empty"}], "oneOf": [{"type": "boolean"}]}), &root).as_deref(), Some("boolean"));
+        // `anyOf` / `oneOf` skip `"null"` and return `None` without falling through when all branches are `"null"` or `None`.
+        assert_eq!(schema_type(&json!({"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "integer"}]}), &root).as_deref(), Some("integer"));
+        assert_eq!(schema_type(&json!({"oneOf": [{"type": "null"}, {"$ref": "#/$defs/Str"}]}), &root).as_deref(), Some("string"));
+        assert_eq!(schema_type(&json!({"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Empty"}], "oneOf": [{"type": "string"}], "properties": {"a": {}}, "items": {}, "enum": ["x"]}), &root), None);
+        assert_eq!(schema_type(&json!({"anyOf": [], "oneOf": [{"type": "string"}], "properties": {}}), &root), None);
+        assert_eq!(schema_type(&json!({"oneOf": [{"type": "null"}], "properties": {}, "items": {}, "enum": ["x"]}), &root), None);
+        // Structural and enum fallbacks.
+        assert_eq!(schema_type(&json!({"properties": {"x": {}}, "items": {}}), &root).as_deref(), Some("object"));
+        assert_eq!(schema_type(&json!({"items": {"type": "string"}, "enum": ["a"]}), &root).as_deref(), Some("array"));
+        assert_eq!(schema_type(&json!({"enum": [null]}), &root).as_deref(), Some("null"));
+        assert_eq!(schema_type(&json!({"enum": [null, "a", "b"]}), &root).as_deref(), Some("string"));
+        assert_eq!(schema_type(&json!({"enum": [true, false]}), &root).as_deref(), Some("boolean"));
+        assert_eq!(schema_type(&json!({"enum": [1, 2]}), &root).as_deref(), Some("integer"));
+        assert_eq!(schema_type(&json!({"enum": [1, 2.5]}), &root).as_deref(), Some("number"));
+        assert_eq!(schema_type(&json!({"enum": [1, "a"]}), &root), None);
+        assert_eq!(schema_type(&json!(true), &root), None);
     }
 
     #[test]
