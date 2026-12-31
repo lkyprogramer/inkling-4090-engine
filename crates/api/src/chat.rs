@@ -116,86 +116,97 @@ enum Segment<'a> {
     Data(Cow<'a, str>),
 }
 
-fn push_frame<'a>(segs: &mut Vec<Segment<'a>>, role_tok: &'a str, role_name: Option<&'a str>, content_tok: &'a str, body: &'a str) {
-    segs.push(Segment::Scaffolding(role_tok.into()));
-    if let Some(n) = role_name {
-        segs.push(Segment::Data(n.into()));
-    }
-    segs.push(Segment::Scaffolding(content_tok.into()));
-    if !body.is_empty() {
-        segs.push(Segment::Data(body.into()));
-    }
-    segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    System,
+    Tool,
 }
 
-fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<Segment<'a>>, String> {
+#[derive(Clone, Copy)]
+enum ContentChannel {
+    Text,
+    Thinking,
+}
+
+trait RenderSink<'a> {
+    fn before_message(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn tools_block(&mut self, ts: &[Value]) -> Result<(), String>;
+    fn push_effort(&mut self, effort: Option<&Value>) -> Result<(), String>;
+    fn push_frame(&mut self, role: Role, role_name: Option<&'a str>, channel: ContentChannel, body: &'a str) -> Result<(), String>;
+    fn push_tool_call(&mut self, name: &'a str, payload: String) -> Result<(), String>;
+    fn push_end_sampling(&mut self);
+}
+
+fn walk_template<'a, S: RenderSink<'a>>(messages: &'a Value, tools: Option<&Value>, effort: Option<&Value>, sink: &mut S) -> Result<(), String> {
     let msgs = messages.as_array().ok_or("messages must be an array")?;
-    let mut segs = Vec::new();
     if let Some(Value::Array(ts)) = tools
         && !ts.is_empty()
     {
-        segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}").into()));
-        segs.push(Segment::Data(format_tool_specs(ts).into()));
-        segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+        sink.tools_block(ts)?;
     }
     let mut effort_done = false;
     // The function of the last call with each id so far.
-    let mut called: HashMap<&str, &str> = HashMap::new();
+    let mut called: HashMap<&'a str, &'a str> = HashMap::new();
     for m in msgs {
-        let role = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
-        let role_tok = match role {
-            "user" => MESSAGE_USER,
-            "assistant" => MESSAGE_MODEL,
-            "system" | "developer" => MESSAGE_SYSTEM,
-            "tool" => MESSAGE_TOOL,
+        sink.before_message()?;
+        let role_str = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
+        let role = match role_str {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "system" | "developer" => Role::System,
+            "tool" => Role::Tool,
             r => return Err(format!("Unknown message role: {r}")),
         };
-        if !effort_done && role != "system" && role != "developer" {
-            segs.push(Segment::Scaffolding(effort_text(effort)?.into()));
+        if !effort_done && role != Role::System {
+            sink.push_effort(effort)?;
             effort_done = true;
         }
-        let role_name = if role == "tool" {
-            if let Some(n) = str_of(m, "name") {
-                Some(n)
-            } else if let Some(id) = str_of(m, "tool_call_id") {
-                // The template joins the names of every call with this id in the whole history.
-                // Ids can repeat across requests (older histories use call_0 everywhere), so this
-                // takes the last call before this result; with unique ids both give the same text.
-                called.get(id).copied()
-            } else {
-                None
+        let role_name = match role {
+            Role::Tool => {
+                if let Some(n) = str_of(m, "name") {
+                    Some(n)
+                } else if let Some(id) = str_of(m, "tool_call_id") {
+                    // The template joins the names of every call with this id in the whole history.
+                    // Ids can repeat across requests (older histories use call_0 everywhere), so this
+                    // takes the last call before this result; with unique ids both give the same text.
+                    called.get(id).copied()
+                } else {
+                    None
+                }
             }
-        } else if role == "assistant" {
-            str_of(m, "name")
-        } else {
-            None
+            Role::Assistant => str_of(m, "name"),
+            Role::User | Role::System => None,
         };
         if role_name.is_some_and(|n| n.len() > MAX_ROLE_NAME) {
             return Err(format!("a message's name may have at most {MAX_ROLE_NAME} bytes"));
         }
-        let assistant = role == "assistant";
+        let assistant = role == Role::Assistant;
         let has_tools = truthy(m.get("tool_calls"));
         let has_reasoning = truthy(m.get("reasoning_content")) || truthy(m.get("reasoning"));
         if assistant && has_reasoning {
             let rc = str_of(m, "reasoning_content").or_else(|| str_of(m, "reasoning")).unwrap_or("");
-            push_frame(&mut segs, role_tok, role_name, CONTENT_THINKING, rc);
+            sink.push_frame(role, role_name, ContentChannel::Thinking, rc)?;
         }
         match m.get("content") {
             Some(Value::String(c)) => {
                 if !c.is_empty() || !(assistant && (has_tools || has_reasoning)) {
-                    push_frame(&mut segs, role_tok, role_name, CONTENT_TEXT, c);
+                    sink.push_frame(role, role_name, ContentChannel::Text, c)?;
                 }
             }
             Some(Value::Array(parts)) => {
                 for p in parts {
                     match p {
-                        Value::String(s) => push_frame(&mut segs, role_tok, role_name, CONTENT_TEXT, s),
+                        Value::String(s) => sink.push_frame(role, role_name, ContentChannel::Text, s)?,
                         Value::Object(_) => {
                             let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                             match ty {
                                 "text" | "input_text" => {
                                     let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                                    push_frame(&mut segs, role_tok, role_name, CONTENT_TEXT, t);
+                                    sink.push_frame(role, role_name, ContentChannel::Text, t)?;
                                 }
                                 "image" | "input_image" | "image_url" => return Err("image input is not supported by this server yet".into()),
                                 "audio" | "input_audio" | "audio_url" => return Err("Inkling 2 does not accept audio input".into()),
@@ -217,17 +228,12 @@ fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Optio
                 let mut args = tool_args(f)?;
                 // Jinja dictsort sorts argument names and preserves the order inside their values.
                 args.sort_keys();
-                segs.push(Segment::Scaffolding(MESSAGE_MODEL.into()));
-                if !name.is_empty() {
-                    segs.push(Segment::Data(name.into()));
-                }
-                segs.push(Segment::Scaffolding(INVOKE_TOOL_JSON.into()));
-                segs.push(Segment::Data(format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args)).into()));
-                segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+                let payload = format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args));
+                sink.push_tool_call(name, payload)?;
             }
         }
         if assistant {
-            segs.push(Segment::Scaffolding(END_SAMPLING.into()));
+            sink.push_end_sampling();
             for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
                 let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str());
                 if let (Some(id), Some(name)) = (tc.get("id").and_then(|x| x.as_str()), name) {
@@ -237,9 +243,71 @@ fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Optio
         }
     }
     if !effort_done {
-        segs.push(Segment::Scaffolding(effort_text(effort)?.into()));
+        sink.push_effort(effort)?;
     }
-    Ok(segs)
+    Ok(())
+}
+
+struct SegmentSink<'a> {
+    segs: Vec<Segment<'a>>,
+}
+
+impl<'a> RenderSink<'a> for SegmentSink<'a> {
+    fn tools_block(&mut self, ts: &[Value]) -> Result<(), String> {
+        self.segs.push(Segment::Scaffolding(format!("{MESSAGE_SYSTEM}tool_declare{CONTENT_XML}").into()));
+        self.segs.push(Segment::Data(format_tool_specs(ts).into()));
+        self.segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+        Ok(())
+    }
+
+    fn push_effort(&mut self, effort: Option<&Value>) -> Result<(), String> {
+        self.segs.push(Segment::Scaffolding(effort_text(effort)?.into()));
+        Ok(())
+    }
+
+    fn push_frame(&mut self, role: Role, role_name: Option<&'a str>, channel: ContentChannel, body: &'a str) -> Result<(), String> {
+        let role_tok = match role {
+            Role::User => MESSAGE_USER,
+            Role::Assistant => MESSAGE_MODEL,
+            Role::System => MESSAGE_SYSTEM,
+            Role::Tool => MESSAGE_TOOL,
+        };
+        let content_tok = match channel {
+            ContentChannel::Text => CONTENT_TEXT,
+            ContentChannel::Thinking => CONTENT_THINKING,
+        };
+        self.segs.push(Segment::Scaffolding(role_tok.into()));
+        if let Some(n) = role_name {
+            self.segs.push(Segment::Data(n.into()));
+        }
+        self.segs.push(Segment::Scaffolding(content_tok.into()));
+        if !body.is_empty() {
+            self.segs.push(Segment::Data(body.into()));
+        }
+        self.segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+        Ok(())
+    }
+
+    fn push_tool_call(&mut self, name: &'a str, payload: String) -> Result<(), String> {
+        self.segs.push(Segment::Scaffolding(MESSAGE_MODEL.into()));
+        if !name.is_empty() {
+            self.segs.push(Segment::Data(name.into()));
+        }
+        self.segs.push(Segment::Scaffolding(INVOKE_TOOL_JSON.into()));
+        self.segs.push(Segment::Data(payload.into()));
+        self.segs.push(Segment::Scaffolding(END_MESSAGE.into()));
+        Ok(())
+    }
+
+    fn push_end_sampling(&mut self) {
+        self.segs.push(Segment::Scaffolding(END_SAMPLING.into()));
+    }
+}
+
+fn render_segments<'a>(messages: &'a Value, tools: Option<&Value>, effort: Option<&Value>) -> Result<Vec<Segment<'a>>, String> {
+    let mut sink = SegmentSink { segs: Vec::new() };
+    walk_template(messages, tools, effort, &mut sink)?;
+    Ok(sink.segs)
 }
 
 /// The prompt text for `messages` (OpenAI chat format), as the checkpoint's template renders it.
@@ -491,116 +559,61 @@ impl InklingChat {
         let parts = |m: &Value| m.get("content").and_then(Value::as_array).map_or(1, |p| p.len().max(1));
         let least = messages.as_array().map_or(0, |ms| ms.iter().map(parts).sum());
         self.cap.check(least, 0, counting)?;
-        let msgs = messages.as_array().ok_or("messages must be an array")?;
-        let mut out = Vec::new();
-        if let Some(Value::Array(ts)) = tools
-            && !ts.is_empty()
-        {
-            self.tools_block(&mut out, ts, counting, salt)?;
+        let mut sink = TokenSink { chat: self, out: Vec::new(), counting, salt };
+        walk_template(messages, tools, effort, &mut sink)?;
+        self.cap.check(sink.out.len(), 0, counting)?;
+        Ok(sink.out)
+    }
+}
+
+struct TokenSink<'c> {
+    chat: &'c InklingChat,
+    out: Vec<u32>,
+    counting: bool,
+    salt: u64,
+}
+
+impl<'a> RenderSink<'a> for TokenSink<'_> {
+    fn before_message(&mut self) -> Result<(), String> {
+        self.chat.cap.check(self.out.len(), 0, self.counting)
+    }
+
+    fn tools_block(&mut self, ts: &[Value]) -> Result<(), String> {
+        self.chat.tools_block(&mut self.out, ts, self.counting, self.salt)
+    }
+
+    fn push_effort(&mut self, effort: Option<&Value>) -> Result<(), String> {
+        self.chat.push_effort(&mut self.out, effort, self.counting)
+    }
+
+    fn push_frame(&mut self, role: Role, role_name: Option<&'a str>, channel: ContentChannel, body: &'a str) -> Result<(), String> {
+        let role_ids = match role {
+            Role::User => &self.chat.static_ids.message_user,
+            Role::Assistant => &self.chat.static_ids.message_model,
+            Role::System => &self.chat.static_ids.message_system,
+            Role::Tool => &self.chat.static_ids.message_tool,
+        };
+        let content_ids = match channel {
+            ContentChannel::Text => &self.chat.static_ids.content_text,
+            ContentChannel::Thinking => &self.chat.static_ids.content_thinking,
+        };
+        self.chat.push_frame(&mut self.out, role_ids, role_name, content_ids, body, self.counting, self.salt)
+    }
+
+    fn push_tool_call(&mut self, name: &'a str, payload: String) -> Result<(), String> {
+        self.chat.cap.check(self.out.len(), 0, self.counting)?;
+        self.out.extend_from_slice(&self.chat.static_ids.message_model);
+        if !name.is_empty() {
+            self.chat.dt(&mut self.out, name, self.counting, self.salt)?;
         }
-        let mut effort_done = false;
-        // The function of the last call with each id so far.
-        let mut called: HashMap<&str, &str> = HashMap::new();
-        for m in msgs {
-            self.cap.check(out.len(), 0, counting)?;
-            let role = m.get("role").and_then(|r| r.as_str()).ok_or("message without a role")?;
-            let role_ids: &[u32] = match role {
-                "user" => &self.static_ids.message_user,
-                "assistant" => &self.static_ids.message_model,
-                "system" | "developer" => &self.static_ids.message_system,
-                "tool" => &self.static_ids.message_tool,
-                r => return Err(format!("Unknown message role: {r}")),
-            };
-            if !effort_done && role != "system" && role != "developer" {
-                self.push_effort(&mut out, effort, counting)?;
-                effort_done = true;
-            }
-            let role_name = if role == "tool" {
-                if let Some(n) = str_of(m, "name") {
-                    Some(n)
-                } else if let Some(id) = str_of(m, "tool_call_id") {
-                    called.get(id).copied()
-                } else {
-                    None
-                }
-            } else if role == "assistant" {
-                str_of(m, "name")
-            } else {
-                None
-            };
-            if role_name.is_some_and(|n| n.len() > MAX_ROLE_NAME) {
-                return Err(format!("a message's name may have at most {MAX_ROLE_NAME} bytes"));
-            }
-            let assistant = role == "assistant";
-            let has_tools = truthy(m.get("tool_calls"));
-            let has_reasoning = truthy(m.get("reasoning_content")) || truthy(m.get("reasoning"));
-            if assistant && has_reasoning {
-                let rc = str_of(m, "reasoning_content").or_else(|| str_of(m, "reasoning")).unwrap_or("");
-                self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_thinking, rc, counting, salt)?;
-            }
-            match m.get("content") {
-                Some(Value::String(c)) => {
-                    if !c.is_empty() || !(assistant && (has_tools || has_reasoning)) {
-                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, c, counting, salt)?;
-                    }
-                }
-                Some(Value::Array(parts)) => {
-                    for p in parts {
-                        match p {
-                            Value::String(s) => self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, s, counting, salt)?,
-                            Value::Object(_) => {
-                                let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
-                                match ty {
-                                    "text" | "input_text" => {
-                                        let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                                        self.push_frame(&mut out, role_ids, role_name, &self.static_ids.content_text, t, counting, salt)?;
-                                    }
-                                    "image" | "input_image" | "image_url" => return Err("image input is not supported by this server yet".into()),
-                                    "audio" | "input_audio" | "audio_url" => return Err("Inkling 2 does not accept audio input".into()),
-                                    t => return Err(format!("Unsupported content part type: {t}")),
-                                }
-                            }
-                            _ => return Err("bad content part".into()),
-                        }
-                    }
-                }
-                // The template renders nothing for a missing / null content.
-                None | Some(Value::Null) => {}
-                Some(_) => return Err("content must be a string or an array".into()),
-            }
-            if assistant && has_tools {
-                for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
-                    let f = tc.get("function").ok_or("tool call without a function")?;
-                    let name = f.get("name").and_then(|n| n.as_str()).ok_or("tool call function name must be a string")?;
-                    let mut args = tool_args(f)?;
-                    // Jinja dictsort sorts argument names and preserves the order inside their values.
-                    args.sort_keys();
-                    let payload = format!("{{\"name\":{},\"args\":{}}}", Value::String(name.into()), Value::Object(args));
-                    self.cap.check(out.len(), 0, counting)?;
-                    out.extend_from_slice(&self.static_ids.message_model);
-                    if !name.is_empty() {
-                        self.dt(&mut out, name, counting, salt)?;
-                    }
-                    out.extend_from_slice(&self.static_ids.invoke_tool_json);
-                    self.dt(&mut out, &payload, counting, salt)?;
-                    out.extend_from_slice(&self.static_ids.end_message);
-                }
-            }
-            if assistant {
-                out.extend_from_slice(&self.static_ids.end_sampling);
-                for tc in m.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
-                    let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str());
-                    if let (Some(id), Some(name)) = (tc.get("id").and_then(|x| x.as_str()), name) {
-                        called.insert(id, name);
-                    }
-                }
-            }
-        }
-        if !effort_done {
-            self.push_effort(&mut out, effort, counting)?;
-        }
-        self.cap.check(out.len(), 0, counting)?;
-        Ok(out)
+        self.out.extend_from_slice(&self.chat.static_ids.invoke_tool_json);
+        self.chat.dt(&mut self.out, &payload, self.counting, self.salt)?;
+        self.out.extend_from_slice(&self.chat.static_ids.end_message);
+        Ok(())
+    }
+
+    fn push_end_sampling(&mut self) {
+        self.out.extend_from_slice(&self.chat.static_ids.end_sampling);
     }
 }
 
@@ -1195,6 +1208,36 @@ mod tests {
             assert_eq!(chat.seg_cache.as_ref().unwrap().hits(), hits);
             assert_eq!(chat.tools_cache.as_ref().unwrap().lock().unwrap().hits, hits);
         }
+    }
+
+    #[test]
+    fn cap_rejects_at_message_and_trailing_boundaries() {
+        let mut chat = toy().with_seg_cache(false);
+        let first = json!([{"role": "user", "content": "hello"}]);
+        let first_len = chat.render(&first, None, None).unwrap().len();
+
+        // Trailing Cap check rejects when output exceeds cap after the last frame, while exact fit succeeds.
+        chat.cap = Cap::new(&chat.tok, first_len);
+        assert_eq!(chat.render(&first, None, None).unwrap().len(), first_len);
+        chat.cap = Cap::new(&chat.tok, first_len - 1);
+        assert_eq!(chat.render(&first, None, None).unwrap_err(), crate::limits::TOO_LONG);
+
+        // Per-message before_message Cap check triggers before validating the next message's role.
+        let with_invalid_second = json!([
+            {"role": "user", "content": "hello"},
+            {"role": "alien", "content": "hi"}
+        ]);
+        chat.cap = Cap::new(&chat.tok, first_len - 1);
+        assert_eq!(chat.render(&with_invalid_second, None, None).unwrap_err(), crate::limits::TOO_LONG);
+        chat.cap = Cap::new(&chat.tok, first_len);
+        assert_eq!(chat.render(&with_invalid_second, None, None).unwrap_err(), "Unknown message role: alien");
+
+        // Pre-loop least estimate Cap check triggers before per-message role validation.
+        let many_invalid = Value::Array(vec![json!({"role": "alien", "content": "hi"}); 10]);
+        chat.cap = Cap::new(&chat.tok, 9);
+        assert_eq!(chat.render(&many_invalid, None, None).unwrap_err(), crate::limits::TOO_LONG);
+        chat.cap = Cap::new(&chat.tok, 10);
+        assert_eq!(chat.render(&many_invalid, None, None).unwrap_err(), "Unknown message role: alien");
     }
 
     #[test]
