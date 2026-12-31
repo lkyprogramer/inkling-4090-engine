@@ -127,19 +127,6 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
 // exact except where w * 2^-10 falls below 2^-14) to keep a 64-term f16 sum far from 65504; the 2^10 goes
 // into the f32 matrix scale. Q8_0 weights (q * d) are used as they are.
 #define G4H_FP4_SHIFT 1024.0f
-__device__ __forceinline__ void mma_f16h(unsigned (&d)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ void h_flush(float (&acc)[4], const unsigned (&h)[2]) {   // f16 C fragment -> f32 one
-    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
-    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
-    acc[0] += lo.x;
-    acc[1] += lo.y;
-    acc[2] += hi.x;
-    acc[3] += hi.y;
-}
 // The MMAs of NK k-steps (ks0 ..) of a stage of the v4 tile with f16 accumulation: a holds their A fragments,
 // b the stage's swizzled token rows (as G4Stage::b), same ldmatrix roles as gemm_mma4. NVFP4 runs the whole stage
 // (NK = 4); Q8_0 runs it as two halves (NK = 2, flushed every 32 k) to stay within 128 registers.
@@ -501,15 +488,6 @@ GEMM_MMA4_ENTRY(astral_gemm_nvfp4_mma4h32, 3, 2)   // K22-N2c (ASTRAL_F16ACC=fp4
 // Each gate / up output is computed exactly as in gemm_mma4 (same f16 dequantisation, m16n8k16 sequence
 // over K from a zero accumulator, final matrix scale), then SiTU and q8_store exactly as in inkling.cu.
 // grid = (n_ff / 64, n_items), 256 threads; n_ff % 64 == 0, K % 64 == 0.
-__device__ __forceinline__ void q8_store_g(float v, signed char* __restrict__ xq, float* __restrict__ xd, unsigned blk, unsigned lane,
-                                           __half* __restrict__ xh) {   // = q8_store in inkling.cu
-    if (xh) xh[blk * 32u + lane] = __float2half_rn(v);
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float d = a * (1.0f / 127.0f);
-    xq[blk * 32u + lane] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
-    if (lane == 0) xd[blk] = d;
-}
 __device__ __forceinline__ float situ_g(float g, float u, float beta, float lb) {   // = astral_ink_situ_q8
     const float a = beta * tanhf(g / beta) * (1.0f / (1.0f + expf(-g)));
     return a * (lb > 0.0f ? lb * tanhf(u / lb) : u);
@@ -615,7 +593,7 @@ __device__ __forceinline__ void situ_mma4_body(
     for (unsigned task = warp; task < count * 2u; task += 8u) {
         const unsigned j = task >> 1, b = task & 1u;
         const u64 p = min(yidx[start + j], y_rows - 1u);
-        q8_store_g(sv[j * G4S_LD + b * 32u + lane], oq + p * n_ff, od + p * (n_ff >> 5), (f0 >> 5) + b, lane, oh ? oh + p * n_ff : nullptr);
+        q8_store(sv[j * G4S_LD + b * 32u + lane], oq + p * n_ff, od + p * (n_ff >> 5), (f0 >> 5) + b, lane, oh ? oh + p * n_ff : nullptr);
     }
 }
 // K22-N2: the f32-accumulating (default) and f16-accumulating (ASTRAL_F16ACC=1) entries.

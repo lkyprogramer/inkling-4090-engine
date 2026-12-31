@@ -170,10 +170,6 @@ GEMM_MMA_ENTRY(astral_gemm_nvfp4_mma, 3)
 #define G2_ROWB 80   // padded smem row: 64 data bytes + 16 (conflict-free fragment reads)
 #define G2_AROWB_FP4 48   // NVFP4 A row: 32 packed bytes + 16
 
-__device__ __forceinline__ void cp_async16(void* smem, const void* g) {
-    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(g));
-}
 __device__ __forceinline__ void cp_async8(void* smem, const void* g) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(g));
@@ -182,8 +178,6 @@ __device__ __forceinline__ void cp_async4(void* smem, const void* g) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(s), "l"(g));
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 template <int WT>
 struct G2Stage {
@@ -351,12 +345,6 @@ GEMM_MMA2_ENTRY(astral_gemm_nvfp4_mma2, 3)
 //          value * 2^-8, so w = (nib * 2^14) * (scale * 2^8) is exact in f16.
 //   Q8_0:  int8 b as f16 = (1024 + (b + 128)) - 1152 exactly, times the f16 block scale (one
 //          f16 rounding, ~2^-11 relative: far below the int8-activation error it replaces).
-__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
 #define G3_STAGES 3
 #define G3_BROWH 72   // f16 activation smem row: 64 + 8 pad (conflict-free fragment reads)
 

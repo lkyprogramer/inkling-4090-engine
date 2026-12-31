@@ -9,10 +9,6 @@
 // per 16-byte unit, 2^(e - 128) from the exponent bits (the extra 2^-1 undoes the doubled
 // E2M1 table). Same parameters as GEMV_Q_ENTRY (aux = es, mat_aux = n * K / 32); mat_scale
 // is ignored (the scales are absolute).
-__device__ __forceinline__ float warp_sum_f(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
 __device__ __forceinline__ unsigned ld_stream_u8(const void* p) {
     unsigned short r;
     asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];\n" : "=h"(r) : "l"(p));
@@ -324,7 +320,7 @@ __device__ __forceinline__ void gemv_mx4_split(const u8* __restrict__ qs, const 
             }
         }
     }
-    acc = warp_sum_f(acc);
+    acc = warp_sum(acc);
     if constexpr (WR == 1u) {
         if (lane == 0 && n < N) y[(u64)s * N + n] = acc;
     } else {

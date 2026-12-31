@@ -9,7 +9,7 @@
 // position, or by position modulo `rows` for the sliding-window layers (`ring`).
 // Parameter lists are mirrored by the launchers in crates/kernels/src/dspark.rs.
 
-#include <cuda_fp16.h>
+#include "primitives.cuh"
 
 // Programmatic dependent launch (see inkling.cu): wait for the predecessor's results first.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -22,46 +22,8 @@
 #define PDL_WAIT() do {} while (0)
 #endif
 
-typedef unsigned long long u64;
-
 #define DSP_HD 128      // draft head dim
 #define DSP_MAXG 4      // query heads per KV head handled by astral_dsp_attn
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ float block_sum(float v) {
-    __shared__ float part[32];
-    __shared__ float total;
-    v = warp_sum(v);
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    __syncthreads();
-    if (lane == 0) part[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float t = lane < (blockDim.x >> 5) ? part[lane] : 0.0f;
-        t = warp_sum(t);
-        if (lane == 0) total = t;
-    }
-    __syncthreads();
-    return total;
-}
-
-// int8 quantisation of one 32-value block held one value per lane (as inkling.cu's q8_store).
-__device__ __forceinline__ void q8_store(float v, signed char* __restrict__ xq, float* __restrict__ xd, unsigned blk, unsigned lane,
-                                         __half* __restrict__ xh) {
-    if (xh) xh[blk * 32u + lane] = __float2half_rn(v);
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float d = a * (1.0f / 127.0f);
-    xq[blk * 32u + lane] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
-    if (lane == 0) xd[blk] = d;
-}
 
 // One block per row t: r = x + add (add optional), stored to res when given; y = rms_norm(r) * w
 // (y optional) and quantised into (xq, xd, xh) when xq is given.
@@ -701,26 +663,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_df2_topk_fin_s(const fl
     }
 }
 
-__device__ __forceinline__ float bf16f(unsigned short b) { return __uint_as_float((unsigned)b << 16); }
-
-// Philox4x32-10, first output word of counter (c0, c1, 0, 0) under key (k0, k1). The same
-// function as `philox` in inkling.cu (`astral_ink_sample`): the selector draws the target sampler's
-// Gumbel noise from it, so the two copies must stay identical.
-__device__ __forceinline__ unsigned df2_philox(unsigned c0, unsigned c1, unsigned k0, unsigned k1) {
-    unsigned c2 = 0, c3 = 0;
-#pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        const u64 a = (u64)0xD2511F53u * c0, b = (u64)0xCD9E8D57u * c2;
-        c0 = (unsigned)(b >> 32) ^ c1 ^ k0;
-        c1 = (unsigned)b;
-        c2 = (unsigned)(a >> 32) ^ c3 ^ k1;
-        c3 = (unsigned)a;
-        k0 += 0x9E3779B9u;
-        k1 += 0xBB67AE85u;
-    }
-    return c0;
-}
-
 // Candidate selector (one block of 16 warps, one candidate per warp): for step t = 1..n,
 // prev = token[t - 1] (token[0] is the anchor), score(c) = unary(c) +
 // sum_r succ[c][r] pred[prev][r] gate[t-1][r], capped cap * tanh(score / cap) when cap > 0
@@ -774,7 +716,7 @@ __device__ __forceinline__ void df2_select_walk(const int* __restrict__ cand_i, 
                 if (c1k) {
                     // The same draw as astral_ink_sample's for token c at this position.
                     const unsigned p = (unsigned)(start[0] + (int)t);
-                    const float v = fminf(((float)df2_philox(p, (unsigned)cand_i[(t - 1) * DF2_TOPK + w], prm[2], prm[3]) + 0.5f) * 2.3283064365386963e-10f, 0.99999994f);
+                    const float v = fminf(((float)philox(p, (unsigned)cand_i[(t - 1) * DF2_TOPK + w], prm[2], prm[3]) + 0.5f) * 2.3283064365386963e-10f, 0.99999994f);
                     gk[w] = -logf(-log1pf(-v));
                 }
             }
