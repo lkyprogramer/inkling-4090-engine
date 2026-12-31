@@ -1262,6 +1262,9 @@ struct Params<'a> {
     root: &'a Value,
 }
 
+const SCHEMA_MAX_DEPTH: usize = 64;
+const SCHEMA_MAX_NODES: usize = 1024;
+
 impl<'a> Params<'a> {
     fn of(name: &str, tools: &'a Value) -> Self {
         let root = tools.as_array().into_iter().flatten().find_map(|t| {
@@ -1271,7 +1274,9 @@ impl<'a> Params<'a> {
         let root = root.unwrap_or(&Value::Null);
         let (mut keys, mut declares, mut lost, mut seen) = (HashMap::new(), false, false, HashSet::new());
         let mut nodes = std::collections::VecDeque::from([root]);
+        let mut visited = 0usize;
         while let Some(node) = nodes.pop_front() {
+            visited += 1;
             if let Some(own) = node.get("properties").and_then(Value::as_object) {
                 declares = true;
                 for (k, v) in own {
@@ -1280,11 +1285,17 @@ impl<'a> Params<'a> {
             }
             if let Some(r) = node.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)) {
                 match local_ref(r, root) {
-                    Some(target) => nodes.push_back(target),
-                    None => lost = true,
+                    Some(target) if visited + nodes.len() < SCHEMA_MAX_NODES => nodes.push_back(target),
+                    _ => lost = true,
                 }
             }
-            nodes.extend(node.get("allOf").and_then(Value::as_array).into_iter().flatten());
+            if let Some(cs) = node.get("allOf").and_then(Value::as_array) {
+                let room = SCHEMA_MAX_NODES.saturating_sub(visited + nodes.len());
+                if cs.len() > room {
+                    lost = true;
+                }
+                nodes.extend(cs.iter().take(room));
+            }
         }
         Self { keys, open: !declares || lost, root }
     }
@@ -1295,8 +1306,19 @@ fn local_ref<'a>(r: &str, root: &'a Value) -> Option<&'a Value> {
     root.pointer(r.strip_prefix('#')?)
 }
 
-/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends.
-fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -> Option<String> {
+/// The detector's JSON-schema type of a parameter. Each reference is followed once (`seen`), so a schema that refers to itself ends,
+/// and traversal stops at [`SCHEMA_MAX_DEPTH`] / [`SCHEMA_MAX_NODES`] so pathological `$defs` graphs cannot overflow the stack.
+fn schema_type<'a>(s: &'a Value, root: &'a Value) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut budget = SCHEMA_MAX_NODES;
+    schema_type_bounded(s, root, &mut seen, 0, &mut budget)
+}
+
+fn schema_type_bounded<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>, depth: usize, budget: &mut usize) -> Option<String> {
+    if depth >= SCHEMA_MAX_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     let o = s.as_object()?;
     match o.get("type") {
         Some(Value::String(t)) => return Some(t.to_lowercase()),
@@ -1304,15 +1326,30 @@ fn schema_type<'a>(s: &'a Value, root: &'a Value, seen: &mut HashSet<&'a str>) -
         _ => {}
     }
     let target = o.get("$ref").and_then(Value::as_str).filter(|r| seen.insert(*r)).and_then(|r| local_ref(r, root));
-    if let Some(t) = target.and_then(|s| schema_type(s, root, seen)) {
+    if let Some(t) = target.and_then(|s| schema_type_bounded(s, root, seen, depth + 1, budget)) {
         return Some(t);
     }
-    if let Some(t) = o.get("allOf").and_then(Value::as_array).and_then(|cs| cs.iter().find_map(|c| schema_type(c, root, seen))) {
-        return Some(t);
+    if let Some(cs) = o.get("allOf").and_then(Value::as_array) {
+        for c in cs {
+            if *budget == 0 {
+                return None;
+            }
+            if let Some(t) = schema_type_bounded(c, root, seen, depth + 1, budget) {
+                return Some(t);
+            }
+        }
     }
     for k in ["anyOf", "oneOf"] {
         if let Some(Value::Array(cs)) = o.get(k) {
-            return cs.iter().filter_map(|c| schema_type(c, root, seen)).find(|t| t != "null");
+            for c in cs {
+                if *budget == 0 {
+                    return None;
+                }
+                if let Some(t) = schema_type_bounded(c, root, seen, depth + 1, budget).filter(|t| t != "null") {
+                    return Some(t);
+                }
+            }
+            return None;
         }
     }
     if o.contains_key("properties") {
@@ -1373,13 +1410,13 @@ fn bare_words(raw: &str) -> Option<Value> {
 
 /// The detector's `_decode_value`: the raw text, or its JSON value when that has the schema's type.
 fn decode_value(raw: &str, schema: Option<&Value>, root: &Value) -> Value {
-    let kind = schema.and_then(|s| schema_type(s, root, &mut HashSet::new()));
+    let kind = schema.and_then(|s| schema_type(s, root));
     if kind.as_deref() == Some("string") {
         return json!(raw);
     }
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         let items = schema.and_then(|s| s.get("items")).filter(|_| kind.as_deref() == Some("array"));
-        let strings = items.and_then(|s| schema_type(s, root, &mut HashSet::new())).as_deref() == Some("string");
+        let strings = items.and_then(|s| schema_type(s, root)).as_deref() == Some("string");
         return strings.then(|| bare_words(raw)).flatten().unwrap_or_else(|| json!(raw));
     };
     let ok = match kind.as_deref() {
@@ -1847,6 +1884,76 @@ mod tests {
         // A reference to another document: its parameters are unknown, so none is refused, and the known ones keep their types.
         let root = json!({"properties": {"s": {"type": "string"}}, "allOf": [{"$ref": "https://example.com/args.json"}]});
         assert_eq!(call(root, &(p("s", "1") + &p("t", "1"))), Some(json!({"s": "1", "t": 1})));
+    }
+
+    #[test]
+    fn deep_ref_chain_does_not_overflow_stack_and_bounds_params_walk() {
+        // A flat `$defs` chain of 20,000 `$ref` entries stays shallow in JSON depth, so it passes `serde_json`'s nesting cap.
+        // Running on a 2 MiB `astral-http` worker thread must complete safely and fall back to generic JSON decoding.
+        let mut defs = Map::with_capacity(20_001);
+        for i in 0..20_000 {
+            defs.insert(i.to_string(), json!({"$ref": format!("#/$defs/{}", i + 1)}));
+        }
+        defs.insert("20000".into(), json!({"type": "string"}));
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "$defs": Value::Object(defs),
+                    "properties": {"x": {"$ref": "#/$defs/0"}}
+                }
+            }
+        }]);
+        let raw = "\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n";
+        let handle = std::thread::Builder::new().name("astral-http".into()).stack_size(2 * 1024 * 1024).spawn(move || parse_call(raw, &tools)).unwrap();
+        let (name, args) = handle.join().unwrap().expect("parse_call should succeed with fallback decoding");
+        assert_eq!(name, "f");
+        assert_eq!(args.get("x"), Some(&json!(1)));
+
+        // Shallow `$ref` chains within `SCHEMA_MAX_DEPTH` still resolve their declared type.
+        let mut shallow_defs = Map::new();
+        for i in 0..10 {
+            shallow_defs.insert(i.to_string(), json!({"$ref": format!("#/$defs/{}", i + 1)}));
+        }
+        shallow_defs.insert("10".into(), json!({"type": "string"}));
+        let shallow_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "$defs": Value::Object(shallow_defs),
+                    "properties": {"x": {"$ref": "#/$defs/0"}}
+                }
+            }
+        }]);
+        let (_, shallow_args) = parse_call(raw, &shallow_tools).unwrap();
+        assert_eq!(shallow_args.get("x"), Some(&json!("1")));
+
+        // `Params::of` caps `$ref`/`allOf` expansion at `SCHEMA_MAX_NODES` and marks the schema open (`lost = true`).
+        let mut wide_defs = Map::with_capacity(SCHEMA_MAX_NODES + 20);
+        for i in 0..SCHEMA_MAX_NODES + 10 {
+            wide_defs.insert(i.to_string(), json!({"$ref": format!("#/$defs/{}", i + 1)}));
+        }
+        wide_defs.insert((SCHEMA_MAX_NODES + 10).to_string(), json!({"properties": {"deep": {"type": "string"}}}));
+        let wide_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "$defs": Value::Object(wide_defs),
+                    "properties": {"known": {"type": "string"}},
+                    "$ref": "#/$defs/0"
+                }
+            }
+        }]);
+        let params = Params::of("f", &wide_tools);
+        assert!(params.open, "hitting SCHEMA_MAX_NODES in Params::of must mark schema open");
+        let (_, wide_args) = parse_call("\n<function=f>\n<parameter=known>\n1\n</parameter>\n<parameter=deep>\n2\n</parameter>\n</function>\n", &wide_tools).unwrap();
+        assert_eq!(Value::Object(wide_args), json!({"known": "1", "deep": 2}));
     }
 
     #[test]
