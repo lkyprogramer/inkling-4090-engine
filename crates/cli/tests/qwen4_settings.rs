@@ -175,3 +175,22 @@ fn startup_creates_the_same_bytes_once_even_if_tokenizer_then_fails() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn settings_subcommand_prints_resolved_preset_header_comment() {
+    let run = |preset: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_astral")).env_clear().args(["settings", preset]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+
+    let latest = run("qwen4-rtx4090");
+    let mut lines = latest.lines();
+    assert_eq!(lines.next(), Some("# preset qwen4-rtx4090@3 (120 values, --ctx 206848 --tmax 4096)"));
+    let kv: Vec<&str> = lines.filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(kv.len(), 120);
+    assert!(kv.iter().all(|l| l.contains('=')), "all non-comment lines must be NAME=value");
+
+    let v1 = run("qwen4-rtx4090@1");
+    assert_eq!(v1.lines().next(), Some("# preset qwen4-rtx4090@1 (114 values, --ctx 206848 --tmax 4096)"));
+}

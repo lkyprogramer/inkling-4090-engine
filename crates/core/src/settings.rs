@@ -838,6 +838,41 @@ mod tests {
         }
     }
 
+    /// Onboarding docs and the RTX 4090 launcher stay synchronized with the newest preset.
+    #[test]
+    fn onboarding_docs_and_launcher_match_latest_preset() {
+        let latest = PRESETS.last().unwrap();
+        let latest_id = latest.to_string();
+        let latest_count = latest.values.len().to_string();
+        let kvpool_raw = latest.values.iter().find(|(k, _)| *k == "ASTRAL_Q4_KVPOOL").unwrap().1;
+        let kvpool_commas = kvpool_raw.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",");
+        let kvpool_mib = format!("{kvpool_commas} MiB");
+
+        let docs = [
+            ("README.md", include_str!("../../../README.md")),
+            ("README.zh-CN.md", include_str!("../../../README.zh-CN.md")),
+            ("docs/getting_started/quickstart.md", include_str!("../../../docs/getting_started/quickstart.md")),
+            ("docs/getting_started/quickstart.zh-CN.md", include_str!("../../../docs/getting_started/quickstart.zh-CN.md")),
+            ("examples/qwen4_rtx4090_serve.sh", include_str!("../../../examples/qwen4_rtx4090_serve.sh")),
+        ];
+
+        for (path, text) in docs {
+            assert!(text.contains(&latest_id), "{path} must reference latest preset {latest_id}");
+            assert!(text.contains(&kvpool_mib), "{path} must reference latest KV pool {kvpool_mib}");
+            assert!(text.contains(&latest_count), "{path} must reference latest preset setting count {latest_count}");
+        }
+
+        for (path, text) in [("README.md", docs[0].1), ("README.zh-CN.md", docs[1].1)] {
+            let settings_line = text.lines().find(|l| l.contains("astral settings qwen4-rtx4090")).unwrap_or_else(|| panic!("{path} missing astral settings example"));
+            assert!(settings_line.contains(&latest_count), "{path} astral settings line must mention {latest_count}: {settings_line}");
+            assert!(settings_line.contains(&latest_id), "{path} astral settings line must mention {latest_id}: {settings_line}");
+        }
+
+        let launcher = docs[4].1;
+        assert!(launcher.contains("PRESET=${PRESET:-qwen4-rtx4090}"), "launcher must default PRESET to unversioned qwen4-rtx4090");
+        assert!(launcher.contains("--preset \"$PRESET\""), "launcher must forward PRESET to astral serve-qwen4");
+    }
+
     /// A published version's values are what was measured: change them in a new version.
     #[test]
     fn published_presets_do_not_change() {

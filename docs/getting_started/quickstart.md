@@ -17,7 +17,7 @@ ASTRAL_CUDA_ARCHS=89 cargo build --release
 
 ### 2. Start the server
 
-For the measured production RTX 4090 configuration (`--preset qwen4-rtx4090@1`: `206,848`-token context, `5,120 MiB` CUDA VMM block pool across `4` active sessions, 6-bit dense & DFlash2 draft, `IQ3_S` routed experts, `FP8` K/V, zero-snapshot `Lazy` merged verify, `30,720 MiB` pinned host tier, and `/v1/responses`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh):
+For the default production RTX 4090 configuration (`--preset qwen4-rtx4090`, which resolves to `qwen4-rtx4090@3`: `120` locked settings, `206,848`-token context, `5,840 MiB` CUDA VMM block pool across `4` active sessions, 6-bit dense & DFlash2 draft, `IQ3_S` routed experts, `FP8` K/V, zero-snapshot `Lazy` merged verify, `30,720 MiB` pinned host tier, and `/v1/responses`), use [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh). Note that `qwen4-rtx4090@3` enables `ASTRAL_Q4_IDX_K16=1` so the attention index scores keys rounded to `f16` (outputs may differ from `@2`/`@1`); set `PRESET=qwen4-rtx4090@1` to reproduce the historical `@1` benchmark baseline (or `PRESET=qwen4-rtx4090@2` for bit-identical `@2`):
 
 Start immediately with only `MODELS` set (when `DRAFT_VOCAB` is unset, the script falls back to `ASTRAL_Q4_HEAD=nvfp4`):
 
@@ -34,7 +34,7 @@ MODELS=/path/to/models DRAFT_VOCAB="$PWD/ids.txt" ./examples/qwen4_rtx4090_serve
 
 The script expects `$MODELS` to contain `qwen4-nvfp4/`, `qwen4-dflash2/`, `qwen4-gsq-rco/`, and `swift-attn/` (see the header comments in [`examples/qwen4_rtx4090_serve.sh`](../../examples/qwen4_rtx4090_serve.sh), the [RTX 4090 benchmarks](../benchmarks/qwen4_35b_a3b_rtx4090.md), and the [RTX 4090 architecture report](../design/rtx4090-architecture-and-systems-report.md)). Any trailing flags (such as `--host`, `--port`, or `--name`) are forwarded to `astral serve-qwen4`.
 
-Or invoke the locked preset directly:
+Or invoke the locked preset directly (unversioned `qwen4-rtx4090` resolves to `qwen4-rtx4090@3` with `120` settings and a `5,840 MiB` KV pool; pass `--preset qwen4-rtx4090@1` to pin the historical benchmark baseline):
 
 ```bash
 ASTRAL_Q4_EXPERTS_GGUF=/path/to/qwen4-gsq-rco/model.gguf \
