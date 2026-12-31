@@ -157,21 +157,6 @@ extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep(const floa
 // After the block's 8 rows and the context's: a float2 per block row, how its draft is drawn (df2_select_walk).
 struct DrRow { u64 base; int pos; unsigned b0; };
 
-// astral_dsp_head_prep with a position per row; with to_cache dst is the ring's offset in the row's conversation's state.
-extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep_l(const float* __restrict__ src, unsigned src_stride, u64 dst, unsigned dst_stride,
-                                                                        const float* __restrict__ w, unsigned rope, const DrRow* __restrict__ tab,
-                                                                        unsigned to_cache, unsigned rows, float theta, float eps) { PDL_WAIT();
-    const unsigned t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
-    const DrRow r = tab[t];
-    if (r.base == 0) return;
-    float x1, x2;
-    head_prep_row(src + (u64)t * src_stride + h * DSP_HD, w, rope, r.pos, theta, eps, &x1, &x2);
-    const u64 row = to_cache ? (u64)((unsigned)max(r.pos, 0) % rows) : (u64)t;
-    float* d = reinterpret_cast<float*>(to_cache ? r.base + dst : dst) + row * dst_stride + h * DSP_HD;
-    d[i] = x1;
-    d[i + 64] = x2;
-}
-
 // Block attention of the draft: query t (of nblk) of KV head kh, for its `g` query heads, over
 // keys [lo, L) where L = pos_p[pos_idx] + nblk (the block's end, at most capacity) and
 // lo = L - window (0 = all); key j is cache row j, or j % rows when ring (f16 when half). The
@@ -504,7 +489,7 @@ extern "C" __global__ void __launch_bounds__(1024) astral_df2_conv_rms_l(const f
     }
 }
 
-// ASTRAL_Q4_DRAFT_FUSE=1: the astral_dsp_head_prep_l launches of a layer in one: src rows of [heads queries][kv_heads keys][kv_heads values], the
+// ASTRAL_Q4_DRAFT_FUSE=1: a layer's Q/K/V head preparations in one launch: src rows of [heads queries][kv_heads keys][kv_heads values], the
 // queries normalised and turned in place (none with heads 0), the keys (normalised, turned) and the values to their rings, given by their offsets
 // in the row's conversation's state. Grid (rows, heads + 2 kv_heads), block 64.
 extern "C" __global__ void __launch_bounds__(64) astral_dsp_head_prep3_l(float* src, unsigned src_stride, u64 kc, u64 vc, const float* __restrict__ qw,

@@ -74,53 +74,13 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_argmax_fin(const uns
     if (threadIdx.x == 0) out[r] = bv == -INFINITY ? 0 : (int)bi;
 }
 
-// Q4-21 (ASTRAL_Q4_GPU_SAMPLE): a sampled row's candidates, so that the host reads a few hundred values, not the vocabulary.
-// One block per row r (rows stride apart, R = gridDim.x rows; a row with spans[r] < 0 is skipped): out[2r] = the bits of the
-// row's largest finite logit m (-inf when none), out[2r + 1] = how many finite logits lie in [m - spans[r], m] (it can pass C);
-// the first min(count, C) of them as {index, logit bits} pairs at out + 2R + 2Cr, in no fixed order (the host orders them).
-// The host computes lo = m - span in f32 as here, so a row read whole gives the same set.
-extern "C" __global__ void __launch_bounds__(1024) astral_q4_sample_cand(const float* __restrict__ x, unsigned n, unsigned stride, const float* __restrict__ spans,
-                                                                       unsigned C, unsigned* __restrict__ out) { PDL_WAIT();
-    __shared__ float sv[32];
-    __shared__ unsigned cnt;
-    const unsigned r = blockIdx.x, R = gridDim.x;
-    const float span = spans[r];
-    if (!(span >= 0.0f)) return;
-    const float* l = x + (u64)r * stride;
-    unsigned* body = out + 2u * R + 2u * (u64)C * r;
-    float m = -INFINITY;
-    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = l[i];
-        if (isfinite(v)) m = fmaxf(m, v);
-    }
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const unsigned w = threadIdx.x >> 5, lane = threadIdx.x & 31u, nw = blockDim.x >> 5;
-    if (lane == 0) sv[w] = m;
-    if (threadIdx.x == 0) cnt = 0u;
-    __syncthreads();
-    m = lane < nw ? sv[lane] : -INFINITY;
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if (m != -INFINITY) {
-        const float lo = m - span;
-        for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = l[i];
-            if (isfinite(v) && v >= lo) {
-                const unsigned k = atomicAdd(&cnt, 1u);
-                if (k < C) { body[2u * k] = i; body[2u * k + 1u] = __float_as_uint(v); }
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) { out[2u * r] = __float_as_uint(m); out[2u * r + 1u] = cnt; }
-}
-
-// S4-a (opt-in ASTRAL_Q4_SAMPLE_SEL=1): what astral_q4_sample_cand and the host's top_k bisection in Session::cand_rows give,
-// in one host round trip. Grid (B, R), 256 threads: block b of row r reads chunk b (of ceil(n / B)) of row r. One span and one
+// S4-a (opt-in ASTRAL_Q4_SAMPLE_SEL=1): candidate selection (span filtering and top_k narrowing) in one host round trip.
+// Grid (B, R), 256 threads: block b of row r reads chunk b (of ceil(n / B)) of row r. One span and one
 // k for every row. Scratch sel (u32): pmax[R][B] (partial maxima), pcnt[R][B] (finite logits >= lo = m - span), pcnt2[R][B]
 // (finite logits >= the row's threshold), hist[R][4][256] (radix histograms of the ordered keys of the finite logits >= lo,
 // a byte per pass from the top) and st[R][4][4] (st[r][j - 1] = {key prefix of j bytes, rank left} after selection j;
 // st[r][3] = {m bits, threshold bits, more than C}). A row with more than C logits in its span and 0 < k <= C keeps every
-// finite logit >= its k-th largest (they lie in the span); other rows keep the span (lo, as astral_q4_sample_cand). The host
+// finite logit >= its k-th largest (they lie in the span); other rows keep the span (lo = m - span). The host
 // orders candidates by (logit, index) and keeps top_k, so this gives the bisection's distribution: both sets hold every
 // logit at or above the k-th largest. out: R heads {m bits (-inf when none), count (~0 when more than C: the host reads the
 // row whole), offset}, then the rows' {index, logit bits} pairs in row order from out + 3R, unordered within a row.

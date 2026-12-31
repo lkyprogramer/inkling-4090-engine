@@ -189,8 +189,8 @@ pub(super) fn q4_rows_draft_tc_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResul
 /// `ASTRAL_Q4_DRAFT_FUSE=1`: the convolution with the residual and norm after it, and a layer's head preparations, in one launch each against the
 /// separate ones, bit for bit, at the deployed shape: rows of one and of two conversations, context rows with some missing.
 pub(super) fn q4_rows_draft_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Result<()> {
-    use astral_kernels::dspark::DsparkOps;
-    use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, PrepTo, StateOff};
+    use astral_kernels::dspark::{DevIndex, DsparkOps, HeadDst, KvRef};
+    use astral_kernels::qwen4_rows::{draft_table, DraftRow, DraftRows, DraftShape, StateOff};
     let reg = KernelRegistry::load(ctx)?;
     let (ops, dsp, stream) = (DraftRows::new(&reg)?, DsparkOps::new(&reg)?, Stream::new(ctx)?);
     let mut rng = Rng::new(0xDF5E);
@@ -237,36 +237,44 @@ pub(super) fn q4_rows_draft_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseRes
         for (part, heads) in [("block", a.heads), ("context", 0)] {
             let (stride, kq) = ((heads as usize * 128 + 2 * kvw) as u32, u64::from(heads) * 512);
             let is_feed = heads == 0;
+            let rows = if is_feed { &feed } else { &block };
+            let pos_buf = DeviceBuffer::from_slice(ctx, &rows.iter().map(|r| r.pos as i32).collect::<Vec<_>>())?;
             let base = st[0].device_ptr();
             let (kc, vc) = (StateOff::of(&st[0].view(0, n)?, base)?, StateOff::of(&st[0].view(n, n)?, base)?);
-            let (mut got, mut us) = (Vec::new(), Vec::new());
+            let (mut got, mut us) = (Vec::new(), 0.0f64);
             for fuse in [false, true] {
                 for s in &mut st {
                     s.zero_async(&stream)?;
                 }
-                let s = DeviceBuffer::from_slice(ctx, &src)?;
-                let once = || {
-                    if fuse {
-                        return ops.head_prep3(&stream, s.device_ptr(), stride, (kc, vc), (&qn, &kn), &tab, is_feed, 8, a, theta, eps);
+                let mut s = DeviceBuffer::from_slice(ctx, &src)?;
+                if fuse {
+                    let once = || ops.head_prep3(&stream, s.device_ptr(), stride, (kc, vc), (&qn, &kn), &tab, is_feed, 8, a, theta, eps);
+                    once()?;
+                    stream.synchronize()?;
+                    got.push((bits(&s)?, bits(&st[0])?, bits(&st[1])?));
+                    us = us_each(&stream, once)?;
+                } else {
+                    let sptr = s.device_ptr();
+                    for (r, dr) in rows.iter().enumerate() {
+                        if dr.base == 0 {
+                            continue;
+                        }
+                        let rptr = sptr + (r * stride as usize * 4) as u64;
+                        let p = DevIndex::of(&pos_buf, r as u32)?;
+                        if heads > 0 {
+                            let mut rv = s.view_mut(r * stride as usize, stride as usize)?;
+                            dsp.head_prep(&stream, rptr, stride, HeadDst::Rows { buf: &mut rv, stride }, Some(&qn), true, p, 1, heads, theta, eps)?;
+                        }
+                        let kv = |off_bytes: u64| KvRef { ptr: dr.base + off_bytes, bytes: n * 4, rows: a.ring, stride: kvw as u32, ring: true, half: false };
+                        dsp.head_prep(&stream, rptr + kq, stride, HeadDst::Cache(kv(0)), Some(&kn), true, p, 1, a.kv_heads, theta, eps)?;
+                        dsp.head_prep(&stream, rptr + kq + 4 * kvw as u64, stride, HeadDst::Cache(kv((n * 4) as u64)), None, false, p, 1, a.kv_heads, theta, eps)?;
                     }
-                    if heads > 0 {
-                        ops.head_prep(&stream, s.device_ptr(), stride, PrepTo::Rows(s.device_ptr()), Some(&qn), true, &tab, false, 8, heads, theta, eps)?;
-                    }
-                    ops.head_prep(&stream, s.device_ptr() + kq, stride, PrepTo::Ring(kc, a.ring), Some(&kn), true, &tab, is_feed, 8, 2, theta, eps)?;
-                    ops.head_prep(&stream, s.device_ptr() + kq + 4 * kvw as u64, stride, PrepTo::Ring(vc, a.ring), None, false, &tab, is_feed, 8, 2, theta, eps)
-                };
-                once()?;
-                stream.synchronize()?;
-                got.push((bits(&s)?, bits(&st[0])?, bits(&st[1])?));
-                us.push(us_each(&stream, once)?);
+                    stream.synchronize()?;
+                    got.push((bits(&s)?, bits(&st[0])?, bits(&st[1])?));
+                }
             }
             let some = got[0].1.iter().filter(|v| **v != 0).count() > 1000;
-            out.push(exact(
-                "astral_dsp_head_prep3_l",
-                format!("{case}, {part} rows: the bits of the separate launches"),
-                got[0] == got[1] && some,
-                Some(format!("{:.2} us vs {:.2} us", us[1], us[0])),
-            ));
+            out.push(exact("astral_dsp_head_prep3_l", format!("{case}, {part} rows: the bits of DsparkOps::head_prep"), got[0] == got[1] && some, Some(format!("{us:.2} us"))));
         }
     }
     // Few distinct values (ties go to the lower id), then rows with fewer than 16 values, then distinct ones.
@@ -320,9 +328,11 @@ pub(super) fn q4_rows_gdn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResul
     let states: Vec<Vec<f32>> = (0..3).map(|_| rng.vec_f32(3 * w + vh * 128 * 128, 0.3)).collect();
     // (rows, first kept row, kept rows) of each conversation
     let cases: [&[(u32, u32, u32)]; 8] = [&[(1, 0, 0)], &[(1, 0, 1)], &[(4, 0, 2)], &[(5, 0, 5)], &[(8, 0, 8)], &[(8, 2, 3)], &[(3, 0, 4), (4, 5, 2), (1, 7, 1)], &[(0, 0, 3), (2, 3, 1)]];
+    let mut tmp_state = DeviceBuffer::<f32>::zeroed(ctx, 3 * w)?;
     for c in cases {
         let rows: u32 = c.iter().map(|s| s.0).sum();
         let mut res = Vec::new();
+        let mut us = 0.0f64;
         for fuse in [false, true] {
             let mut st = states.iter().map(|s| DeviceBuffer::from_slice(ctx, s)).collect::<Result<Vec<_>>>()?;
             let segs: Vec<Seg> = c.iter().zip(&st).map(|(&(n, k0, k), b)| Seg { base: b.device_ptr(), pos: 100, n, k0, k }).collect();
@@ -331,54 +341,54 @@ pub(super) fn q4_rows_gdn_fuse_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResul
             let (tail, ssm) = (StateOff::of(&st[0].view(0, 3 * w)?, base)?, StateOff::of(&st[0].view(3 * w, vh * 128 * 128)?, base)?);
             let z = |n: usize| DeviceBuffer::<f32>::zeroed(ctx, ROWS_MAX * n);
             let (mut qkv, mut beta, mut g, mut core) = (z(w)?, z(vh)?, z(vh)?, z(vh * 128)?);
-            let mut once = || -> Result<()> {
-                let kept = if fuse {
-                    let x = GdnPrep { conv: &conv, ab: &ab, neg_a: &neg_a, dt_bias: &dt_bias };
+            let old = GdnRows { qkv: &old_qkv, beta: &old_beta, g: &old_g };
+            if fuse {
+                let x = GdnPrep { conv: &conv, ab: &ab, neg_a: &neg_a, dt_bias: &dt_bias };
+                ops.gdn_conv_prep(&stream, sh, &src, &prev, row, &x, (&mut qkv, &mut beta, &mut g), &tab, tail, rows)?;
+                ops.gdn_recur(&stream, &GdnRows { qkv: &qkv, beta: &beta, g: &g }, &old, w, &tab, ssm, &mut core, 16, 32, rows, segs.len() as u32, Some((&prev, row, tail)))?;
+                stream.synchronize()?;
+                let mut bits: Vec<Vec<u32>> = Vec::new();
+                for b in [&qkv, &beta, &g, &core].into_iter().chain(&st) {
+                    bits.push(b.to_vec()?.iter().map(|v| v.to_bits()).collect());
+                }
+                us = us_each(&stream, || {
                     ops.gdn_conv_prep(&stream, sh, &src, &prev, row, &x, (&mut qkv, &mut beta, &mut g), &tab, tail, rows)?;
-                    Some((&prev, row, tail))
-                } else {
-                    ops.conv_silu(&stream, &src, &prev, row, &mut qkv, &tab, tail, &conv, w as u32, rows)?;
-                    ops.conv_state(&stream, &prev, row, &tab, tail, w as u32, segs.len() as u32)?;
-                    let (a, b) = (ab.view(0, ab.len())?, ab.view(vh, ab.len() - vh)?);
-                    qw.gdn_prep(&stream, sh, &mut qkv, &b, &a, 2 * vh, &neg_a, &dt_bias, &mut beta, &mut g, rows)?;
-                    None
-                };
-                let old = GdnRows { qkv: &old_qkv, beta: &old_beta, g: &old_g };
-                ops.gdn_recur(&stream, &GdnRows { qkv: &qkv, beta: &beta, g: &g }, &old, w, &tab, ssm, &mut core, 16, 32, rows, segs.len() as u32, kept)
-            };
-            once()?;
-            stream.synchronize()?;
-            let mut bits: Vec<Vec<u32>> = Vec::new();
-            for b in [&qkv, &beta, &g, &core].into_iter().chain(&st) {
-                bits.push(b.to_vec()?.iter().map(|v| v.to_bits()).collect());
+                    ops.gdn_recur(&stream, &GdnRows { qkv: &qkv, beta: &beta, g: &g }, &old, w, &tab, ssm, &mut core, 16, 32, rows, segs.len() as u32, Some((&prev, row, tail)))
+                })?;
+                res.push(bits);
+            } else {
+                ops.conv_state(&stream, &prev, row, &tab, tail, w as u32, segs.len() as u32)?;
+                let mut r0 = 0usize;
+                for (i, &(n, _, _)) in c.iter().enumerate() {
+                    let n_us = n as usize;
+                    if n_us > 0 {
+                        tmp_state.copy_range_from_async(0, &st[i], 0, 3 * w, &stream)?;
+                        let sv = src.view(r0 * row, n_us * row)?;
+                        let mut qv = qkv.view_mut(r0 * w, n_us * w)?;
+                        qw.conv_silu(&stream, &sv, row, &mut qv, n, &mut tmp_state, &conv, w as u32)?;
+                        r0 += n_us;
+                    }
+                }
+                let (a, b) = (ab.view(0, ab.len())?, ab.view(vh, ab.len() - vh)?);
+                qw.gdn_prep(&stream, sh, &mut qkv, &b, &a, 2 * vh, &neg_a, &dt_bias, &mut beta, &mut g, rows)?;
+                ops.gdn_recur(&stream, &GdnRows { qkv: &qkv, beta: &beta, g: &g }, &old, w, &tab, ssm, &mut core, 16, 32, rows, segs.len() as u32, None)?;
+                stream.synchronize()?;
+                let mut bits: Vec<Vec<u32>> = Vec::new();
+                for b in [&qkv, &beta, &g, &core].into_iter().chain(&st) {
+                    bits.push(b.to_vec()?.iter().map(|v| v.to_bits()).collect());
+                }
+                res.push(bits);
             }
-            let mut again = || -> Result<()> {
-                let kept = if fuse {
-                    let x = GdnPrep { conv: &conv, ab: &ab, neg_a: &neg_a, dt_bias: &dt_bias };
-                    ops.gdn_conv_prep(&stream, sh, &src, &prev, row, &x, (&mut qkv, &mut beta, &mut g), &tab, tail, rows)?;
-                    Some((&prev, row, tail))
-                } else {
-                    ops.conv_silu(&stream, &src, &prev, row, &mut qkv, &tab, tail, &conv, w as u32, rows)?;
-                    ops.conv_state(&stream, &prev, row, &tab, tail, w as u32, segs.len() as u32)?;
-                    let (a, b) = (ab.view(0, ab.len())?, ab.view(vh, ab.len() - vh)?);
-                    qw.gdn_prep(&stream, sh, &mut qkv, &b, &a, 2 * vh, &neg_a, &dt_bias, &mut beta, &mut g, rows)?;
-                    None
-                };
-                let old = GdnRows { qkv: &old_qkv, beta: &old_beta, g: &old_g };
-                ops.gdn_recur(&stream, &GdnRows { qkv: &qkv, beta: &beta, g: &g }, &old, w, &tab, ssm, &mut core, 16, 32, rows, segs.len() as u32, kept)
-            };
-            let us = us_each(&stream, &mut again)?;
             st.clear();
-            res.push((bits, us));
         }
-        let finite = res[0].0.iter().flatten().all(|b| f32::from_bits(*b).is_finite());
+        let finite = res[0].iter().flatten().all(|b| f32::from_bits(*b).is_finite());
         // values that differ in qkv, beta, g, the output and the states
-        let differ: Vec<usize> = res[0].0.iter().zip(&res[1].0).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).collect();
+        let differ: Vec<usize> = res[0].iter().zip(&res[1]).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p != q).count()).collect();
         out.push(exact(
             "astral_q4_gdn_conv_prep_l",
-            format!("conversations (rows, first kept, kept) {c:?}: vs four launches, equal"),
+            format!("conversations (rows, first kept, kept) {c:?}: vs single-conversation reference, equal"),
             differ.iter().all(|n| *n == 0) && finite,
-            Some(format!("{:.2} us vs {:.2} us, differ {differ:?}, finite {finite}", res[1].1, res[0].1)),
+            Some(format!("{us:.2} us, differ {differ:?}, finite {finite}")),
         ));
     }
     Ok(())

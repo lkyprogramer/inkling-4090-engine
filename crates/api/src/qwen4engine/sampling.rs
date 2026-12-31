@@ -213,7 +213,7 @@ fn sift_down(heap: &mut [(u32, f32)], mut pos: usize) {
 }
 
 /// A row's candidates read on the host into `out`: its largest finite logit and every finite `(index, logit)` within `span` of it
-/// (the bound computed in f32 as in `astral_q4_sample_cand`). When `0 < top_k <= SAMPLE_CAP`, maintains a bounded top-`k` set in a
+/// (the bound computed in f32 as in `astral_q4_sel_*`). When `0 < top_k <= SAMPLE_CAP`, maintains a bounded top-`k` set in a
 /// single pass so the host fallback avoids scanning twice or growing `out` past `top_k`.
 pub(super) fn host_cands_into(l: &[f32], span: f32, top_k: usize, out: &mut Vec<(u32, f32)>) -> f32 {
     out.clear();
@@ -264,7 +264,7 @@ pub(super) fn host_cands_into(l: &[f32], span: f32, top_k: usize, out: &mut Vec<
 }
 
 /// A row's candidates read on the host: its largest finite logit and every finite (index, logit) within `span` of it, the same
-/// set as `astral_q4_sample_cand` (the bound computed in f32 as there).
+/// set as `astral_q4_sel_*` (the bound computed in f32 as there).
 #[cfg(test)]
 pub(super) fn host_cands(l: &[f32], span: f32) -> (f32, Vec<(u32, f32)>) {
     let mut c = Vec::new();
