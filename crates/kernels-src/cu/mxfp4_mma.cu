@@ -27,7 +27,7 @@
 // launcher can pick the best per GPU. ncu on v2.2 showed ~60% of stalls waiting on global
 // loads with ~4 active warps per scheduler, so more bytes in flight is the lever.
 
-#include <cuda_fp16.h>
+#include "primitives.cuh"
 
 // Programmatic dependent launch: on Hopper every kernel may be launched before its predecessor
 // finishes (overlapping launch latency); griddepcontrol.wait blocks until the predecessor's
@@ -41,11 +41,6 @@
 #else
 #define PDL_WAIT() do {} while (0)
 #endif
-
-typedef unsigned long long u64;
-typedef unsigned char u8;
-typedef unsigned short u16;
-
 
 __device__ __forceinline__ unsigned lo_pair(unsigned v) {  // v = byte0 | byte1 << 16
     return ((v & 0x00080008u) << 12) | ((v & 0x00070007u) << 9);
@@ -118,14 +113,6 @@ __device__ __forceinline__ void store_tile(float* __restrict__ y, const float (&
         else { *o1 = acc[1]; o1[8] = acc[3]; }
     }
 }
-
-__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
-    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N_PENDING>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N_PENDING)); }
 
 // f32 activations, converted to f16 while staging (synchronous staging).
 template <int WARPS, int UNROLL, int TILE_K>

@@ -11,7 +11,7 @@
 // weights arrive with the model's 1 + w already applied. Parameter lists are mirrored by
 // crates/kernels/src/qwen4.rs.
 
-#include <cuda_fp16.h>
+#include "primitives.cuh"
 #include <cuda_fp8.h>
 
 // One module, in parts that build on the ones before them.

@@ -15,11 +15,6 @@
 #define PDL_WAIT() do {} while (0)
 #endif
 
-typedef unsigned long long u64;
-typedef unsigned char u8;
-typedef unsigned short u16;
-
-__device__ __forceinline__ float bf16f(unsigned b) { return __uint_as_float(b << 16); }
 // L4 (ASTRAL_Q4_PF_F16S): residual-stream values from f32 or f16 (__half) storage, widened exactly
 // (element 0 in the low half).
 __device__ __forceinline__ float4 ldx4(const float* p) { return *reinterpret_cast<const float4*>(p); }

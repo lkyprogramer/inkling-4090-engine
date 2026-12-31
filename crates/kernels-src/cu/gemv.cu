@@ -14,7 +14,7 @@
 // Decoding matches ggml bit for bit (dequantize_row_q8_0 / _nvfp4); astral_quant is the oracle.
 // Parameter list mirrored by Gemv in crates/kernels/src/ops.rs.
 
-#include <cuda_fp16.h>
+#include "primitives.cuh"
 
 // One module, in parts that build on the ones before them.
 #include "gemv/gemv.cuh"

@@ -6,7 +6,7 @@
 // and llama.cpp's qwen35 graph (MIT). All buffers are token-major ([t][...]); T tokens per
 // launch (decode is T = 1). Parameter lists are mirrored by crates/kernels/src/qwen.rs.
 
-#include <cuda_fp16.h>
+#include "primitives.cuh"
 
 // Programmatic dependent launch: on Hopper every kernel may be launched before its predecessor
 // finishes (overlapping launch latency); griddepcontrol.wait blocks until the predecessor's
@@ -21,46 +21,7 @@
 #define PDL_WAIT() do {} while (0)
 #endif
 
-typedef unsigned long long u64;
-typedef unsigned short u16;
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    return v;
-}
-__device__ float block_sum(float v) {
-    __shared__ float part[32];
-    __shared__ float total;
-    v = warp_sum(v);
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    __syncthreads();
-    if (lane == 0) part[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float t = lane < (blockDim.x >> 5) ? part[lane] : 0.0f;
-        t = warp_sum(t);
-        if (lane == 0) total = t;
-    }
-    __syncthreads();
-    return total;
-}
-__device__ __forceinline__ float bf16f(u16 b) { return __uint_as_float((unsigned)b << 16); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
-
-// int8 per-32 quantisation (llama.cpp q8_1 scheme) plus an f16 copy; one value per lane.
-__device__ __forceinline__ void q8_store(float v, signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh,
-                                         u64 blk, unsigned lane) {
-    if (xh) xh[blk * 32u + lane] = __float2half_rn(v);
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float d = a * (1.0f / 127.0f);
-    xq[blk * 32u + lane] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
-    if (lane == 0) xd[blk] = d;
-}
 
 // out[t] = table[token[t]] (BF16 rows of `dim`), clamped row index. One block per token.
 extern "C" __global__ void astral_qw_embed_bf16(const u16* __restrict__ table, const int* __restrict__ token, float* __restrict__ out,
@@ -780,7 +741,7 @@ extern "C" __global__ void astral_qw_gated_norm_q8(const float* __restrict__ x, 
     const float v = x[base + i];
     const float inv = rsqrtf(block_sum(v * v) / (float)dv + eps);
     const float y = v * inv * w[i] * silu(z[(u64)t * z_stride + (u64)h * dv + i]);
-    q8_store(y, xq, xd, xh, (base + i) >> 5, lane);
+    q8_store(y, xq, xd, (base + i) >> 5, lane, xh);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -941,7 +902,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_qw_swiglu_q8(const floa
     if (c >= n) return;
     const u64 r = (u64)t * stride + c;
     const u64 i = (u64)t * n + c;
-    q8_store(silu(g[r]) * u[r], xq, xd, xh, i >> 5, lane);
+    q8_store(silu(g[r]) * u[r], xq, xd, i >> 5, lane, xh);
 }
 
 // x += y
@@ -959,21 +920,6 @@ extern "C" __global__ void astral_qw_add(float* __restrict__ x, const float* __r
 #define QF_K 64
 #define QF_KROW 264
 #define QF_VROW 136
-__device__ __forceinline__ void cp_async16(void* smem, const void* g) {
-    const unsigned sp = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sp), "l"(g));
-}
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const unsigned*>(&h);
-}
 
 extern "C" __global__ void __launch_bounds__(128) astral_qw_attn_prefill(const float* __restrict__ q, const __half* __restrict__ kc,
                                                                         const __half* __restrict__ vc, float* __restrict__ out,
@@ -1121,6 +1067,6 @@ extern "C" __global__ void __launch_bounds__(1024) astral_qw_add_rms_q8(float* _
         const unsigned i = b * 32u + lane;
         const float v = x[i] * inv * w[i];
         if (y) y[(u64)t * dim + i] = v;
-        q8_store(v, xq + (u64)t * dim, xd + (u64)t * (dim >> 5), xh ? xh + (u64)t * dim : nullptr, b, lane);
+        q8_store(v, xq + (u64)t * dim, xd + (u64)t * (dim >> 5), b, lane, xh ? xh + (u64)t * dim : nullptr);
     }
 }
