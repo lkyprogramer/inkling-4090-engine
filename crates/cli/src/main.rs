@@ -28,7 +28,7 @@
 //!   astral kbench <mxfp4-gemv | mxfp4-mma | mxfp4-mma-f16> <n> <k> <b> [iters]   time one kernel (for Nsight Compute)
 //!   astral kbench nvfp4-items <n> <k> <x_rows> [iters] [rounds]   K25: decode expert GEMM, baseline vs one-row kernel
 //!   astral kbench bf16-shared [n] [k] [slots] [rows] [iters] [rounds]   PW-04: BF16 GEMV, warp-per-row vs shared-matrix (default the LM head, 8 slots)
-//!   astral settings [<preset>]   list the ASTRAL_* variables and the values they take, or a preset's values
+//!   astral settings [options] [<preset>[@version]]   inspect ASTRAL_* settings, roles, and versioned presets
 //!   astral version        print version and build information
 
 #![forbid(unsafe_code)]
@@ -222,20 +222,7 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             need_args(spec, rest, 5)?;
             Ok(cmd_spec_generate(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
         }
-        CommandId::Settings => {
-            if let Some(which) = rest.first() {
-                let p = settings::preset(which)?;
-                p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
-                if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
-                    println!("# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid (build with `astral build-draft-vocab`, or override ASTRAL_Q4_HEAD=nvfp4)");
-                }
-                p.given.iter().for_each(|n| println!("# {n}: from the environment"));
-            } else {
-                settings::SETTINGS.iter().for_each(|(n, kind)| println!("{n} {kind:?}"));
-                settings::PRESETS.iter().for_each(|p| println!("# preset {p}: --ctx {} --tmax {}", p.ctx, p.tmax));
-            }
-            Ok(true)
-        }
+        CommandId::Settings => cmd_settings(rest),
         CommandId::Kbench => match rest.first().map(String::as_str) {
             None => Err(usage_err("kbench", format!("kbench: missing mode\nUsage: {}", spec.usage))),
             Some("mxfp4-gemv") if rest.len() >= 4 => Ok(cmd_kbench_mxfp4(&rest[1..], false)?),
@@ -325,6 +312,238 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedSettingsArgs {
+    preset: Option<String>,
+    all: bool,
+    presets_only: bool,
+    roles: Vec<settings::Role>,
+    filter: Option<String>,
+    json: bool,
+}
+
+fn parse_settings_args(rest: &[String]) -> std::result::Result<ParsedSettingsArgs, CliError> {
+    let bad = |msg: String| usage_err("settings", format!("settings: {msg}"));
+    let mut preset: Option<String> = None;
+    let mut all = false;
+    let mut presets_only = false;
+    let mut roles: Vec<settings::Role> = Vec::new();
+    let mut filter: Option<String> = None;
+    let mut json = false;
+
+    let mut p = args::ArgParser::new(rest).reject_separate_options(true);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if preset.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                preset = Some(pos.to_string());
+            }
+            args::Arg::Option("--all") => {
+                p.expect_no_value("--all").map_err(bad)?;
+                all = true;
+            }
+            args::Arg::Option("--presets") => {
+                p.expect_no_value("--presets").map_err(bad)?;
+                presets_only = true;
+            }
+            args::Arg::Option("--role") => {
+                let raw = p.take_value("--role").map_err(bad)?;
+                let role = settings::Role::parse(raw).ok_or_else(|| {
+                    let valid: Vec<&str> = settings::Role::ALL.iter().map(|r| r.slug()).collect();
+                    bad(format!("unknown --role '{raw}' (expected one of: {})", valid.join(", ")))
+                })?;
+                if !roles.contains(&role) {
+                    roles.push(role);
+                }
+            }
+            args::Arg::Option("--filter") => {
+                let raw = p.take_value("--filter").map_err(bad)?;
+                if raw.is_empty() {
+                    return Err(bad("--filter requires a non-empty value".into()));
+                }
+                filter = Some(raw.to_string());
+            }
+            args::Arg::Option("--json") => {
+                p.expect_no_value("--json").map_err(bad)?;
+                json = true;
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+
+    if preset.is_some() && (all || presets_only || !roles.is_empty() || filter.is_some()) {
+        return Err(bad("<preset> cannot be combined with --all, --presets, --role, or --filter".into()));
+    }
+    if presets_only && (all || !roles.is_empty() || filter.is_some()) {
+        return Err(bad("--presets cannot be combined with --all, --role, or --filter".into()));
+    }
+    if all && !roles.is_empty() {
+        return Err(bad("--all cannot be combined with --role".into()));
+    }
+
+    Ok(ParsedSettingsArgs { preset, all, presets_only, roles, filter, json })
+}
+
+fn preset_json(p: &settings::Preset) -> serde_json::Value {
+    serde_json::json!({
+        "id": p.to_string(),
+        "name": p.name,
+        "version": p.version,
+        "default": settings::is_default_preset(p),
+        "ctx": p.ctx,
+        "tmax": p.tmax,
+        "summary": p.summary,
+        "given": p.given,
+    })
+}
+
+fn setting_json(entry: &settings::Setting) -> serde_json::Value {
+    serde_json::json!({
+        "name": entry.name,
+        "role": entry.role.slug(),
+        "kind": entry.kind.to_string(),
+        "description": entry.description,
+    })
+}
+
+fn setting_matches_filter(entry: &settings::Setting, needle_lower: &str) -> bool {
+    entry.name.to_ascii_lowercase().contains(needle_lower)
+        || entry.description.to_ascii_lowercase().contains(needle_lower)
+        || entry.role.slug().contains(needle_lower)
+        || entry.kind.to_string().to_ascii_lowercase().contains(needle_lower)
+}
+
+fn write_presets_section(out: &mut String) {
+    use std::fmt::Write as _;
+    writeln!(out, "Presets:").unwrap();
+    let labels: Vec<String> = settings::PRESETS.iter().map(|p| if settings::is_default_preset(p) { format!("{p} (default)") } else { p.to_string() }).collect();
+    let label_width = labels.iter().map(String::len).max().unwrap_or(0) + 2;
+    for (p, label) in settings::PRESETS.iter().zip(&labels) {
+        writeln!(out, "  {label:<label_width$}--ctx {} --tmax {}  {}", p.ctx, p.tmax, p.summary).unwrap();
+    }
+}
+
+fn render_settings(parsed: &ParsedSettingsArgs) -> std::result::Result<String, CliError> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+
+    if let Some(which) = parsed.preset.as_deref() {
+        let p = settings::preset(which)?;
+        if parsed.json {
+            let values: serde_json::Map<String, serde_json::Value> = p.values.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String((*v).to_string()))).collect();
+            let mut obj = preset_json(p);
+            obj.as_object_mut().unwrap().insert("values".into(), serde_json::Value::Object(values));
+            writeln!(out, "{}", serde_json::to_string_pretty(&obj).expect("preset json serializes")).unwrap();
+            return Ok(out);
+        }
+        for (n, v) in p.values {
+            writeln!(out, "{n}={v}").unwrap();
+        }
+        if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
+            writeln!(out, "# ASTRAL_Q4_DRAFT_VOCAB: required when ASTRAL_Q4_HEAD=hybrid (build with `astral build-draft-vocab`, or override ASTRAL_Q4_HEAD=nvfp4)").unwrap();
+        }
+        for n in p.given {
+            writeln!(out, "# {n}: from the environment").unwrap();
+        }
+        return Ok(out);
+    }
+
+    let is_default_view = !parsed.all && !parsed.presets_only && parsed.roles.is_empty() && parsed.filter.is_none();
+    let include_presets = parsed.presets_only || parsed.all || is_default_view;
+    let include_settings = !parsed.presets_only;
+
+    let needle_lower = parsed.filter.as_deref().map(str::to_ascii_lowercase);
+    let selected: Vec<&settings::Setting> = if include_settings {
+        settings::SETTINGS
+            .iter()
+            .filter(|entry| {
+                let role_ok = if !parsed.roles.is_empty() {
+                    parsed.roles.contains(&entry.role)
+                } else if parsed.all || needle_lower.is_some() {
+                    true
+                } else {
+                    entry.role.is_operator_default()
+                };
+                role_ok && needle_lower.as_deref().is_none_or(|q| setting_matches_filter(entry, q))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if parsed.json {
+        let mut root = serde_json::Map::new();
+        if include_presets {
+            root.insert("presets".into(), serde_json::Value::Array(settings::PRESETS.iter().map(preset_json).collect()));
+        }
+        if include_settings {
+            root.insert("settings".into(), serde_json::Value::Array(selected.iter().copied().map(setting_json).collect()));
+        }
+        writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::Value::Object(root)).expect("settings json serializes")).unwrap();
+        return Ok(out);
+    }
+
+    if include_presets {
+        write_presets_section(&mut out);
+    }
+
+    if include_settings {
+        if selected.is_empty() {
+            if include_presets {
+                writeln!(out).unwrap();
+            }
+            if let Some(q) = parsed.filter.as_deref() {
+                writeln!(out, "No settings matched filter '{q}'.").unwrap();
+            } else {
+                writeln!(out, "No settings matched.").unwrap();
+            }
+            return Ok(out);
+        }
+
+        let name_width = selected.iter().map(|e| e.name.len()).max().unwrap_or(0) + 2;
+        let kind_strs: Vec<String> = selected.iter().map(|e| e.kind.to_string()).collect();
+        let kind_width = kind_strs.iter().map(String::len).max().unwrap_or(0) + 2;
+
+        for &role in settings::Role::ALL {
+            let mut wrote_header = false;
+            for (entry, kind_str) in selected.iter().zip(&kind_strs) {
+                if entry.role != role {
+                    continue;
+                }
+                if !wrote_header {
+                    if !out.is_empty() {
+                        writeln!(out).unwrap();
+                    }
+                    writeln!(out, "{role}:").unwrap();
+                    wrote_header = true;
+                }
+                writeln!(out, "  {:<name_width$}{:<kind_width$}{}", entry.name, kind_str, entry.description).unwrap();
+            }
+        }
+
+        if is_default_view {
+            writeln!(out).unwrap();
+            writeln!(
+                out,
+                "# Showing Deploy and Runtime settings ({} of {}). Use --all, --role <role>, or --filter <text> to see more, or `astral settings <preset>` for preset values.",
+                selected.len(),
+                settings::SETTINGS.len()
+            )
+            .unwrap();
+        }
+    }
+
+    Ok(out)
+}
+
+fn cmd_settings(rest: &[String]) -> std::result::Result<bool, CliError> {
+    let parsed = parse_settings_args(rest)?;
+    print!("{}", render_settings(&parsed)?);
+    Ok(true)
 }
 
 fn cmd_version() {
@@ -1038,6 +1257,73 @@ mod tests {
             assert_eq!(cmd, "build-draft-vocab", "argv={argv:?}");
             assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
         }
+    }
+
+    #[test]
+    fn settings_args_parse_valid_modes_and_reject_invalid_combinations() {
+        let def = parse_settings_args(&[]).unwrap();
+        assert_eq!(def, ParsedSettingsArgs { preset: None, all: false, presets_only: false, roles: vec![], filter: None, json: false });
+
+        let filtered = parse_settings_args(&strs(&["--role=rollback", "--role", "Build", "--filter", "GRAPH", "--json"])).unwrap();
+        assert_eq!(filtered.roles, vec![settings::Role::Rollback, settings::Role::Build]);
+        assert_eq!(filtered.filter.as_deref(), Some("GRAPH"));
+        assert!(filtered.json);
+
+        let preset_json = parse_settings_args(&strs(&["qwen4-rtx4090@2", "--json"])).unwrap();
+        assert_eq!(preset_json.preset.as_deref(), Some("qwen4-rtx4090@2"));
+        assert!(preset_json.json);
+
+        for (argv, needle) in [
+            (vec!["--unknown"], "unknown option --unknown"),
+            (vec!["--presets-list"], "unknown option --presets-list"),
+            (vec!["--all=1"], "does not take a value"),
+            (vec!["--presets=1"], "does not take a value"),
+            (vec!["--json=true"], "does not take a value"),
+            (vec!["--role"], "needs a value"),
+            (vec!["--role", "--json"], "needs a value"),
+            (vec!["--role", "bogus"], "unknown --role"),
+            (vec!["--filter"], "needs a value"),
+            (vec!["--filter="], "non-empty"),
+            (vec!["qwen4-rtx4090", "extra"], "unexpected argument extra"),
+            (vec!["qwen4-rtx4090", "--all"], "cannot be combined"),
+            (vec!["qwen4-rtx4090", "--presets"], "cannot be combined"),
+            (vec!["qwen4-rtx4090", "--role", "deploy"], "cannot be combined"),
+            (vec!["qwen4-rtx4090", "--filter", "KV"], "cannot be combined"),
+            (vec!["--presets", "--all"], "cannot be combined"),
+            (vec!["--presets", "--role", "deploy"], "cannot be combined"),
+            (vec!["--presets", "--filter", "KV"], "cannot be combined"),
+            (vec!["--all", "--role", "deploy"], "cannot be combined"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_settings_args(&strs(&argv)));
+            assert_eq!(cmd, "settings", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn settings_render_default_and_filtered_outputs_have_no_debug_tokens() {
+        let out = render_settings(&parse_settings_args(&[]).unwrap()).unwrap();
+        assert!(out.contains("Presets:"));
+        assert!(out.contains("qwen4-rtx4090@3 (default)"));
+        assert!(out.contains("Deploy:"));
+        assert!(out.contains("Runtime:"));
+        assert!(!out.contains("\nFixed:\n"));
+        for raw_debug in ["Num(", "One(", "Real(", "Fixed(", "18446744073709551615"] {
+            assert!(!out.contains(raw_debug), "default output leaked raw debug token {raw_debug}");
+        }
+
+        let all = render_settings(&parse_settings_args(&strs(&["--all"])).unwrap()).unwrap();
+        for role in settings::Role::ALL {
+            assert!(all.contains(&format!("\n{role}:\n")), "--all missing role {role}");
+        }
+        for raw_debug in ["Num(", "One(", "Real(", "Fixed(", "18446744073709551615"] {
+            assert!(!all.contains(raw_debug), "--all output leaked raw debug token {raw_debug}");
+        }
+
+        let filt = render_settings(&parse_settings_args(&strs(&["--filter", "ASTRAL_Q4_GRAPH"])).unwrap()).unwrap();
+        assert!(filt.contains("Rollback:"));
+        assert!(filt.contains("ASTRAL_Q4_GRAPH"));
+        assert!(filt.contains("integer 0..=2"));
     }
 }
 

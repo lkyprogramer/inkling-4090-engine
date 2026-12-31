@@ -14,6 +14,7 @@ pub enum CommandId {
     Serve,
     ServeQwen4,
     BuildDraftVocab,
+    Settings,
     Hw,
     Selftest,
     Version,
@@ -50,7 +51,6 @@ pub enum CommandId {
     LsDiag,
     T45Diff,
     PrefixCheck,
-    Settings,
 
     // Kernel benchmarks (Dev)
     Kbench,
@@ -156,6 +156,15 @@ const BUILD_DRAFT_VOCAB_FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: "--input <file>", description: "UTF-8 corpus text file to tokenize (repeatable; omitted reads piped stdin, '-' forces stdin even on a terminal)", default: Some("piped stdin") },
     FlagSpec { flag: "--out <file>", description: "Output file for newline-separated token IDs ('-' or omitted writes stdout)", default: Some("stdout") },
     FlagSpec { flag: "--limit <n>", description: "Maximum number of distinct token IDs to emit (at least 16)", default: Some("65536") },
+    HELP_FLAG,
+];
+
+const SETTINGS_FLAGS: &[FlagSpec] = &[
+    FlagSpec { flag: "--all", description: "Show presets and all ASTRAL_* settings across every role", default: None },
+    FlagSpec { flag: "--presets", description: "Show only versioned presets and their summaries", default: None },
+    FlagSpec { flag: "--role <role>", description: "Filter settings by role (deploy, runtime, rollback, diagnose, fixed, speculative, build; repeatable)", default: None },
+    FlagSpec { flag: "--filter <text>", description: "Case-insensitive substring filter across setting names, types, roles, and descriptions", default: None },
+    FlagSpec { flag: "--json", description: "Emit structured JSON output instead of plain text", default: None },
     HELP_FLAG,
 ];
 
@@ -314,6 +323,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "astral build-draft-vocab <dir> [--input <file>]... [--out <file>] [--limit <n>]",
         notes: "<dir> is a Qwen4 checkpoint directory containing tokenizer-compat/tokenizer.json. Reads UTF-8 text from --input file(s) or piped stdin (pass --input - to read from an interactive terminal) and writes at least 16 and at most --limit distinct valid token IDs.",
         flags: BUILD_DRAFT_VOCAB_FLAGS,
+        submodes: &[],
+    },
+    CommandSpec {
+        id: CommandId::Settings,
+        name: "settings",
+        category: Category::Core,
+        group: Group::Diagnostics,
+        summary: "Inspect ASTRAL_* settings, roles, and versioned presets",
+        usage: "astral settings [options] [<preset>[@version]]",
+        notes: "With no arguments: lists presets (marking the default version) and operator-facing Deploy and Runtime settings.\nWith <preset>[@version]: prints sorted NAME=value assignments and required environment path comments.",
+        flags: SETTINGS_FLAGS,
         submodes: &[],
     },
     CommandSpec {
@@ -649,17 +669,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: HELP_ONLY_FLAGS,
         submodes: &[],
     },
-    CommandSpec {
-        id: CommandId::Settings,
-        name: "settings",
-        category: Category::Dev,
-        group: Group::Diagnostics,
-        summary: "List the ASTRAL_* variables and the values they take, or a preset's values",
-        usage: "astral settings [<preset>[@version]]",
-        notes: "With a preset: NAME=value lines, then the paths the environment must give.",
-        flags: HELP_ONLY_FLAGS,
-        submodes: &[],
-    },
     // --- Kernel benchmarks (Dev, 1 command with 5 sub-modes) ---
     CommandSpec {
         id: CommandId::Kbench,
@@ -682,7 +691,7 @@ pub fn is_help_flag(arg: &str) -> bool {
     arg == "--help" || arg == "-h"
 }
 
-/// Concise root help showing only the five core commands (under 25 lines).
+/// Concise root help showing only the core commands (under 25 lines).
 pub fn render_root_help() -> String {
     let mut out = String::new();
     writeln!(out, "astral {} — fast, lean LLM inference and OpenAI-compatible server", env!("CARGO_PKG_VERSION")).unwrap();
@@ -831,8 +840,8 @@ mod tests {
     fn core_and_dev_counts_match_spec() {
         let core: Vec<&str> = COMMANDS.iter().filter(|c| c.category == Category::Core).map(|c| c.name).collect();
         let dev_count = COMMANDS.iter().filter(|c| c.category == Category::Dev).count();
-        assert_eq!(core, vec!["serve", "serve-qwen4", "build-draft-vocab", "hw", "selftest", "version"]);
-        assert_eq!(dev_count, 29);
+        assert_eq!(core, vec!["serve", "serve-qwen4", "build-draft-vocab", "settings", "hw", "selftest", "version"]);
+        assert_eq!(dev_count, 28);
     }
 
     #[test]
@@ -840,12 +849,20 @@ mod tests {
         let out = render_root_help();
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines.len() < 25, "root help must be under 25 lines, got {}:\n{out}", lines.len());
-        for core in ["serve", "serve-qwen4", "build-draft-vocab", "hw", "selftest", "version"] {
+        for core in ["serve", "serve-qwen4", "build-draft-vocab", "settings", "hw", "selftest", "version"] {
             assert!(out.contains(core), "root help missing core command {core}");
         }
         assert!(out.contains("astral help --all"), "root help must hint astral help --all");
         for hidden in ["qwen4-gpu", "kbench", "t45-diff", "cmp-prefill", "xm-score"] {
             assert!(!out.contains(hidden), "root help should not list internal command {hidden}");
+        }
+    }
+
+    #[test]
+    fn settings_help_documents_all_flags() {
+        let out = render_command_help(find_command("settings").unwrap());
+        for expected in ["--all", "--presets", "--role <role>", "--filter <text>", "--json", "-h, --help"] {
+            assert!(out.contains(expected), "settings help missing {expected}:\n{out}");
         }
     }
 
