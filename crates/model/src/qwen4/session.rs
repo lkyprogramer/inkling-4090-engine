@@ -63,7 +63,7 @@ pub use prefix::{Chain, Held, PrefixCache, END_MARKS};
 pub use run::{RunId, Runs};
 
 use super::config::{GateKind, LayerKind, QsaSpec, Qwen4Spec};
-use super::draft::{Ask, Draw, GpuDraft, Guess, ProposalDetail};
+use super::draft::{Ask, Draw, GpuDraft, Guess, ProposalDetail, TabRing};
 use super::hostpark::{Extent, HostStore};
 use super::loop_ref::{LoopRef, SHatMode};
 use super::memory::{self, indexer_ring_rows, indexer_score_rows, INDEXER_SCORE_BYTES};

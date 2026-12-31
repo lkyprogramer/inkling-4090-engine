@@ -15,7 +15,7 @@ pub(super) struct Lazy {
     /// The counters of the sparse attention, which runs with its merge and its gate in one launch.
     pub(super) attn_parts: DeviceBuffer<u32>,
     pub(super) tab: DeviceBuffer<u64>,
-    tab_pin: PinnedBuffer<u64>,
+    tab_pin: TabRing,
     /// The rows of the last verify, and those of the next.
     pub(super) rec: [LazyRec; 2],
     pub(super) last: usize,
@@ -123,7 +123,7 @@ impl Lazy {
             rows,
             attn_parts: DeviceBuffer::zeroed(ctx, ROWS_MAX * sp.qsa.heads as usize)?,
             tab: DeviceBuffer::zeroed(ctx, TABLE_WORDS)?,
-            tab_pin: PinnedBuffer::zeroed(ctx, TABLE_WORDS)?,
+            tab_pin: TabRing::new(ctx, TABLE_WORDS)?,
             rec: [rec()?, rec()?],
             last: 0,
             nth: 0,
@@ -217,8 +217,7 @@ impl Session {
         let seg = self.seg(None, t as u32)?;
         let tab = rows_table(&[seg])?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
+        z.tab_pin.upload(&mut z.tab, &tab, &self.stream)?;
         let write = 1 - z.last;
         self.run_lazy((t, write, 1))?;
         self.cands_ahead(t)?;
@@ -292,11 +291,9 @@ impl Session {
     fn settle_segs(&mut self, segs: &[Seg], n: u32) -> Result<()> {
         let tab = rows_table(segs)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
+        z.tab_pin.upload(&mut z.tab, &tab, &self.stream)?;
         let last = z.last;
-        self.run_lazy((0, last, n))?;
-        self.stream.synchronize()
+        self.run_lazy((0, last, n))
     }
 
     /// KV-3: [`Session::settle`] for states the session does not run on (before a verify that is not theirs, or before one is copied or
@@ -489,8 +486,7 @@ impl Session {
         }
         let tab = rows_table(&segs)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
-        z.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        z.tab.copy_prefix_from_pinned_async(&z.tab_pin, tab.len(), &self.stream)?;
+        z.tab_pin.upload(&mut z.tab, &tab, &self.stream)?;
         let write = 1 - z.last;
         self.run_lazy((rows, write, SEGS_MAX as u32))?;
         self.cands_ahead(rows)?;
@@ -716,5 +712,47 @@ mod share_tests {
                 assert!(history.is_empty() && txn.open_step().is_none() && parts[0].is_none());
             }
         }
+    }
+
+    #[test]
+    fn multi_chunk_settle_slots_exceeding_ring_depth_matches_eager_tables() {
+        // Simulate settling 22 aside slots (6 chunks of SEGS_MAX = 4, exceeding the 4-slot ring)
+        // and verify each chunk's staged rows_table matches eager synchronous execution without
+        // stream drains, synchronizing a slot event only when wrapping around to an armed slot.
+        let segs: Vec<Seg> = (0..22u32).map(|i| Seg { base: 0x4000 + u64::from(i) * 128, pos: 50 + i, n: 0, k0: i % 4, k: (i % 3) + 1 }).collect();
+        let mut ring = TabRing::from_parts(std::array::from_fn(|id| (vec![0u64; TABLE_WORDS], id)));
+        let mut synced_slots = Vec::new();
+        let mut recorded_slots = Vec::new();
+        let mut ring_tables = Vec::new();
+        let mut eager_tables = Vec::new();
+
+        for chunk in segs.chunks(SEGS_MAX) {
+            let tab = rows_table(chunk).unwrap();
+            eager_tables.push(tab);
+            ring.stage(
+                &tab,
+                |b| b.as_mut_slice(),
+                |&id| {
+                    synced_slots.push(id);
+                    Ok(())
+                },
+                |b, n| {
+                    let mut snap = [0u64; TABLE_WORDS];
+                    snap[..n].copy_from_slice(&b[..n]);
+                    ring_tables.push(snap);
+                    Ok(())
+                },
+                |&id| {
+                    recorded_slots.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+
+        assert_eq!(ring_tables.len(), 6);
+        assert_eq!(ring_tables, eager_tables);
+        assert_eq!(recorded_slots, vec![0, 1, 2, 3, 0, 1]);
+        assert_eq!(synced_slots, vec![0, 1]);
     }
 }

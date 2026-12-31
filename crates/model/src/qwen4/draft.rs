@@ -173,13 +173,73 @@ struct DraftPin {
     drawn: PinnedBuffer<f32>,
 }
 
+/// Ring depth for pinned staging tables (`RowsMode.tab_pin` and `Lazy.tab_pin`).
+pub(super) const TAB_RING_SLOTS: usize = 4;
+
+struct TabSlot<B = PinnedBuffer<u64>, E = Event> {
+    buf: B,
+    done: E,
+    armed: bool,
+}
+
+/// Ring of pinned staging tables with per-slot untimed reuse events so stream-ordered HtoD copies
+/// can proceed without draining the stream.
+pub(super) struct TabRing<B = PinnedBuffer<u64>, E = Event> {
+    slots: [TabSlot<B, E>; TAB_RING_SLOTS],
+    next: usize,
+}
+
+impl TabRing {
+    pub(super) fn new(ctx: &Arc<Context>, words: usize) -> Result<Self> {
+        let slot = || -> Result<TabSlot> { Ok(TabSlot { buf: PinnedBuffer::zeroed(ctx, words)?, done: Event::new_untimed(ctx)?, armed: false }) };
+        Ok(Self { slots: [slot()?, slot()?, slot()?, slot()?], next: 0 })
+    }
+
+    pub(super) fn upload(&mut self, dst: &mut DeviceBuffer<u64>, tab: &[u64], st: &Stream) -> Result<()> {
+        self.stage(tab, |b| b.as_mut_slice(), |e| e.synchronize(), |b, n| dst.copy_prefix_from_pinned_async(b, n, st), |e| e.record(st))
+    }
+}
+
+impl<B, E> TabRing<B, E> {
+    #[cfg(test)]
+    pub(super) fn from_parts(parts: [(B, E); TAB_RING_SLOTS]) -> Self {
+        Self { slots: parts.map(|(buf, done)| TabSlot { buf, done, armed: false }), next: 0 }
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        tab: &[u64],
+        mut slice_mut: impl FnMut(&mut B) -> &mut [u64],
+        mut sync: impl FnMut(&E) -> Result<()>,
+        mut copy: impl FnMut(&B, usize) -> Result<()>,
+        mut record: impl FnMut(&E) -> Result<()>,
+    ) -> Result<()> {
+        let idx = self.next;
+        let slot = &mut self.slots[idx];
+        let dst = slice_mut(&mut slot.buf);
+        if tab.len() > dst.len() {
+            return Err(bad(format!("table of {} words for pinned slot of {}", tab.len(), dst.len())));
+        }
+        if slot.armed {
+            sync(&slot.done)?;
+            slot.armed = false;
+        }
+        slice_mut(&mut slot.buf)[..tab.len()].copy_from_slice(tab);
+        copy(&slot.buf, tab.len())?;
+        record(&slot.done)?;
+        slot.armed = true;
+        self.next = (idx + 1) % self.slots.len();
+        Ok(())
+    }
+}
+
 /// KV-3 (`ASTRAL_Q4_LAZY_DRAFT`): the draft is causal (its attention and its convolution read only earlier rows), so the rows of one block
 /// can be shared out among conversations without a change to any one's first drafts. The context rows of the tokens kept last are written
 /// at the start of the same launch. The kernels find every row's position and ring through a table, so one graph serves all states.
 struct RowsMode {
     ops: DraftRows,
     tab: DeviceBuffer<u64>,
-    tab_pin: PinnedBuffer<u64>,
+    tab_pin: TabRing,
     /// Each layer's K and V ring, as offsets in a state.
     kc: Vec<StateOff>,
     vc: Vec<StateOff>,
@@ -643,7 +703,7 @@ impl GpuDraft {
         ops.set_tc(true);
         self.att_part = DeviceBuffer::zeroed(ctx, ops.part_len(ROWS_MAX as u32, self.shape()))?;
         let lane = FeedLane::new(ctx, self.spec.layers)?;
-        self.rows = Some(RowsMode { ops, lane, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: PinnedBuffer::zeroed(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
+        self.rows = Some(RowsMode { ops, lane, tab: DeviceBuffer::zeroed(ctx, DRAFT_WORDS)?, tab_pin: TabRing::new(ctx, DRAFT_WORDS)?, kc, vc, propose: None, feed: None });
         Ok(true)
     }
 
@@ -704,13 +764,11 @@ impl GpuDraft {
     pub fn feed_rows(&mut self, gemv: &Gemv, st: &Stream, cat: &DeviceBuffer<f32>, feed: &[DraftRow]) -> Result<()> {
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
         let tab = draft_table(&[], feed, &[])?;
-        r.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        r.tab.copy_prefix_from_pinned_async(&r.tab_pin, tab.len(), st)?;
+        r.tab_pin.upload(&mut r.tab, &tab, st)?;
         match &r.feed {
-            Some(g) => g.launch(st)?,
-            None => self.feed_alone(gemv, st, cat)?,
+            Some(g) => g.launch(st),
+            None => self.feed_alone(gemv, st, cat),
         }
-        st.synchronize()
     }
 
     /// KV-3: [`GpuDraft::propose`] for several conversations in one block of rows (at most ROWS_MAX in all), after the context rows `feed`. For
@@ -746,8 +804,7 @@ impl GpuDraft {
         self.token.copy_prefix_from_pinned_async(&self.pin.token, ROWS_MAX, st)?;
         let tab = draft_table(&block, feed, &draws)?;
         let r = self.rows.as_mut().ok_or_else(|| bad("proposals of several conversations are off".into()))?;
-        r.tab_pin.as_mut_slice()[..tab.len()].copy_from_slice(&tab);
-        r.tab.copy_prefix_from_pinned_async(&r.tab_pin, tab.len(), st)?;
+        r.tab_pin.upload(&mut r.tab, &tab, st)?;
         match &r.propose {
             Some(g) => g.launch(st)?,
             None => {
@@ -1080,5 +1137,89 @@ mod tests {
             }
         }
         assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
+    }
+
+    #[test]
+    fn tab_ring_back_to_back_feed_rows_matches_eager_and_syncs_only_on_wrap() {
+        use super::{draft_table, DraftRow, TabRing, DRAFT_WORDS, TAB_RING_SLOTS};
+        use astral_kernels::qwen4_rows::TABLE_WORDS;
+
+        assert_eq!(TAB_RING_SLOTS * (DRAFT_WORDS + TABLE_WORDS) * std::mem::size_of::<u64>(), 2304);
+
+        let mut ring = TabRing::from_parts(std::array::from_fn(|id| (vec![0u64; DRAFT_WORDS], id)));
+        let ops: std::cell::RefCell<Vec<(&'static str, usize)>> = std::cell::RefCell::new(Vec::new());
+        let mut queued: Vec<[u64; DRAFT_WORDS]> = Vec::new();
+        let mut eager: Vec<[u64; DRAFT_WORDS]> = Vec::new();
+
+        for round in 0..10u32 {
+            let feed = [DraftRow { base: 0x1000 + u64::from(round) * 64, pos: 100 + round, first: 0 }, DraftRow { base: 0x2000 + u64::from(round) * 64, pos: 200 + round, first: 0 }];
+            let tab = draft_table(&[], &feed, &[]).unwrap();
+            eager.push(tab);
+            ring.stage(
+                &tab,
+                |b| b.as_mut_slice(),
+                |&id| {
+                    ops.borrow_mut().push(("sync", id));
+                    Ok(())
+                },
+                |b, n| {
+                    ops.borrow_mut().push(("copy", n));
+                    let mut snap = [0u64; DRAFT_WORDS];
+                    snap[..n].copy_from_slice(&b[..n]);
+                    queued.push(snap);
+                    Ok(())
+                },
+                |&id| {
+                    ops.borrow_mut().push(("record", id));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            ops.borrow_mut().push(("kernel", round as usize));
+        }
+
+        assert_eq!(queued, eager);
+        let ops = ops.into_inner();
+        // First TAB_RING_SLOTS rounds incur zero event synchronizations; each subsequent round syncs
+        // only the wrapped slot's event right before overwriting it, and records right after copy.
+        let syncs: Vec<usize> = ops.iter().filter_map(|&(k, id)| (k == "sync").then_some(id)).collect();
+        assert_eq!(syncs, vec![0, 1, 2, 3, 0, 1]);
+        // Every copy is immediately followed by record(slot) and then kernel(round).
+        for (i, w) in ops.windows(3).enumerate() {
+            if w[0].0 == "copy" {
+                assert_eq!(w[1].0, "record", "copy at {i} not followed by record");
+                assert_eq!(w[2].0, "kernel", "record at {} not followed by kernel", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_ring_errors_preserve_cursor_and_reject_oversized_tables() {
+        use super::{bad, TabRing, DRAFT_WORDS};
+
+        let mut ring = TabRing::from_parts(std::array::from_fn(|id| (vec![0u64; DRAFT_WORDS], id)));
+        let oversized = vec![1u64; DRAFT_WORDS + 1];
+        assert!(ring.stage(&oversized, |b| b.as_mut_slice(), |_| Ok(()), |_, _| Ok(()), |_| Ok(())).is_err());
+
+        let tab = [7u64; DRAFT_WORDS];
+        for _ in 0..4 {
+            ring.stage(&tab, |b| b.as_mut_slice(), |_| Ok(()), |_, _| Ok(()), |_| Ok(())).unwrap();
+        }
+        // Failing sync on wrapped slot 0 leaves slot 0 armed and cursor at 0 for retry.
+        let err = ring.stage(&tab, |b| b.as_mut_slice(), |_| Err(bad("sync boom".into())), |_, _| Ok(()), |_| Ok(()));
+        assert!(err.is_err());
+        let mut synced = None;
+        ring.stage(
+            &tab,
+            |b| b.as_mut_slice(),
+            |&id| {
+                synced = Some(id);
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(synced, Some(0));
     }
 }
