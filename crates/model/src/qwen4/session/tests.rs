@@ -748,3 +748,442 @@ fn a_prefix_cache_hits_what_a_continue_or_a_rewind_would_skip() {
     (pc.hist, pc.ck) = (None, None);
     assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 0, "no checkpoint, no rewind");
 }
+
+struct SyntheticTables {
+    _dir: TempDir,
+    set: super::SafetensorsSet,
+    emb_loc: super::TensorLoc,
+    ple_parts: Vec<super::TensorLoc>,
+    maps: super::RowMaps,
+    hash: crate::qwen4::ple_hash::PleHash,
+    vocab: u32,
+    hidden: usize,
+    ple_dim: usize,
+    ple_head_dim: usize,
+    rows_per_part: usize,
+}
+
+impl SyntheticTables {
+    fn build(tag: &str, vocab: u32, hidden: usize, ple_head_dim: usize, num_parts: usize) -> Self {
+        let eos = i64::from(vocab - 1);
+        let hash = crate::qwen4::ple_hash::derive(u64::from(vocab), 3, 4, 0, 1234, 17, eos);
+        let heads = hash.heads();
+        let ple_dim = heads * ple_head_dim;
+        let total_ple_rows = hash.rows() as usize;
+        let rows_per_part = total_ple_rows.div_ceil(num_parts).max(1);
+
+        let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u16 = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 48) as u16
+        };
+        let mut emb_raw = Vec::with_capacity(vocab as usize * 2 * hidden);
+        for _ in 0..(vocab as usize * hidden) {
+            emb_raw.extend_from_slice(&next_u16().to_le_bytes());
+        }
+
+        let mut part_names = Vec::with_capacity(num_parts);
+        let mut part_raws = Vec::with_capacity(num_parts);
+        for i in 0..num_parts {
+            part_names.push(format!("{}ple.shard_{i}.weight", super::PREFIX));
+            let mut raw = vec![0u8; rows_per_part * ple_head_dim];
+            for b in &mut raw {
+                *b = (next_u16() & 0xff) as u8;
+            }
+            part_raws.push(raw);
+        }
+
+        let dir = temp_dir(tag);
+        let mut entries: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = Vec::with_capacity(1 + num_parts);
+        entries.push((emb_name.as_str(), "BF16", vec![u64::from(vocab), hidden as u64], emb_raw));
+        for (name, raw) in part_names.iter().zip(part_raws) {
+            entries.push((name.as_str(), "U8", vec![rows_per_part as u64, ple_head_dim as u64], raw));
+        }
+        write_safetensors(&dir.0, &entries);
+
+        let set = super::SafetensorsSet::open(&dir.0).unwrap();
+        let emb_loc = set.locate(&emb_name).unwrap();
+        let ple_parts: Vec<super::TensorLoc> = part_names.iter().map(|n| set.locate(n).unwrap()).collect();
+        let maps = super::RowMaps::from_locs(&set, &emb_loc, &ple_parts).unwrap();
+        Self { _dir: dir, set, emb_loc, ple_parts, maps, hash, vocab, hidden, ple_dim, ple_head_dim, rows_per_part }
+    }
+
+    fn row_tables(&self, mapped: bool, readers: usize) -> super::launch::RowTables<'_> {
+        super::launch::RowTables {
+            vocab: self.vocab,
+            hidden: self.hidden,
+            set: &self.set,
+            emb_loc: &self.emb_loc,
+            ple: Some(super::launch::PleTables { hash: &self.hash, parts: &self.ple_parts, rows_per_part: self.rows_per_part, embed_dim: self.ple_dim, head_dim: self.ple_head_dim }),
+            maps: mapped.then_some(&self.maps),
+            readers,
+        }
+    }
+
+    /// Reference implementation matching the previous `Session::prepare` heap-allocating gather.
+    fn reference_prepare(&self, tokens: &[u32], hist: &[i64], mapped: bool, readers: usize) -> super::Result<(Vec<i64>, Vec<u16>, Vec<u8>)> {
+        let maps = mapped.then_some(&self.maps);
+        let emb = super::launch::gather_embed_rows(tokens, self.vocab, self.hidden, &self.set, &self.emb_loc, maps, readers)?;
+        let mut hist_out = hist.to_vec();
+        let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
+        let ids = self.hash.ids(&mut hist_out, &toks);
+        let d = self.ple_head_dim;
+        let mut ple = vec![0u8; tokens.len() * self.ple_dim];
+        let rpp = self.rows_per_part;
+        for (&r, o) in ids.iter().zip(ple.chunks_exact_mut(d)) {
+            let (l, row) = usize::try_from(r).ok().and_then(|r| Some((self.ple_parts.get(r / rpp)?, r % rpp))).ok_or_else(|| super::bad(format!("PLE row id {r}")))?;
+            match maps.and_then(|m| m.row(*m.parts.get(r as usize / rpp)?, row * d, d)) {
+                Some(b) => o.copy_from_slice(b),
+                None => self.set.read_located(l, (row * d) as u64, o)?,
+            }
+        }
+        Ok((hist_out, emb, ple))
+    }
+}
+
+#[test]
+fn prepare_into_matches_reference_across_modes_and_workers() {
+    let fx = SyntheticTables::build("prepare-into-parity", 512, 64, 16, 4);
+    let pool_1 = super::launch::HostRowPool::new(1);
+    let pool_8 = super::launch::HostRowPool::new(8);
+    let hist_in = vec![fx.hash.eos, 7];
+
+    // Cover empty, single-worker, PLE-parallel, and full embed+PLE multi-worker lengths.
+    for len in [0usize, 1, 8, 65, 256, 257, 700] {
+        let tokens: Vec<u32> = (0..len).map(|i| ((i * 7919 + 13) % fx.vocab as usize) as u32).collect();
+        let (want_hist, want_emb, want_ple) = fx.reference_prepare(&tokens, &hist_in, false, 1).unwrap();
+        for mapped in [false, true] {
+            for (readers, pool) in [(1usize, &pool_1), (8usize, &pool_8)] {
+                let tables = fx.row_tables(mapped, readers);
+                let mut emb_buf = vec![0xAAAAu16; len * fx.hidden + 16];
+                let mut ple_buf = vec![0x55u8; len * fx.ple_dim + 16];
+                let (got_hist, emb_len, ple_len) = super::launch::prepare_into(&tables, pool, &tokens, &hist_in, &mut emb_buf, &mut ple_buf).unwrap();
+                assert_eq!(got_hist, want_hist, "hist mismatch at len={len} mapped={mapped} readers={readers}");
+                assert_eq!(emb_len, want_emb.len());
+                assert_eq!(ple_len, want_ple.len());
+                assert_eq!(&emb_buf[..emb_len], want_emb.as_slice(), "emb mismatch at len={len} mapped={mapped} readers={readers}");
+                assert_eq!(&ple_buf[..ple_len], want_ple.as_slice(), "ple mismatch at len={len} mapped={mapped} readers={readers}");
+                // Sentinel bytes past the written prefix must remain untouched.
+                assert!(emb_buf[emb_len..].iter().all(|&v| v == 0xAAAA));
+                assert!(ple_buf[ple_len..].iter().all(|&v| v == 0x55));
+            }
+        }
+    }
+
+    // Out-of-vocabulary error parity.
+    let bad_toks = [1u32, fx.vocab, 2];
+    let mut emb_buf = vec![0u16; bad_toks.len() * fx.hidden];
+    let mut ple_buf = vec![0u8; bad_toks.len() * fx.ple_dim];
+    let err = super::launch::prepare_into(&fx.row_tables(true, 8), &pool_8, &bad_toks, &hist_in, &mut emb_buf, &mut ple_buf).unwrap_err().to_string();
+    assert_eq!(err, super::bad(format!("token {} outside the vocabulary", fx.vocab)).to_string());
+
+    // Invalid PLE row id error parity (shrink parts so hashed row ids fall past the table).
+    let mut bad_tables = fx.row_tables(false, 8);
+    bad_tables.ple.as_mut().unwrap().parts = &fx.ple_parts[..1];
+    let ok_toks = [3u32; 80];
+    let mut emb_buf = vec![0u16; ok_toks.len() * fx.hidden];
+    let mut ple_buf = vec![0u8; ok_toks.len() * fx.ple_dim];
+    let ple_err = super::launch::prepare_into(&bad_tables, &pool_8, &ok_toks, &hist_in, &mut emb_buf, &mut ple_buf).unwrap_err().to_string();
+    assert!(ple_err.contains("PLE row id "), "unexpected error: {ple_err}");
+}
+
+#[test]
+fn double_buffered_staging_ring_overlap_and_exchange_invalidation() {
+    let fx = SyntheticTables::build("staging-ring-overlap", 256, 32, 8, 4);
+    let pool = super::launch::HostRowPool::new(4);
+    let tables = fx.row_tables(true, 4);
+    let tmax = 64usize;
+
+    // Simulate two pinned slots owned by Session.
+    let mut pin_emb = [vec![0u16; tmax * fx.hidden], vec![0u16; tmax * fx.hidden]];
+    let mut pin_ple = [vec![0u8; tmax * fx.ple_dim], vec![0u8; tmax * fx.ple_dim]];
+    let mut ring = super::StagingRing::default();
+
+    // Conversation A: 3-chunk prefill with PF_OVERLAP lookahead into `1 - active`.
+    let prompt_a: Vec<u32> = (0..180).map(|i| ((i * 31 + 5) % fx.vocab as usize) as u32).collect();
+    let mut hist_a = vec![fx.hash.eos, fx.hash.eos];
+    let chunks_a: Vec<&[u32]> = prompt_a.chunks(tmax).collect();
+    let mut prepare_misses = 0usize;
+    let mut active_slots = Vec::new();
+
+    for (idx, &chunk) in chunks_a.iter().enumerate() {
+        // Upload phase: hit lookahead slot (zero copy, flip active) or prepare into active.
+        let (want_hist, want_emb, want_ple) = fx.reference_prepare(chunk, &hist_a, true, 4).unwrap();
+        let (el, pl, hist_out) = match ring.take_matching(chunk, &hist_a) {
+            Some(st) => (st.emb_len, st.ple_len, st.hist_out),
+            None => {
+                prepare_misses += 1;
+                let slot = ring.active();
+                let (h_out, el, pl) = super::launch::prepare_into(&tables, &pool, chunk, &hist_a, &mut pin_emb[slot], &mut pin_ple[slot]).unwrap();
+                (el, pl, h_out)
+            }
+        };
+        let active = ring.active();
+        active_slots.push(active);
+        assert_eq!(&pin_emb[active][..el], want_emb.as_slice());
+        assert_eq!(&pin_ple[active][..pl], want_ple.as_slice());
+        assert_eq!(hist_out, want_hist);
+        hist_a = hist_out;
+
+        // Lookahead phase (while GPU runs `active`): stage next chunk into `back = 1 - active`.
+        if let Some(&next) = chunks_a.get(idx + 1) {
+            let back = ring.back();
+            assert_ne!(back, active, "lookahead must never overwrite active DMA slot");
+            let (h_out, el, pl) = super::launch::prepare_into(&tables, &pool, next, &hist_a, &mut pin_emb[back], &mut pin_ple[back]).unwrap();
+            ring.stage(super::StagedPin { tokens: next.to_vec(), hist_in: hist_a.clone(), hist_out: h_out, emb_len: el, ple_len: pl, slot: back });
+            // Active slot bytes must remain untouched while back slot is filled.
+            assert_eq!(&pin_emb[active][..want_emb.len()], want_emb.as_slice());
+            assert_eq!(&pin_ple[active][..want_ple.len()], want_ple.as_slice());
+        }
+    }
+    assert_eq!(prepare_misses, 1, "only chunk 0 should miss; chunks 1 and 2 hit lookahead");
+    assert_eq!(active_slots, vec![0, 1, 0], "active slot must flip 0 -> 1 -> 0 across overlapped chunks");
+
+    // Now simulate `exchange_state`: A stages chunk 1 in `back`, then Session swaps to B.
+    let hist_a0 = vec![fx.hash.eos, 11];
+    let hist_b0 = vec![fx.hash.eos, 99];
+    let back = ring.back();
+    let (h_out, el, pl) = super::launch::prepare_into(&tables, &pool, chunks_a[1], &hist_a0, &mut pin_emb[back], &mut pin_ple[back]).unwrap();
+    ring.stage(super::StagedPin { tokens: chunks_a[1].to_vec(), hist_in: hist_a0.clone(), hist_out: h_out, emb_len: el, ple_len: pl, slot: back });
+    // `Session::exchange` invalidates pinned lookahead.
+    ring.invalidate();
+    assert!(ring.take_matching(chunks_a[1], &hist_a0).is_none(), "stale lookahead must be invalidated after exchange_state");
+    assert!(ring.take_matching(chunks_a[1], &hist_b0).is_none(), "conversation B must never consume A's lookahead slot");
+}
+
+#[test]
+fn verify_shares_direct_staging_3_and_4_conversations() {
+    let fx = SyntheticTables::build("verify-shares-direct", 256, 32, 8, 4);
+    let pool = super::launch::HostRowPool::new(4);
+    let tables = fx.row_tables(true, 4);
+    let _ = super::take_host_rows();
+
+    // Case 1: 3 conversations totaling 8 tokens (3 + 3 + 2).
+    let shares3 = [
+        super::lazy::ShareStageInput { tokens: &[5, 12, 19], before: &[fx.hash.eos, 1] },
+        super::lazy::ShareStageInput { tokens: &[40, 41, 42], before: &[7, 8] },
+        super::lazy::ShareStageInput { tokens: &[100, 101], before: &[fx.hash.eos, fx.hash.eos] },
+    ];
+    let total3: usize = shares3.iter().map(|s| s.tokens.len()).sum();
+    let mut emb_pin = vec![0xBEEFu16; 16 * fx.hidden];
+    let mut ple_pin = vec![0xCCu8; 16 * fx.ple_dim];
+    let staged3 = super::lazy::stage_verify_shares(&tables, &pool, &shares3, &mut emb_pin, &mut ple_pin).unwrap();
+    assert_eq!(staged3.emb_len, total3 * fx.hidden);
+    assert_eq!(staged3.ple_len, total3 * fx.ple_dim);
+    assert_eq!(staged3.offsets, [Some(0), Some(3), Some(6), None]);
+    assert_eq!(staged3.reads[0].0, 1);
+    assert_eq!(staged3.reads[1].0, 1);
+    assert_eq!(staged3.reads[2].0, 1);
+    assert_eq!(staged3.reads[3].0, 0);
+
+    let mut want_emb = Vec::new();
+    let mut want_ple = Vec::new();
+    let mut want_after = Vec::new();
+    for s in &shares3 {
+        let (h_out, e, p) = fx.reference_prepare(s.tokens, s.before, true, 1).unwrap();
+        want_emb.extend_from_slice(&e);
+        want_ple.extend_from_slice(&p);
+        want_after.push(h_out);
+    }
+    assert_eq!(&emb_pin[..staged3.emb_len], want_emb.as_slice());
+    assert_eq!(&ple_pin[..staged3.ple_len], want_ple.as_slice());
+    assert_eq!(staged3.after, want_after);
+
+    // Case 2: 4 conversations with an empty share in the middle (2 + 0 + 3 + 3 = 8 tokens).
+    let shares4 = [
+        super::lazy::ShareStageInput { tokens: &[9, 10], before: &[2, 3] },
+        super::lazy::ShareStageInput { tokens: &[], before: &[50, 51] },
+        super::lazy::ShareStageInput { tokens: &[60, 61, 62], before: &[fx.hash.eos, 6] },
+        super::lazy::ShareStageInput { tokens: &[70, 71, 72], before: &[80, 81] },
+    ];
+    let staged4 = super::lazy::stage_verify_shares(&tables, &pool, &shares4, &mut emb_pin, &mut ple_pin).unwrap();
+    assert_eq!(staged4.offsets, [Some(0), None, Some(2), Some(5)]);
+    assert_eq!(staged4.reads[0].0, 1);
+    assert_eq!(staged4.reads[1].0, 0, "empty share must report 0 host-row reads");
+    assert_eq!(staged4.reads[2].0, 1);
+    assert_eq!(staged4.reads[3].0, 1);
+
+    let mut want_emb4 = Vec::new();
+    let mut want_ple4 = Vec::new();
+    let mut want_after4 = Vec::new();
+    for s in &shares4 {
+        if s.tokens.is_empty() {
+            want_after4.push(s.before.to_vec());
+        } else {
+            let (h_out, e, p) = fx.reference_prepare(s.tokens, s.before, true, 1).unwrap();
+            want_emb4.extend_from_slice(&e);
+            want_ple4.extend_from_slice(&p);
+            want_after4.push(h_out);
+        }
+    }
+    assert_eq!(&emb_pin[..staged4.emb_len], want_emb4.as_slice());
+    assert_eq!(&ple_pin[..staged4.ple_len], want_ple4.as_slice());
+    assert_eq!(staged4.after, want_after4);
+}
+
+#[test]
+#[ignore = "release microbenchmark comparing legacy alloc+scope+copy staging vs HostRowPool direct pinned staging"]
+fn bench_prepare_rows_and_verify_shares() {
+    use std::time::Instant;
+
+    // Production Qwen4 dimensions: hidden=2048 (4 KiB BF16/row), PLE embed_dim=2048 (16 heads * 128 B).
+    let vocab = 16_384u32;
+    let hidden = 2048usize;
+    let ple_head_dim = 128usize;
+    let num_parts = 8usize;
+    let eos = i64::from(vocab - 1);
+    let hash = crate::qwen4::ple_hash::derive(u64::from(vocab), 3, 8, 0, 1234, 1009, eos);
+    let heads = hash.heads();
+    let ple_dim = heads * ple_head_dim;
+    let total_ple_rows = hash.rows() as usize;
+    let rows_per_part = total_ple_rows.div_ceil(num_parts);
+
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let emb_raw = vec![0x3cu8; vocab as usize * 2 * hidden];
+    let mut part_names = Vec::with_capacity(num_parts);
+    let mut part_raws = Vec::with_capacity(num_parts);
+    for i in 0..num_parts {
+        part_names.push(format!("{}ple.shard_{i}.weight", super::PREFIX));
+        part_raws.push(vec![(i as u8).wrapping_add(1); rows_per_part * ple_head_dim]);
+    }
+    let dir = temp_dir("bench-prepare-rows");
+    let mut entries: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = Vec::with_capacity(1 + num_parts);
+    entries.push((emb_name.as_str(), "BF16", vec![u64::from(vocab), hidden as u64], emb_raw));
+    for (name, raw) in part_names.iter().zip(part_raws) {
+        entries.push((name.as_str(), "U8", vec![rows_per_part as u64, ple_head_dim as u64], raw));
+    }
+    write_safetensors(&dir.0, &entries);
+
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let ple_parts: Vec<super::TensorLoc> = part_names.iter().map(|n| set.locate(n).unwrap()).collect();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &ple_parts).unwrap();
+    let _ = maps.maps[maps.emb.0].populate(maps.emb.1, maps.emb.2);
+    for &(i, at, n) in &maps.parts {
+        let _ = maps.maps[i].populate(at, n);
+    }
+
+    let tables = super::launch::RowTables {
+        vocab,
+        hidden,
+        set: &set,
+        emb_loc: &emb_loc,
+        ple: Some(super::launch::PleTables { hash: &hash, parts: &ple_parts, rows_per_part, embed_dim: ple_dim, head_dim: ple_head_dim }),
+        maps: Some(&maps),
+        readers: 8,
+    };
+    let pool = super::launch::HostRowPool::new(8);
+
+    let median_ms = |v: &mut [f64]| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    // 1. 4096-token prefill chunk staging: legacy (alloc + 2x thread::scope + upload copy) vs new (HostRowPool + direct into pinned slot, 0 copy).
+    let n_tokens = 4096usize;
+    let tokens: Vec<u32> = (0..n_tokens).map(|i| ((i * 7919 + 17) % vocab as usize) as u32).collect();
+    let hist = vec![eos, eos];
+    let mut pin_emb = vec![0u16; n_tokens * hidden];
+    let mut pin_ple = vec![0u8; n_tokens * ple_dim];
+
+    let legacy_prepare_and_copy = |toks: &[u32], h_in: &[i64], dst_emb: &mut [u16], dst_ple: &mut [u8]| -> (f64, f64) {
+        let t0 = Instant::now();
+        let emb = super::launch::gather_embed_rows(toks, vocab, hidden, &set, &emb_loc, Some(&maps), 8).unwrap();
+        let mut h_out = h_in.to_vec();
+        let t64: Vec<i64> = toks.iter().map(|&x| i64::from(x)).collect();
+        let ids = hash.ids(&mut h_out, &t64);
+        let mut ple = vec![0u8; toks.len() * ple_dim];
+        let n = 8usize.min(ids.len().div_ceil(super::PLE_ROWS_PER_READER)).max(1);
+        let per = ids.len().div_ceil(n);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = ids
+                .chunks(per)
+                .zip(ple.chunks_mut(per * ple_head_dim))
+                .map(|(i, o)| {
+                    sc.spawn(|| {
+                        for (&r, dst) in i.iter().zip(o.chunks_exact_mut(ple_head_dim)) {
+                            let r = r as usize;
+                            let b = maps.row(maps.parts[r / rows_per_part], (r % rows_per_part) * ple_head_dim, ple_head_dim).unwrap();
+                            dst.copy_from_slice(b);
+                        }
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+        });
+        let t_copy = Instant::now();
+        dst_emb[..emb.len()].copy_from_slice(&emb);
+        dst_ple[..ple.len()].copy_from_slice(&ple);
+        let copy_ms = t_copy.elapsed().as_secs_f64() * 1e3;
+        let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        std::hint::black_box((&dst_emb[0], &dst_ple[0]));
+        (total_ms, copy_ms)
+    };
+
+    // Warm up both paths.
+    let _ = legacy_prepare_and_copy(&tokens, &hist, &mut pin_emb, &mut pin_ple);
+    let _ = super::launch::prepare_into(&tables, &pool, &tokens, &hist, &mut pin_emb, &mut pin_ple).unwrap();
+
+    let iters = 15usize;
+    let mut old_ms = Vec::with_capacity(iters);
+    let mut old_copy_ms = Vec::with_capacity(iters);
+    let mut new_ms = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let (tot, cp) = legacy_prepare_and_copy(&tokens, &hist, &mut pin_emb, &mut pin_ple);
+        old_ms.push(tot);
+        old_copy_ms.push(cp);
+        let t0 = Instant::now();
+        let _ = std::hint::black_box(super::launch::prepare_into(&tables, &pool, &tokens, &hist, &mut pin_emb, &mut pin_ple).unwrap());
+        new_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let old_med = median_ms(&mut old_ms);
+    let old_copy_med = median_ms(&mut old_copy_ms);
+    let new_med = median_ms(&mut new_ms);
+
+    // 2. 8-token 3-conversation verify_shares staging: legacy triple-copy vs direct disjoint slice writes.
+    let shares = [
+        super::lazy::ShareStageInput { tokens: &[5, 12, 19], before: &[eos, 1] },
+        super::lazy::ShareStageInput { tokens: &[40, 41, 42], before: &[7, 8] },
+        super::lazy::ShareStageInput { tokens: &[100, 101], before: &[eos, eos] },
+    ];
+    let v_iters = 500usize;
+    let mut old_v_us = Vec::with_capacity(v_iters);
+    let mut new_v_us = Vec::with_capacity(v_iters);
+    for _ in 0..v_iters {
+        let t0 = Instant::now();
+        let (mut emb_all, mut ple_all, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        for s in &shares {
+            let ts = Instant::now();
+            let e = super::launch::gather_embed_rows(s.tokens, vocab, hidden, &set, &emb_loc, Some(&maps), 8).unwrap();
+            let mut h_out = s.before.to_vec();
+            let t64: Vec<i64> = s.tokens.iter().map(|&x| i64::from(x)).collect();
+            let ids = hash.ids(&mut h_out, &t64);
+            let mut p = vec![0u8; s.tokens.len() * ple_dim];
+            for (&r, dst) in ids.iter().zip(p.chunks_exact_mut(ple_head_dim)) {
+                let r = r as usize;
+                dst.copy_from_slice(maps.row(maps.parts[r / rows_per_part], (r % rows_per_part) * ple_head_dim, ple_head_dim).unwrap());
+            }
+            super::record_host_rows(u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            let _ = std::hint::black_box((super::take_host_rows(), s.tokens.to_vec(), s.before.to_vec()));
+            emb_all.extend_from_slice(&e);
+            ple_all.extend_from_slice(&p);
+            after.push(h_out);
+        }
+        pin_emb[..emb_all.len()].copy_from_slice(&emb_all);
+        pin_ple[..ple_all.len()].copy_from_slice(&ple_all);
+        std::hint::black_box((&pin_emb[0], &pin_ple[0], &after));
+        old_v_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t1 = Instant::now();
+        let _ = std::hint::black_box(super::lazy::stage_verify_shares(&tables, &pool, &shares, &mut pin_emb, &mut pin_ple).unwrap());
+        new_v_us.push(t1.elapsed().as_secs_f64() * 1e6);
+    }
+    let old_v_med = median_ms(&mut old_v_us);
+    let new_v_med = median_ms(&mut new_v_us);
+
+    println!("4096-token prefill staging: legacy median {old_med:.2} ms (upload copy {old_copy_med:.2} ms) -> new median {new_med:.2} ms (upload copy 0.00 ms), speedup {:.2}x", old_med / new_med);
+    println!("8-token 3-conv verify_shares: legacy median {old_v_med:.2} us -> new median {new_v_med:.2} us, speedup {:.2}x", old_v_med / new_v_med);
+}

@@ -152,6 +152,57 @@ impl PleHash {
         history.copy_from_slice(&window[window.len() - ctx..]);
         out
     }
+
+    /// Allocation-free streaming equivalent of [`Self::ids`] for `u32` tokens: invokes `f(idx, row_id)`
+    /// for each of the `tokens.len() * self.heads()` row ids in identical order and updates `history`
+    /// in place.
+    pub fn visit_u32_ids<E>(&self, history: &mut [i64], tokens: &[u32], mut f: impl FnMut(usize, i64) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let ctx = self.ngram - 1;
+        assert_eq!(history.len(), ctx, "history must hold ngram - 1 tokens");
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut idx = 0usize;
+        for (i, &tok_u32) in tokens.iter().enumerate() {
+            let cur = i64::from(tok_u32);
+            let mut mixed = cur.wrapping_mul(self.multipliers[0]);
+            let mut cut = false;
+            for n in 2..=self.ngram {
+                let s = n - 1;
+                let prev = if s <= i { i64::from(tokens[i - s]) } else { history[ctx + i - s] };
+                let tok = if cut { self.eos } else { prev };
+                cut |= prev == self.eos;
+                mixed ^= tok.wrapping_mul(self.multipliers[s]);
+                let base = (n - 2) * self.heads_per_ngram;
+                for h in base..base + self.heads_per_ngram {
+                    f(idx, mixed.rem_euclid(self.head_sizes[h]) + self.head_offsets[h])?;
+                    idx += 1;
+                }
+            }
+        }
+        if tokens.len() >= ctx {
+            for (dst, &t) in history.iter_mut().zip(&tokens[tokens.len() - ctx..]) {
+                *dst = i64::from(t);
+            }
+        } else {
+            let keep = ctx - tokens.len();
+            history.copy_within(tokens.len().., 0);
+            for (dst, &t) in history[keep..].iter_mut().zip(tokens) {
+                *dst = i64::from(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes all `tokens.len() * self.heads()` row ids for `u32` tokens with a single output allocation.
+    pub fn ids_u32(&self, history: &mut [i64], tokens: &[u32]) -> Vec<i64> {
+        let mut out = Vec::with_capacity(tokens.len() * self.heads());
+        let _ = self.visit_u32_ids::<std::convert::Infallible>(history, tokens, |_, id| {
+            out.push(id);
+            Ok(())
+        });
+        out
+    }
 }
 
 /// Shard and row of table row `r` when the table is split into equal contiguous parts of `rows_per_part`.

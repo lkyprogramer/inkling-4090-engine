@@ -540,14 +540,51 @@ pub struct LayerDump {
     pub kept_only: bool,
 }
 
-/// Q4-21: the host rows of one launch ([`Session::prepare`]).
-struct Staged {
-    tokens: Vec<u32>,
+/// Q4-21: metadata for lookahead host rows already written into `pin.slots[slot]`.
+pub(super) struct StagedPin {
+    pub(super) tokens: Vec<u32>,
     /// The PLE history before and after the tokens.
-    hist_in: Vec<i64>,
-    hist_out: Vec<i64>,
-    emb: Vec<u16>,
-    ple: Option<Vec<u8>>,
+    pub(super) hist_in: Vec<i64>,
+    pub(super) hist_out: Vec<i64>,
+    pub(super) emb_len: usize,
+    pub(super) ple_len: usize,
+    pub(super) slot: usize,
+}
+
+/// Tracks the active pinned DMA slot (`0` or `1`) and optional lookahead metadata in the opposite slot.
+#[derive(Default)]
+pub(super) struct StagingRing {
+    active: usize,
+    staged: Option<StagedPin>,
+}
+
+impl StagingRing {
+    pub(super) fn active(&self) -> usize {
+        self.active
+    }
+
+    pub(super) fn back(&self) -> usize {
+        1 - self.active
+    }
+
+    /// Consumes matching lookahead metadata and flips `active` to its pinned slot; clears stale metadata on miss.
+    pub(super) fn take_matching(&mut self, tokens: &[u32], hist_in: &[i64]) -> Option<StagedPin> {
+        let st = self.staged.take()?;
+        if st.tokens == tokens && st.hist_in == hist_in {
+            self.active = st.slot;
+            Some(st)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn stage(&mut self, st: StagedPin) {
+        self.staged = Some(st);
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.staged = None;
+    }
 }
 
 /// Where [`hc_step`] puts the attention input it mixes.
@@ -714,10 +751,15 @@ impl RowMaps {
     }
 }
 
-/// Reusable page-locked host staging buffers for stream-ordered async transfers on `Session::stream`.
-struct SessionPin {
+/// One slot of the double-buffered pinned host staging ring for embedding and PLE rows.
+struct PinSlot {
     emb: PinnedBuffer<u16>,
     ple: PinnedBuffer<u8>,
+}
+
+/// Reusable page-locked host staging buffers for stream-ordered async transfers on `Session::stream`.
+struct SessionPin {
+    slots: [PinSlot; 2],
     pos: PinnedBuffer<i32>,
     choice: PinnedBuffer<i32>,
 }
@@ -739,12 +781,13 @@ pub struct Session {
     /// launches (including score and speculative replay) still run every layer in full.
     pf_last_state: bool,
     prefetch: Option<Vec<u32>>,
-    staged: Option<Staged>,
+    ring: StagingRing,
     share_reads: [(u64, f64, f64); SEGS_MAX],
     /// Set only for the duration of a plain prefill launch, including its draft feed.
     dfeed: DraftFeed,
     /// Reusable page-locked host staging buffers for stream-ordered async uploads and greedy readback.
     pin: SessionPin,
+    row_pool: launch::HostRowPool,
     s: Scratch,
     pub capacity: u32,
     pub pos: u32,
@@ -1086,12 +1129,18 @@ impl Session {
             router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];
+        let emb_cap = sc.tmax * s.hidden as usize;
+        let ple_cap = sc.tmax * s.ple.embed_dim as usize;
         let pin = SessionPin {
-            emb: PinnedBuffer::zeroed(ctx, sc.tmax * s.hidden as usize)?,
-            ple: PinnedBuffer::zeroed(ctx, sc.tmax * s.ple.embed_dim as usize)?,
+            slots: [
+                PinSlot { emb: PinnedBuffer::zeroed(ctx, emb_cap)?, ple: PinnedBuffer::zeroed(ctx, ple_cap)? },
+                PinSlot { emb: PinnedBuffer::zeroed(ctx, emb_cap)?, ple: PinnedBuffer::zeroed(ctx, ple_cap)? },
+            ],
             pos: PinnedBuffer::zeroed(ctx, sc.tmax.div_ceil(SPARSE_ROWS))?,
             choice: PinnedBuffer::zeroed(ctx, lmax)?,
         };
+        let readers = w.layers.iter().find_map(|l| l.ple.as_ref()).map_or(8, |p| p.readers);
+        let row_pool = launch::HostRowPool::new(readers);
         // LQ-PW05 (PASS, v3.0.219): partly accepted steps are kept state-only by default; ASTRAL_STATE_COMMIT=0 replays.
         let commit_mode = match astral_core::settings::var("ASTRAL_STATE_COMMIT").ok().as_deref() {
             None | Some("1") => CommitMode::StateOnly,
@@ -1123,10 +1172,11 @@ impl Session {
             ple_history,
             pf_last_state: false,
             prefetch: None,
-            staged: None,
+            ring: StagingRing::default(),
             share_reads: [(0, 0.0, 0.0); SEGS_MAX],
             dfeed: DraftFeed::default(),
             pin,
+            row_pool,
             s: sc,
             capacity,
             pos: 0,

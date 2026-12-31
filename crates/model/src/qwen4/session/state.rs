@@ -114,9 +114,8 @@ pub struct StateSlot {
     pub(super) run: RunId,
     pub(super) execs: Vec<((usize, usize, bool), astral_gpu::GraphExec)>,
     pub(super) draft_graph: Option<astral_gpu::GraphExec>,
-    /// KV-2: the snapshot's chunk lists for this state's addresses, and a prefill's next rows built ahead.
+    /// KV-2: the snapshot's chunk lists for this state's addresses.
     snap_batch: Option<SnapBatch>,
-    pub(super) staged: Option<Staged>,
     pub(super) unmade: Unmade,
     pub(super) unfed: Unmade,
     pub(super) mem: SlotMem,
@@ -1282,7 +1281,6 @@ impl Session {
                     execs: Vec::new(),
                     draft_graph: None,
                     snap_batch: None,
-                    staged: None,
                     unmade: Unmade::default(),
                     unfed: Unmade::default(),
                     mem: SlotMem { range, rows: 0, _alive: p.alive.clone() },
@@ -1314,7 +1312,7 @@ impl Session {
         self.stream.synchronize()?;
         self.trim_rows(self.pos as usize)?;
         self.exchange(&mut sl)?;
-        (self.staged, sl.staged) = (None, None);
+        self.ring.invalidate();
         self.poisoned = false;
         Ok(sl)
     }
@@ -1349,9 +1347,8 @@ impl Session {
         if let Some(s) = self.snap.as_mut() {
             std::mem::swap(&mut s.batch, &mut sl.snap_batch);
         }
-        // Rows built ahead are used only for the same tokens after the same history.
-        let ahead = self.staged.take();
-        self.staged = std::mem::replace(&mut sl.staged, ahead);
+        // Pinned lookahead buffers belong to the session and must be invalidated across conversations.
+        self.ring.invalidate();
         self.pending.clear();
         Ok(())
     }
@@ -1632,6 +1629,7 @@ impl Session {
         self.pos = 0;
         self.txn.reset();
         self.pending.clear();
+        self.ring.invalidate();
         self.poisoned = false;
         Ok(())
     }

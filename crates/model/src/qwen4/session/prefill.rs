@@ -153,13 +153,13 @@ impl Session {
         let mut run = self.prefill_start(tokens, marks)?;
         while !run.is_done() {
             if stop(run.done()) {
-                self.staged = None;
+                self.ring.invalidate();
                 return Ok(false);
             }
             if let Some(o) = self.prefill_next(&mut run)? {
                 let r = on_mark(self, o);
                 if r.is_err() {
-                    self.staged = None;
+                    self.ring.invalidate();
                 }
                 r?;
             }
@@ -205,7 +205,7 @@ impl Session {
         self.dfeed = DraftFeed::default();
         self.prefetch = None;
         if r.is_err() {
-            self.staged = None;
+            self.ring.invalidate();
         }
         r?;
         run.advance()
@@ -213,7 +213,7 @@ impl Session {
 
     /// KV-2: rows built ahead for a prefill launch that will not come.
     pub fn drop_staged(&mut self) {
-        self.staged = None;
+        self.ring.invalidate();
     }
 
     /// Q4-14: the greedy choice after the last launch's prompt.

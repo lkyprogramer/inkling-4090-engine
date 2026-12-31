@@ -447,29 +447,27 @@ impl Session {
         self.taps_nth += 1;
         let segs = shares.iter().map(|s| self.seg(s.slot.as_deref(), s.tokens.len() as u32)).collect::<Result<Vec<_>>>()?;
         // The inputs of all rows; each conversation's PLE history moves with its own tokens.
-        let (mut emb, mut ple, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        self.ring.invalidate();
+        let slot = self.ring.active();
+        let mut stage_in = [ShareStageInput { tokens: &[], before: &[] }; SEGS_MAX];
+        for (dst, s) in stage_in.iter_mut().zip(shares.iter()) {
+            *dst = ShareStageInput { tokens: s.tokens, before: s.slot.as_ref().map_or(self.ple_history.as_slice(), |l| l.ple_history.as_slice()) };
+        }
+        let tables = launch::RowTables::new(&self.w, self.row_maps.as_ref());
+        let staged = stage_verify_shares(&tables, &self.row_pool, &stage_in[..shares.len()], self.pin.slots[slot].emb.as_mut_slice(), self.pin.slots[slot].ple.as_mut_slice())?;
+        self.share_reads = staged.reads;
         let mut parts: [Option<VerifiedPart>; SEGS_MAX] = Default::default();
-        let mut r0 = 0;
         for (index, s) in shares.iter().enumerate() {
-            let before = s.slot.as_ref().map_or(&self.ple_history, |l| &l.ple_history);
-            let t = s.tokens.len();
-            if t > 0 {
-                let st = self.prepare(s.tokens, before)?;
-                self.share_reads[index] = take_host_rows();
-                emb.extend_from_slice(&st.emb);
-                ple.extend_from_slice(st.ple.as_deref().unwrap_or_default());
-                after.push(st.hist_out);
-                parts[index] = Some(VerifiedPart { state: self.share_state(s.slot.as_deref()), row: r0, tokens: st.tokens, before: st.hist_in });
-            } else {
-                after.push(before.clone());
+            if let Some(row) = staged.offsets[index] {
+                let before = s.slot.as_ref().map_or(&self.ple_history, |l| &l.ple_history);
+                parts[index] = Some(VerifiedPart { state: self.share_state(s.slot.as_deref()), row, tokens: s.tokens.to_vec(), before: before.clone() });
             }
-            r0 += t;
         }
         self.drop_cands();
         // From here a failure leaves the states undefined: their steps stay open, the session's own is poisoned.
         let own = shares.iter().any(|s| s.slot.is_none());
         self.poisoned = own;
-        for (s, hist) in shares.iter_mut().zip(after) {
+        for (s, hist) in shares.iter_mut().zip(staged.after) {
             let Share { slot, tokens } = s;
             let (txn, pos, history, unmade) = match slot.as_deref_mut() {
                 Some(l) => (&mut l.txn, &mut l.pos, &mut l.ple_history, &mut l.unmade),
@@ -481,11 +479,9 @@ impl Session {
             *pos += tokens.len() as u32;
             (*history, *unmade) = (hist, Unmade::default());
         }
-        self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
-        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
-        if !ple.is_empty() {
-            self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(&ple);
-            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.slots[slot].emb, staged.emb_len, &self.stream)?;
+        if staged.ple_len > 0 {
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.slots[slot].ple, staged.ple_len, &self.stream)?;
         }
         let tab = rows_table(&segs)?;
         let z = self.lazy.as_mut().ok_or_else(no_lazy)?;
@@ -616,6 +612,50 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShareStageInput<'a> {
+    pub(super) tokens: &'a [u32],
+    pub(super) before: &'a [i64],
+}
+
+pub(super) struct StagedShares {
+    pub(super) emb_len: usize,
+    pub(super) ple_len: usize,
+    pub(super) after: Vec<Vec<i64>>,
+    pub(super) reads: [(u64, f64, f64); SEGS_MAX],
+    pub(super) offsets: [Option<usize>; SEGS_MAX],
+}
+
+/// Stages each non-empty conversation share directly into its disjoint slice of `emb_dst` and
+/// `ple_dst`, advancing per-share PLE history and capturing per-share host-row timing telemetry.
+pub(super) fn stage_verify_shares(tables: &launch::RowTables<'_>, pool: &launch::HostRowPool, shares: &[ShareStageInput<'_>], emb_dst: &mut [u16], ple_dst: &mut [u8]) -> Result<StagedShares> {
+    let h = tables.hidden;
+    let ple_dim = tables.ple.as_ref().map_or(0, |p| p.embed_dim);
+    let mut after = Vec::with_capacity(shares.len());
+    let mut reads = [(0, 0.0, 0.0); SEGS_MAX];
+    let mut offsets = [None; SEGS_MAX];
+    let mut r0 = 0usize;
+    let mut emb_len = 0usize;
+    let mut ple_len = 0usize;
+    for (index, s) in shares.iter().enumerate() {
+        let t = s.tokens.len();
+        if t > 0 {
+            let emb_slice = &mut emb_dst[r0 * h..(r0 + t) * h];
+            let ple_slice = if ple_dim > 0 { &mut ple_dst[r0 * ple_dim..(r0 + t) * ple_dim] } else { &mut [] };
+            let (hist_out, el, pl) = launch::prepare_into(tables, pool, s.tokens, s.before, emb_slice, ple_slice)?;
+            reads[index] = take_host_rows();
+            after.push(hist_out);
+            offsets[index] = Some(r0);
+            emb_len += el;
+            ple_len += pl;
+        } else {
+            after.push(s.before.to_vec());
+        }
+        r0 += t;
+    }
+    Ok(StagedShares { emb_len, ple_len, after, reads, offsets })
 }
 
 #[cfg(test)]

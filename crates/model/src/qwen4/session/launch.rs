@@ -665,21 +665,23 @@ impl Session {
     /// per row), a prefill launch's on up to `readers` threads; the bytes are the same whichever thread read them.
     pub(super) fn upload(&mut self, tokens: &[u32]) -> Result<()> {
         self.drop_cands();
-        // Q4-21: a prefill launch may find its rows built while the previous launch ran; they are used
-        // only for the same tokens after the same PLE history, so the bytes copied are those built here otherwise.
-        let st = match self.staged.take() {
-            Some(s) if s.tokens == tokens && s.hist_in == self.ple_history => s,
-            _ => self.prepare(tokens, &self.ple_history)?,
+        // Q4-21: a prefill launch may find its rows already built in the opposite pinned slot while
+        // the previous launch ran; flip `active` and issue H2D DMA with zero host-to-host copy.
+        let (el, pl, hist_out) = match self.ring.take_matching(tokens, &self.ple_history) {
+            Some(st) => (st.emb_len, st.ple_len, st.hist_out),
+            None => {
+                let slot = self.ring.active();
+                let tables = RowTables::new(&self.w, self.row_maps.as_ref());
+                let (hist_out, el, pl) = prepare_into(&tables, &self.row_pool, tokens, &self.ple_history, self.pin.slots[slot].emb.as_mut_slice(), self.pin.slots[slot].ple.as_mut_slice())?;
+                (el, pl, hist_out)
+            }
         };
-        let el = st.emb.len();
-        self.pin.emb.as_mut_slice()[..el].copy_from_slice(&st.emb);
-        self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, el, &self.stream)?;
-        if let Some(b) = &st.ple {
-            let pl = b.len();
-            self.pin.ple.as_mut_slice()[..pl].copy_from_slice(b);
-            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, pl, &self.stream)?;
+        let active = self.ring.active();
+        self.s.emb.copy_prefix_from_pinned_async(&self.pin.slots[active].emb, el, &self.stream)?;
+        if pl > 0 {
+            self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.slots[active].ple, pl, &self.stream)?;
         }
-        self.ple_history = st.hist_out;
+        self.ple_history = hist_out;
         let rp = row_positions(self.pos, tokens.len());
         let rl = rp.len();
         self.pin.pos.as_mut_slice()[..rl].copy_from_slice(&rp);
@@ -742,55 +744,6 @@ impl Session {
         names.iter().filter_map(|n| Some((set.dir().join(set.shard_of(n)?), set.tensor(n)?.offset, set.tensor(n)?.len))).collect()
     }
 
-    /// The host side of [`Self::upload`]: embedding rows and PLE rows of `tokens` after PLE history `hist` (left unchanged;
-    /// the history after them is returned in the result).
-    pub(super) fn prepare(&self, tokens: &[u32], hist: &[i64]) -> Result<Staged> {
-        let t0 = std::time::Instant::now();
-        let s = &self.w.spec;
-        let h = s.hidden as usize;
-        let maps = self.row_maps.as_ref();
-        let ple_layer = self.w.layers.iter().find_map(|l| l.ple.as_ref());
-        let readers = ple_layer.map_or(8, |p| p.readers);
-        let rows = gather_embed_rows(tokens, s.vocab, h, &self.w.set, &self.w.emb_loc, maps, readers)?;
-        let mut hist_out = hist.to_vec();
-        let mut ple = None;
-        if let Some(p) = ple_layer {
-            let toks: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
-            let ids = p.hash.ids(&mut hist_out, &toks);
-            let d = s.ple.head_dim() as usize;
-            let mut bytes = vec![0u8; tokens.len() * s.ple.embed_dim as usize];
-            if ids.len() * d != bytes.len() {
-                return Err(bad(format!("PLE: {} row ids of {d} bytes for {} tokens of {}", ids.len(), tokens.len(), s.ple.embed_dim)));
-            }
-            let (parts, rpp, set) = (&p.parts, p.rows_per_part, &*self.w.set);
-            let read = |ids: &[i64], out: &mut [u8]| -> Result<()> {
-                for (&r, o) in ids.iter().zip(out.chunks_exact_mut(d)) {
-                    let (l, row) = usize::try_from(r).ok().and_then(|r| Some((parts.get(r / rpp)?, r % rpp))).ok_or_else(|| bad(format!("PLE row id {r}")))?;
-                    match maps.and_then(|m| m.row(*m.parts.get(r as usize / rpp)?, row * d, d)) {
-                        Some(b) => o.copy_from_slice(b),
-                        None => set.read_located(l, (row * d) as u64, o)?,
-                    }
-                }
-                Ok(())
-            };
-            let n = p.readers.min(ids.len().div_ceil(PLE_ROWS_PER_READER)).max(1);
-            if n == 1 {
-                read(&ids, &mut bytes)?;
-            } else {
-                let per = ids.len().div_ceil(n);
-                let read = &read;
-                std::thread::scope(|sc| {
-                    let hs: Vec<_> = ids.chunks(per).zip(bytes.chunks_mut(per * d)).map(|(i, o)| sc.spawn(move || read(i, o))).collect();
-                    hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("PLE reader thread panicked".into()))?)
-                })?;
-            }
-            ple = Some(bytes);
-        }
-        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        record_host_rows(ns);
-        Ok(Staged { tokens: tokens.to_vec(), hist_in: hist.to_vec(), hist_out, emb: rows, ple })
-    }
-
     /// Runs `tokens` (at most `tmax`) at `pos`; logits for the last `nl` tokens; with `trace`, every
     /// layer's output (and with `teacher`, each layer's input replaced by `teacher(layer)`); with
     /// `dump`, the listed layers' inputs, outputs and kept blocks appended.
@@ -837,10 +790,17 @@ impl Session {
                 self.launch_kernels(t, nl, trace, teacher, dump, skip_taps)?;
             }
         }
-        // Q4-21: the next prefill launch's rows are built while this one runs (a failure is left to
-        // its own upload to report).
+        // Q4-21: the next prefill launch's rows are built directly into the inactive pinned slot while
+        // this launch runs on the GPU (a failure is left to its own upload to report).
         if let Some(next) = self.prefetch.take() {
-            self.staged = self.prepare(&next, &self.ple_history).ok();
+            let back = self.ring.back();
+            let tables = RowTables::new(&self.w, self.row_maps.as_ref());
+            match prepare_into(&tables, &self.row_pool, &next, &self.ple_history, self.pin.slots[back].emb.as_mut_slice(), self.pin.slots[back].ple.as_mut_slice()) {
+                Ok((hist_out, emb_len, ple_len)) => {
+                    self.ring.stage(StagedPin { tokens: next, hist_in: self.ple_history.clone(), hist_out, emb_len, ple_len, slot: back });
+                }
+                Err(_) => self.ring.invalidate(),
+            }
         }
         Ok(())
     }
@@ -1126,11 +1086,180 @@ impl Session {
     }
 }
 
+/// Persistent host worker pool for gathering embedding and PLE rows directly into pinned staging
+/// buffers without per-chunk OS thread spawns.
+pub(super) struct HostRowPool {
+    inner: astral_gpu::ScopedPool,
+}
+
+impl HostRowPool {
+    pub(super) fn new(readers: usize) -> Self {
+        Self { inner: astral_gpu::ScopedPool::new(readers) }
+    }
+
+    pub(super) fn max_workers(&self) -> usize {
+        self.inner.max_workers()
+    }
+
+    pub(super) fn run_each<T: Send>(&self, items: &mut [T], f: impl Fn(&mut T) -> Result<()> + Sync) -> Result<()> {
+        self.inner.run_each(items, f)
+    }
+}
+
+pub(super) struct PleTables<'a> {
+    pub(super) hash: &'a crate::qwen4::ple_hash::PleHash,
+    pub(super) parts: &'a [TensorLoc],
+    pub(super) rows_per_part: usize,
+    pub(super) embed_dim: usize,
+    pub(super) head_dim: usize,
+}
+
+pub(super) struct RowTables<'a> {
+    pub(super) vocab: u32,
+    pub(super) hidden: usize,
+    pub(super) set: &'a SafetensorsSet,
+    pub(super) emb_loc: &'a TensorLoc,
+    pub(super) ple: Option<PleTables<'a>>,
+    pub(super) maps: Option<&'a RowMaps>,
+    pub(super) readers: usize,
+}
+
+impl<'a> RowTables<'a> {
+    pub(super) fn new(w: &'a Weights, maps: Option<&'a RowMaps>) -> Self {
+        let s = &w.spec;
+        let ple_layer = w.layers.iter().find_map(|l| l.ple.as_ref());
+        Self {
+            vocab: s.vocab,
+            hidden: s.hidden as usize,
+            set: &w.set,
+            emb_loc: &w.emb_loc,
+            ple: ple_layer.map(|p| PleTables { hash: &p.hash, parts: &p.parts, rows_per_part: p.rows_per_part, embed_dim: s.ple.embed_dim as usize, head_dim: s.ple.head_dim() as usize }),
+            maps,
+            readers: ple_layer.map_or(8, |p| p.readers),
+        }
+    }
+}
+
+fn read_embed_chunk(toks: &[u32], out: &mut [u16], h: usize, set: &SafetensorsSet, emb_loc: &TensorLoc, maps: Option<&RowMaps>) -> Result<()> {
+    let row_bytes = 2 * h;
+    let mut b = if maps.is_none() { vec![0u8; row_bytes] } else { Vec::new() };
+    for (&t, dst) in toks.iter().zip(out.chunks_exact_mut(h)) {
+        let row = match maps.and_then(|m| m.row(m.emb, t as usize * row_bytes, row_bytes)) {
+            Some(r) => r,
+            None => {
+                if b.is_empty() {
+                    b.resize(row_bytes, 0);
+                }
+                set.read_located(emb_loc, u64::from(t) * row_bytes as u64, &mut b)?;
+                &b
+            }
+        };
+        for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*c);
+        }
+    }
+    Ok(())
+}
+
+fn read_ple_chunk(ids: &[i64], out: &mut [u8], ple: &PleTables<'_>, set: &SafetensorsSet, maps: Option<&RowMaps>) -> Result<()> {
+    let (parts, rpp, d) = (ple.parts, ple.rows_per_part, ple.head_dim);
+    for (&r, o) in ids.iter().zip(out.chunks_exact_mut(d)) {
+        let (l, row) = usize::try_from(r).ok().and_then(|r| Some((parts.get(r / rpp)?, r % rpp))).ok_or_else(|| bad(format!("PLE row id {r}")))?;
+        match maps.and_then(|m| m.row(*m.parts.get(r as usize / rpp)?, row * d, d)) {
+            Some(b) => o.copy_from_slice(b),
+            None => set.read_located(l, (row * d) as u64, o)?,
+        }
+    }
+    Ok(())
+}
+
+/// Direct slice writer for embedding and PLE rows: dispatches both row tables across `pool`
+/// directly into `emb_out` and `ple_out` with no intermediate `Vec` allocations.
+///
+/// Returns `(hist_out, emb_len, ple_len)` and records elapsed time via [`record_host_rows`].
+pub(super) fn prepare_into(tables: &RowTables<'_>, pool: &HostRowPool, tokens: &[u32], hist: &[i64], emb_out: &mut [u16], ple_out: &mut [u8]) -> Result<(Vec<i64>, usize, usize)> {
+    let t0 = std::time::Instant::now();
+    if let Some(&t) = tokens.iter().find(|&&t| t >= tables.vocab) {
+        return Err(bad(format!("token {t} outside the vocabulary")));
+    }
+    let h = tables.hidden;
+    let emb_len = tokens.len() * h;
+    if emb_out.len() < emb_len {
+        return Err(bad(format!("embedding staging buffer too small: {} < {emb_len}", emb_out.len())));
+    }
+    let mut hist_out = hist.to_vec();
+    let ple_len = if let Some(p) = &tables.ple {
+        let ple_len = tokens.len() * p.embed_dim;
+        let expected_ids = tokens.len() * p.hash.heads();
+        if expected_ids * p.head_dim != ple_len {
+            return Err(bad(format!("PLE: {expected_ids} row ids of {} bytes for {} tokens of {}", p.head_dim, tokens.len(), p.embed_dim)));
+        }
+        if ple_out.len() < ple_len {
+            return Err(bad(format!("PLE staging buffer too small: {} < {ple_len}", ple_out.len())));
+        }
+        ple_len
+    } else {
+        0
+    };
+    if !tokens.is_empty() {
+        let emb_work = tokens.len().div_ceil(EMB_ROWS_PER_READER);
+        let ple_ids_len = tables.ple.as_ref().map_or(0, |p| tokens.len() * p.hash.heads());
+        let ple_work = ple_ids_len.div_ceil(PLE_ROWS_PER_READER);
+        let n = tables.readers.clamp(1, 64).min(emb_work.max(ple_work)).max(1).min(pool.max_workers());
+        if n == 1 {
+            read_embed_chunk(tokens, &mut emb_out[..emb_len], h, tables.set, tables.emb_loc, tables.maps)?;
+            if let Some(p) = &tables.ple {
+                let (parts, rpp, d, set, maps) = (p.parts, p.rows_per_part, p.head_dim, tables.set, tables.maps);
+                let dst = &mut ple_out[..ple_len];
+                p.hash.visit_u32_ids(&mut hist_out, tokens, |idx, r| -> Result<()> {
+                    let o = &mut dst[idx * d..(idx + 1) * d];
+                    let (l, row) = usize::try_from(r).ok().and_then(|r| Some((parts.get(r / rpp)?, r % rpp))).ok_or_else(|| bad(format!("PLE row id {r}")))?;
+                    match maps.and_then(|m| m.row(*m.parts.get(r as usize / rpp)?, row * d, d)) {
+                        Some(b) => o.copy_from_slice(b),
+                        None => set.read_located(l, (row * d) as u64, o)?,
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
+            let per = tokens.len().div_ceil(n);
+            if let Some(p) = &tables.ple {
+                let ple_ids = p.hash.ids_u32(&mut hist_out, tokens);
+                let heads = p.hash.heads();
+                struct RowTask<'a> {
+                    toks: &'a [u32],
+                    emb: &'a mut [u16],
+                    ids: &'a [i64],
+                    ple: &'a mut [u8],
+                }
+                let mut tasks: Vec<RowTask<'_>> = tokens
+                    .chunks(per)
+                    .zip(emb_out[..emb_len].chunks_mut(per * h))
+                    .zip(ple_ids.chunks(per * heads))
+                    .zip(ple_out[..ple_len].chunks_mut(per * p.embed_dim))
+                    .map(|(((toks, emb), ids), ple)| RowTask { toks, emb, ids, ple })
+                    .collect();
+                pool.run_each(&mut tasks, |t| {
+                    read_embed_chunk(t.toks, t.emb, h, tables.set, tables.emb_loc, tables.maps)?;
+                    read_ple_chunk(t.ids, t.ple, p, tables.set, tables.maps)
+                })?;
+            } else {
+                let mut tasks: Vec<(&[u32], &mut [u16])> = tokens.chunks(per).zip(emb_out[..emb_len].chunks_mut(per * h)).collect();
+                pool.run_each(&mut tasks, |(toks, emb_slice)| read_embed_chunk(toks, emb_slice, h, tables.set, tables.emb_loc, tables.maps))?;
+            }
+        }
+    }
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    record_host_rows(ns);
+    Ok((hist_out, emb_len, ple_len))
+}
+
 /// Gathers `tokens.len()` BF16 embedding rows of width `h` into a packed `Vec<u16>`.
 ///
 /// Uses read-only `RowMaps` when available and falls back to pre-located `TensorLoc` `read_located`
 /// (`pread`) with a per-thread scratch buffer otherwise. Splits across up to `readers` worker threads
 /// when `tokens.len() > EMB_ROWS_PER_READER`.
+#[cfg(test)]
 pub(super) fn gather_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &SafetensorsSet, emb_loc: &TensorLoc, maps: Option<&RowMaps>, readers: usize) -> Result<Vec<u16>> {
     if let Some(&t) = tokens.iter().find(|&&t| t >= vocab) {
         return Err(bad(format!("token {t} outside the vocabulary")));
@@ -1139,34 +1268,13 @@ pub(super) fn gather_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &Safe
     if tokens.is_empty() {
         return Ok(rows);
     }
-    let row_bytes = 2 * h;
-    let read_chunk = |toks: &[u32], out: &mut [u16]| -> Result<()> {
-        let mut b = if maps.is_none() { vec![0u8; row_bytes] } else { Vec::new() };
-        for (&t, dst) in toks.iter().zip(out.chunks_exact_mut(h)) {
-            let row = match maps.and_then(|m| m.row(m.emb, t as usize * row_bytes, row_bytes)) {
-                Some(r) => r,
-                None => {
-                    if b.is_empty() {
-                        b.resize(row_bytes, 0);
-                    }
-                    set.read_located(emb_loc, u64::from(t) * row_bytes as u64, &mut b)?;
-                    &b
-                }
-            };
-            for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
-                *d = u16::from_le_bytes(*c);
-            }
-        }
-        Ok(())
-    };
     let n = readers.clamp(1, 64).min(tokens.len().div_ceil(EMB_ROWS_PER_READER)).max(1);
     if n == 1 {
-        read_chunk(tokens, &mut rows)?;
+        read_embed_chunk(tokens, &mut rows, h, set, emb_loc, maps)?;
     } else {
         let per = tokens.len().div_ceil(n);
-        let read_chunk = &read_chunk;
         std::thread::scope(|sc| {
-            let hs: Vec<_> = tokens.chunks(per).zip(rows.chunks_mut(per * h)).map(|(t, o)| sc.spawn(move || read_chunk(t, o))).collect();
+            let hs: Vec<_> = tokens.chunks(per).zip(rows.chunks_mut(per * h)).map(|(t, o)| sc.spawn(move || read_embed_chunk(t, o, h, set, emb_loc, maps))).collect();
             hs.into_iter().try_for_each(|h| h.join().map_err(|_| bad("embedding reader thread panicked".into()))?)
         })?;
     }
