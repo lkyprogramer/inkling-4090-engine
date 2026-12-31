@@ -433,7 +433,7 @@ pub(super) fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http
     if req.method == "OPTIONS" {
         return match cors {
             Some(origin) => {
-                http::respond_preflight(stream, origin)?;
+                http::respond_preflight(stream, origin, req.cors_request_headers.as_deref())?;
                 Ok(RequestOutcome::ok(200, None))
             }
             None => {
