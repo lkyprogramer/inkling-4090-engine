@@ -1465,12 +1465,19 @@ pub(super) fn choose_start(b: &Backend, run: &[Active], job: &Job, copied: bool,
     best.map(|(_, k)| Start::Lane(k)).or_else(|| fresh.then_some(Start::Cold)).map(|plan| (plan, protect))
 }
 
-/// Background requests wait for copies to be written between turns when needed.
+/// Whether a request of `need` pool bytes has room (for `job`: what its prompt and [`ROWS_AHEAD`] need); with a job the same answer as
+/// whether [`choose_start`] finds it a start. Background requests wait for copies to be written between turns when needed.
 pub(super) fn enough(b: &Backend, run: &[Active], class: Class, need: usize, job: Option<&Job>) -> bool {
-    let (Some(t), Some(_)) = (b.turns.as_ref(), b.park.as_ref()) else { return false };
+    let (Some(t), Some(park)) = (b.turns.as_ref(), b.park.as_ref()) else { return false };
     let copied = class == Class::Background && !t.at_once && run.iter().any(runs);
     // If a cold start fits we can defer prefix matching until the job is selected.
-    let fits = |only_copies| need <= room(b, run, class, only_copies, None) || job.is_some_and(|j| start_plan(b, run, j, only_copies).is_some());
+    // If none fits, only a conversation parked on the device helps, by the blocks it has. This runs before every turn for every waiting
+    // job, under the queue's lock: the blocks are compared before the tokens, of which two conversations of one client share many.
+    let resident = |j: &Job, only_copies| {
+        let grows = |k, l: &Lane| need.saturating_sub(l.bytes()) <= room(b, run, class, only_copies, Some(k));
+        park.lanes.iter().any(|(k, l)| l.on_device() && grows(k, l) && l.hit(&j.prompt, j.salt) > 0)
+    };
+    let fits = |only_copies| need <= room(b, run, class, only_copies, None) || job.is_some_and(|j| resident(j, only_copies));
     if fits(copied) {
         return true;
     }
