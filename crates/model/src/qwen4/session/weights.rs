@@ -373,48 +373,92 @@ impl Load<'_> {
         Ok((gate_up, down))
     }
 
-    /// Q4-17Q H-S: the routed experts of layer `li` from the GGUF's raw IQ blocks (no requantisation): `gate_up`
-    /// stacks each expert's gate rows then its up rows (one type, as llama.cpp's quantiser keeps them), `down` is the
-    /// tensor as stored; no matrix scale (the blocks hold absolute values). Experts keep the checkpoint's order.
-    fn experts_iq(&mut self, li: usize, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
+    /// Q4-17Q H-S: the routed experts of a layer as the GGUF's raw IQ blocks (no requantisation): `gate_up` stacks each
+    /// expert's gate rows then its up rows (one type, as llama.cpp's quantiser keeps them), `down` is the tensor as stored;
+    /// no matrix scale (the blocks hold absolute values). Experts keep the checkpoint's order. A part the file leaves to
+    /// the checkpoint ([`BASE_EXPERTS`]) is loaded as [`Self::experts`] loads it.
+    fn experts_iq(&mut self, src: &LayerExperts, base: &str, experts: usize, inter: usize, hidden: usize) -> Result<(GemvMatrix, GemvMatrix)> {
         let g = self.experts_gguf.as_ref().ok_or_else(|| bad("no experts GGUF".into()))?;
-        let [(gt, gty), (ut, _), (dt, dty)] = iq_expert_tensors(g, li, experts, inter, hidden)?;
-        let pe = inter * gty.row_bytes(hidden as u32).0;
-        let (gb, ub) = (g.read_tensor(&gt)?, g.read_tensor(&ut)?);
-        if gb.len() != experts * pe || ub.len() != experts * pe {
-            return Err(bad(format!("layer {li}: gate / up {} / {} bytes, expected {}", gb.len(), ub.len(), experts * pe)));
-        }
-        let mut gq = Vec::with_capacity(2 * experts * pe);
-        for e in 0..experts {
-            gq.extend_from_slice(&gb[e * pe..(e + 1) * pe]);
-            gq.extend_from_slice(&ub[e * pe..(e + 1) * pe]);
-        }
-        let dq = g.read_tensor(&dt)?;
-        let gate_up = GemvMatrix::upload(self.ctx, gty, 2 * inter as u32, hidden as u32, experts as u32, &gq, &[], None)?;
-        let down = GemvMatrix::upload(self.ctx, dty, hidden as u32, inter as u32, experts as u32, &dq, &[], None)?;
+        let gate_up = match &src.gate_up {
+            None => None,
+            Some((gt, ut, ty)) => {
+                let pe = inter * ty.row_bytes(hidden as u32).0;
+                let (gb, ub) = (g.read_tensor(gt)?, g.read_tensor(ut)?);
+                if gb.len() != experts * pe || ub.len() != experts * pe {
+                    return Err(bad(format!("{} / {}: {} / {} bytes, expected {}", gt.name, ut.name, gb.len(), ub.len(), experts * pe)));
+                }
+                let mut gq = Vec::with_capacity(2 * experts * pe);
+                for e in 0..experts {
+                    gq.extend_from_slice(&gb[e * pe..(e + 1) * pe]);
+                    gq.extend_from_slice(&ub[e * pe..(e + 1) * pe]);
+                }
+                Some(GemvMatrix::upload(self.ctx, *ty, 2 * inter as u32, hidden as u32, experts as u32, &gq, &[], None)?)
+            }
+        };
+        let down = match &src.down {
+            None => None,
+            Some((dt, ty)) => Some(GemvMatrix::upload(self.ctx, *ty, hidden as u32, inter as u32, experts as u32, &g.read_tensor(dt)?, &[], None)?),
+        };
+        let (gate_up, down) = match (gate_up, down) {
+            (Some(gu), Some(d)) => (gu, d),
+            (gu, d) => {
+                let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+                let p = load_experts_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads)?;
+                let nv = |rows: usize, cols: usize, q: &[u8], a: &[u8], s: &[f32]| GemvMatrix::upload(self.ctx, GemvType::Nvfp4, rows as u32, cols as u32, experts as u32, q, a, Some(s));
+                (gu.map_or_else(|| nv(2 * inter, hidden, &p.gq, &p.ga, &p.gs), Ok)?, d.map_or_else(|| nv(hidden, inter, &p.dq, &p.da, &p.ds), Ok)?)
+            }
+        };
         self.bytes += gate_up.bytes() + down.bytes();
         Ok((gate_up, down))
     }
 }
 
-/// Check the same tensor headers for the offline plane report and the device upload.
-pub(super) fn iq_expert_tensors(g: &Gguf, li: usize, experts: usize, inter: usize, hidden: usize) -> Result<[(astral_loader::TensorInfo, GemvType); 3]> {
-    let t = |n: &str, dims: [usize; 3]| -> Result<(astral_loader::TensorInfo, GemvType)> {
+/// Metadata key of an experts GGUF: the names of the trunk's expert tensors the file leaves out on purpose, which then come
+/// from the NVFP4 checkpoint. A tensor that is neither in the file nor listed is an error, and so is a listed one that is there.
+pub(super) const BASE_EXPERTS: &str = "astral.qwen4.base_experts";
+
+/// Where one trunk layer's routed experts come from: `None` is the checkpoint.
+pub(super) struct LayerExperts {
+    /// Gate, up and their common type.
+    pub(super) gate_up: Option<(astral_loader::TensorInfo, astral_loader::TensorInfo, GemvType)>,
+    pub(super) down: Option<(astral_loader::TensorInfo, GemvType)>,
+}
+
+/// The experts of every trunk layer, from the tensor headers only (the offline plane report and the device upload read the same table).
+pub(super) fn expert_table(g: &Gguf, layers: usize, experts: usize, inter: usize, hidden: usize) -> Result<Vec<LayerExperts>> {
+    let mut base = std::collections::BTreeSet::new();
+    if let Some(v) = g.get(BASE_EXPERTS) {
+        for n in v.as_array().ok_or_else(|| bad(format!("{BASE_EXPERTS}: want an array of tensor names")))? {
+            let n = n.as_str().ok_or_else(|| bad(format!("{BASE_EXPERTS}: want an array of tensor names")))?;
+            if !base.insert(n) {
+                return Err(bad(format!("{BASE_EXPERTS}: {n} twice")));
+            }
+        }
+    }
+    let mut part = |li: usize, n: &str, dims: [usize; 3]| -> Result<Option<(astral_loader::TensorInfo, GemvType)>> {
         let name = format!("blk.{li}.ffn_{n}_exps.weight");
-        let ti = g.tensor(&name).ok_or_else(|| bad(format!("experts GGUF: no {name}")))?;
+        let Some(ti) = g.tensor(&name) else {
+            return if base.remove(name.as_str()) { Ok(None) } else { Err(bad(format!("experts GGUF: no {name}, and {BASE_EXPERTS} does not list it"))) };
+        };
         let ty = GemvType::from_iq(ti.ty).ok_or_else(|| bad(format!("{name}: {:?} is not an IQ type", ti.ty)))?;
         if ti.dims.iter().map(|&d| d as usize).ne(dims) {
             return Err(bad(format!("{name}: dims {:?}, expected {dims:?}", ti.dims)));
         }
-        Ok((ti.clone(), ty))
+        Ok(Some((ti.clone(), ty)))
     };
-    let (gt, gty) = t("gate", [hidden, inter, experts])?;
-    let (ut, uty) = t("up", [hidden, inter, experts])?;
-    let (dt, dty) = t("down", [inter, hidden, experts])?;
-    if gty != uty {
-        return Err(bad(format!("layer {li}: gate {gty:?} and up {uty:?} differ")));
+    let mut out = Vec::with_capacity(layers);
+    for li in 0..layers {
+        let gate_up = match (part(li, "gate", [hidden, inter, experts])?, part(li, "up", [hidden, inter, experts])?) {
+            (None, None) => None,
+            (Some((g, gty)), Some((u, uty))) if gty == uty => Some((g, u, gty)),
+            (g, u) => return Err(bad(format!("layer {li}: gate {:?} and up {:?} differ", g.map(|x| x.1), u.map(|x| x.1)))),
+        };
+        out.push(LayerExperts { gate_up, down: part(li, "down", [inter, hidden, experts])? });
     }
-    Ok([(gt, gty), (ut, uty), (dt, dty)])
+    if let Some(n) = base.first() {
+        return Err(bad(format!("{BASE_EXPERTS}: {n} is in the file, or is no expert tensor of the trunk")));
+    }
+    Ok(out)
 }
 
 pub(super) struct ExpertPlanes {
@@ -878,8 +922,8 @@ impl Weights {
         }
         let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
         // Q4-17Q H-S (default unset): ASTRAL_Q4_EXPERTS_GGUF=<file> loads the routed experts of every trunk layer from
-        // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0); the MTP block's
-        // experts stay as they are.
+        // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0), but for the tensors its
+        // metadata leaves to the checkpoint (BASE_EXPERTS); the MTP block's experts stay as they are.
         let experts_gguf = astral_core::settings::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
         // C1 (default 0): ASTRAL_Q4_HC_Q8=1 loads the trunk's HC down / inject stacks (and the final mixer's) in Q8_0.
         let hc_q8 = match astral_core::settings::var("ASTRAL_Q4_HC_Q8").as_deref() {
@@ -894,6 +938,7 @@ impl Weights {
         let mut l =
             Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, dense_low, dense_low_max, dense_q6, q6_max: 0, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
+        let expert_src = l.experts_gguf.as_ref().map(|g| expert_table(g, s.n_layers() as usize, s.moe.experts as usize, s.moe.inter as usize, h)).transpose()?;
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
             if inject {
@@ -986,10 +1031,10 @@ impl Weights {
                 }
             };
             let m = format!("{b}.mlp");
-            let (gate_up, down) = if l.experts_gguf.is_some() {
-                l.experts_iq(li, s.moe.experts as usize, s.moe.inter as usize, h)?
-            } else {
-                l.experts(&format!("{m}.experts"), s.moe.experts as usize, s.moe.inter as usize, h)?
+            let base = format!("{m}.experts");
+            let (gate_up, down) = match &expert_src {
+                Some(t) => l.experts_iq(&t[li], &base, s.moe.experts as usize, s.moe.inter as usize, h)?,
+                None => l.experts(&base, s.moe.experts as usize, s.moe.inter as usize, h)?,
             };
             *expert_types.entry(format!("{:?}/{:?}", gate_up.ty, down.ty)).or_default() += 1;
             let moe = Moe {
@@ -1038,6 +1083,49 @@ impl Weights {
             Some(_) => format!("gguf {}", expert_types.iter().map(|(t, n)| format!("{t} x{n}")).collect::<Vec<_>>().join(", ")),
         };
         Ok(Self { spec, set: set.clone(), emb_loc, layers, final_hc, lm_head, draft_ids: ids, bytes, dense, arena, experts, q6_max: l.q6_max })
+    }
+}
+
+#[cfg(test)]
+mod expert_tests {
+    use super::*;
+    use astral_loader::Value;
+    use astral_quant::GgmlType::{self, Iq3S, Iq3Xxs};
+
+    /// Two layers of one expert, 256 wide: `tensors` are (layer, part, type), `base` the names left to the checkpoint.
+    fn table(tensors: &[(usize, &str, GgmlType)], base: Option<Value>) -> Result<Vec<LayerExperts>> {
+        let t = tensors.iter().map(|(l, n, ty)| (format!("blk.{l}.ffn_{n}_exps.weight"), vec![256, 256, 1], *ty)).collect();
+        let meta = base.map(|v| (BASE_EXPERTS.to_string(), v)).into_iter().collect();
+        let g = Gguf::converted("experts".into(), meta, t, Box::new(|_| Err(bad("headers only".into()))))?;
+        expert_table(&g, 2, 1, 256, 256)
+    }
+
+    fn names(n: &[&str]) -> Option<Value> {
+        Some(Value::Array(n.iter().map(|s| Value::Str(format!("blk.{s}_exps.weight"))).collect()))
+    }
+
+    #[test]
+    fn a_part_comes_from_the_checkpoint_only_when_the_file_says_so() {
+        let all = [(0, "gate", Iq3S), (0, "up", Iq3S), (0, "down", Iq3Xxs), (1, "gate", Iq3Xxs), (1, "up", Iq3Xxs), (1, "down", Iq3S)];
+        let t = table(&all, None).unwrap();
+        assert!(t.iter().all(|l| l.gate_up.is_some() && l.down.is_some()));
+        assert_eq!((t[0].gate_up.as_ref().unwrap().2, t[1].down.as_ref().unwrap().1), (GemvType::Iq3S, GemvType::Iq3S));
+
+        let t = table(&all[..5], names(&["1.ffn_down"])).unwrap();
+        assert!(t[0].down.is_some() && t[1].gate_up.is_some() && t[1].down.is_none());
+        let t = table(&all[..3], names(&["1.ffn_gate", "1.ffn_up", "1.ffn_down"])).unwrap();
+        assert!(t[0].gate_up.is_some() && t[1].gate_up.is_none() && t[1].down.is_none());
+
+        let err = |t: &[(usize, &str, GgmlType)], b| table(t, b).err().expect("refused").to_string();
+        assert!(err(&all[..5], None).contains("does not list it"));
+        assert!(err(&all, names(&["1.ffn_down"])).contains("is in the file"));
+        assert!(err(&all, names(&["2.ffn_down"])).contains("no expert tensor"));
+        assert!(err(&all[..5], names(&["1.ffn_down", "1.ffn_down"])).contains("twice"));
+        assert!(err(&all[..5], Some(Value::Str("blk.1.ffn_down_exps.weight".into()))).contains("array"));
+        let half = [all[0], all[1], all[2], all[3], all[5]];
+        assert!(err(&half, names(&["1.ffn_up"])).contains("differ"));
+        let mixed = [all[0], (0, "up", Iq3Xxs), all[2], all[3], all[4], all[5]];
+        assert!(err(&mixed, None).contains("differ"));
     }
 }
 

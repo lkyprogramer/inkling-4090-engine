@@ -146,15 +146,13 @@ pub fn inspect_iq_planes(dir: &Path, tmax: usize) -> Result<Value> {
         QAct::elements(i, slots)?;
         QAct::elements(h, if norep { tmax as u32 } else { slots })?;
     }
+    let table = g.as_ref().map(|g| expert_table(g, sp.n_layers() as usize, experts as usize, i as usize, h as usize)).transpose()?;
     let mut layers = Vec::new();
     let mut visits = Vec::new();
     for v in &plan.visits {
-        let (gu, d) = if let Some(g) = &g {
-            let [(_, gu), _, (_, d)] = iq_expert_tensors(g, v.weight_layer as usize, experts as usize, i as usize, h as usize)?;
-            (gu, d)
-        } else {
-            (GemvType::Nvfp4, GemvType::Nvfp4)
-        };
+        let src = table.as_ref().map(|t| &t[v.weight_layer as usize]);
+        let gu = src.and_then(|s| s.gate_up.as_ref()).map_or(GemvType::Nvfp4, |x| x.2);
+        let d = src.and_then(|s| s.down.as_ref()).map_or(GemvType::Nvfp4, |x| x.1);
         let gate_up = Matrix { ty: gu, n: gate_rows, k: h };
         let down = Matrix { ty: d, n: h, k: i };
         visits.push(json!({"visit":v.visit, "layer":v.weight_layer, "gate_up":gate_up.report(policy), "down":down.report(policy)}));
