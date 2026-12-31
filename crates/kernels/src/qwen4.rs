@@ -257,8 +257,6 @@ pub struct Qwen4Ops {
     /// (the same choice) when [`Qwen4Ops::argmax_rows_mb`] is given a partials buffer.
     argmax_part: Function,
     argmax_fin: Function,
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): `astral_q4_sample_cand`, a sampled row's candidates ([`Qwen4Ops::sample_cand`]).
-    sample_cand: Function,
     /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): `astral_q4_sel_{max,count,pass,thresh,emit}` ([`Qwen4Ops::sample_sel`]).
     sel_max: Function,
     sel_count: Function,
@@ -432,7 +430,6 @@ impl Qwen4Ops {
             argmax_rows: f("astral_q4_argmax_rows")?,
             argmax_part: f("astral_q4_argmax_part")?,
             argmax_fin: f("astral_q4_argmax_fin")?,
-            sample_cand: f("astral_q4_sample_cand")?,
             sel_max: f("astral_q4_sel_max")?,
             sel_count: f("astral_q4_sel_count")?,
             sel_pass: f("astral_q4_sel_pass")?,
@@ -1854,24 +1851,7 @@ impl Qwen4Ops {
         Self::go(&self.argmax_fin, s, Self::cfg((rows, 1, 1), 128, 0), &mut p)
     }
 
-    /// Q4-21 (`ASTRAL_Q4_GPU_SAMPLE`): per row `r` of `rows` rows of `n` logits (`stride` apart; skipped when `spans[r] < 0`),
-    /// `out[2r]` = the bits of its largest finite logit `m` (-inf when none), `out[2r + 1]` = how many finite logits lie in
-    /// `[m - spans[r], m]` (can pass `cap`), and the first `min(count, cap)` as {index, logit bits} pairs, unordered, at
-    /// `2 rows + 2 cap r`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_cand(&self, s: &Stream, x: &impl Dev<f32>, n: u32, stride: usize, spans: &impl Dev<f32>, cap: u32, out: &mut impl DevMut<u32>, rows: u32) -> Result<()> {
-        if rows == 0 || n == 0 || cap == 0 || n as usize > stride || stride > u32::MAX as usize {
-            return Err(invalid(format!("qwen4 sample_cand: {rows} rows of {n} (stride {stride}), cap {cap}")));
-        }
-        need("sample_cand x", x.dlen(), (rows as usize - 1) * stride + n as usize)?;
-        need("sample_cand spans", spans.dlen(), rows as usize)?;
-        need("sample_cand out", out.dlen(), 2 * rows as usize * (1 + cap as usize))?;
-        let (mut px, mut nn, mut st, mut ps, mut c, mut po) = (x.dptr(), n, stride as u32, spans.dptr(), cap, out.dptr());
-        let mut p = [param(&mut px), param(&mut nn), param(&mut st), param(&mut ps), param(&mut c), param(&mut po)];
-        Self::go(&self.sample_cand, s, Self::cfg((rows, 1, 1), 1024, 0), &mut p)
-    }
-
-    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): [`Qwen4Ops::sample_cand`] for `rows` rows with one `span`, plus the host's top_k narrowing,
+    /// S4-a (`ASTRAL_Q4_SAMPLE_SEL`): candidate selection for `rows` rows with one `span`, plus top_k narrowing,
     /// in five launches and no host step. Per row `r`: `out[3r]` = the bits of its largest finite logit `m` (-inf when none),
     /// `out[3r + 1]` = how many candidates it has (`u32::MAX` when more than `cap`), `out[3r + 2]` = where its {index, logit
     /// bits} pairs start, counted in pairs from `out[3 rows]` (rows in order, unordered within a row). A row's candidates are its

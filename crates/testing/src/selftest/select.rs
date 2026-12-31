@@ -76,53 +76,11 @@ pub(super) fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> 
         q4.set_argmax_mb(false);
         out.push(exact("astral_q4_argmax_part", name, got == want, Some(format!("got {got:?}, want {want:?}; {tm:.1} us vs {t1:.1} us"))));
     }
-    // Q4-21 (ASTRAL_Q4_GPU_SAMPLE): astral_q4_sample_cand against the host's candidate set (largest finite logit, then every finite
-    // logit >= max - span in f32): rows with peaks, NaN and inf, a row with nothing finite, and a flat row past the cap.
-    let cap = 4096usize;
-    let mut x = rng.vec_f32(4 * n, 3.0);
-    x[17] = 30.0;
-    x[18] = 12.5;
-    x[19] = f32::NAN;
-    x[20] = f32::INFINITY;
-    x[n + 5] = 8.95;
-    for v in &mut x[2 * n..3 * n] {
-        *v = f32::NEG_INFINITY;
-    }
-    x[3 * n..].fill(0.5);
-    let dx = DeviceBuffer::from_slice(ctx, &x)?;
-    for span in [6.0f32, 20.0] {
-        let mut d = DeviceBuffer::<u32>::zeroed(ctx, 2 * 4 * (1 + cap))?;
-        let spans = DeviceBuffer::from_slice(ctx, &[span; 4])?;
-        let t0 = std::time::Instant::now();
-        q4.sample_cand(&stream, &dx, n as u32, n, &spans, cap as u32, &mut d, 4)?;
-        stream.synchronize()?;
-        let us = t0.elapsed().as_secs_f64() * 1e6;
-        let all = d.to_vec()?;
-        let mut ok = true;
-        let mut info = format!("{us:.0} us;");
-        for r in 0..4 {
-            let row = &x[r * n..(r + 1) * n];
-            let m = row.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-            let mut want: Vec<(u32, u32)> =
-                if m.is_finite() { row.iter().enumerate().filter(|(_, v)| v.is_finite() && **v >= m - span).map(|(i, v)| (i as u32, v.to_bits())).collect() } else { Vec::new() };
-            let (gm, cnt) = (f32::from_bits(all[2 * r]), all[2 * r + 1] as usize);
-            ok &= gm.to_bits() == m.to_bits() && cnt == want.len();
-            if cnt <= cap {
-                let b = 2 * 4 + 2 * cap * r;
-                let mut got: Vec<(u32, u32)> = all[b..b + 2 * cnt].as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
-                got.sort_unstable();
-                want.sort_unstable();
-                ok &= got == want;
-            }
-            info += &format!(" row {r}: max {gm} count {cnt} (want {});", want.len());
-        }
-        out.push(exact("astral_q4_sample_cand", format!("4 x {n}, span {span}"), ok, Some(info)));
-    }
     // S4-a (ASTRAL_Q4_SAMPLE_SEL): astral_q4_sel_* against the host's sets: the span when it holds at most cap logits, else
     // with 0 < k <= cap every finite logit >= the k-th largest in the span (None when that is over cap), else None. Rows: a
     // peak, uniform (the span holds the whole row), nothing finite, flat (ties past the cap), quarter steps (ties at the k-th),
     // and NaN / inf among small values.
-    let rows = 6usize;
+    let (cap, rows) = (4096usize, 6usize);
     let mut y = rng.vec_f32(rows * n, 3.0);
     y[17] = 30.0;
     y[2 * n..3 * n].fill(f32::NEG_INFINITY);
@@ -189,14 +147,7 @@ pub(super) fn q4_argmax_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> 
                 }
                 stream.synchronize()?;
                 let us_sel = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
-                let spans = DeviceBuffer::from_slice(ctx, &[span; 6])?;
-                let mut d = DeviceBuffer::<u32>::zeroed(ctx, 2 * rows * (1 + cap))?;
-                let t0 = Instant::now();
-                for _ in 0..20 {
-                    q4.sample_cand(&stream, &dy, n as u32, n, &spans, cap as u32, &mut d, rows as u32)?;
-                }
-                stream.synchronize()?;
-                info += &format!(" {us_sel:.1} us per call vs sample_cand {:.1} us per launch", t0.elapsed().as_secs_f64() * 1e6 / 20.0);
+                info += &format!(" {us_sel:.1} us per call");
             }
             out.push(exact("astral_q4_sel", format!("{rows} x {n}, span {span}, k {k}"), ok, Some(info)));
         }
