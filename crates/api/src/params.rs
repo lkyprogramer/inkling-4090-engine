@@ -86,16 +86,21 @@ impl Caller {
 
 /// `enable_thinking` (top level, else `chat_template_kwargs`), the boolean switch other servers
 /// accept: `false` means reasoning effort "none" when the request gives no effort (absent or null);
-/// an explicit effort always wins, `true` keeps the default. It must be a boolean or null.
+/// an explicit effort always wins, `true` keeps the default. It must be a boolean or null even when
+/// `reasoning_effort` is also present.
 pub(super) fn thinking_alias(body: &Value, effort: Option<&Value>) -> std::result::Result<Option<Value>, String> {
+    let flag = body.get("enable_thinking").filter(|v| !v.is_null()).or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")));
+    let enabled = match flag {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => return Err(format!("enable_thinking must be a boolean, got {v}")),
+    };
     if !matches!(effort, None | Some(Value::Null)) {
         return Ok(effort.cloned());
     }
-    let flag = body.get("enable_thinking").or_else(|| body.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")));
-    match flag {
-        None | Some(Value::Null) | Some(Value::Bool(true)) => Ok(effort.cloned()),
-        Some(Value::Bool(false)) => Ok(Some(Value::String("none".into()))),
-        Some(v) => Err(format!("enable_thinking must be a boolean, got {v}")),
+    match enabled {
+        None | Some(true) => Ok(effort.cloned()),
+        Some(false) => Ok(Some(Value::String("none".into()))),
     }
 }
 
@@ -123,14 +128,21 @@ pub(super) fn token_ids(a: &[Value]) -> std::result::Result<Vec<u32>, String> {
     a.iter().map(|x| x.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("token id {x} is out of range"))).collect()
 }
 
+/// Prepared prompt tokens, Qwen4 system-turn anchors, and validated Qwen4 chat options (when applicable).
+pub(super) struct PreparedPrompt {
+    pub(super) ids: Vec<u32>,
+    pub(super) anchors: Vec<usize>,
+    pub(super) qwen4: Option<qwen4chat::Options>,
+}
+
 /// The prompt token ids of a request.
 pub(super) fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result::Result<Vec<u32>, ApiErr> {
-    prompt_ids_anchored(app, body, chat_req, 0).map(|(ids, _)| ids)
+    prompt_ids_anchored(app, body, chat_req, 0).map(|p| p.ids)
 }
 
 /// Q4-26: [`prompt_ids`] and where a Qwen4 chat prompt's leading system turns end ([`qwen4chat::Qwen4Chat::render_anchored_salted`];
-/// none otherwise).
-pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> std::result::Result<(Vec<u32>, Vec<usize>), ApiErr> {
+/// none otherwise), together with validated Qwen4 chat options when rendered for Qwen4.
+pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> std::result::Result<PreparedPrompt, ApiErr> {
     let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
     if chat_req || o.contains_key("messages") {
         let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
@@ -138,22 +150,25 @@ pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt:
         error::validate_chat_tools(o)?;
         return match &app.proto {
             Proto::Qwen4(q) => {
-                let opt = qwen4chat::Options::from_body(body).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
-                tokenized(app, "messages", || q.render_anchored_salted(msgs, o.get("tools"), opt, salt))
+                let opt = qwen4chat::Options::from_body(body)?;
+                let (ids, anchors) = tokenized(app, "messages", || q.render_anchored_salted(msgs, o.get("tools"), opt, salt))?;
+                Ok(PreparedPrompt { ids, anchors, qwen4: Some(opt) })
             }
             Proto::Inkling(ic) => {
-                let effort = o.get("reasoning_effort").or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
+                let effort = o.get("reasoning_effort").filter(|v| !v.is_null()).or_else(|| o.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")));
                 let effort = thinking_alias(body, effort).map_err(|e| ApiErr::bad("enable_thinking", e))?;
-                tokenized(app, "messages", || ic.render_salted(msgs, o.get("tools"), effort.as_ref(), salt)).map(|ids| (ids, Vec::new()))
+                chat::parse_effort(effort.as_ref()).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
+                let ids = tokenized(app, "messages", || ic.render_salted(msgs, o.get("tools"), effort.as_ref(), salt))?;
+                Ok(PreparedPrompt { ids, anchors: Vec::new(), qwen4: None })
             }
         };
     }
     let text = match o.get("prompt") {
         Some(Value::String(s)) => s,
-        Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
+        Some(Value::Array(a)) if a.iter().all(|x| x.is_u64()) => return token_ids(a).map(|ids| PreparedPrompt { ids, anchors: Vec::new(), qwen4: None }).map_err(|e| ApiErr::bad("prompt", e)),
         Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
             Value::String(s) => s,
-            Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| (ids, Vec::new())).map_err(|e| ApiErr::bad("prompt", e)),
+            Value::Array(ids) if ids.iter().all(|x| x.is_u64()) => return token_ids(ids).map(|ids| PreparedPrompt { ids, anchors: Vec::new(), qwen4: None }).map_err(|e| ApiErr::bad("prompt", e)),
             _ => return Err(ApiErr::bad("prompt", "prompt must be a string or a list of token ids")),
         },
         Some(Value::Array(_)) => return Err(ApiErr::unsupported("prompt", "batched prompts are not supported; send one prompt per request")),
@@ -163,7 +178,7 @@ pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt:
         app.proto.cap().check(0, text.len(), chat_cache::counting())?;
         Ok(app.tok.encode(text.as_str(), false).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())
     })?;
-    Ok((ids, Vec::new()))
+    Ok(PreparedPrompt { ids, anchors: Vec::new(), qwen4: None })
 }
 
 pub(super) fn tokenize(app: &App, stream: &mut TcpStream, body: Body, cors: Option<&str>) -> std::io::Result<RequestOutcome> {

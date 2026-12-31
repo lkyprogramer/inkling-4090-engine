@@ -534,7 +534,9 @@ fn enable_thinking_alias() {
     assert_eq!(eff(json!({"reasoning_effort": "none", "enable_thinking": true})).unwrap(), Some(json!("none")));
     assert_eq!(eff(json!({"reasoning_effort": null, "enable_thinking": false})).unwrap(), Some(json!("none")));
     assert_eq!(eff(json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), None);
+    assert_eq!(eff(json!({"enable_thinking": null, "chat_template_kwargs": {"enable_thinking": false}})).unwrap(), Some(json!("none")));
     assert!(eff(json!({"enable_thinking": "false"})).is_err());
+    assert!(eff(json!({"enable_thinking": "false", "reasoning_effort": "high"})).is_err());
 }
 
 #[test]
@@ -3179,4 +3181,128 @@ fn client_reads_saturation_falls_back_to_fast_probe_lane() {
     stop.store(true, Ordering::Release);
     let _ = super::TcpStream::connect(addr);
     server.join().unwrap();
+}
+
+#[test]
+fn thinking_param_validation_and_precedence_across_models_and_routes() {
+    let parse_err = |wire: &str| -> (String, Value) {
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no HTTP body: {wire}"));
+        let status = head.lines().next().unwrap().to_string();
+        (status, serde_json::from_str(body).unwrap_or_else(|e| panic!("bad JSON ({e}): {body}")))
+    };
+    let assert_400 = |wire: &str, code: &str, param: &str| {
+        let (status, body) = parse_err(wire);
+        assert!(status.starts_with("HTTP/1.1 400"), "{wire}");
+        assert_eq!(body["error"]["code"], json!(code), "{wire}");
+        assert_eq!(body["error"]["param"], json!(param), "{wire}");
+    };
+    let make_inkling_app = || {
+        let ic = crate::chat::toy();
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = ic.tok.clone();
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Inkling(Box::new(ic)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
+        });
+        (app, jobs, tok)
+    };
+    let make_qwen4_app = || {
+        let q = crate::qwen4chat::toy();
+        let (engine, jobs) = super::Engine::test_engine();
+        let tok = q.tok.clone();
+        let app = super::Arc::new(super::App {
+            engine,
+            tok: tok.clone(),
+            proto: super::Proto::Qwen4(Box::new(q)),
+            model: "fixture".into(),
+            next_id: Default::default(),
+            boot: 0,
+            responses: None,
+            cors_allowed_origins: Vec::new(),
+            hosts: crate::Hosts::any(),
+            keepalive: super::http::SSE_KEEPALIVE,
+            limits: Limits::default(),
+            metrics: Default::default(),
+            logger: Default::default(),
+        });
+        (app, jobs, tok)
+    };
+    let run_ok_prompt = |app: &super::Arc<super::App>, jobs: &super::engine::JobReceiver, tok: &tokenizers::Tokenizer, path: &str, body: Value| -> String {
+        let raw = body.to_string();
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(app, path, &raw));
+            let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+            let prompt = tok.decode(&job.prompt, false).unwrap();
+            job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+            let wire = req.join().unwrap();
+            assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+            prompt
+        })
+    };
+
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+
+    // 1. Inkling chat: invalid reasoning_effort reports param "reasoning_effort" (not "messages"),
+    //    and non-boolean enable_thinking is rejected even when reasoning_effort is present.
+    let (ink_app, ink_jobs, ink_tok) = make_inkling_app();
+    for bad_effort in [json!("bogus"), json!(true), json!(1.5), json!(-0.1)] {
+        let wire = post(&ink_app, "/v1/chat/completions", &json!({"messages": msgs, "reasoning_effort": bad_effort}).to_string());
+        assert_400(&wire, "invalid_value", "reasoning_effort");
+    }
+    let wire = post(&ink_app, "/v1/chat/completions", &json!({"messages": msgs, "enable_thinking": "false", "reasoning_effort": "high"}).to_string());
+    assert_400(&wire, "invalid_value", "enable_thinking");
+
+    // Inkling precedence: explicit reasoning_effort wins over enable_thinking.
+    let p_high = run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": false, "reasoning_effort": "high"}));
+    assert!(p_high.contains("Thinking effort level: 0.9"), "{p_high}");
+    let p_none = run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": true, "reasoning_effort": "none"}));
+    assert!(p_none.contains("Thinking effort level: 0"), "{p_none}");
+
+    // 2. Qwen4 chat: exact error.param for enable_thinking, preserve_thinking, and reasoning_effort.
+    let (q4_app, q4_jobs, q4_tok) = make_qwen4_app();
+    for (body, param) in [
+        (json!({"messages": msgs, "enable_thinking": "false"}), "enable_thinking"),
+        (json!({"messages": msgs, "enable_thinking": "false", "reasoning_effort": "high"}), "enable_thinking"),
+        (json!({"messages": msgs, "preserve_thinking": "true"}), "preserve_thinking"),
+        (json!({"messages": msgs, "chat_template_kwargs": {"preserve_thinking": 0}}), "preserve_thinking"),
+        (json!({"messages": msgs, "reasoning_effort": "medium"}), "reasoning_effort"),
+        (json!({"messages": msgs, "reasoning_effort": 0.5}), "reasoning_effort"),
+    ] {
+        let wire = post(&q4_app, "/v1/chat/completions", &body.to_string());
+        assert_400(&wire, "invalid_value", param);
+    }
+
+    // Qwen4 precedence: explicit reasoning_effort wins over enable_thinking (no conflict error).
+    let q_high = run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": false, "reasoning_effort": "high"}));
+    assert!(q_high.contains("Reasoning effort is set to high."), "{q_high}");
+    let q_off = run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "enable_thinking": true, "reasoning_effort": "none"}));
+    assert!(q_off.contains("Reasoning effort is set to off."), "{q_off}");
+
+    // 3. A thinking budget is read on Qwen4 chat only; elsewhere the field is ignored, as before.
+    for key in ["thinking_budget", "thinking_token_budget"] {
+        for bad in [json!("8"), json!(0), json!(-1), json!(true)] {
+            let mut body = json!({"messages": msgs});
+            body[key] = bad;
+            assert_400(&post(&q4_app, "/v1/chat/completions", &body.to_string()), "invalid_value", key);
+        }
+    }
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_budget": 16}));
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/completions", json!({"prompt": [1], "thinking_token_budget": 16}));
+    // Null thinking budgets remain accepted on Inkling and /v1/completions.
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_budget": null, "thinking_token_budget": null}));
+    run_ok_prompt(&ink_app, &ink_jobs, &ink_tok, "/v1/completions", json!({"prompt": [1], "thinking_budget": null, "thinking_token_budget": null}));
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/completions", json!({"prompt": [1], "thinking_budget": null, "thinking_token_budget": null}));
+    // Qwen4 chat still accepts positive thinking budgets.
+    run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_token_budget": 16}));
 }

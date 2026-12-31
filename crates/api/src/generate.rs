@@ -144,7 +144,14 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         },
         Some(v) => return fail_api(stream, ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")), None),
     };
-    let (prompt, anchors) = match prompt_ids_anchored(app, body, chat_req, salt) {
+    let asked_think = match &app.proto {
+        Proto::Qwen4(_) if chat_req => match error::parse_think_budget(body) {
+            Ok(asked) => asked,
+            Err(e) => return fail_api(stream, e, None),
+        },
+        _ => None,
+    };
+    let PreparedPrompt { ids: prompt, anchors, qwen4: qwen4_opt } = match prompt_ids_anchored(app, body, chat_req, salt) {
         Ok(p) => p,
         Err(e) => return fail_api(stream, e, None),
     };
@@ -195,10 +202,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     };
     let mut parser = match &app.proto {
         Proto::Inkling(ic) => Parser::Inkling(ic.parser()),
-        Proto::Qwen4(q) => match qwen4chat::Options::from_body(body) {
-            Ok(opt) => Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages"))),
-            Err(e) => return fail_api(stream, ApiErr::bad("reasoning_effort", e), None),
-        },
+        Proto::Qwen4(q) => {
+            let opt = qwen4_opt.unwrap_or(qwen4chat::Options { effort: qwen4chat::Effort::High, preserve_thinking: true });
+            Parser::Qwen4(q.parser(opt, body.get("tools")).given(body.get("messages")))
+        }
     };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -210,16 +217,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1e3;
     // v3.0.465: the thinking budget of a Qwen4 chat request.
     let think = match &app.proto {
-        Proto::Qwen4(q) if chat_req => {
-            let asked = match error::parse_think_budget(body) {
-                Ok(b) => b,
-                Err(e) => return fail_api(stream, e, Some(id)),
-            };
-            match think_budget(q, asked, &prompt) {
-                Ok(t) => t,
-                Err(e) => return fail_api(stream, ApiErr::new(500, "server_error", None, e), Some(id)),
-            }
-        }
+        Proto::Qwen4(q) if chat_req => match think_budget(q, asked_think, &prompt) {
+            Ok(t) => t,
+            Err(e) => return fail_api(stream, ApiErr::new(500, "server_error", None, e), Some(id)),
+        },
         _ => None,
     };
     let names = match &app.proto {
