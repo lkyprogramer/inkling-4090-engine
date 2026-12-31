@@ -1124,11 +1124,28 @@ fn json_content_type_with_charset_and_explicit_cors_allowlist() {
     let preflight_ok = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\n\r\n", false);
     assert!(preflight_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_ok}");
-    assert!(preflight_ok.contains("\r\nVary: Origin\r\n"), "{preflight_ok}");
+    assert!(preflight_ok.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_ok}");
     assert!(preflight_ok.contains("\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-astral-priority, x-openai-subagent, x-request-id\r\n"), "{preflight_ok}");
+    assert!(preflight_ok.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight_ok}");
 
-    let preflight_denied = raw_exchange(allow.clone(), "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n", false);
+    let preflight_sdk = raw_exchange(
+        allow.clone(),
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://ui.example\r\nAccess-Control-Request-Headers: authorization, content-type, x-stainless-lang, x-stainless-os, openai-organization\r\n\r\n",
+        false,
+    );
+    assert!(preflight_sdk.starts_with("HTTP/1.1 200 OK\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nVary: Origin, Access-Control-Request-Headers\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Allow-Headers: authorization, content-type, x-stainless-lang, x-stainless-os, openai-organization\r\n"), "{preflight_sdk}");
+    assert!(preflight_sdk.contains("\r\nAccess-Control-Max-Age: 600\r\n"), "{preflight_sdk}");
+
+    let preflight_denied = raw_exchange(
+        allow.clone(),
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Headers: authorization, content-type, x-stainless-lang\r\n\r\n",
+        false,
+    );
     assert!(preflight_denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{preflight_denied}");
     assert!(!preflight_denied.contains("Access-Control-Allow-"), "{preflight_denied}");
 

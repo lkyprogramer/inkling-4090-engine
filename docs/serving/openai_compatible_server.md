@@ -24,7 +24,7 @@ astral serve <model> [options]
 | `--name <id>` | `inkling-2-mini` | Model id reported by `/v1/models` |
 | `--queue <n>` | `64` | Maximum waiting requests (at least 1). A full queue returns `503` |
 | `--shutdown-timeout <secs>` | `30` | Positive whole seconds to drain. Overrides `ASTRAL_SHUTDOWN_TIMEOUT_SECONDS` |
-| `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent |
+| `--cors-allow-origin <origin>` | none | Browser origin that may read responses; repeatable, or a comma-separated list in `ASTRAL_CORS_ALLOWED_ORIGINS`. Without one, no CORS header is sent. For allowed origins, `OPTIONS` preflights reflect validated `Access-Control-Request-Headers` (falling back to the default header list when absent), emit `Vary: Origin, Access-Control-Request-Headers`, and cache for 600 seconds (`Access-Control-Max-Age: 600`), allowing browser OpenAI SDKs to send `x-stainless-*` and similar headers |
 | `--allowed-host <name>` | none | Name clients may address the server by, beside addresses, `localhost` and `--host`; repeatable, or a comma-separated list in `ASTRAL_ALLOWED_HOSTS`; `*` takes any. A request with another name in its `Host` header gets `403` (except `/health`, `/ready` and `/metrics`), so that a web page cannot reach the server by rebinding its own name |
 
 ## Endpoints
