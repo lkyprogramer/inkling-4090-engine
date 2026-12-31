@@ -125,6 +125,9 @@ pub(super) fn log_round(st: &mut Stats, c0: u64, drafts: Vec<u32>, acc: usize, k
     }
 }
 
+/// The shortest prompt whose [`Lookup`] is made ahead.
+pub(super) const LOOKUP_AHEAD: usize = 4096;
+
 /// v3.0.455 P0 (ASTRAL_Q4_LOOKUP): prompt lookup. At a round's anchor (the last token of the prompt and the tokens sent), the
 /// most recent earlier occurrence of the last `n` tokens proposes the tokens that followed it, at most `cap` (the draft's block
 /// less one: the rows one verify takes) and none when fewer than `min`. The round verifies them in place of the draft's proposal;
@@ -151,6 +154,30 @@ impl Lookup {
     pub(super) fn new(n: usize, min: usize, cap: usize, prompt: &[u32], limit: usize) -> Lookup {
         let slots = (2 * limit.max(prompt.len())).next_power_of_two().max(1024);
         Lookup { n, min, cap, p0: prompt.len(), seq: prompt.to_vec(), keys: vec![0; slots], vals: vec![0; slots], used: 0, built: 0 }
+    }
+
+    /// [`Lookup::new`] with the prompt's n-grams in it, made on a thread of its own while the prompt is prefilled: some ms for a long
+    /// one, which the engine would spend between the first token and the first round, every conversation waiting. None for a short
+    /// prompt, whose table the first proposal fills.
+    pub(super) fn ahead(n: usize, min: usize, cap: usize, prompt: &[u32], limit: usize) -> Option<std::thread::JoinHandle<Lookup>> {
+        if prompt.len() < LOOKUP_AHEAD {
+            return None;
+        }
+        let prompt = prompt.to_vec();
+        let make = move || {
+            let mut l = Lookup::new(n, min, cap, &prompt, limit);
+            l.fill();
+            l
+        };
+        std::thread::Builder::new().name("astral-lookup".into()).spawn(make).ok()
+    }
+
+    /// Puts in the n-grams that end before the last token.
+    fn fill(&mut self) {
+        while self.built + self.n < self.seq.len() {
+            self.insert(self.built);
+            self.built += 1;
+        }
     }
 
     fn hash(g: &[u32]) -> u64 {
@@ -206,10 +233,7 @@ impl Lookup {
             return None;
         }
         // The occurrences that end before the anchor.
-        while self.built + n < end {
-            self.insert(self.built);
-            self.built += 1;
-        }
+        self.fill();
         let tail = &self.seq[end - n..];
         let at = self.find(Self::hash(tail)).filter(|&p| self.seq[p..p + n] == *tail)?;
         let (from, to) = (at + n, (at + n + self.cap).min(end));

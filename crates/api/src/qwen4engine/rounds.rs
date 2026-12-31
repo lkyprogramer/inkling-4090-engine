@@ -26,6 +26,19 @@ pub(super) struct Prefill {
     pub(super) rest: bool,
     pub(super) endp: Option<usize>,
     pub(super) t0: Instant,
+    /// The decode's prompt lookup, being made ([`Lookup::ahead`]).
+    pub(super) lk: Option<std::thread::JoinHandle<Lookup>>,
+}
+
+/// Whether the decode of `job` runs speculative rounds.
+fn speculates(s: &Session, job: &Job, k: Knobs) -> bool {
+    job.use_draft && s.draft().is_some() && (job.sampling.is_none() || k.spec_sample)
+}
+
+/// The arguments of [`Lookup::new`] beside the prompt: n-gram, fewest and most tokens proposed, most tokens held. None without a lookup.
+fn lookup_of(s: &Session, job: &Job, k: Knobs) -> Option<(usize, usize, usize, usize)> {
+    let limit = (job.prompt.len() + job.max_tokens).min(s.capacity as usize);
+    k.lookup.filter(|_| speculates(s, job, k)).map(|(n, min)| (n, min, (k.block - 1) as usize, limit))
 }
 
 impl Prefill {
@@ -36,7 +49,14 @@ impl Prefill {
             Some(p) => job.anchors.iter().copied().filter(|&a| a >= p.pool_min && a < job.prompt.len()).collect(),
             None => Vec::new(),
         };
-        Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now() }
+        Prefill { anchors, next: 0, start, run: None, rest: false, endp: None, t0: Instant::now(), lk: None }
+    }
+
+    /// Starts making the decode's prompt lookup, once.
+    pub(super) fn look_ahead(&mut self, s: &Session, job: &Job, k: Knobs) {
+        if self.lk.is_none() {
+            self.lk = lookup_of(s, job, k).and_then(|(n, min, cap, limit)| Lookup::ahead(n, min, cap, &job.prompt, limit));
+        }
     }
 
     /// The exact prompt tokens left to prefill.
@@ -123,8 +143,8 @@ pub(super) struct Decode {
 }
 
 impl Decode {
-    /// After the prefill's last launch (begun at `t0`): the first token.
-    pub(super) fn start(s: &mut Session, pc: &mut Option<PrefixCache>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs, t0: Instant) -> Result<Self> {
+    /// After the last launch of the prefill `p`: the first token.
+    pub(super) fn start(s: &mut Session, pc: &mut Option<PrefixCache>, scratch: &mut SampleScratch, job: &Job, st: &mut Stats, k: Knobs, p: &mut Prefill) -> Result<Self> {
         let sp = job.sampling.map(|(temp, top_p, seed)| Sampling { temp, top_p, top_k: job.top_k, seed });
         let mut t = match &sp {
             None => s.greedy_last()?,
@@ -133,19 +153,19 @@ impl Decode {
         if let Some(pc) = pc.as_mut() {
             pc.prefilled(s, &job.prompt)?;
         }
-        st.prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        st.prefill_ms = p.t0.elapsed().as_secs_f64() * 1e3;
         let td = Instant::now();
         let mut fin = emit(job, st, t);
         (t, fin) = go_on(s, job, st, (t, fin), sp.as_ref(), k.gpu_sample, scratch)?;
-        let spec = job.use_draft && s.draft().is_some() && (sp.is_none() || k.spec_sample);
+        let spec = speculates(s, job, k);
         st.mode = match (sp.is_some(), spec) {
             (true, true) => "spec-sampled",
             (true, false) => "plain-sampled",
             (false, true) => "spec",
             (false, false) => "plain",
         };
-        let limit = (job.prompt.len() + job.max_tokens).min(s.capacity as usize);
-        let lk = k.lookup.filter(|_| spec).map(|(n, min)| Lookup::new(n, min, (k.block - 1) as usize, &job.prompt, limit));
+        let ahead = p.lk.take().and_then(|h| h.join().ok());
+        let lk = ahead.or_else(|| lookup_of(s, job, k).map(|(n, min, cap, limit)| Lookup::new(n, min, cap, &job.prompt, limit)));
         let lead = if spec && sp.is_some() { k.spec_lead } else { 0 };
         Ok(Decode { t, fin, sp, spec, lead, lk, td })
     }

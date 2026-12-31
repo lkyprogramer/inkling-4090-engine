@@ -640,16 +640,19 @@ fn advance_inner(b: &mut Backend, a: &mut Active, gate: &dyn Fn(&Job, usize) -> 
     let k = Knobs { block: b.block as u64, gpu_sample: b.gpu_sample, spec_sample: b.spec_sample, spec_lead: b.spec_lead, draft_temp: b.draft_temp, lookup: b.lookup };
     let (job, st) = (&a.job, &mut a.st);
     let fin = match &mut a.ph {
-        Phase::Prefill(p) => match p.launch(&mut b.s, &mut b.pc, &mut b.park, job, st, gate)? {
-            Launched::More => return Ok(None),
-            Launched::Stopped => return Ok(Some("cancelled")),
-            Launched::Done => {
-                let d = Decode::start(&mut b.s, &mut b.pc, &mut b.sample_scratch, job, st, k, p.t0)?;
-                let r = (d.fin, d.td);
-                a.ph = Phase::Decode(d);
-                r
+        Phase::Prefill(p) => {
+            p.look_ahead(&b.s, job, k);
+            match p.launch(&mut b.s, &mut b.pc, &mut b.park, job, st, gate)? {
+                Launched::More => return Ok(None),
+                Launched::Stopped => return Ok(Some("cancelled")),
+                Launched::Done => {
+                    let d = Decode::start(&mut b.s, &mut b.pc, &mut b.sample_scratch, job, st, k, p)?;
+                    let r = (d.fin, d.td);
+                    a.ph = Phase::Decode(d);
+                    r
+                }
             }
-        },
+        }
         Phase::Decode(d) => {
             d.round(&mut b.s, &mut b.park, &mut b.sample_scratch, job, st, k)?;
             (d.fin, d.td)
