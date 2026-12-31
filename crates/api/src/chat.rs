@@ -29,7 +29,7 @@ const INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Channels the official response template also maps to `content` (tokenizer_config.json).
 const CONTENT_EXTRA: [&str; 2] = ["<|content_tool_error|>", "<|content_invoke_tool_text|>"];
 
-fn parse_effort(effort: Option<&Value>) -> Result<f64, String> {
+pub(crate) fn parse_effort(effort: Option<&Value>) -> Result<f64, String> {
     let num = match effort {
         None | Some(Value::Null) => 0.9,
         Some(Value::String(s)) => match s.trim() {

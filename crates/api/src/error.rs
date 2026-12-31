@@ -182,18 +182,24 @@ pub(crate) fn parse_top_k(body: &Value) -> Result<u32, ApiErr> {
     }
 }
 
-/// Parses a request's thinking budget (`thinking_token_budget` or `thinking_budget`), returning `None` if absent or null.
-pub(crate) fn parse_think_budget(body: &Value) -> Result<Option<usize>, ApiErr> {
+/// Parses a request's thinking budget (`thinking_token_budget` or `thinking_budget`) along with its parameter name,
+/// returning `None` if absent or null.
+pub(crate) fn parse_think_budget_param(body: &Value) -> Result<Option<(&'static str, usize)>, ApiErr> {
     for k in ["thinking_token_budget", "thinking_budget"] {
         match body.get(k) {
             None | Some(Value::Null) => {}
             Some(v) => {
                 let n = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a positive integer, got {v}")))?;
-                return Ok(Some(n as usize));
+                return Ok(Some((k, n as usize)));
             }
         }
     }
     Ok(None)
+}
+
+/// Parses a request's thinking budget (`thinking_token_budget` or `thinking_budget`), returning `None` if absent or null.
+pub(crate) fn parse_think_budget(body: &Value) -> Result<Option<usize>, ApiErr> {
+    parse_think_budget_param(body).map(|o| o.map(|(_, n)| n))
 }
 
 /// Rejects unsupported non-default OpenAI parameters on `/v1/chat/completions` and `/v1/completions`
@@ -313,6 +319,9 @@ mod tests {
         assert_eq!(parse_think_budget(&json!({"thinking_budget": 9})), Ok(Some(9)));
         assert_eq!(parse_think_budget(&json!({"thinking_token_budget": 3, "thinking_budget": 9})), Ok(Some(3)));
         assert_eq!(parse_think_budget(&json!({"thinking_token_budget": null, "thinking_budget": 9})), Ok(Some(9)));
+        assert_eq!(parse_think_budget_param(&json!({"thinking_token_budget": 12})), Ok(Some(("thinking_token_budget", 12))));
+        assert_eq!(parse_think_budget_param(&json!({"thinking_budget": 9})), Ok(Some(("thinking_budget", 9))));
+        assert_eq!(parse_think_budget_param(&json!({"thinking_token_budget": null, "thinking_budget": 9})), Ok(Some(("thinking_budget", 9))));
         for key in ["thinking_token_budget", "thinking_budget"] {
             for bad in [json!(0), json!(-1), json!(2.5), json!("8"), json!(true)] {
                 let err = parse_think_budget(&json!({ key: bad })).unwrap_err();

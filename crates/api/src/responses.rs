@@ -278,7 +278,7 @@ impl Request {
                 }
             }
         };
-        let opt = Options::from_body(&json!({ "reasoning_effort": effort })).map_err(|e| ApiErr::unsupported("reasoning.effort", e))?;
+        let opt = Options::from_body(&json!({ "reasoning_effort": effort })).map_err(|e| ApiErr::unsupported("reasoning.effort", e.message))?;
         // Sampling: the request's fields, else the release's.
         let (s, _) = release_sampling(|k| o.get(k));
         let sampling = parse_sampling(&s, default_seed)?;

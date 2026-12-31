@@ -14,6 +14,7 @@
 use crate::chat::{Part, TokenDecoder};
 pub use crate::chat_cache::without_cache;
 use crate::chat_cache::{cache_budget_from_env, counting, hash_value, value_eq_ordered, SegCache, ToolSpec, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET};
+use crate::error::ApiErr;
 use crate::limits::Cap;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -68,20 +69,16 @@ impl Effort {
         }
     }
 
-    /// The release's THINKING_MAPPING: `(enable_thinking, reasoning_effort)` to the effective effort; a
-    /// conflict or an unknown value is an error (`"none"` is taken as `"off"`).
+    /// Resolves `(enable_thinking, reasoning_effort)` to the effective effort (`"none"` is taken as `"off"`):
+    /// an explicit `reasoning_effort` overrides `enable_thinking`; otherwise `enable_thinking: false` selects `off`
+    /// and absent/`true` selects `high`. Unknown values return an error.
     pub fn resolve(enable_thinking: Option<bool>, effort: Option<&str>) -> Result<Self, String> {
-        let e = match effort {
-            None => None,
-            Some(s) => Some(Effort::parse(s).ok_or_else(|| format!("reasoning_effort {s:?}: Qwen4 takes xhigh, high, low or off"))?),
-        };
-        match (enable_thinking, e) {
-            (None, None) | (Some(true), None) => Ok(Effort::High),
-            (None, Some(e)) => Ok(e),
-            (Some(false), None) | (Some(false), Some(Effort::Off)) => Ok(Effort::Off),
-            (Some(true), Some(Effort::Off)) => Err("conflicting thinking settings: enable_thinking true with reasoning_effort off".into()),
-            (Some(true), Some(e)) => Ok(e),
-            (Some(false), Some(e)) => Err(format!("conflicting thinking settings: enable_thinking false with reasoning_effort {}", e.name())),
+        if let Some(s) = effort {
+            return Effort::parse(s).ok_or_else(|| format!("reasoning_effort {s:?}: Qwen4 takes xhigh, high, low or off"));
+        }
+        match enable_thinking {
+            Some(false) => Ok(Effort::Off),
+            None | Some(true) => Ok(Effort::High),
         }
     }
 }
@@ -97,22 +94,25 @@ pub struct Options {
 impl Options {
     /// From a request body: `reasoning_effort`, `enable_thinking` and `preserve_thinking`, each also read from
     /// `chat_template_kwargs`.
-    pub fn from_body(body: &Value) -> Result<Self, String> {
+    pub(crate) fn from_body(body: &Value) -> Result<Self, ApiErr> {
         let get = |k: &str| match body.get(k) {
             None | Some(Value::Null) => body.get("chat_template_kwargs").and_then(|o| o.get(k)).filter(|v| !v.is_null()),
             v => v,
         };
-        let flag = |k: &str| match get(k) {
+        let flag = |k: &'static str| match get(k) {
             None => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(*b)),
-            Some(v) => Err(format!("{k} must be a boolean, got {v}")),
+            Some(v) => Err(ApiErr::bad(k, format!("{k} must be a boolean, got {v}"))),
         };
+        let enable_thinking = flag("enable_thinking")?;
+        let preserve_thinking = flag("preserve_thinking")?.unwrap_or(true);
         let effort = match get("reasoning_effort") {
             None => None,
             Some(Value::String(s)) => Some(s.as_str()),
-            Some(v) => return Err(format!("reasoning_effort must be a string, got {v}")),
+            Some(v) => return Err(ApiErr::bad("reasoning_effort", format!("reasoning_effort must be a string, got {v}"))),
         };
-        Ok(Self { effort: Effort::resolve(flag("enable_thinking")?, effort)?, preserve_thinking: flag("preserve_thinking")?.unwrap_or(true) })
+        let effort = Effort::resolve(enable_thinking, effort).map_err(|e| ApiErr::bad("reasoning_effort", e))?;
+        Ok(Self { effort, preserve_thinking })
     }
 }
 
@@ -1682,11 +1682,25 @@ mod tests {
         assert_eq!(Effort::resolve(Some(false), None), Ok(Effort::Off));
         assert_eq!(Effort::resolve(None, Some("low")), Ok(Effort::Low));
         assert_eq!(Effort::resolve(None, Some("none")), Ok(Effort::Off));
-        assert!(Effort::resolve(Some(true), Some("off")).is_err());
-        assert!(Effort::resolve(Some(false), Some("high")).is_err());
+        assert_eq!(Effort::resolve(Some(true), Some("off")), Ok(Effort::Off));
+        assert_eq!(Effort::resolve(Some(true), Some("none")), Ok(Effort::Off));
+        assert_eq!(Effort::resolve(Some(false), Some("high")), Ok(Effort::High));
         assert!(Effort::resolve(None, Some("medium")).is_err());
         let o = Options::from_body(&json!({"chat_template_kwargs": {"enable_thinking": false, "preserve_thinking": false}})).unwrap();
         assert_eq!(o, Options { effort: Effort::Off, preserve_thinking: false });
+        assert_eq!(Options::from_body(&json!({"enable_thinking": false, "reasoning_effort": "high"})).unwrap().effort, Effort::High);
+        assert_eq!(Options::from_body(&json!({"enable_thinking": true, "reasoning_effort": "none"})).unwrap().effort, Effort::Off);
+        for (body, param) in [
+            (json!({"enable_thinking": "false"}), "enable_thinking"),
+            (json!({"enable_thinking": "false", "reasoning_effort": "high"}), "enable_thinking"),
+            (json!({"preserve_thinking": "true"}), "preserve_thinking"),
+            (json!({"chat_template_kwargs": {"preserve_thinking": 1}}), "preserve_thinking"),
+            (json!({"reasoning_effort": 0.5}), "reasoning_effort"),
+            (json!({"reasoning_effort": "medium"}), "reasoning_effort"),
+        ] {
+            let err = Options::from_body(&body).unwrap_err();
+            assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some(param)), "{body}");
+        }
     }
 
     #[test]
