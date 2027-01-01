@@ -44,7 +44,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     // k16 int8 mma (bytes 0 - 15 / 16 - 31 of the same ldmatrix fragments), each with its own scale.
     constexpr bool H16 = F == 4 || F == 6 || F == 7;
     // OFF: Q4_K, whose 32-groups have a scale and an offset (ssc: scale, offset of each); the offset goes with the group's sum of the
-    // token's activations (sxs: their sum x their scale), which the threads take from global memory while the stage before runs.
+    // token's activations (sxs: their sum x their scale), computed from the sb and sxd tiles staged in shared memory.
     constexpr bool OFF = F == 11;
     static_assert((!H16 && F < 10) || RAW, "IQ1_M / IQ2_XS / IQ2_S / IQ4_XS / Q4_K int8: raw blocks only");
     __shared__ __align__(16) float ssc[2][G2_ROWS][H16 || OFF ? 4 : 2];
@@ -273,32 +273,19 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         ssc[buf][dr][2u * dg] = q.sc;
         ssc[buf][dr][2u * dg + 1u] = q.off;
     };
-    // Q4_K: the (32-group, token) activation rows of this thread, loaded with a stage's copies and summed after the mma of the one before.
+    // Q4_K: the (32-group, token) activation sums of this thread, computed from sb and sxd in shared memory after cp.async completes.
     constexpr unsigned NS = OFF ? (2u * TOK + 32u * NW - 1u) / (32u * NW) : 1u;
-    struct Xs { int4 a, b; float d; };
-    Xs px[NS];
-    auto xs_load = [&](unsigned kt) {
-        const unsigned k0 = (kt0 + kt) * 64u;
+    auto xs_smem = [&](unsigned buf) {
 #pragma unroll
         for (unsigned i = 0; i < NS; ++i) {
             const unsigned c = tid + i * 32u * NW;
             if (c >= 2u * ntok) continue;
-            const signed char* p = xq + (u64)xrow[c >> 1] * K + k0 + (c & 1u) * 32u;
-            px[i].a = __ldg(reinterpret_cast<const int4*>(p));
-            px[i].b = __ldg(reinterpret_cast<const int4*>(p) + 1);
-            px[i].d = __ldg(xd + (u64)xrow[c >> 1] * kb + (k0 >> 5) + (c & 1u));
-        }
-    };
-    auto xs_store = [&](unsigned buf) {
-#pragma unroll
-        for (unsigned i = 0; i < NS; ++i) {
-            const unsigned c = tid + i * 32u * NW;
-            if (c >= 2u * ntok) continue;
-            const int4 a = px[i].a, b = px[i].b;
+            const int4* p = reinterpret_cast<const int4*>(&sb[buf][c >> 1][(c & 1u) * 32u]);
+            const int4 a = p[0], b = p[1];
             int s = __dp4a(0x01010101, a.x, 0);
             s = __dp4a(0x01010101, a.y, s); s = __dp4a(0x01010101, a.z, s); s = __dp4a(0x01010101, a.w, s);
             s = __dp4a(0x01010101, b.x, s); s = __dp4a(0x01010101, b.y, s); s = __dp4a(0x01010101, b.z, s); s = __dp4a(0x01010101, b.w, s);
-            sxs[buf][c & 1u][c >> 1] = px[i].d * (float)s;
+            sxs[buf][c & 1u][c >> 1] = sxd[buf][c & 1u][c >> 1] * (float)s;
         }
     };
     static_assert(NW == 4u || (NW == 8u && RAW), "8 warps: RAW only");
@@ -315,12 +302,9 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
     if constexpr (RAW) {
         issue_raw(0u);
         issue(0u, 0u);
-        if constexpr (OFF) {
-            xs_load(0u);
-            xs_store(0u);
-        }
         cp_async_wait<0>();
         __syncthreads();
+        if constexpr (OFF) xs_smem(0u);
         if (decoder) {
             if constexpr (H16) decode_lb(0u, 0u);
             else if constexpr (OFF) decode_q4k(0u, 0u);
@@ -333,7 +317,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         // while the loads of stage kt + 2 are in flight.
         nw = fetch(KT > 1u ? 1u : 0u);
     }
-    cp_async_wait<0>();
+    if constexpr (!OFF) cp_async_wait<0>();
     __syncthreads();
     for (unsigned kt = 0; kt < KT; ++kt) {
         const unsigned buf = kt & 1u;
@@ -344,7 +328,6 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
         if (more) {
             if (need_raw) issue_raw(kt + 1u);
             issue(buf ^ 1u, kt + 1u);
-            if constexpr (OFF) xs_load(kt + 1u);
         }
         if (!RAW && kt + 2u < KT) nw2 = fetch(kt + 2u);
 #pragma unroll
@@ -394,13 +377,13 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
                 }
             }
         }
-        if constexpr (OFF) {
-            if (more) xs_store(buf ^ 1u);
-        }
         if constexpr (RAW) {
-            if (need_raw) {
+            if (need_raw || (OFF && more)) {
                 cp_async_wait<0>();
                 __syncthreads();
+            }
+            if constexpr (OFF) {
+                if (more) xs_smem(buf ^ 1u);
             }
             if (more && decoder) {
                 if constexpr (H16) decode_lb(buf ^ 1u, kt + 1u);
@@ -411,7 +394,7 @@ __device__ __forceinline__ void gemm_iq_s8(const u8* __restrict__ qs, const sign
             if (more) decode(buf ^ 1u, nw);
             nw = nw2;
         }
-        cp_async_wait<0>();
+        if constexpr (!OFF) cp_async_wait<0>();
         __syncthreads();
     }
     const float ms = mat_scale ? mat_scale[e] : 1.0f;

@@ -604,15 +604,31 @@ pub(super) fn q4_iq_lb_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> R
                 g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
                 stream.synchronize()?;
                 let got = y.to_vec()?;
+                let timed = if ty == GemvType::Q4K && slots == 1100 {
+                    let (e0, e1) = (Event::new(ctx)?, Event::new(ctx)?);
+                    e0.record(&stream)?;
+                    for _ in 0..20 {
+                        g.launch_mma(&stream, &m, &qa, slots as u32, &mut y, slots as u32, &items, ni, &idx, &idx, slots as u32)?;
+                    }
+                    e1.record(&stream)?;
+                    stream.synchronize()?;
+                    Some(f64::from(e0.elapsed_ms(&e1)?) * 50.0)
+                } else {
+                    None
+                };
                 let nz = got.iter().filter(|v| **v != 0.0).count();
                 let error = err_vs_l1(&got, &want, &l1);
+                let info = match timed {
+                    Some(us) => format!("{nz} of {} outputs nonzero; {ni} items; {us:.1} us", got.len()),
+                    None => format!("{nz} of {} outputs nonzero; {ni} items", got.len()),
+                };
                 out.push(CaseResult {
                     kernel: if w8 { "astral_gemm_iq_s8_t128w" } else { "astral_gemm_iq_s8_t128r" },
                     case: format!("{ty:?} n{n} k{k} {slots} slots, items of {tok}: raw blocks vs int8-activation reference"),
                     error,
                     tolerance: 1e-5,
                     pass: tok == 128 && nz == got.len() && error.max_scaled <= 1e-5,
-                    info: Some(format!("{nz} of {} outputs nonzero; {ni} items", got.len())),
+                    info: Some(info),
                 });
             }
             g.set_iq_w8(false);
