@@ -608,6 +608,69 @@ struct TextItem {
     text: String,
 }
 
+/// Pre-serialized static segments of a `/v1/responses` JSON object, split around the five
+/// dynamic fields (`status`, `error`, `incomplete_details`, `output`, `usage`) so echoed
+/// `tools` schemas and `instructions` serialize once per request in exact key order.
+struct ResponseBase {
+    before_status: Vec<u8>,
+    between_incomplete_and_output: Vec<u8>,
+    between_output_and_usage: Vec<u8>,
+}
+
+const BETWEEN_STATUS_AND_ERROR: &[u8] = b",\"background\":false,\"error\":";
+const BETWEEN_ERROR_AND_INCOMPLETE: &[u8] = b",\"incomplete_details\":";
+const AFTER_USAGE: &[u8] = b",\"metadata\":{}}";
+
+impl ResponseBase {
+    fn new(id: &str, created: u64, max_tokens: usize, model: &str, req: &Request, echoed: &Value) -> Self {
+        let (t, p) = req.sampling.map_or((0.0, 1.0), |(t, p, _)| (f64::from(t), f64::from(p)));
+        let mut before_status = Vec::with_capacity(64 + id.len());
+        before_status.extend_from_slice(b"{\"id\":");
+        serde_json::to_writer(&mut before_status, id).unwrap();
+        before_status.extend_from_slice(b",\"object\":\"response\",\"created_at\":");
+        serde_json::to_writer(&mut before_status, &created).unwrap();
+        before_status.extend_from_slice(b",\"status\":");
+
+        let mut between_incomplete_and_output = Vec::with_capacity(96 + model.len());
+        between_incomplete_and_output.extend_from_slice(b",\"instructions\":");
+        serde_json::to_writer(&mut between_incomplete_and_output, &req.instructions).unwrap();
+        between_incomplete_and_output.extend_from_slice(b",\"max_output_tokens\":");
+        serde_json::to_writer(&mut between_incomplete_and_output, &max_tokens).unwrap();
+        between_incomplete_and_output.extend_from_slice(b",\"model\":");
+        serde_json::to_writer(&mut between_incomplete_and_output, model).unwrap();
+        between_incomplete_and_output.extend_from_slice(b",\"output\":");
+
+        let mut between_output_and_usage = Vec::with_capacity(256 + req.effort.len());
+        between_output_and_usage.extend_from_slice(b",\"parallel_tool_calls\":true,\"previous_response_id\":null,\"reasoning\":{\"effort\":");
+        serde_json::to_writer(&mut between_output_and_usage, &req.effort).unwrap();
+        between_output_and_usage.extend_from_slice(b",\"summary\":null},\"store\":false,\"temperature\":");
+        serde_json::to_writer(&mut between_output_and_usage, &json!(t)).unwrap();
+        between_output_and_usage.extend_from_slice(b",\"top_p\":");
+        serde_json::to_writer(&mut between_output_and_usage, &json!(p)).unwrap();
+        between_output_and_usage.extend_from_slice(b",\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":");
+        serde_json::to_writer(&mut between_output_and_usage, echoed).unwrap();
+        between_output_and_usage.extend_from_slice(b",\"truncation\":\"disabled\",\"usage\":");
+
+        Self { before_status, between_incomplete_and_output, between_output_and_usage }
+    }
+
+    fn parts<'a>(&'a self, status_json: &'a [u8], error_json: &'a [u8], incomplete_details_json: &'a [u8], output_json: &'a [u8], usage_json: &'a [u8]) -> [&'a [u8]; 11] {
+        [
+            &self.before_status,
+            status_json,
+            BETWEEN_STATUS_AND_ERROR,
+            error_json,
+            BETWEEN_ERROR_AND_INCOMPLETE,
+            incomplete_details_json,
+            &self.between_incomplete_and_output,
+            output_json,
+            &self.between_output_and_usage,
+            usage_json,
+            AFTER_USAGE,
+        ]
+    }
+}
+
 /// The response being written: the items, and (streaming) the events.
 struct Output<'a> {
     /// The request's tag (boot and number), in the item ids.
@@ -616,7 +679,7 @@ struct Output<'a> {
     seq: u64,
     last: Instant,
     gone: bool,
-    base: Value,
+    base: ResponseBase,
     items: Vec<Value>,
     reasoning: TextItem,
     message: TextItem,
@@ -624,12 +687,45 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    /// A response object with `status` and the items so far.
-    fn object(&self, status: &str) -> Value {
-        let mut o = self.base.clone();
-        o["status"] = json!(status);
-        o["output"] = Value::Array(self.items.clone());
-        o
+    /// Sends one response lifecycle event (streaming), serializing only the dynamic fields
+    /// around the cached static segments.
+    fn emit_response(&mut self, kind: &str, status_json: &[u8], error: Option<&Value>, incomplete_details: Option<&[u8]>, usage: Option<&Value>) {
+        if !self.streaming || self.gone {
+            return;
+        }
+        let error_buf = error.map(|v| serde_json::to_vec(v).unwrap());
+        let output_buf = (!self.items.is_empty()).then(|| serde_json::to_vec(&self.items).unwrap());
+        let usage_buf = usage.map(|v| serde_json::to_vec(v).unwrap());
+        let error_json = error_buf.as_deref().unwrap_or(b"null");
+        let incomplete_json = incomplete_details.unwrap_or(b"null");
+        let output_json = output_buf.as_deref().unwrap_or(b"[]");
+        let usage_json = usage_buf.as_deref().unwrap_or(b"null");
+
+        let mut head = Vec::with_capacity(48 + kind.len());
+        head.extend_from_slice(b"{\"type\":");
+        serde_json::to_writer(&mut head, kind).unwrap();
+        head.extend_from_slice(b",\"sequence_number\":");
+        serde_json::to_writer(&mut head, &self.seq).unwrap();
+        head.extend_from_slice(b",\"response\":");
+
+        let resp = self.base.parts(status_json, error_json, incomplete_json, output_json, usage_json);
+        let parts: [&[u8]; 13] = [&head, resp[0], resp[1], resp[2], resp[3], resp[4], resp[5], resp[6], resp[7], resp[8], resp[9], resp[10], b"}"];
+
+        self.seq += 1;
+        self.last = Instant::now();
+        if self.stream.event_parts(kind, &parts).is_err() {
+            self.gone = true;
+        }
+    }
+
+    /// Writes a non-streaming terminal response directly from the cached static segments.
+    fn respond_response(&mut self, pending: &http::PendingResponse, status_json: &[u8], incomplete_details: Option<&[u8]>, usage: &Value) -> io::Result<()> {
+        let output_buf = (!self.items.is_empty()).then(|| serde_json::to_vec(&self.items).unwrap());
+        let usage_buf = serde_json::to_vec(usage).unwrap();
+        let incomplete_json = incomplete_details.unwrap_or(b"null");
+        let output_json = output_buf.as_deref().unwrap_or(b"[]");
+        let parts = self.base.parts(status_json, b"null", incomplete_json, output_json, &usage_buf);
+        pending.respond_json_parts(self.stream.raw, 200, &parts)
     }
 
     /// Sends one event (streaming); a failed write marks the client gone.
@@ -864,26 +960,19 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
         t.record("request_prompt", json!({ "prompt_ms": prompt_ms, "prompt_tokens": prompt.len(), "subagent": caller.subagent }));
     }
     let created = crate::now();
-    let (t, p) = req.sampling.map_or((0.0, 1.0), |(t, p, _)| (f64::from(t), f64::from(p)));
-    let base = json!({
-        "id": id, "object": "response", "created_at": created, "status": "in_progress", "background": false, "error": null,
-        "incomplete_details": null, "instructions": req.instructions, "max_output_tokens": max_tokens, "model": app.model,
-        "output": [], "parallel_tool_calls": true, "previous_response_id": null,
-        "reasoning": { "effort": req.effort, "summary": null }, "store": false, "temperature": t, "top_p": p,
-        "text": { "format": { "type": "text" } }, "tool_choice": "auto", "tools": echoed, "truncation": "disabled",
-        "usage": null, "metadata": {},
-    });
+    let base = ResponseBase::new(&id, created, max_tokens, &app.model, &req, &echoed);
     let streaming = req.stream;
     if streaming && http::sse_start_with_cors(stream, cors).is_err() {
         return Ok(crate::RequestOutcome::disconnected(true, Some(id)));
     }
     let stream = http::EventStream::new(stream, streaming, app.limits.time, &halt)?;
     let mut out = Output { n: tag.clone(), streaming, seq: 0, last: Instant::now(), gone: false, base, items: Vec::new(), reasoning: TextItem::default(), message: TextItem::default(), stream };
-    let first = out.object("in_progress");
-    out.emit("response.created", json!({ "response": first }));
-    out.emit("response.in_progress", json!({ "response": out.object("in_progress") }));
-    if out.gone {
-        return Ok(crate::RequestOutcome::disconnected(true, Some(id)));
+    if out.streaming {
+        out.emit_response("response.created", br#""in_progress""#, None, None, None);
+        out.emit_response("response.in_progress", br#""in_progress""#, None, None, None);
+        if out.gone {
+            return Ok(crate::RequestOutcome::disconnected(true, Some(id)));
+        }
     }
     run(app, &mut out, &req, rx, parser, prompt.len(), &tag, &id, cors, started)
 }
@@ -926,8 +1015,7 @@ fn run(
             checked = Instant::now();
         }
         if out.streaming && out.last.elapsed() >= app.keepalive {
-            let o = out.object("in_progress");
-            out.emit("response.in_progress", json!({ "response": o }));
+            out.emit_response("response.in_progress", br#""in_progress""#, None, None, None);
             if out.gone {
                 return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
             }
@@ -987,11 +1075,9 @@ fn run(
     let use_ = usage(prompt, cached, generated, reasoning_tokens);
     let fail = |out: &mut Output<'_>, pending: &http::PendingResponse, outcome: StreamOutcome, message: String| -> io::Result<crate::RequestOutcome> {
         let code = outcome.as_str();
-        let mut o = out.object("failed");
-        o["error"] = json!({ "code": code, "message": message });
-        o["usage"] = use_.clone();
         if out.streaming {
-            out.emit("response.failed", json!({ "response": o }));
+            let err = json!({ "code": code, "message": message });
+            out.emit_response("response.failed", br#""failed""#, Some(&err), None, Some(&use_));
             if out.gone {
                 return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
             }
@@ -1007,18 +1093,16 @@ fn run(
         // Cut at the cap: what was written so far, marked incomplete, and no tool call (the batch may be unfinished).
         out.close_reasoning("incomplete");
         out.close_message("incomplete");
-        let mut o = out.object("incomplete");
-        o["incomplete_details"] = json!({ "reason": "max_output_tokens" });
-        o["usage"] = use_.clone();
+        let incomplete_details = Some(br#"{"reason":"max_output_tokens"}"#.as_slice());
         if out.streaming {
-            out.emit("response.incomplete", json!({ "response": o }));
+            out.emit_response("response.incomplete", br#""incomplete""#, None, incomplete_details, Some(&use_));
             if out.gone {
                 return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
             }
             app.metrics.observe_e2e(started.elapsed());
             return Ok(crate::RequestOutcome::stream(StreamOutcome::Completed, Some(id.to_string())));
         }
-        pending.respond_json(out.stream.raw, 200, &o)?;
+        out.respond_response(&pending, br#""incomplete""#, incomplete_details, &use_)?;
         app.metrics.observe_e2e(started.elapsed());
         return Ok(crate::RequestOutcome::ok(200, Some(id.to_string())));
     }
@@ -1040,17 +1124,15 @@ fn run(
     for (k, (call_id, ns, name, args)) in named.iter().enumerate() {
         out.function_call(k, call_id, ns.as_deref(), name, args);
     }
-    let mut o = out.object("completed");
-    o["usage"] = use_.clone();
     if out.streaming {
-        out.emit("response.completed", json!({ "response": o }));
+        out.emit_response("response.completed", br#""completed""#, None, None, Some(&use_));
         if out.gone {
             return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
         }
         app.metrics.observe_e2e(started.elapsed());
         return Ok(crate::RequestOutcome::stream(StreamOutcome::Completed, Some(id.to_string())));
     }
-    pending.respond_json(out.stream.raw, 200, &o)?;
+    out.respond_response(&pending, br#""completed""#, None, &use_)?;
     app.metrics.observe_e2e(started.elapsed());
     Ok(crate::RequestOutcome::ok(200, Some(id.to_string())))
 }
@@ -1904,6 +1986,159 @@ mod tests {
         let text = a.metrics.render(0, 0);
         for outcome in ["completed", "invalid_tool_call", "client_disconnected"] {
             assert!(text.contains(&format!("astral_stream_outcomes_total{{route=\"/v1/responses\",outcome=\"{outcome}\"}} 1\n")), "{text}");
+        }
+    }
+
+    #[test]
+    fn preserialized_response_matches_value_json_byte_for_byte_across_all_lifecycle_events() {
+        let reference_json = |resp: &Value| -> String {
+            let expected = json!({
+                "id": resp["id"],
+                "object": "response",
+                "created_at": resp["created_at"],
+                "status": resp["status"],
+                "background": false,
+                "error": resp["error"],
+                "incomplete_details": resp["incomplete_details"],
+                "instructions": resp["instructions"],
+                "max_output_tokens": resp["max_output_tokens"],
+                "model": resp["model"],
+                "output": resp["output"],
+                "parallel_tool_calls": true,
+                "previous_response_id": null,
+                "reasoning": resp["reasoning"],
+                "store": false,
+                "temperature": resp["temperature"],
+                "top_p": resp["top_p"],
+                "text": { "format": { "type": "text" } },
+                "tool_choice": "auto",
+                "tools": resp["tools"],
+                "truncation": "disabled",
+                "usage": resp["usage"],
+                "metadata": {},
+            });
+            expected.to_string()
+        };
+
+        let check_raw_sse = |wire_body: &str, want_kinds: &[&str]| {
+            let blocks: Vec<&str> = wire_body.split("\n\n").filter(|b| !b.trim().is_empty() && !b.starts_with(':')).collect();
+            let mut seen_kinds = Vec::new();
+            for block in blocks {
+                let (name_line, data_line) = block.split_once('\n').unwrap();
+                let kind = name_line.strip_prefix("event: ").unwrap();
+                let raw_data = data_line.strip_prefix("data: ").unwrap();
+                let parsed: Value = serde_json::from_str(raw_data).unwrap();
+                if matches!(kind, "response.created" | "response.in_progress" | "response.incomplete" | "response.failed" | "response.completed") {
+                    seen_kinds.push(kind);
+                    let ref_envelope =
+                        format!("{{\"type\":{},\"sequence_number\":{},\"response\":{}}}", serde_json::to_string(kind).unwrap(), parsed["sequence_number"], reference_json(&parsed["response"]),);
+                    assert_eq!(raw_data, ref_envelope, "byte-for-byte mismatch for {kind}");
+                }
+            }
+            for want in want_kinds {
+                assert!(seen_kinds.contains(want), "missing expected event {want} in {seen_kinds:?}");
+            }
+        };
+
+        let c = toy().c;
+        let tools = json!([{
+            "type": "function",
+            "name": "lookup",
+            "description": "look up \"item\"\nwith newline",
+            "strict": false,
+            "parameters": { "type": "object", "properties": { "q": { "type": "string" } }, "required": ["q"] }
+        }]);
+
+        // 1. Streaming: response.created + initial + keepalive response.in_progress + response.completed.
+        {
+            let (mut a, jobs) = app(None);
+            a.keepalive = Duration::from_millis(25);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = post(&json!({"model": "qwen4", "input": "hi", "instructions": "be \"concise\"\nnow", "tools": tools, "stream": true}));
+            client.write_all(req.as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let handler = std::thread::spawn(move || crate::handle(&a, server));
+            let job = jobs.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(75));
+            for t in [vec![c.think_close], text("done")].concat() {
+                job.tx.send(Event::Token(t)).unwrap();
+            }
+            job.tx.send(Event::Done { finish: "stop", cached: 2 }).unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            handler.join().unwrap().unwrap();
+            let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+            check_raw_sse(body, &["response.created", "response.in_progress", "response.completed"]);
+            let in_progress_count = events(body).iter().filter(|e| e["type"] == "response.in_progress").count();
+            assert!(in_progress_count >= 2, "expected initial + keepalive response.in_progress");
+        }
+
+        // 2. Streaming: response.incomplete (length) with null instructions and null tools -> [].
+        {
+            let (a, jobs) = app(None);
+            let req = post(&json!({"model": "qwen4", "input": "hi", "instructions": null, "tools": null, "stream": true}));
+            let (status, body, _) = exchange(a, jobs, &req, [vec![c.think_close], text("cut")].concat(), "length");
+            assert!(status.ends_with("200 OK"), "{status}");
+            check_raw_sse(&body, &["response.created", "response.in_progress", "response.incomplete"]);
+            let last = events(&body).pop().unwrap();
+            assert_eq!(last["response"]["instructions"], Value::Null);
+            assert_eq!(last["response"]["tools"], json!([]));
+            assert_eq!(last["response"]["incomplete_details"], json!({ "reason": "max_output_tokens" }));
+        }
+
+        // 3. Streaming: response.failed (engine error) with empty output.
+        {
+            let (a, jobs) = app(None);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = post(&json!({"model": "qwen4", "input": "hi", "tools": tools, "stream": true}));
+            client.write_all(req.as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let handler = std::thread::spawn(move || crate::handle(&a, server));
+            let job = jobs.recv().unwrap();
+            job.tx.send(Event::Error("boom".into())).unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            handler.join().unwrap().unwrap();
+            let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+            check_raw_sse(body, &["response.created", "response.in_progress", "response.failed"]);
+            let last = events(body).pop().unwrap();
+            assert_eq!(last["response"]["error"], json!({ "code": "server_error", "message": "boom" }));
+            assert_eq!(last["response"]["output"], json!([]));
+        }
+
+        // 4. Non-streaming: completed & incomplete byte-for-byte match and exact Content-Length.
+        for (finish, want_status, extra_req) in [
+            ("stop", "completed", json!({"model": "qwen4", "input": "hi", "instructions": "sys", "tools": tools, "stream": false})),
+            ("length", "incomplete", json!({"model": "qwen4", "input": "hi", "instructions": null, "tools": null, "stream": false})),
+        ] {
+            let (a, jobs) = app(None);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            client.write_all(post(&extra_req).as_bytes()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let tokens = [vec![c.think_close], text("hi")].concat();
+            let worker = std::thread::spawn(move || {
+                let job = jobs.recv().unwrap();
+                for t in tokens {
+                    job.tx.send(Event::Token(t)).unwrap();
+                }
+                job.tx.send(Event::Done { finish, cached: 1 }).unwrap();
+            });
+            crate::handle(&a, server).unwrap();
+            worker.join().unwrap();
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).unwrap();
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+            assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["status"], want_status);
+            assert_eq!(body, reference_json(&parsed), "byte-for-byte mismatch for non-streaming {want_status}");
         }
     }
 }

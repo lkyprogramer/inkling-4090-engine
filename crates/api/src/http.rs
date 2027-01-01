@@ -529,7 +529,20 @@ impl<'a> EventStream<'a> {
     }
 
     pub(crate) fn event(&mut self, event: &str, data: &str) -> io::Result<()> {
-        self.write(format!("event: {event}\ndata: {data}\n\n").as_bytes())
+        self.event_parts(event, &[data.as_bytes()])
+    }
+
+    pub(crate) fn event_parts(&mut self, event: &str, data_parts: &[&[u8]]) -> io::Result<()> {
+        debug_assert!(self.streaming);
+        let start = Instant::now();
+        let mut on_stall = || {
+            if self.clock.expired() {
+                self.halt.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        write_parts(self.raw, &[b"event: ", event.as_bytes(), b"\ndata: "], start, self.timeout, &mut on_stall)?;
+        write_parts(self.raw, data_parts, start, self.timeout, &mut on_stall)?;
+        write_parts(self.raw, &[b"\n\n"], start, self.timeout, &mut on_stall)
     }
 
     pub(crate) fn keepalive(&mut self) -> io::Result<()> {
@@ -627,6 +640,14 @@ impl PendingResponse {
 
     pub(crate) fn respond_json(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> io::Result<()> {
         self.respond_json_with_retry(stream, status, value, None)
+    }
+
+    pub(crate) fn respond_json_parts(&self, stream: &mut TcpStream, status: u16, parts: &[&[u8]]) -> io::Result<()> {
+        let extra = extra_headers(self.cors_origin.as_deref(), None);
+        if self.streaming || self.saw_eof || self.extra != 0 {
+            RESPONSE.with(|r| r.borrow_mut().keep_alive = false);
+        }
+        write_response_parts(stream, status, "application/json", parts, false, self.saw_eof && !self.streaming, &extra)
     }
 
     pub(crate) fn respond_json_with_retry(&self, stream: &mut TcpStream, status: u16, value: &serde_json::Value, retry_after: Option<u32>) -> io::Result<()> {
@@ -735,6 +756,10 @@ fn request_id_header(request_id: Option<&str>) -> String {
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool, prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
+    write_response_parts(stream, status, content_type, &[body], head_only, prefix_sent, extra_headers)
+}
+
+fn write_response_parts(stream: &mut TcpStream, status: u16, content_type: &str, body_parts: &[&[u8]], head_only: bool, prefix_sent: bool, extra_headers: &str) -> io::Result<()> {
     let (opt_head_only, opt_keep_alive, req_id_hdr) = RESPONSE.with(|r| {
         let opt = r.borrow();
         (opt.head_only, opt.keep_alive, request_id_header(opt.request_id.as_deref()))
@@ -742,11 +767,15 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
     let prefix = if prefix_sent { "" } else { STATUS_PREFIX };
     let reusable = opt_keep_alive && status < 400 && !prefix_sent;
     let conn = if reusable { "keep-alive" } else { "close" };
-    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n{req_id_hdr}{extra_headers}\r\n", reason(status), body.len());
+    let content_len: usize = body_parts.iter().map(|part| part.len()).sum();
+    let head = format!("{prefix}{status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_len}\r\nConnection: {conn}\r\n{req_id_hdr}{extra_headers}\r\n", reason(status));
     if head_only || opt_head_only {
         send(stream, head.as_bytes())?;
     } else {
-        send_parts(stream, &[head.as_bytes(), body])?;
+        let mut parts = Vec::with_capacity(body_parts.len() + 1);
+        parts.push(head.as_bytes());
+        parts.extend_from_slice(body_parts);
+        send_parts(stream, &parts)?;
     }
     RESPONSE.with(|r| r.borrow_mut().reusable = reusable);
     Ok(())
@@ -1485,5 +1514,24 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
         assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
         assert!(body.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn event_parts_and_respond_json_parts_write_exact_frames_and_content_length() {
+        let halt = std::sync::atomic::AtomicBool::new(false);
+        let sse = capture_response(|s| {
+            let mut stream = EventStream::new(s, true, None, &halt)?;
+            stream.event_parts("response.in_progress", &[b"{\"a\":", b"1", b",\"b\":\"ok\"}"])
+        });
+        assert_eq!(sse, "event: response.in_progress\ndata: {\"a\":1,\"b\":\"ok\"}\n\n");
+
+        let pending = PendingResponse::new(false, Some("https://ui.example"));
+        let wire = capture_response(|s| pending.respond_json_parts(s, 200, &[b"{\"id\":\"r1\",", b"\"output\":[]", b"}"]));
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Type: application/json\r\n"), "{head}");
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+        assert!(head.contains("\r\nAccess-Control-Allow-Origin: https://ui.example\r\n"), "{head}");
+        assert_eq!(body, "{\"id\":\"r1\",\"output\":[]}");
     }
 }
