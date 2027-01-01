@@ -89,6 +89,57 @@ impl<'a> ArgParser<'a> {
     }
 }
 
+/// Collects all positional arguments, rejecting any option flag while supporting `--`.
+pub fn parse_positionals_only(args: &[String]) -> Result<Vec<&str>, String> {
+    let mut p = ArgParser::new(args);
+    let mut pos = Vec::new();
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            Arg::Positional(v) => pos.push(v),
+            Arg::Option(o) => return Err(p.unknown_option(o)),
+        }
+    }
+    Ok(pos)
+}
+
+/// Validates that `pos` has at least `min` and at most `max` positional arguments.
+pub fn validate_arity(pos: &[&str], min: usize, max: Option<usize>, usage: &str) -> Result<(), String> {
+    if pos.len() < min {
+        return Err(format!("requires at least {min} argument{}\nUsage: {usage}", if min == 1 { "" } else { "s" }));
+    }
+    if let Some(max) = max
+        && let Some(extra) = pos.get(max)
+    {
+        return Err(format!("unexpected argument {extra}"));
+    }
+    Ok(())
+}
+
+/// Validates that `pos` has exactly `expected` positional arguments.
+pub fn validate_exact_arity(pos: &[&str], expected: usize, usage: &str) -> Result<(), String> {
+    if pos.len() < expected {
+        return Err(format!("requires {expected} argument{}\nUsage: {usage}", if expected == 1 { "" } else { "s" }));
+    }
+    if let Some(extra) = pos.get(expected) {
+        return Err(format!("unexpected argument {extra}"));
+    }
+    Ok(())
+}
+
+/// Parses exactly `N` positional arguments with no options (supporting `--`).
+pub fn parse_exact_positionals<'a, const N: usize>(args: &'a [String], usage: &str) -> Result<[&'a str; N], String> {
+    let pos = parse_positionals_only(args)?;
+    validate_exact_arity(&pos, N, usage)?;
+    Ok(pos.try_into().expect("length checked above"))
+}
+
+/// Parses between `min` and `max` (inclusive) positional arguments with no options (supporting `--`).
+pub fn parse_bounded_positionals<'a>(args: &'a [String], min: usize, max: usize, usage: &str) -> Result<Vec<&'a str>, String> {
+    let pos = parse_positionals_only(args)?;
+    validate_arity(&pos, min, Some(max), usage)?;
+    Ok(pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +223,34 @@ mod tests {
         let mut p = ArgParser::new(&input);
         assert_eq!(p.next_arg(), Some(Arg::Option("--bogus")));
         assert_eq!(p.unknown_option("--bogus"), "unknown option --bogus");
+    }
+
+    #[test]
+    fn exact_positionals_validates_arity_flags_and_double_dash() {
+        let usage = "astral verify-embd <file> <log>";
+        let ok = strs(&["model.gguf", "dump.log"]);
+        assert_eq!(parse_exact_positionals::<2>(&ok, usage), Ok(["model.gguf", "dump.log"]));
+
+        let dashed = strs(&["--", "-model.gguf", "--dump.log"]);
+        assert_eq!(parse_exact_positionals::<2>(&dashed, usage), Ok(["-model.gguf", "--dump.log"]));
+
+        let too_few = strs(&["model.gguf"]);
+        assert!(parse_exact_positionals::<2>(&too_few, usage).unwrap_err().contains("requires 2 arguments"));
+
+        let too_many = strs(&["model.gguf", "dump.log", "extra"]);
+        assert_eq!(parse_exact_positionals::<2>(&too_many, usage).unwrap_err(), "unexpected argument extra");
+
+        let unknown_flag = strs(&["model.gguf", "dump.log", "--verbose"]);
+        assert_eq!(parse_exact_positionals::<2>(&unknown_flag, usage).unwrap_err(), "unknown option --verbose");
+    }
+
+    #[test]
+    fn bounded_positionals_validates_range_flags_and_double_dash() {
+        let usage = "astral settings [<preset>]";
+        assert_eq!(parse_bounded_positionals(&strs(&[]), 0, 1, usage), Ok(Vec::<&str>::new()));
+        assert_eq!(parse_bounded_positionals(&strs(&["qwen4-rtx4090"]), 0, 1, usage), Ok(vec!["qwen4-rtx4090"]));
+        assert_eq!(parse_bounded_positionals(&strs(&["--", "-weird"]), 0, 1, usage), Ok(vec!["-weird"]));
+        assert_eq!(parse_bounded_positionals(&strs(&["a", "b"]), 0, 1, usage).unwrap_err(), "unexpected argument b");
+        assert_eq!(parse_bounded_positionals(&strs(&["--verbose"]), 0, 1, usage).unwrap_err(), "unknown option --verbose");
     }
 }

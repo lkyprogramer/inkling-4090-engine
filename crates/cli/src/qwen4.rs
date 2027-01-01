@@ -48,44 +48,109 @@ pub(super) fn qwen4_memory(marks: &[(&str, (usize, usize))], sess: &astral_model
 ///
 /// `--router` (LQ-R02b): also `<out>.router.f32` and, with `--teacher`, `<out>.teacher.router.f32`: every visit's
 /// router logits, `[visits][tokens][experts]`.
-pub(super) fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<bool> {
-    use astral_model::qwen4::session::{Session, Weights};
-    use serde_json::json;
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-gpu: {m}"));
-    let (mut capacity, mut teacher, mut generate, mut dump, mut i) = (8192u32, None::<String>, 0usize, None::<Vec<usize>>, 0usize);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4Gpu {
+    pub dir: String,
+    pub out: String,
+    pub id_args: Vec<String>,
+    pub capacity: u32,
+    pub teacher: Option<String>,
+    pub generate: usize,
+    pub dump: Option<Vec<usize>>,
+    pub score_bytes: u64,
+    pub dump_tmax: usize,
+    pub loop_dir: Option<String>,
+    pub passes: Option<u32>,
+    pub loop_fault: Option<(String, astral_model::qwen4::session::LoopFault)>,
+    pub router: bool,
+    pub kept_only: bool,
+}
+
+pub(super) fn parse_qwen4_gpu_args(a: &[String]) -> std::result::Result<ParsedQwen4Gpu, CliError> {
+    let bad = |m: String| usage_err("qwen4-gpu", format!("qwen4-gpu: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut capacity, mut teacher, mut generate, mut dump) = (8192u32, None::<String>, 0usize, None::<Vec<usize>>);
     let mut score_bytes = astral_model::qwen4::memory::INDEXER_SCORE_BYTES;
     let mut dump_tmax = 128usize;
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let mut loop_fault = None::<(String, astral_model::qwen4::session::LoopFault)>;
     let (mut router, mut kept_only) = (false, false);
-    while i < args.len() && args[i].starts_with("--") {
-        if args[i] == "--router" {
-            (router, i) = (true, i + 1);
-            continue;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--router") => {
+                p.expect_no_value("--router").map_err(bad)?;
+                router = true;
+            }
+            args::Arg::Option("--kept-only") => {
+                p.expect_no_value("--kept-only").map_err(bad)?;
+                kept_only = true;
+            }
+            args::Arg::Option("--capacity") => {
+                let v = p.take_value("--capacity").map_err(bad)?;
+                capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?;
+            }
+            args::Arg::Option("--loop-fault") => {
+                let v = p.take_value("--loop-fault").map_err(bad)?;
+                let fault = astral_model::qwen4::session::LoopFault::parse(v).ok_or_else(|| bad(format!("loop fault {v}")))?;
+                loop_fault = Some((v.to_string(), fault));
+            }
+            args::Arg::Option("--teacher") => teacher = Some(p.take_value("--teacher").map_err(bad)?.to_string()),
+            args::Arg::Option("--generate") => {
+                let v = p.take_value("--generate").map_err(bad)?;
+                generate = v.parse().map_err(|_| bad(format!("generate {v}")))?;
+            }
+            args::Arg::Option("--score-bytes") => {
+                let v = p.take_value("--score-bytes").map_err(bad)?;
+                score_bytes = v.parse().map_err(|_| bad(format!("score bytes {v}")))?;
+            }
+            args::Arg::Option("--tmax") => {
+                let v = p.take_value("--tmax").map_err(bad)?;
+                dump_tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?;
+            }
+            args::Arg::Option("--dump-layers") => {
+                let v = p.take_value("--dump-layers").map_err(bad)?;
+                let layers = v.split(',').map(|x| x.parse::<usize>().map_err(|_| bad(format!("layer {x}")))).collect::<std::result::Result<Vec<_>, _>>()?;
+                dump = Some(layers);
+            }
+            args::Arg::Option("--loop") => loop_dir = Some(p.take_value("--loop").map_err(bad)?.to_string()),
+            args::Arg::Option("--passes") => {
+                let v = p.take_value("--passes").map_err(bad)?;
+                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| bad(format!("passes {v} (must be >= 1)")))?);
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        if args[i] == "--kept-only" {
-            (kept_only, i) = (true, i + 1);
-            continue;
-        }
-        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
-        match args[i].as_str() {
-            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
-            "--loop-fault" => loop_fault = Some((v.clone(), astral_model::qwen4::session::LoopFault::parse(v).ok_or_else(|| bad(format!("loop fault {v}")))?)),
-            "--teacher" => teacher = Some(v.clone()),
-            "--generate" => generate = v.parse().map_err(|_| bad(format!("generate {v}")))?,
-            "--score-bytes" => score_bytes = v.parse().map_err(|_| bad(format!("score bytes {v}")))?,
-            "--tmax" => dump_tmax = v.parse().ok().filter(|t| (1..=8192).contains(t)).ok_or_else(|| bad(format!("tmax {v} (1..=8192)")))?,
-            "--dump-layers" => dump = Some(v.split(',').map(|x| x.parse().map_err(|_| bad(format!("layer {x}")))).collect::<Result<_>>()?),
-            "--loop" => loop_dir = Some(v.clone()),
-            "--passes" => passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?),
-            o => return Err(bad(format!("unknown option {o}"))),
-        }
-        i += 2;
     }
-    let toks = read_ids(&args[i..])?;
+
+    let spec = help::find_command("qwen4-gpu").expect("qwen4-gpu registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 3, None, spec.usage).map_err(bad)?;
     if kept_only && dump.is_none() {
         return Err(bad("--kept-only needs --dump-layers".into()));
     }
+    if loop_dir.is_none() && (passes.is_some() || loop_fault.is_some()) {
+        return Err(bad("--passes and --loop-fault need --loop".into()));
+    }
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4Gpu { dir, out, id_args, capacity, teacher, generate, dump, score_bytes, dump_tmax, loop_dir, passes, loop_fault, router, kept_only })
+}
+
+pub(super) fn cmd_qwen4_gpu(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_gpu(parse_qwen4_gpu_args(a)?)?)
+}
+
+fn run_qwen4_gpu(parsed: ParsedQwen4Gpu) -> Result<bool> {
+    use astral_model::qwen4::session::{Session, Weights};
+    use serde_json::json;
+    let (dir, out) = (parsed.dir.as_str(), parsed.out.as_str());
+    let ParsedQwen4Gpu { capacity, teacher, generate, dump, score_bytes, dump_tmax, loop_dir, passes, loop_fault, router, kept_only, .. } = parsed;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-gpu: {m}"));
+    let toks = read_ids(&parsed.id_args)?;
     let ctx = astral_gpu::Context::new(astral_gpu::Device::get(0)?)?;
     let mut marks = vec![("context", ctx.mem_info()?)];
     let t0 = std::time::Instant::now();
@@ -94,7 +159,6 @@ pub(super) fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<boo
     marks.push(("weights", ctx.mem_info()?));
     // LQ-R01: the looped trunk of the checkpoint in --loop at --passes (default: its num_passes).
     let looped = match &loop_dir {
-        None if passes.is_some() || loop_fault.is_some() => return Err(bad("--passes and --loop-fault need --loop".into())),
         None => None,
         Some(d) => {
             let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
@@ -276,26 +340,66 @@ pub(super) fn cmd_qwen4_gpu(dir: &str, out: &str, args: &[String]) -> Result<boo
 /// controls at `k` and `k + 2` (a missing and a doubled `+1`). `<out.json>` holds per arm the
 /// config ids and the visits read (separately), the mean and histogram of accepted tokens, and
 /// every anchor's count and path.
-pub(super) fn cmd_qwen4_draft_ab(target: &str, draft_dir: &str, prefix: &str, out: &str, args: &[String]) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4DraftAb {
+    pub target: String,
+    pub draft_dir: String,
+    pub prefix: String,
+    pub out: String,
+    pub first: usize,
+    pub step: usize,
+    pub id_args: Vec<String>,
+}
+
+pub(super) fn parse_qwen4_draft_ab_args(a: &[String]) -> std::result::Result<ParsedQwen4DraftAb, CliError> {
+    let bad = |m: String| usage_err("qwen4-draft-ab", format!("qwen4-draft-ab: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut first, mut step) = (None::<usize>, 1usize);
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--first") => {
+                let v = p.take_value("--first").map_err(bad)?;
+                first = Some(v.parse().map_err(|_| bad(format!("first {v}")))?);
+            }
+            args::Arg::Option("--step") => {
+                let v = p.take_value("--step").map_err(bad)?;
+                step = v.parse().ok().filter(|&s: &usize| s > 0).ok_or_else(|| bad(format!("step {v}")))?;
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+
+    let spec = help::find_command("qwen4-draft-ab").expect("qwen4-draft-ab registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 5, None, spec.usage).map_err(bad)?;
+    let first = first.ok_or_else(|| bad("--first (the first generated position) is required".into()))?;
+    let mut it = pos.into_iter();
+    let target = it.next().expect("arity checked");
+    let draft_dir = it.next().expect("arity checked");
+    let prefix = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4DraftAb { target, draft_dir, prefix, out, first, step, id_args })
+}
+
+pub(super) fn cmd_qwen4_draft_ab(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_draft_ab(parse_qwen4_draft_ab_args(a)?)?)
+}
+
+fn run_qwen4_draft_ab(parsed: ParsedQwen4DraftAb) -> Result<bool> {
     use astral_loader::safetensors_set::SafetensorsSet;
     use astral_model::qwen4::draft_ref::{accepted, Bf16Rows, Draft};
     use astral_model::qwen4::plan::TapStyle;
     use astral_model::qwen4::reference::TableRows;
     use astral_model::qwen4::weights::PREFIX;
     use serde_json::json;
+    let (target, draft_dir, prefix, out) = (parsed.target.as_str(), parsed.draft_dir.as_str(), parsed.prefix.as_str(), parsed.out.as_str());
+    let (first, step) = (parsed.first, parsed.step);
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-draft-ab: {m}"));
-    let (mut first, mut step, mut i) = (None::<usize>, 1usize, 0usize);
-    while i < args.len() && args[i].starts_with("--") {
-        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
-        match args[i].as_str() {
-            "--first" => first = Some(v.parse().map_err(|_| bad(format!("first {v}")))?),
-            "--step" => step = v.parse().ok().filter(|&s: &usize| s > 0).ok_or_else(|| bad(format!("step {v}")))?,
-            o => return Err(bad(format!("unknown option {o}"))),
-        }
-        i += 2;
-    }
-    let first = first.ok_or_else(|| bad("--first (the first generated position) is required".into()))?;
-    let toks = read_ids(&args[i..])?;
+    let toks = read_ids(&parsed.id_args)?;
     let t0 = std::time::Instant::now();
     let d = Draft::open(draft_dir)?;
     let s = &d.spec;
@@ -418,27 +522,64 @@ pub(super) fn kept_u32(kept: &[Vec<u32>]) -> Vec<u8> {
 /// `--layer l --input f` (Q4-09b) runs layer l alone from the input streams in `f` (`[tokens][streams *
 /// hidden]` f32, e.g. a `qwen4-gpu --dump-layers` input) with an empty state and writes
 /// `<out>.layer.f32`, a QSA layer's kept blocks (`<out>.kept.u32`, as `qwen4-gpu`) and `<out>.json`.
-pub(super) fn cmd_qwen4_ref(dir: &str, out: &str, ids: &[String]) -> Result<bool> {
-    use serde_json::json;
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-ref: {m}"));
-    let (mut no_ple, mut layer, mut input, mut i) = (false, None::<usize>, None::<String>, 0usize);
-    while i < ids.len() && ids[i].starts_with("--") {
-        match ids[i].as_str() {
-            "--no-ple" => no_ple = true,
-            o @ ("--layer" | "--input") => {
-                let v = ids.get(i + 1).ok_or_else(|| bad(format!("{o} needs a value")))?;
-                if o == "--layer" {
-                    layer = Some(v.parse().map_err(|_| bad(format!("layer {v}")))?);
-                } else {
-                    input = Some(v.clone());
-                }
-                i += 1;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4Ref {
+    pub dir: String,
+    pub out: String,
+    pub no_ple: bool,
+    pub layer: Option<usize>,
+    pub input: Option<String>,
+    pub id_args: Vec<String>,
+}
+
+pub(super) fn parse_qwen4_ref_args(a: &[String]) -> std::result::Result<ParsedQwen4Ref, CliError> {
+    let bad = |m: String| usage_err("qwen4-ref", format!("qwen4-ref: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut no_ple, mut layer, mut input) = (false, None::<usize>, None::<String>);
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--no-ple") => {
+                p.expect_no_value("--no-ple").map_err(bad)?;
+                no_ple = true;
             }
-            o => return Err(bad(format!("unknown option {o}"))),
+            args::Arg::Option("--layer") => {
+                let v = p.take_value("--layer").map_err(bad)?;
+                layer = Some(v.parse().map_err(|_| bad(format!("layer {v}")))?);
+            }
+            args::Arg::Option("--input") => input = Some(p.take_value("--input").map_err(bad)?.to_string()),
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        i += 1;
     }
-    let toks: Vec<i64> = read_ids(&ids[i..])?.into_iter().map(i64::from).collect();
+
+    let spec = help::find_command("qwen4-ref").expect("qwen4-ref registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 3, None, spec.usage).map_err(bad)?;
+    if layer.is_some() && input.is_none() {
+        return Err(bad("--layer needs --input".into()));
+    }
+    if input.is_some() && layer.is_none() {
+        return Err(bad("--input needs --layer".into()));
+    }
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4Ref { dir, out, no_ple, layer, input, id_args })
+}
+
+pub(super) fn cmd_qwen4_ref(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_ref(parse_qwen4_ref_args(a)?)?)
+}
+
+fn run_qwen4_ref(parsed: ParsedQwen4Ref) -> Result<bool> {
+    use serde_json::json;
+    let (dir, out) = (parsed.dir.as_str(), parsed.out.as_str());
+    let ParsedQwen4Ref { no_ple, layer, input, .. } = parsed;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-ref: {m}"));
+    let toks: Vec<i64> = read_ids(&parsed.id_args)?.into_iter().map(i64::from).collect();
     let mut ck = astral_model::qwen4::ref_weights::Checkpoint::open(dir)?;
     ck.no_ple = no_ple;
     let t0 = std::time::Instant::now();
@@ -519,30 +660,70 @@ pub(super) fn ref_positions(logits: &[f64], v: usize, toks: &[i64]) -> Vec<serde
 /// and `<out>.json` (the plan, per position the top 10 and the next token's NLL, each visit's output RMS).
 ///
 /// `--router` (LQ-R02b): also `<out>.router.f64`, the router logits of every visit and token, `[visits][tokens][experts]`.
-pub(super) fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[String]) -> Result<bool> {
-    use astral_model::qwen4::loop_ref::{Ablation, LoopRef, SHatMode};
-    use serde_json::json;
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-loop-ref: {m}"));
-    let (mut passes, mut ablation, mut s_hat, mut i) = (None::<u32>, Ablation::None, None::<SHatMode>, 0usize);
-    let mut router = false;
-    while i < args.len() && args[i].starts_with("--") {
-        match args[i].as_str() {
-            "--anchor-only" => ablation = Ablation::AnchorOnly,
-            "--router" => router = true,
-            o @ ("--passes" | "--s-hat") => {
-                let v = args.get(i + 1).ok_or_else(|| bad(format!("{o} needs a value")))?;
-                if o == "--passes" {
-                    passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?);
-                } else {
-                    s_hat = Some(SHatMode::parse(v).map_err(bad)?);
-                }
-                i += 1;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4LoopRef {
+    pub dir: String,
+    pub loop_dir: String,
+    pub out: String,
+    pub passes: Option<u32>,
+    pub ablation: astral_model::qwen4::loop_ref::Ablation,
+    pub s_hat: Option<astral_model::qwen4::loop_ref::SHatMode>,
+    pub router: bool,
+    pub id_args: Vec<String>,
+}
+
+pub(super) fn parse_qwen4_loop_ref_args(a: &[String]) -> std::result::Result<ParsedQwen4LoopRef, CliError> {
+    use astral_model::qwen4::loop_ref::{Ablation, SHatMode};
+    let bad = |m: String| usage_err("qwen4-loop-ref", format!("qwen4-loop-ref: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut passes, mut ablation, mut s_hat, mut router) = (None::<u32>, Ablation::None, None::<SHatMode>, false);
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--anchor-only") => {
+                p.expect_no_value("--anchor-only").map_err(bad)?;
+                ablation = Ablation::AnchorOnly;
             }
-            o => return Err(bad(format!("unknown option {o}"))),
+            args::Arg::Option("--router") => {
+                p.expect_no_value("--router").map_err(bad)?;
+                router = true;
+            }
+            args::Arg::Option("--passes") => {
+                let v = p.take_value("--passes").map_err(bad)?;
+                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| bad(format!("passes {v} (must be >= 1)")))?);
+            }
+            args::Arg::Option("--s-hat") => {
+                let v = p.take_value("--s-hat").map_err(bad)?;
+                s_hat = Some(SHatMode::parse(v).map_err(bad)?);
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        i += 1;
     }
-    let toks: Vec<i64> = read_ids(&args[i..])?.into_iter().map(i64::from).collect();
+
+    let spec = help::find_command("qwen4-loop-ref").expect("qwen4-loop-ref registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 4, None, spec.usage).map_err(bad)?;
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let loop_dir = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4LoopRef { dir, loop_dir, out, passes, ablation, s_hat, router, id_args })
+}
+
+pub(super) fn cmd_qwen4_loop_ref(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_loop_ref(parse_qwen4_loop_ref_args(a)?)?)
+}
+
+fn run_qwen4_loop_ref(parsed: ParsedQwen4LoopRef) -> Result<bool> {
+    use astral_model::qwen4::loop_ref::LoopRef;
+    use serde_json::json;
+    let (dir, loop_dir, out) = (parsed.dir.as_str(), parsed.loop_dir.as_str(), parsed.out.as_str());
+    let ParsedQwen4LoopRef { passes, ablation, s_hat, router, .. } = parsed;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-loop-ref: {m}"));
+    let toks: Vec<i64> = read_ids(&parsed.id_args)?.into_iter().map(i64::from).collect();
     let ck = astral_model::qwen4::ref_weights::Checkpoint::open(dir)?;
     let mut lr = LoopRef::open(loop_dir)?;
     if let Some(m) = s_hat {
@@ -604,32 +785,65 @@ pub(super) fn cmd_qwen4_loop_ref(dir: &str, loop_dir: &str, out: &str, args: &[S
 /// `--state-commit` (LQ-PW05): every arm commits state-only ([`CommitMode::StateOnly`]; without it every arm replays,
 /// whatever the session default); two more fault arms:
 /// `overrun` (the state updates of one row more than kept) and `hist` (the PLE token history not advanced).
-pub(super) fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<bool> {
-    use astral_model::qwen4::session::{CommitMode, LoopWeights, Session, TxnFault, Weights};
-    use serde_json::json;
-    use std::io::Write;
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-txn: {m}"));
-    let (mut capacity, mut kmax, mut tail, mut arms, mut i) = (0u32, 7usize, 8usize, "txn,gdn,ple,replay".to_string(), 0usize);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4Txn {
+    pub dir: String,
+    pub out: String,
+    pub capacity: u32,
+    pub kmax: usize,
+    pub tail: usize,
+    pub arms: Vec<(String, astral_model::qwen4::session::TxnFault)>,
+    pub loop_dir: Option<String>,
+    pub passes: Option<u32>,
+    pub state_commit: bool,
+    pub id_args: Vec<String>,
+}
+
+pub(super) fn parse_qwen4_txn_args(a: &[String]) -> std::result::Result<ParsedQwen4Txn, CliError> {
+    use astral_model::qwen4::session::TxnFault;
+    let bad = |m: String| usage_err("qwen4-txn", format!("qwen4-txn: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut capacity, mut kmax, mut tail, mut arms_str) = (0u32, 7usize, 8usize, "txn,gdn,ple,replay".to_string());
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
     let mut state_commit = false;
-    while i < args.len() && args[i].starts_with("--") {
-        if args[i] == "--state-commit" {
-            (state_commit, i) = (true, i + 1);
-            continue;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--state-commit") => {
+                p.expect_no_value("--state-commit").map_err(bad)?;
+                state_commit = true;
+            }
+            args::Arg::Option("--capacity") => {
+                let v = p.take_value("--capacity").map_err(bad)?;
+                capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?;
+            }
+            args::Arg::Option("--loop") => loop_dir = Some(p.take_value("--loop").map_err(bad)?.to_string()),
+            args::Arg::Option("--passes") => {
+                let v = p.take_value("--passes").map_err(bad)?;
+                passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| bad(format!("passes {v} (must be >= 1)")))?);
+            }
+            args::Arg::Option("--kmax") => {
+                let v = p.take_value("--kmax").map_err(bad)?;
+                kmax = v.parse().ok().filter(|k| (1..=15).contains(k)).ok_or_else(|| bad(format!("kmax {v} (1..=15)")))?;
+            }
+            args::Arg::Option("--tail") => {
+                let v = p.take_value("--tail").map_err(bad)?;
+                tail = v.parse().map_err(|_| bad(format!("tail {v}")))?;
+            }
+            args::Arg::Option("--arms") => arms_str = p.take_value("--arms").map_err(bad)?.to_string(),
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
-        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
-        match args[i].as_str() {
-            "--capacity" => capacity = v.parse().map_err(|_| bad(format!("capacity {v}")))?,
-            "--loop" => loop_dir = Some(v.clone()),
-            "--passes" => passes = Some(v.parse().map_err(|_| bad(format!("passes {v}")))?),
-            "--kmax" => kmax = v.parse().ok().filter(|k| (1..=15).contains(k)).ok_or_else(|| bad(format!("kmax {v} (1..=15)")))?,
-            "--tail" => tail = v.parse().map_err(|_| bad(format!("tail {v}")))?,
-            "--arms" => arms = v.clone(),
-            o => return Err(bad(format!("unknown option {o}"))),
-        }
-        i += 2;
     }
-    let arms: Vec<(String, TxnFault)> = arms
+
+    let spec = help::find_command("qwen4-txn").expect("qwen4-txn registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 3, None, spec.usage).map_err(bad)?;
+    if passes.is_some() && loop_dir.is_none() {
+        return Err(bad("--passes needs --loop".into()));
+    }
+    let arms: Vec<(String, TxnFault)> = arms_str
         .split(',')
         .map(|a| {
             let f = match a {
@@ -644,8 +858,26 @@ pub(super) fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<boo
             };
             Ok((a.to_string(), f))
         })
-        .collect::<Result<_>>()?;
-    let prompt = read_ids(&args[i..])?;
+        .collect::<std::result::Result<_, _>>()?;
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4Txn { dir, out, capacity, kmax, tail, arms, loop_dir, passes, state_commit, id_args })
+}
+
+pub(super) fn cmd_qwen4_txn(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_txn(parse_qwen4_txn_args(a)?)?)
+}
+
+fn run_qwen4_txn(parsed: ParsedQwen4Txn) -> Result<bool> {
+    use astral_model::qwen4::session::{CommitMode, LoopWeights, Session, TxnFault, Weights};
+    use serde_json::json;
+    use std::io::Write;
+    let (dir, out) = (parsed.dir.as_str(), parsed.out.as_str());
+    let ParsedQwen4Txn { capacity, kmax, tail, arms, loop_dir, passes, state_commit, .. } = parsed;
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-txn: {m}"));
+    let prompt = read_ids(&parsed.id_args)?;
     // The rounds: (k, j, rolled back), and the reference tokens they consume.
     let rounds: Vec<(usize, usize, bool)> = (1..=kmax).flat_map(|k| std::iter::once((k, k / 2, true)).chain((0..=k).map(move |j| (k, j, false)))).collect();
     let consumed: usize = rounds.iter().filter(|r| !r.2).map(|r| r.1 + 1).sum();
@@ -661,7 +893,6 @@ pub(super) fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<boo
     let cap = capacity.max(need).next_multiple_of(c);
     // LQ-R02: the same transaction on the looped trunk of --loop at --passes.
     let (mut sess, loop_info) = match &loop_dir {
-        None if passes.is_some() => return Err(bad("--passes needs --loop".into())),
         None => (Session::new(&ctx, w, cap, 128, kmax + 1)?, serde_json::Value::Null),
         Some(d) => {
             let lr = astral_model::qwen4::loop_ref::LoopRef::open(d)?;
@@ -786,23 +1017,59 @@ pub(super) fn cmd_qwen4_txn(dir: &str, out: &str, args: &[String]) -> Result<boo
 /// hidden]`), `<out>.mtp.f32` (each draft step's logits, `[k][vocab]`) and `<out>.json` (ids, anchor, drafts, the
 /// hidden norm, bytes, the memory ledger). `qwen4-mtp-ref` recomputes the steps on the CPU from those streams. Any
 /// NaN or infinity in what is written fails the run after writing.
-pub(super) fn cmd_qwen4_mtp(dir: &str, out: &str, args: &[String]) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4Mtp {
+    pub dir: String,
+    pub out: String,
+    pub depth: usize,
+    pub hnorm: astral_model::qwen4::mtp_ref::HNorm,
+    pub id_args: Vec<String>,
+}
+
+pub(super) fn parse_qwen4_mtp_args(a: &[String]) -> std::result::Result<ParsedQwen4Mtp, CliError> {
     use astral_model::qwen4::mtp_ref::HNorm;
+    let bad = |m: String| usage_err("qwen4-mtp", format!("qwen4-mtp: {m}"));
+    let mut pos = Vec::<String>::new();
+    let (mut depth, mut hnorm) = (3usize, HNorm::Global);
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--depth") => {
+                let v = p.take_value("--depth").map_err(bad)?;
+                depth = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("depth {v}")))?;
+            }
+            args::Arg::Option("--hnorm") => {
+                let v = p.take_value("--hnorm").map_err(bad)?;
+                hnorm = HNorm::parse(v).ok_or_else(|| bad(format!("hnorm {v} (global or stream)")))?;
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+
+    let spec = help::find_command("qwen4-mtp").expect("qwen4-mtp registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_arity(&pos_refs, 3, None, spec.usage).map_err(bad)?;
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let out = it.next().expect("arity checked");
+    let id_args: Vec<String> = it.collect();
+    Ok(ParsedQwen4Mtp { dir, out, depth, hnorm, id_args })
+}
+
+pub(super) fn cmd_qwen4_mtp(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_mtp(parse_qwen4_mtp_args(a)?)?)
+}
+
+fn run_qwen4_mtp(parsed: ParsedQwen4Mtp) -> Result<bool> {
     use astral_model::qwen4::session::{Session, Weights};
     use serde_json::json;
     use std::time::Instant;
+    let (dir, out) = (parsed.dir.as_str(), parsed.out.as_str());
+    let (depth, hnorm) = (parsed.depth, parsed.hnorm);
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-mtp: {m}"));
-    let (mut depth, mut hnorm, mut i) = (3usize, HNorm::Global, 0usize);
-    while i < args.len() && args[i].starts_with("--") {
-        let v = args.get(i + 1).ok_or_else(|| bad(format!("{} needs a value", args[i])))?;
-        match args[i].as_str() {
-            "--depth" => depth = v.parse().ok().filter(|&x: &usize| x > 0).ok_or_else(|| bad(format!("depth {v}")))?,
-            "--hnorm" => hnorm = HNorm::parse(v).ok_or_else(|| bad(format!("hnorm {v} (global or stream)")))?,
-            o => return Err(bad(format!("unknown option {o}"))),
-        }
-        i += 2;
-    }
-    let ids = read_ids(&args[i..])?;
+    let ids = read_ids(&parsed.id_args)?;
     let tmax = 128usize;
     if ids.is_empty() {
         return Err(bad("no ids".into()));
@@ -859,18 +1126,55 @@ pub(super) fn cmd_qwen4_mtp(dir: &str, out: &str, args: &[String]) -> Result<boo
 /// Writes `<gpu out>.ref_<experts>.f64` (`[k][vocab]`) and `<gpu out>.ref_<experts>.json`: per step the largest
 /// |GPU - CPU| logit difference, the largest |CPU| logit, the CPU's argmax, whether the GPU's draft equals it, and the
 /// GPU draft's rank and logit gap in the CPU's logits.
-pub(super) fn cmd_qwen4_mtp_ref(dir: &str, gpu_out: &str, args: &[String]) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ParsedQwen4MtpRef {
+    pub dir: String,
+    pub gpu_out: String,
+    pub experts: astral_model::qwen4::ref_weights::MtpExperts,
+}
+
+pub(super) fn parse_qwen4_mtp_ref_args(a: &[String]) -> std::result::Result<ParsedQwen4MtpRef, CliError> {
+    use astral_model::qwen4::ref_weights::MtpExperts;
+    let bad = |m: String| usage_err("qwen4-mtp-ref", format!("qwen4-mtp-ref: {m}"));
+    let mut pos = Vec::<String>::new();
+    let mut experts = MtpExperts::Nvfp4;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(v) => pos.push(v.to_string()),
+            args::Arg::Option("--experts") => {
+                let v = p.take_value("--experts").map_err(bad)?;
+                experts = match v {
+                    "nvfp4" => MtpExperts::Nvfp4,
+                    "bf16" => MtpExperts::Bf16,
+                    _ => return Err(bad(format!("experts {v} (nvfp4 or bf16)"))),
+                };
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+
+    let spec = help::find_command("qwen4-mtp-ref").expect("qwen4-mtp-ref registered");
+    let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+    args::validate_exact_arity(&pos_refs, 2, spec.usage).map_err(bad)?;
+    let mut it = pos.into_iter();
+    let dir = it.next().expect("arity checked");
+    let gpu_out = it.next().expect("arity checked");
+    Ok(ParsedQwen4MtpRef { dir, gpu_out, experts })
+}
+
+pub(super) fn cmd_qwen4_mtp_ref(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_mtp_ref(parse_qwen4_mtp_ref_args(a)?)?)
+}
+
+fn run_qwen4_mtp_ref(parsed: ParsedQwen4MtpRef) -> Result<bool> {
     use astral_model::qwen4::mtp_ref::HNorm;
     use astral_model::qwen4::ref_weights::{Checkpoint, MtpExperts};
     use serde_json::{json, Value};
     use std::time::Instant;
+    let (dir, gpu_out, experts) = (parsed.dir.as_str(), parsed.gpu_out.as_str(), parsed.experts);
     let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-mtp-ref: {m}"));
-    let experts = match args {
-        [] => MtpExperts::Nvfp4,
-        [o, v] if o == "--experts" && v == "nvfp4" => MtpExperts::Nvfp4,
-        [o, v] if o == "--experts" && v == "bf16" => MtpExperts::Bf16,
-        _ => return Err(bad(format!("options {args:?} (--experts nvfp4|bf16)"))),
-    };
     let ename = if experts == MtpExperts::Nvfp4 { "nvfp4" } else { "bf16" };
     let j: Value = serde_json::from_slice(&std::fs::read(format!("{gpu_out}.json"))?).map_err(|e| bad(format!("{gpu_out}.json: {e}")))?;
     let u32s =
@@ -917,28 +1221,74 @@ pub(super) fn cmd_qwen4_mtp_ref(dir: &str, gpu_out: &str, args: &[String]) -> Re
     Ok(true)
 }
 
-/// `qwen4-inspect <dir> [--capacity 8192,32768,...] [--chunk 1024] [--verify 16]`: spec, tensor
-/// catalog and memory plans of a Qwen4 checkpoint directory, as JSON. Reads headers only.
-pub(super) fn cmd_qwen4_inspect(dir: &str, opts: &[String]) -> Result<bool> {
-    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-inspect: {m}"));
-    let (mut caps, mut chunk, mut verify) = (vec![8192u64, 32_768, 131_072, 204_800], None, 16u64);
-    let mut iq_planes = None;
-    let mut it = opts.iter();
-    while let Some(o) = it.next() {
-        let v = it.next().ok_or_else(|| bad(format!("{o} needs a value")))?;
-        let num = |s: &str| s.parse::<u64>().map_err(|_| bad(format!("{o}: {s:?} is not a number")));
-        match o.as_str() {
-            "--capacity" => caps = v.split(',').map(num).collect::<Result<_>>()?,
-            "--chunk" => chunk = Some(num(v)?),
-            "--verify" => verify = num(v)?,
-            "--iq-planes" => iq_planes = Some(v.as_str()),
-            _ => return Err(bad(format!("unknown option {o}"))),
+#[derive(Debug, PartialEq)]
+pub(super) enum IqPlanesSpec {
+    Env,
+    Preset(&'static astral_core::settings::Preset),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct ParsedQwen4Inspect {
+    pub dir: String,
+    pub caps: Vec<u64>,
+    pub chunk: Option<u64>,
+    pub verify: u64,
+    pub iq_planes: Option<IqPlanesSpec>,
+}
+
+pub(super) fn parse_qwen4_inspect_args(a: &[String]) -> std::result::Result<ParsedQwen4Inspect, CliError> {
+    let bad = |m: String| usage_err("qwen4-inspect", format!("qwen4-inspect: {m}"));
+    let mut dir = None::<String>;
+    let (mut caps, mut chunk, mut verify) = (vec![8192u64, 32_768, 131_072, 204_800], None::<u64>, 16u64);
+    let mut iq_planes = None::<IqPlanesSpec>;
+
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if dir.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                dir = Some(pos.to_string());
+            }
+            args::Arg::Option("--capacity") => {
+                let v = p.take_value("--capacity").map_err(bad)?;
+                caps = v.split(',').map(|s| s.parse::<u64>().map_err(|_| bad(format!("--capacity: {s:?} is not a number")))).collect::<std::result::Result<Vec<_>, _>>()?;
+            }
+            args::Arg::Option("--chunk") => {
+                let v = p.take_value("--chunk").map_err(bad)?;
+                let n = v.parse::<u64>().map_err(|_| bad(format!("--chunk: {v:?} is not a number")))?;
+                usize::try_from(n).map_err(|_| bad("chunk is too large".into()))?;
+                chunk = Some(n);
+            }
+            args::Arg::Option("--verify") => {
+                let v = p.take_value("--verify").map_err(bad)?;
+                verify = v.parse::<u64>().map_err(|_| bad(format!("--verify: {v:?} is not a number")))?;
+            }
+            args::Arg::Option("--iq-planes") => {
+                let v = p.take_value("--iq-planes").map_err(bad)?;
+                iq_planes = Some(if v == "env" { IqPlanesSpec::Env } else { IqPlanesSpec::Preset(astral_core::settings::preset(v).map_err(|e| bad(e.to_string()))?) });
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
         }
     }
-    let dir = std::path::Path::new(dir);
-    let planes = if let Some(which) = iq_planes {
-        if which != "env" {
-            let preset = astral_core::settings::preset(which)?;
+
+    let dir = dir.ok_or_else(|| bad("missing checkpoint directory".into()))?;
+    Ok(ParsedQwen4Inspect { dir, caps, chunk, verify, iq_planes })
+}
+
+/// `qwen4-inspect <dir> [--capacity 8192,32768,...] [--chunk 1024] [--verify 16] [--iq-planes <preset|env>]`: spec, tensor
+/// catalog and memory plans of a Qwen4 checkpoint directory, as JSON. Reads headers only.
+pub(super) fn cmd_qwen4_inspect(a: &[String]) -> std::result::Result<bool, CliError> {
+    Ok(run_qwen4_inspect(parse_qwen4_inspect_args(a)?)?)
+}
+
+fn run_qwen4_inspect(parsed: ParsedQwen4Inspect) -> Result<bool> {
+    let bad = |m: String| astral_core::AstralError::Invalid(format!("qwen4-inspect: {m}"));
+    let mut chunk = parsed.chunk;
+    let dir = std::path::Path::new(&parsed.dir);
+    let planes = if let Some(spec) = parsed.iq_planes {
+        if let IqPlanesSpec::Preset(preset) = spec {
             astral_core::settings::use_preset(preset)?;
             chunk.get_or_insert(preset.tmax as u64);
         }
@@ -948,10 +1298,286 @@ pub(super) fn cmd_qwen4_inspect(dir: &str, opts: &[String]) -> Result<bool> {
     } else {
         None
     };
-    let mut out = astral_model::qwen4::inspect(dir, &caps, chunk.unwrap_or(1024), verify)?;
+    let mut out = astral_model::qwen4::inspect(dir, &parsed.caps, chunk.unwrap_or(1024), parsed.verify)?;
     if let Some(planes) = planes {
         out["iq_prefill"] = planes;
     }
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astral_model::qwen4::loop_ref::{Ablation, SHatMode};
+    use astral_model::qwen4::mtp_ref::HNorm;
+    use astral_model::qwen4::ref_weights::MtpExperts;
+    use astral_model::qwen4::session::{LoopFault, TxnFault};
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn usage_msg<T>(res: std::result::Result<T, CliError>) -> (&'static str, String) {
+        match res {
+            Ok(_) => panic!("expected usage error, got Ok"),
+            Err(CliError::Usage { cmd: Some(cmd), msg }) => (cmd, msg),
+            Err(CliError::Usage { cmd: None, msg }) => panic!("expected command-scoped usage error, got {msg}"),
+            Err(CliError::Runtime(e)) => panic!("expected usage error, got runtime error: {e}"),
+        }
+    }
+
+    #[test]
+    fn qwen4_inspect_parses_equals_space_double_dash_and_rejects_invalid() {
+        let a = parse_qwen4_inspect_args(&strs(&["dir", "--capacity=1024,2048", "--chunk=4096", "--verify=8", "--iq-planes=env"])).unwrap();
+        let b = parse_qwen4_inspect_args(&strs(&["--capacity", "1024,2048", "--chunk", "4096", "--verify", "8", "--iq-planes", "env", "dir"])).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.caps, vec![1024, 2048]);
+        assert_eq!(a.chunk, Some(4096));
+        assert_eq!(a.verify, 8);
+        assert_eq!(a.iq_planes, Some(IqPlanesSpec::Env));
+
+        let dashed = parse_qwen4_inspect_args(&strs(&["--iq-planes=qwen4-rtx4090", "--", "--ckpt"])).unwrap();
+        assert_eq!(dashed.dir, "--ckpt");
+        assert!(matches!(dashed.iq_planes, Some(IqPlanesSpec::Preset(p)) if p.name == "qwen4-rtx4090"));
+
+        for (argv, needle) in [
+            (vec![], "missing checkpoint directory"),
+            (vec!["dir", "extra"], "unexpected argument extra"),
+            (vec!["dir", "--bogus"], "unknown option --bogus"),
+            (vec!["dir", "--chunk"], "needs a value"),
+            (vec!["dir", "--chunk=abc"], "not a number"),
+            (vec!["dir", "--capacity=1,bad"], "not a number"),
+            (vec!["dir", "--verify=bad"], "not a number"),
+            (vec!["dir", "--iq-planes=nope"], "no preset"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_inspect_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-inspect", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn qwen4_txn_parses_equals_space_double_dash_and_rejects_invalid() {
+        let a = parse_qwen4_txn_args(&strs(&["dir", "out", "--capacity=4096", "--kmax=5", "--tail=4", "--arms=txn,overrun,hist", "--loop=ldir", "--passes=2", "--state-commit", "1", "2"])).unwrap();
+        let b = parse_qwen4_txn_args(&strs(&[
+            "--state-commit",
+            "--capacity",
+            "4096",
+            "--kmax",
+            "5",
+            "--tail",
+            "4",
+            "--arms",
+            "txn,overrun,hist",
+            "--loop",
+            "ldir",
+            "--passes",
+            "2",
+            "dir",
+            "out",
+            "1",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.kmax, 5);
+        assert!(a.state_commit);
+        assert_eq!(a.arms, vec![("txn".into(), TxnFault::None), ("overrun".into(), TxnFault::StateOverrun), ("hist".into(), TxnFault::SkipPleHistory)]);
+
+        let dashed = parse_qwen4_txn_args(&strs(&["--kmax=3", "--", "-dir", "-out", "@ids.txt"])).unwrap();
+        assert_eq!(dashed.dir, "-dir");
+        assert_eq!(dashed.out, "-out");
+        assert_eq!(dashed.id_args, vec!["@ids.txt"]);
+
+        for (argv, needle) in [
+            (vec!["dir", "out"], "requires at least 3 arguments"),
+            (vec!["dir", "out", "--kmax=0", "1"], "kmax"),
+            (vec!["dir", "out", "--kmax=16", "1"], "kmax"),
+            (vec!["dir", "out", "--kmax", "1"], "requires at least 3 arguments"),
+            (vec!["dir", "out", "--passes=2", "1"], "--passes needs --loop"),
+            (vec!["dir", "out", "--loop=l", "--passes=0", "1"], "passes"),
+            (vec!["dir", "out", "--arms=overrun", "1"], "--state-commit"),
+            (vec!["dir", "out", "--state-commit=1", "1"], "does not take a value"),
+            (vec!["dir", "out", "--bogus", "1"], "unknown option --bogus"),
+            (vec!["dir", "out", "1", "--bogus"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_txn_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-txn", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn qwen4_mtp_and_mtp_ref_parse_and_reject_invalid() {
+        let a = parse_qwen4_mtp_args(&strs(&["dir", "out", "--depth=4", "--hnorm=stream", "1", "2"])).unwrap();
+        let b = parse_qwen4_mtp_args(&strs(&["--depth", "4", "--hnorm", "stream", "dir", "out", "1", "2"])).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.depth, 4);
+        assert_eq!(a.hnorm, HNorm::PerStream);
+
+        let dashed = parse_qwen4_mtp_args(&strs(&["--", "-dir", "-out", "1"])).unwrap();
+        assert_eq!(dashed.dir, "-dir");
+
+        for (argv, needle) in [
+            (vec!["dir", "out"], "requires at least 3 arguments"),
+            (vec!["dir", "out", "--depth=0", "1"], "depth"),
+            (vec!["dir", "out", "--hnorm=bad", "1"], "hnorm"),
+            (vec!["dir", "out", "--depth"], "needs a value"),
+            (vec!["dir", "out", "--bogus", "1"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_mtp_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-mtp", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        let r1 = parse_qwen4_mtp_ref_args(&strs(&["dir", "gpu_out", "--experts=bf16"])).unwrap();
+        let r2 = parse_qwen4_mtp_ref_args(&strs(&["--experts", "bf16", "dir", "gpu_out"])).unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!(r1.experts, MtpExperts::Bf16);
+
+        let r_dash = parse_qwen4_mtp_ref_args(&strs(&["--", "-dir", "-gpu_out"])).unwrap();
+        assert_eq!(r_dash.experts, MtpExperts::Nvfp4);
+        assert_eq!(r_dash.dir, "-dir");
+
+        for (argv, needle) in [
+            (vec!["dir"], "requires 2 arguments"),
+            (vec!["dir", "gpu_out", "extra"], "unexpected argument extra"),
+            (vec!["dir", "gpu_out", "--experts=fp8"], "experts"),
+            (vec!["dir", "gpu_out", "--experts"], "needs a value"),
+            (vec!["dir", "gpu_out", "--bogus"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_mtp_ref_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-mtp-ref", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn qwen4_gpu_parses_equals_space_double_dash_and_rejects_invalid() {
+        let a = parse_qwen4_gpu_args(&strs(&[
+            "dir",
+            "out",
+            "--capacity=4096",
+            "--teacher=ref",
+            "--generate=8",
+            "--dump-layers=0,3",
+            "--kept-only",
+            "--tmax=256",
+            "--score-bytes=1024",
+            "--loop=ldir",
+            "--passes=3",
+            "--loop-fault=rem",
+            "--router",
+            "1",
+            "2",
+        ]))
+        .unwrap();
+        let b = parse_qwen4_gpu_args(&strs(&[
+            "--capacity",
+            "4096",
+            "--teacher",
+            "ref",
+            "--generate",
+            "8",
+            "--dump-layers",
+            "0,3",
+            "--kept-only",
+            "--tmax",
+            "256",
+            "--score-bytes",
+            "1024",
+            "--loop",
+            "ldir",
+            "--passes",
+            "3",
+            "--loop-fault",
+            "rem",
+            "--router",
+            "dir",
+            "out",
+            "1",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.dump, Some(vec![0, 3]));
+        assert_eq!(a.loop_fault, Some(("rem".into(), LoopFault::Rem)));
+        assert!(a.router && a.kept_only);
+
+        let dashed = parse_qwen4_gpu_args(&strs(&["--router", "--", "-dir", "-out", "1"])).unwrap();
+        assert_eq!(dashed.dir, "-dir");
+        assert!(dashed.router);
+
+        for (argv, needle) in [
+            (vec!["dir", "out"], "requires at least 3 arguments"),
+            (vec!["dir", "out", "--kept-only", "1"], "--kept-only needs --dump-layers"),
+            (vec!["dir", "out", "--passes=2", "1"], "--passes and --loop-fault need --loop"),
+            (vec!["dir", "out", "--loop-fault=rem", "1"], "--passes and --loop-fault need --loop"),
+            (vec!["dir", "out", "--loop=l", "--loop-fault=bad", "1"], "loop fault"),
+            (vec!["dir", "out", "--tmax=0", "1"], "tmax"),
+            (vec!["dir", "out", "--tmax=8193", "1"], "tmax"),
+            (vec!["dir", "out", "--router=1", "1"], "does not take a value"),
+            (vec!["dir", "out", "--kept-only=1", "1"], "does not take a value"),
+            (vec!["dir", "out", "--bogus", "1"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_gpu_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-gpu", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn qwen4_draft_ab_ref_and_loop_ref_parse_and_reject_invalid() {
+        let dab_a = parse_qwen4_draft_ab_args(&strs(&["t", "d", "p", "o.json", "--first=4", "--step=2", "1", "2"])).unwrap();
+        let dab_b = parse_qwen4_draft_ab_args(&strs(&["--first", "4", "--step", "2", "t", "d", "p", "o.json", "1", "2"])).unwrap();
+        assert_eq!(dab_a, dab_b);
+        assert_eq!((dab_a.first, dab_a.step), (4, 2));
+        for (argv, needle) in [
+            (vec!["t", "d", "p", "o.json", "--first=4"], "requires at least 5 arguments"),
+            (vec!["t", "d", "p", "o.json", "1"], "--first"),
+            (vec!["t", "d", "p", "o.json", "--first=4", "--step=0", "1"], "step"),
+            (vec!["t", "d", "p", "o.json", "--first=4", "--bogus", "1"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_draft_ab_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-draft-ab", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        let ref_a = parse_qwen4_ref_args(&strs(&["dir", "out", "--no-ple", "--layer=3", "--input=in.f32", "1", "2"])).unwrap();
+        let ref_b = parse_qwen4_ref_args(&strs(&["--no-ple", "--layer", "3", "--input", "in.f32", "dir", "out", "1", "2"])).unwrap();
+        assert_eq!(ref_a, ref_b);
+        assert!(ref_a.no_ple);
+        assert_eq!(ref_a.layer, Some(3));
+        for (argv, needle) in [
+            (vec!["dir", "out"], "requires at least 3 arguments"),
+            (vec!["dir", "out", "--layer=3", "1"], "--layer needs --input"),
+            (vec!["dir", "out", "--input=f", "1"], "--input needs --layer"),
+            (vec!["dir", "out", "--no-ple=true", "1"], "does not take a value"),
+            (vec!["dir", "out", "--bogus", "1"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_ref_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-ref", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        let lr_a = parse_qwen4_loop_ref_args(&strs(&["dir", "ldir", "out", "--passes=2", "--anchor-only", "--s-hat=rms_match", "--router", "1"])).unwrap();
+        let lr_b = parse_qwen4_loop_ref_args(&strs(&["--passes", "2", "--anchor-only", "--s-hat", "rms_match", "--router", "dir", "ldir", "out", "1"])).unwrap();
+        assert_eq!(lr_a, lr_b);
+        assert_eq!(lr_a.ablation, Ablation::AnchorOnly);
+        assert_eq!(lr_a.s_hat, Some(SHatMode::RmsMatch));
+        assert!(lr_a.router);
+        for (argv, needle) in [
+            (vec!["dir", "ldir", "out"], "requires at least 4 arguments"),
+            (vec!["dir", "ldir", "out", "--passes=0", "1"], "passes"),
+            (vec!["dir", "ldir", "out", "--s-hat=bad", "1"], "rms_match"),
+            (vec!["dir", "ldir", "out", "--anchor-only=1", "1"], "does not take a value"),
+            (vec!["dir", "ldir", "out", "--router=1", "1"], "does not take a value"),
+            (vec!["dir", "ldir", "out", "--bogus", "1"], "unknown option --bogus"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_qwen4_loop_ref_args(&strs(&argv)));
+            assert_eq!(cmd, "qwen4-loop-ref", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
 }

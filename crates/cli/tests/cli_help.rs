@@ -309,3 +309,41 @@ fn serve_and_serve_qwen4_fail_fast_with_exit_two_on_invalid_numeric_flags() {
         assert!(err.contains(expected_hint), "args={args:?} stderr missing '{expected_hint}':\n{err}");
     }
 }
+
+#[test]
+fn diagnostic_and_qwen4_commands_exit_two_with_help_hint_on_usage_errors() {
+    for (args, expected_hint, expected_err) in [
+        (&["gguf-info", "model.gguf", "--tensor"][..], "astral gguf-info --help", "unknown option --tensor"),
+        (&["gguf-info", "model.gguf", "--tensors=1"][..], "astral gguf-info --help", "does not take a value"),
+        (&["gguf-info", "model.gguf", "extra"][..], "astral gguf-info --help", "unexpected argument extra"),
+        (&["verify-embd", "model.gguf", "log.txt", "extra"][..], "astral verify-embd --help", "unexpected argument extra"),
+        (&["verify-embd", "model.gguf", "log.txt", "--verbose"][..], "astral verify-embd --help", "unknown option --verbose"),
+        (&["verify-model", "model.gguf", "log.txt", "extra"][..], "astral verify-model --help", "unexpected argument extra"),
+        (&["dump-logits", "m", "b", "o", "--bogus"][..], "astral dump-logits --help", "unknown option --bogus"),
+        (&["xm-score", "m", "j", "o", "extra"][..], "astral xm-score --help", "unexpected argument extra"),
+        (&["dump-final-logits", "m", "man", "out", "--bogus"][..], "astral dump-final-logits --help", "unknown option --bogus"),
+        (&["trace", "m", "man", "out", "extra"][..], "astral trace --help", "unexpected argument extra"),
+        (&["dump-verify-logits", "m", "d", "badk", "man", "out"][..], "astral dump-verify-logits --help", "k must be a number"),
+        (&["settings", "--bogus"][..], "astral settings --help", "unknown option --bogus"),
+        (&["settings", "qwen4-rtx4090", "extra"][..], "astral settings --help", "unexpected argument extra"),
+        (&["qwen4-inspect", "dir", "--bogus"][..], "astral qwen4-inspect --help", "unknown option --bogus"),
+        (&["qwen4-inspect", "dir", "--chunk=abc"][..], "astral qwen4-inspect --help", "not a number"),
+        (&["qwen4-txn", "dir", "out", "--kmax=0", "1", "2"][..], "astral qwen4-txn --help", "kmax"),
+        (&["qwen4-mtp", "dir", "out", "--depth=0", "1", "2"][..], "astral qwen4-mtp --help", "depth"),
+        (&["qwen4-mtp-ref", "dir", "gpu", "--experts=fp8"][..], "astral qwen4-mtp-ref --help", "experts"),
+        (&["qwen4-gpu", "dir", "out", "--kept-only", "1"][..], "astral qwen4-gpu --help", "--dump-layers"),
+        (&["qwen4-draft-ab", "t", "d", "p", "o", "1"][..], "astral qwen4-draft-ab --help", "--first"),
+        (&["qwen4-ref", "dir", "out", "--layer=1", "1"][..], "astral qwen4-ref --help", "--layer needs --input"),
+        (&["qwen4-loop-ref", "dir", "ldir", "out", "--passes=0", "1"][..], "astral qwen4-loop-ref --help", "passes"),
+        (&["qwen4-prof", "dir", "out", "--loop=l", "--draft=d", "1"][..], "astral qwen4-prof --help", "no --loop"),
+        (&["qwen4-turns", "dir", "none", "out", "--turns=4,2", "1", "2", "3", "4"][..], "astral qwen4-turns --help", "--turns"),
+        (&["qwen4-spec", "dir", "none", "out", "--depth=2", "1", "2"][..], "astral qwen4-spec --help", "mtp draft"),
+    ] {
+        let out = run_astral(args);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}, stdout={}, stderr={}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).is_empty(), "args={args:?} should not write stdout");
+        let err = stderr(&out);
+        assert!(err.contains(expected_err), "args={args:?} stderr missing '{expected_err}':\n{err}");
+        assert!(err.contains(expected_hint), "args={args:?} stderr missing '{expected_hint}':\n{err}");
+    }
+}

@@ -6,7 +6,7 @@
 //!                         cached bandwidth result for this GPU/driver/clocks, --bench-fresh re-measures
 //!   astral selftest       run every GPU kernel against its CPU reference
 //!   astral gguf-info <model> [--tensors]   summarise model weights (metadata, types, layout)
-//!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k]   Qwen4 spec, tensor catalog and memory plans (headers only)
+//!   astral qwen4-inspect <dir> [--capacity a,b] [--chunk n] [--verify k] [--iq-planes <preset|env>]   Qwen4 spec, tensor catalog and memory plans (headers only)
 //!   astral qwen4-ref <dir> <out> [--no-ple] [--layer l --input f] <ids...|@file>   Qwen4 CPU reference logits on the release checkpoint (f64, slow)
 //!   astral qwen4-gpu <dir> <out> [--capacity n] [--teacher <ref out>] [--generate n] [--dump-layers a,b [--tmax n] [--kept-only]] [--loop <dir> [--passes T] [--loop-fault f]] [--router] <ids...|@file>   Qwen4 GPU session trace (Q4-08; LQ-R01 looped; LQ-R02 faults; LQ-R02b router)
 //!   astral qwen4-draft-ab <target dir> <draft dir> <dump prefix> <out.json> --first p [--step s] <ids...|@file>   Q4-11 DFlash2 tap A/B (CPU draft reference)
@@ -65,6 +65,65 @@ fn usage_err(cmd: &'static str, msg: impl Into<String>) -> CliError {
     CliError::Usage { cmd: Some(cmd), msg: msg.into() }
 }
 
+fn exact_positionals<'a, const N: usize>(spec: &'static help::CommandSpec, rest: &'a [String]) -> std::result::Result<[&'a str; N], CliError> {
+    args::parse_exact_positionals::<N>(rest, spec.usage).map_err(|m| usage_err(spec.name, format!("{}: {m}", spec.name)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedGgufInfo {
+    path: String,
+    list_tensors: bool,
+}
+
+fn parse_gguf_info_args(a: &[String]) -> std::result::Result<ParsedGgufInfo, CliError> {
+    let bad = |m: String| usage_err("gguf-info", format!("gguf-info: {m}"));
+    let mut path = None::<String>;
+    let mut list_tensors = false;
+    let mut p = args::ArgParser::new(a);
+    while let Some(arg) = p.next_arg() {
+        match arg {
+            args::Arg::Positional(pos) => {
+                if path.is_some() {
+                    return Err(bad(format!("unexpected argument {pos}")));
+                }
+                path = Some(pos.to_string());
+            }
+            args::Arg::Option("--tensors") => {
+                p.expect_no_value("--tensors").map_err(bad)?;
+                list_tensors = true;
+            }
+            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+        }
+    }
+    let path = path.ok_or_else(|| bad("missing model (a .gguf file or a checkpoint directory)".into()))?;
+    Ok(ParsedGgufInfo { path, list_tensors })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedDumpVerifyLogits<'a> {
+    model: &'a str,
+    dir: &'a str,
+    k: &'a str,
+    manifest: &'a str,
+    out: &'a str,
+}
+
+fn parse_dump_verify_logits_args(a: &[String]) -> std::result::Result<ParsedDumpVerifyLogits<'_>, CliError> {
+    let spec = help::find_command("dump-verify-logits").expect("dump-verify-logits registered");
+    let [model, dir, k, manifest, out] = exact_positionals::<5>(spec, a)?;
+    k.parse::<usize>().map_err(|_| usage_err("dump-verify-logits", format!("dump-verify-logits: k must be a number, got '{k}'")))?;
+    Ok(ParsedDumpVerifyLogits { model, dir, k, manifest, out })
+}
+
+fn parse_settings_args(a: &[String]) -> std::result::Result<Option<&'static settings::Preset>, CliError> {
+    let spec = help::find_command("settings").expect("settings registered");
+    let pos = args::parse_bounded_positionals(a, 0, 1, spec.usage).map_err(|m| usage_err("settings", format!("settings: {m}")))?;
+    match pos.first() {
+        Some(which) => settings::preset(which).map(Some).map_err(|e| usage_err("settings", format!("settings: {e}"))),
+        None => Ok(None),
+    }
+}
+
 fn need_args(spec: &'static help::CommandSpec, rest: &[String], min: usize) -> std::result::Result<(), CliError> {
     if rest.len() < min {
         return Err(usage_err(spec.name, format!("'{}' requires at least {min} argument{}\nUsage: {}", spec.name, if min == 1 { "" } else { "s" }, spec.usage)));
@@ -115,73 +174,40 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             cmd_build_draft_vocab(rest)
         }
         CommandId::GgufInfo => {
-            need_args(spec, rest, 1)?;
-            Ok(cmd_gguf_info(&rest[0], rest[1..].iter().any(|a| a == "--tensors"))?)
+            let parsed = parse_gguf_info_args(rest)?;
+            Ok(cmd_gguf_info(&parsed.path, parsed.list_tensors)?)
         }
-        CommandId::Qwen4Inspect => {
-            need_args(spec, rest, 1)?;
-            Ok(cmd_qwen4_inspect(&rest[0], &rest[1..])?)
-        }
+        CommandId::Qwen4Inspect => cmd_qwen4_inspect(rest),
         CommandId::VerifyEmbd => {
-            need_args(spec, rest, 2)?;
-            Ok(cmd_verify_embd(&rest[0], &rest[1])?)
+            let [path, log] = exact_positionals::<2>(spec, rest)?;
+            Ok(cmd_verify_embd(path, log)?)
         }
         CommandId::VerifyModel => {
-            need_args(spec, rest, 2)?;
-            Ok(cmd_verify_model(&rest[0], &rest[1])?)
+            let [path, log] = exact_positionals::<2>(spec, rest)?;
+            Ok(cmd_verify_model(path, log)?)
         }
         CommandId::Score => {
             need_args(spec, rest, 2)?;
             Ok(cmd_score(&rest[0], &rest[1..])?)
         }
         CommandId::DumpLogits => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_dump_logits(&rest[0], &rest[1], &rest[2])?)
+            let [model, base, out] = exact_positionals::<3>(spec, rest)?;
+            Ok(cmd_dump_logits(model, base, out)?)
         }
         CommandId::XmScore => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_xm_score(&rest[0], &rest[1], &rest[2])?)
+            let [model, jobs, out] = exact_positionals::<3>(spec, rest)?;
+            Ok(cmd_xm_score(model, jobs, out)?)
         }
-        CommandId::Qwen4Ref => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_qwen4_ref(&rest[0], &rest[1], &rest[2..])?)
-        }
-        CommandId::Qwen4Gpu => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_qwen4_gpu(&rest[0], &rest[1], &rest[2..])?)
-        }
-        CommandId::Qwen4DraftAb => {
-            need_args(spec, rest, 5)?;
-            Ok(cmd_qwen4_draft_ab(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
-        }
-        CommandId::Qwen4LoopRef => {
-            need_args(spec, rest, 4)?;
-            Ok(cmd_qwen4_loop_ref(&rest[0], &rest[1], &rest[2], &rest[3..])?)
-        }
-        CommandId::Qwen4Txn => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_qwen4_txn(&rest[0], &rest[1], &rest[2..])?)
-        }
-        CommandId::Qwen4Prof => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_qwen4_prof(&rest[0], &rest[1], &rest[2..])?)
-        }
-        CommandId::Qwen4Spec => {
-            need_args(spec, rest, 4)?;
-            Ok(cmd_qwen4_spec(&rest[0], &rest[1], &rest[2], &rest[3..])?)
-        }
-        CommandId::Qwen4Turns => {
-            need_args(spec, rest, 4)?;
-            Ok(cmd_qwen4_turns(&rest[0], &rest[1], &rest[2], &rest[3..])?)
-        }
-        CommandId::Qwen4Mtp => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_qwen4_mtp(&rest[0], &rest[1], &rest[2..])?)
-        }
-        CommandId::Qwen4MtpRef => {
-            need_args(spec, rest, 2)?;
-            Ok(cmd_qwen4_mtp_ref(&rest[0], &rest[1], &rest[2..])?)
-        }
+        CommandId::Qwen4Ref => cmd_qwen4_ref(rest),
+        CommandId::Qwen4Gpu => cmd_qwen4_gpu(rest),
+        CommandId::Qwen4DraftAb => cmd_qwen4_draft_ab(rest),
+        CommandId::Qwen4LoopRef => cmd_qwen4_loop_ref(rest),
+        CommandId::Qwen4Txn => cmd_qwen4_txn(rest),
+        CommandId::Qwen4Prof => cmd_qwen4_prof(rest),
+        CommandId::Qwen4Spec => cmd_qwen4_spec(rest),
+        CommandId::Qwen4Turns => cmd_qwen4_turns(rest),
+        CommandId::Qwen4Mtp => cmd_qwen4_mtp(rest),
+        CommandId::Qwen4MtpRef => cmd_qwen4_mtp_ref(rest),
         CommandId::QwenGenerate => {
             need_args(spec, rest, 3)?;
             Ok(cmd_qwen_generate(&rest[0], &rest[1], &rest[2..])?)
@@ -191,16 +217,16 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             Ok(cmd_generate(&rest[0], &rest[1], &rest[2..])?)
         }
         CommandId::DumpFinalLogits => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_dump_final_logits(&rest[0], &rest[1], &rest[2])?)
+            let [model, manifest, out] = exact_positionals::<3>(spec, rest)?;
+            Ok(cmd_dump_final_logits(model, manifest, out)?)
         }
         CommandId::Trace => {
-            need_args(spec, rest, 3)?;
-            Ok(cmd_trace(&rest[0], &rest[1], &rest[2])?)
+            let [model, manifest, out] = exact_positionals::<3>(spec, rest)?;
+            Ok(cmd_trace(model, manifest, out)?)
         }
         CommandId::DumpVerifyLogits => {
-            need_args(spec, rest, 5)?;
-            Ok(cmd_dump_verify_logits(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4])?)
+            let p = parse_dump_verify_logits_args(rest)?;
+            Ok(cmd_dump_verify_logits(p.model, p.dir, p.k, p.manifest, p.out)?)
         }
         CommandId::CmpPrefill => {
             need_args(spec, rest, 2)?;
@@ -223,8 +249,7 @@ fn dispatch(spec: &'static help::CommandSpec, rest: &[String]) -> std::result::R
             Ok(cmd_spec_generate(&rest[0], &rest[1], &rest[2], &rest[3], &rest[4..])?)
         }
         CommandId::Settings => {
-            if let Some(which) = rest.first() {
-                let p = settings::preset(which)?;
+            if let Some(p) = parse_settings_args(rest)? {
                 println!("# preset {p} ({} values, --ctx {} --tmax {})", p.values.len(), p.ctx, p.tmax);
                 p.values.iter().for_each(|(n, v)| println!("{n}={v}"));
                 if p.values.contains(&("ASTRAL_Q4_HEAD", "hybrid")) {
@@ -1038,6 +1063,94 @@ mod tests {
             let (cmd, msg) = usage_msg(parse_build_draft_vocab_args(&strs(&argv)));
             assert_eq!(cmd, "build-draft-vocab", "argv={argv:?}");
             assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn gguf_info_supports_tensors_reordering_double_dash_and_rejects_bad_args() {
+        let a = parse_gguf_info_args(&strs(&["model.gguf", "--tensors"])).unwrap();
+        let b = parse_gguf_info_args(&strs(&["--tensors", "model.gguf"])).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.path, "model.gguf");
+        assert!(a.list_tensors);
+
+        let dashed = parse_gguf_info_args(&strs(&["--tensors", "--", "--weird.gguf"])).unwrap();
+        assert_eq!(dashed.path, "--weird.gguf");
+        assert!(dashed.list_tensors);
+
+        let plain = parse_gguf_info_args(&strs(&["--", "-model.gguf"])).unwrap();
+        assert_eq!(plain.path, "-model.gguf");
+        assert!(!plain.list_tensors);
+
+        for (argv, needle) in [
+            (vec![], "missing model"),
+            (vec!["--tensors"], "missing model"),
+            (vec!["model.gguf", "--tensor"], "unknown option --tensor"),
+            (vec!["model.gguf", "--tensors=true"], "does not take a value"),
+            (vec!["model.gguf", "extra"], "unexpected argument extra"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_gguf_info_args(&strs(&argv)));
+            assert_eq!(cmd, "gguf-info", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+    }
+
+    #[test]
+    fn settings_and_dump_verify_logits_and_fixed_arity_diagnostics_validate_strictly() {
+        assert!(parse_settings_args(&strs(&[])).unwrap().is_none());
+        let p = parse_settings_args(&strs(&["qwen4-rtx4090"])).unwrap().unwrap();
+        assert_eq!(p.name, "qwen4-rtx4090");
+        for (argv, needle) in [
+            (vec!["--bogus"], "unknown option --bogus"),
+            (vec!["qwen4-rtx4090", "extra"], "unexpected argument extra"),
+            (vec!["no-such-preset"], "no preset"),
+            (vec!["--", "-no-such-preset"], "no preset"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_settings_args(&strs(&argv)));
+            assert_eq!(cmd, "settings", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        let dvl_args = strs(&["--", "-m.gguf", "ckpt", "6", "man.txt", "out"]);
+        let dvl = parse_dump_verify_logits_args(&dvl_args).unwrap();
+        assert_eq!(dvl.model, "-m.gguf");
+        assert_eq!(dvl.k, "6");
+        for (argv, needle) in [
+            (vec!["m", "d", "6", "man"], "requires 5 arguments"),
+            (vec!["m", "d", "6", "man", "out", "extra"], "unexpected argument extra"),
+            (vec!["m", "d", "6", "man", "out", "--bogus"], "unknown option --bogus"),
+            (vec!["m", "d", "abc", "man", "out"], "k must be a number"),
+        ] {
+            let (cmd, msg) = usage_msg(parse_dump_verify_logits_args(&strs(&argv)));
+            assert_eq!(cmd, "dump-verify-logits", "argv={argv:?}");
+            assert!(msg.contains(needle), "argv={argv:?}, msg={msg}");
+        }
+
+        for (name, arity) in [("verify-embd", 2usize), ("verify-model", 2), ("dump-logits", 3), ("xm-score", 3), ("dump-final-logits", 3), ("trace", 3)] {
+            let spec = help::find_command(name).unwrap();
+            let valid: Vec<String> = (0..arity).map(|i| format!("arg{i}")).collect();
+            let mut extra = valid.clone();
+            extra.push("extra".into());
+            let mut flagged = valid.clone();
+            flagged.push("--verbose".into());
+            let mut dashed = vec!["--".to_string()];
+            dashed.extend((0..arity).map(|i| format!("-arg{i}")));
+
+            match arity {
+                2 => {
+                    assert_eq!(exact_positionals::<2>(spec, &valid).unwrap(), ["arg0", "arg1"]);
+                    assert_eq!(exact_positionals::<2>(spec, &dashed).unwrap(), ["-arg0", "-arg1"]);
+                    assert_eq!(usage_msg(exact_positionals::<2>(spec, &extra)).0, name);
+                    assert_eq!(usage_msg(exact_positionals::<2>(spec, &flagged)).0, name);
+                }
+                3 => {
+                    assert_eq!(exact_positionals::<3>(spec, &valid).unwrap(), ["arg0", "arg1", "arg2"]);
+                    assert_eq!(exact_positionals::<3>(spec, &dashed).unwrap(), ["-arg0", "-arg1", "-arg2"]);
+                    assert_eq!(usage_msg(exact_positionals::<3>(spec, &extra)).0, name);
+                    assert_eq!(usage_msg(exact_positionals::<3>(spec, &flagged)).0, name);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 }
