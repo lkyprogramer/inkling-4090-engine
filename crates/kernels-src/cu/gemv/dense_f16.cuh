@@ -64,6 +64,27 @@ __device__ __forceinline__ void mma_tf32(float (&d)[4], const unsigned (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 template <unsigned MI, unsigned NJ>
+__device__ __forceinline__ void mma_store_epilogue(const float (&acc)[MI][NJ][4], float* __restrict__ y, unsigned N, unsigned T,
+                                                   const float* __restrict__ mat_scale, unsigned row0, unsigned col0,
+                                                   unsigned g, unsigned t4) {
+#pragma unroll
+    for (unsigned i = 0; i < MI; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < NJ; ++j) {
+            const unsigned n = col0 + j * 8u + 2u * t4;
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                const unsigned r = row0 + i * 16u + g + 8u * h;
+                if (r >= T) continue;
+                float* yr = y + (u64)r * N;
+                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
+                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
+                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
+            }
+        }
+    }
+}
+template <unsigned MI, unsigned NJ>
 __device__ __forceinline__ void gemm_bf16_tf32(const u8* __restrict__ qs, const float* __restrict__ x, float* __restrict__ y, unsigned N,
                                                unsigned K, unsigned x_stride, unsigned T, const float* __restrict__ mat_scale) {
     constexpr unsigned BM = 32u * MI, BN = 16u * NJ;
@@ -126,22 +147,7 @@ __device__ __forceinline__ void gemm_bf16_tf32(const u8* __restrict__ qs, const 
         }
         __syncthreads();
     }
-#pragma unroll
-    for (unsigned i = 0; i < MI; ++i) {
-#pragma unroll
-        for (unsigned j = 0; j < NJ; ++j) {
-            const unsigned n = n0 + wn + j * 8u + 2u * t4;
-#pragma unroll
-            for (unsigned h = 0; h < 2; ++h) {
-                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
-                if (r >= T) continue;
-                float* yr = y + (u64)r * N;
-                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
-                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
-                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
-            }
-        }
-    }
+    mma_store_epilogue(acc, y, N, T, mat_scale, m0 + wm, n0 + wn, g, t4);
 }
 #define GEMM_TF32_ENTRY(NAME, MI, NJ)                                                                                \
     extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const float* __restrict__ x,     \
@@ -304,22 +310,7 @@ __device__ __forceinline__ void gemm_q8(const u8* __restrict__ qs, const u8* __r
         }
         __syncthreads();
     }
-#pragma unroll
-    for (unsigned i = 0; i < MI; ++i) {
-#pragma unroll
-        for (unsigned j = 0; j < NJ; ++j) {
-            const unsigned n = n0 + wn + j * 8u + 2u * t4;
-#pragma unroll
-            for (unsigned h = 0; h < 2; ++h) {
-                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
-                if (r >= T) continue;
-                float* yr = y + (u64)r * N;
-                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
-                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
-                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
-            }
-        }
-    }
+    mma_store_epilogue(acc, y, N, T, mat_scale, m0 + wm, n0 + wn, g, t4);
 }
 #define GEMM_Q8_ENTRY(NAME, MI, NJ, F16, Q6)                                                                           \
     extern "C" __global__ void __launch_bounds__(128) NAME(const u8* __restrict__ qs, const u8* __restrict__ aux,      \
@@ -642,20 +633,5 @@ extern "C" __global__ void __launch_bounds__(256) astral_gemm_q8_0_f16_l(const u
         if (kt + 1u < kb) store(buf ^ 1u);
         __syncthreads();
     }
-#pragma unroll
-    for (unsigned i = 0; i < 4u; ++i) {
-#pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            const unsigned n = n0 + wn + j * 8u + 2u * t4;
-#pragma unroll
-            for (unsigned h = 0; h < 2; ++h) {
-                const unsigned r = m0 + wm + i * 16u + g + 8u * h;
-                if (r >= T) continue;
-                float* yr = y + (u64)r * N;
-                const float v0 = acc[i][j][2u * h], v1 = acc[i][j][2u * h + 1u];
-                if (n < N) yr[n] = mat_scale ? v0 * mat_scale[0] : v0;
-                if (n + 1u < N) yr[n + 1u] = mat_scale ? v1 * mat_scale[0] : v1;
-            }
-        }
-    }
+    mma_store_epilogue(acc, y, N, T, mat_scale, m0 + wm, n0 + wn, g, t4);
 }
