@@ -3306,3 +3306,351 @@ fn thinking_param_validation_and_precedence_across_models_and_routes() {
     // Qwen4 chat still accepts positive thinking budgets.
     run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_token_budget": 16}));
 }
+
+#[test]
+fn expect_100_continue_pre_body_rejections_skip_interim_and_body_admission() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let send_head_only = |addr: std::net::SocketAddr, req: &str| -> String {
+        let mut client = super::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    let (mut app, _jobs) = test_app();
+    let logs = super::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = logs.clone();
+    {
+        let cfg = super::Arc::get_mut(&mut app).unwrap();
+        // Smaller than the declared Content-Length (1024): any body admission attempt would return 503.
+        cfg.limits.bodies = super::limits::Room::new(16);
+        cfg.cors_allowed_origins = vec!["https://ui.example".into()];
+        cfg.hosts = crate::Hosts::new("127.0.0.1", &["allowed.example".into()]);
+        cfg.logger = super::obs::HttpLogger::with_hook(super::Arc::new(move |entry| sink.lock().unwrap().push(entry)));
+    }
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::default());
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let limits = super::ListenLimits {
+        open: 4,
+        reading: 2,
+        bodies: 1,
+        fast_reading: 2,
+        head_time: super::Duration::from_secs(2),
+        body_time: super::Duration::from_secs(2),
+        fast_head_time: super::Duration::from_millis(500),
+    };
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, limits, &counters, Some(stop)))
+    };
+
+    // Saturate the single body-read slot to prove pre-body rejections never acquire one.
+    counters.bodies.store(1, Ordering::Relaxed);
+
+    // 1. Disallowed Host -> 403 without 100 Continue.
+    let resp = send_head_only(
+        addr,
+        "POST /v1/completions HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-host-403\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-host-403\r\n"), "{resp}");
+
+    // 2. Unknown route -> 404 with CORS, without 100 Continue.
+    let resp = send_head_only(
+        addr,
+        "POST /v1/nope HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-route-404\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-route-404\r\n"), "{resp}");
+
+    // 3. Method not allowed -> 405 with Allow + CORS, without 100 Continue.
+    let resp = send_head_only(
+        addr,
+        "POST /v1/models HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-method-405\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Allow: GET, HEAD\r\n"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-method-405\r\n"), "{resp}");
+
+    // 4. Unsupported Content-Encoding -> 415 with CORS, without 100 Continue.
+    let resp = send_head_only(
+        addr,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-enc-415\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-enc-415\r\n"), "{resp}");
+
+    // 5. Unsupported Content-Type -> 415 with CORS, without 100 Continue.
+    let resp = send_head_only(
+        addr,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-ct-415\r\nContent-Type: text/plain\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-ct-415\r\n"), "{resp}");
+
+    // 6. Fast-probe overload lane -> 503 with Retry-After + CORS, without 100 Continue.
+    counters.open.fetch_add(limits.open, Ordering::Relaxed);
+    let resp = send_head_only(
+        addr,
+        "POST /v1/completions HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-fast-503\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    counters.open.fetch_sub(limits.open, Ordering::Relaxed);
+    assert!(resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Retry-After: 1\r\n"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-fast-503\r\n"), "{resp}");
+
+    // 7. Engine draining -> 503 engine_unavailable with CORS, without 100 Continue.
+    app.engine.begin_drain();
+    let resp = send_head_only(
+        addr,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: allowed.example\r\nOrigin: https://ui.example\r\nX-Request-Id: req-drain-503\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("engine draining"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-drain-503\r\n"), "{resp}");
+
+    // Zero body bytes were ever deducted from limits.bodies.
+    assert_eq!(app.limits.bodies.left(), 16);
+    counters.bodies.store(0, Ordering::Relaxed);
+
+    // Metrics and structured logs recorded every rejection with its route and request_id.
+    wait_for(super::Duration::from_secs(2), || logs.lock().unwrap().len() == 7);
+    let rendered = app.metrics.render(0, 0);
+    assert!(rendered.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"4xx\"} 1"), "{rendered}");
+    assert!(rendered.contains("astral_http_requests_total{route=\"unknown\",status_class=\"4xx\"} 1"), "{rendered}");
+    assert!(rendered.contains("astral_http_requests_total{route=\"/v1/models\",status_class=\"4xx\"} 1"), "{rendered}");
+    assert!(rendered.contains("astral_http_requests_total{route=\"/v1/chat/completions\",status_class=\"4xx\"} 2"), "{rendered}");
+    assert!(rendered.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"5xx\"} 1"), "{rendered}");
+    assert!(rendered.contains("astral_http_requests_total{route=\"/v1/chat/completions\",status_class=\"5xx\"} 1"), "{rendered}");
+    let entries = logs.lock().unwrap();
+    let req_ids: Vec<&str> = entries.iter().filter_map(|e| e.request_id.as_deref()).collect();
+    assert_eq!(req_ids, ["req-host-403", "req-route-404", "req-method-405", "req-enc-415", "req-ct-415", "req-fast-503", "req-drain-503"]);
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+
+    // 8. client_turn concurrency limit -> 429 without 100 Continue or body admission.
+    let (mut app_429, _jobs_429) = test_app();
+    {
+        let cfg = super::Arc::get_mut(&mut app_429).unwrap();
+        cfg.limits.client_requests = super::limits::Tally::new(0);
+        cfg.limits.bodies = super::limits::Room::new(16);
+        cfg.cors_allowed_origins = vec!["https://ui.example".into()];
+    }
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    client
+        .write_all(
+            b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example\r\nX-Request-Id: req-429\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+        )
+        .unwrap();
+    let (srv, _) = listener.accept().unwrap();
+    super::handle(&app_429, srv).unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-429\r\n"), "{resp}");
+    assert_eq!(app_429.limits.bodies.left(), 16);
+
+    // 9. Engine stopped -> 503 engine_unavailable without 100 Continue or body admission.
+    let (mut app_stopped, jobs_stopped) = test_app();
+    drop(jobs_stopped);
+    {
+        let cfg = super::Arc::get_mut(&mut app_stopped).unwrap();
+        cfg.limits.bodies = super::limits::Room::new(16);
+        cfg.cors_allowed_origins = vec!["https://ui.example".into()];
+    }
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    client
+        .write_all(
+            b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example\r\nX-Request-Id: req-stopped-503\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+        )
+        .unwrap();
+    let (srv, _) = listener.accept().unwrap();
+    super::handle(&app_stopped, srv).unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{resp}");
+    assert!(!resp.contains("100 Continue"), "{resp}");
+    assert!(resp.contains("worker stopped"), "{resp}");
+    assert!(resp.contains("Connection: close\r\n"), "{resp}");
+    assert!(resp.contains("Access-Control-Allow-Origin: https://ui.example\r\n"), "{resp}");
+    assert!(resp.contains("x-request-id: req-stopped-503\r\n"), "{resp}");
+    assert_eq!(app_stopped.limits.bodies.left(), 16);
+}
+
+#[test]
+fn unread_declared_body_on_non_body_routes_forces_connection_close() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    super::Arc::get_mut(&mut app).unwrap().cors_allowed_origins = vec!["https://ui.example".into()];
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::default());
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(1), &counters, Some(stop)))
+    };
+
+    for raw_req in [
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ] {
+        let mut client = super::TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+        client.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(!resp.contains("100 Continue"), "{resp}");
+        assert!(resp.contains("Connection: close\r\n"), "must force Connection: close when declared body is unread: {resp}");
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn expect_100_continue_valid_posts_and_keep_alive_reuse() {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let (app, _jobs) = test_app();
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::default());
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(2), &counters, Some(stop)))
+    };
+
+    let mut client = super::TcpStream::connect(addr).unwrap();
+    client.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    let mut reader = std::io::BufReader::new(client.try_clone().unwrap());
+
+    // 1. Valid Content-Length POST with Expect: 100-continue on keep-alive connection.
+    let body1 = br#"{"prompt":[1,2,3]}"#;
+    write!(client, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", body1.len()).unwrap();
+    let mut interim = String::new();
+    reader.read_line(&mut interim).unwrap();
+    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n");
+    interim.clear();
+    reader.read_line(&mut interim).unwrap();
+    assert_eq!(interim, "\r\n");
+    client.write_all(body1).unwrap();
+    let (h1, b1) = read_http_response(&mut reader);
+    assert!(h1.starts_with("HTTP/1.1 200 OK\r\n") && h1.contains("Connection: keep-alive\r\n"), "{h1}");
+    let b1 = String::from_utf8(b1).unwrap();
+    assert!(b1.contains(r#""tokens":[1,2,3]"#), "{b1}");
+
+    // 2. Follow-up chunked POST with Expect: 100-continue on the same keep-alive connection.
+    client.write_all(b"POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    interim.clear();
+    reader.read_line(&mut interim).unwrap();
+    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n");
+    interim.clear();
+    reader.read_line(&mut interim).unwrap();
+    assert_eq!(interim, "\r\n");
+    client.write_all(b"a\r\n{\"prompt\":\r\n6\r\n[4,5]}\r\n0\r\n\r\n").unwrap();
+    let (h2, b2) = read_http_response(&mut reader);
+    assert!(h2.starts_with("HTTP/1.1 200 OK\r\n") && h2.contains("Connection: keep-alive\r\n"), "{h2}");
+    let b2 = String::from_utf8(b2).unwrap();
+    assert!(b2.contains(r#""tokens":[4,5]"#), "{b2}");
+
+    // 3. Follow-up GET with Connection: close cleanly terminates the connection.
+    client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let (h3, b3) = read_http_response(&mut reader);
+    assert!(h3.starts_with("HTTP/1.1 200 OK\r\n") && h3.contains("Connection: close\r\n"), "{h3}");
+    assert_eq!(b3.as_slice(), b"ok");
+    let mut eof = [0u8; 1];
+    assert_eq!(reader.read(&mut eof).unwrap(), 0);
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}
+
+#[test]
+fn client_turn_held_during_body_upload_rejects_concurrent_request_pre_body() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _jobs) = test_app();
+    super::Arc::get_mut(&mut app).unwrap().limits.client_requests = super::limits::Tally::new(1);
+    let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = super::Arc::new(super::ListenCounters::default());
+    let stop = super::Arc::new(super::AtomicBool::new(false));
+    let server = {
+        let (app, counters, stop) = (app.clone(), counters.clone(), stop.clone());
+        std::thread::spawn(move || super::serve_listener(app, listener, super::ListenLimits::for_queue(2), &counters, Some(stop)))
+    };
+
+    // Client 1 validates its head, acquires client_turn, receives 100 Continue, and pauses before sending its body.
+    let body = br#"{"prompt":[9]}"#;
+    let mut c1 = super::TcpStream::connect(addr).unwrap();
+    c1.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    write!(c1, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    let mut interim = [0u8; 25];
+    c1.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    // Client 2 from the same IP is rejected with 429 pre-body (no 100 Continue) while Client 1 is still uploading.
+    let mut c2 = super::TcpStream::connect(addr).unwrap();
+    c2.set_read_timeout(Some(super::Duration::from_secs(3))).unwrap();
+    c2.write_all(b"POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n").unwrap();
+    let mut r2 = String::new();
+    c2.read_to_string(&mut r2).unwrap();
+    assert!(r2.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{r2}");
+    assert!(!r2.contains("100 Continue"), "{r2}");
+    assert!(r2.contains("Connection: close\r\n"), "{r2}");
+
+    // Client 1 completes its upload and succeeds.
+    c1.write_all(body).unwrap();
+    let mut r1 = String::new();
+    c1.read_to_string(&mut r1).unwrap();
+    assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
+    assert!(r1.contains(r#""tokens":[9]"#), "{r1}");
+
+    stop.store(true, Ordering::Release);
+    let _ = super::TcpStream::connect(addr);
+    server.join().unwrap();
+}

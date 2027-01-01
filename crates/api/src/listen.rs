@@ -310,16 +310,20 @@ fn peek_nonblocking(stream: &TcpStream) -> std::io::Result<bool> {
     }
 }
 
-fn reject_request(app: &App, stream: &mut TcpStream, status: u16, code: &'static str, msg: &str, retry_after: Option<u32>, started: Instant) -> std::io::Result<()> {
-    let request_id = app.mint_request_id();
-    let (res, _) = http::with_response_options(false, false, Some(request_id.clone()), || http::respond_error_typed(stream, status, code, msg, None, retry_after));
-    app.metrics.record_http_request(obs::Route::Unknown, status);
-    app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), Some(request_id), None));
+fn close_with_unread_body(stream: &mut TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
     if stream.set_nonblocking(true).is_ok() {
         let mut drain = [0u8; 4096];
         let _ = std::io::Read::read(stream, &mut drain);
     }
+}
+
+fn reject_request(app: &App, stream: &mut TcpStream, status: u16, code: &'static str, msg: &str, retry_after: Option<u32>, started: Instant) -> std::io::Result<()> {
+    let request_id = app.mint_request_id();
+    let (res, _) = http::with_response_options(false, false, Some(request_id.clone()), || http::respond_error_typed(stream, status, code, msg, None, retry_after));
+    app.metrics.record_http_request(obs::Route::Unknown, status);
+    app.logger.log(obs::HttpLogEntry::new("-", "-", status, started.elapsed(), Some(code), Some(request_id), None));
+    close_with_unread_body(stream);
     res
 }
 
@@ -375,71 +379,132 @@ pub(super) fn handle_connection(app: &App, mut stream: TcpStream, lane: Lane, mu
                 }
             }
         }
-        // The head in, its slot goes to the next connection; a body needs one of its own while it is read, and its bytes
-        // reserved until the request it was parsed into is freed.
-        let admit = |len: Option<usize>| {
-            drop(head.take());
-            let busy = |msg| Err(http::ReadError::Refused(503, msg));
-            let initial = match len {
-                Some(0) => return Ok((None, None)),
-                Some(n) => n,
-                None => 0,
-            };
-            let slot = match &bodies {
-                Some((counter, limit)) => match Slot::try_acquire(counter, *limit) {
-                    Some(s) => Some(s),
-                    None => return busy("server busy: too many requests are being sent"),
-                },
-                None => None,
-            };
-            match app.limits.bodies.take(initial) {
-                Some(room) => Ok((slot, Some(room))),
-                None => busy("server busy: too many request bytes are being processed"),
-            }
-        };
-        let grow = |(_slot, room): &mut (Option<Slot>, Option<limits::Taken>), more: usize| {
-            if let Some(r) = room
-                && !r.take_more(more)
-            {
-                return Err(http::ReadError::Refused(503, "server busy: too many request bytes are being processed"));
-            }
-            Ok(())
-        };
-        let read = http::read_request_buffered(&stream, &mut pending_buf, head_time, body_time, app.limits.max_body, admit, grow);
-        drop(reads.take());
+        let read_head = http::read_head_buffered(&stream, &mut pending_buf, head_time, app.limits.max_body);
+        // The head is in (or failed): release its slot immediately for the next connection.
         drop(head.take());
-        let (mut req, room) = match read {
-            Ok(Some((r, (_slot, room)))) => (r, room),
-            Ok(None) => return Ok(()),
+        let (mut req, body_reader) = match read_head {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                drop(reads.take());
+                return Ok(());
+            }
             Err(http::ReadError::Refused(status, msg)) => {
+                drop(reads.take());
                 let code = http::error_code_for_status(status);
                 let retry_after = (status == 503).then_some(OVERLOAD_RETRY_AFTER_SECS);
                 return reject_request(app, &mut stream, status, code, msg, retry_after, started);
             }
-            Err(http::ReadError::Io(e)) if served > 0 && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => return Ok(()),
-            Err(http::ReadError::Io(e)) => return Err(e),
+            Err(http::ReadError::Io(e)) if served > 0 && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                drop(reads.take());
+                return Ok(());
+            }
+            Err(http::ReadError::Io(e)) => {
+                drop(reads.take());
+                return Err(e);
+            }
         };
         served += 1;
         let request_id = req.request_id.take().unwrap_or_else(|| app.mint_request_id());
-        let allow_keep_alive = req.keep_alive && served < max_requests && !app.engine.draining();
-        let (outcome, keep_open) =
-            http::with_response_options(req.method == "HEAD", allow_keep_alive, Some(request_id.clone()), || dispatch_request(app, &mut stream, &mut req, room, fast.is_some(), started));
-        let outcome = outcome?;
+        let (outcome, keep_open, body_unread) = match validate_head(app, &stream, &req, fast.is_some()) {
+            PreBodyOutcome::Respond(action) => {
+                let body_unread = body_reader.has_body();
+                if body_unread {
+                    body_reader.discard();
+                } else {
+                    body_reader.finish_no_body(&mut pending_buf)?;
+                }
+                drop(reads.take());
+                let allow_keep_alive = !body_unread && req.keep_alive && served < max_requests && !app.engine.draining();
+                let (outcome, keep_open) = http::with_response_options(req.method == "HEAD", allow_keep_alive, Some(request_id.clone()), || respond_pre_body(app, &mut stream, &req, action));
+                (outcome?, keep_open, body_unread)
+            }
+            PreBodyOutcome::ReadBody { spec, turn } => {
+                // Hold the client's concurrency guard across body reading and request execution.
+                let _turn = turn;
+                let admit = |len: Option<usize>| {
+                    let busy = |msg| Err(http::ReadError::Refused(503, msg));
+                    let initial = match len {
+                        Some(0) => return Ok((None, None)),
+                        Some(n) => n,
+                        None => 0,
+                    };
+                    let slot = match &bodies {
+                        Some((counter, limit)) => match Slot::try_acquire(counter, *limit) {
+                            Some(s) => Some(s),
+                            None => return busy("server busy: too many requests are being sent"),
+                        },
+                        None => None,
+                    };
+                    match app.limits.bodies.take(initial) {
+                        Some(room) => Ok((slot, Some(room))),
+                        None => busy("server busy: too many request bytes are being processed"),
+                    }
+                };
+                let grow = |(_slot, room): &mut (Option<Slot>, Option<limits::Taken>), more: usize| {
+                    if let Some(r) = room
+                        && !r.take_more(more)
+                    {
+                        return Err(http::ReadError::Refused(503, "server busy: too many request bytes are being processed"));
+                    }
+                    Ok(())
+                };
+                let body_read = body_reader.read_body(&mut pending_buf, body_time, app.limits.max_body, admit, grow);
+                drop(reads.take());
+                match body_read {
+                    Ok((raw, (_slot, room))) => {
+                        let allow_keep_alive = req.keep_alive && served < max_requests && !app.engine.draining();
+                        let (outcome, keep_open) =
+                            http::with_response_options(req.method == "HEAD", allow_keep_alive, Some(request_id.clone()), || dispatch_body_route(app, &mut stream, &req, spec, (raw, room), started));
+                        (outcome?, keep_open, false)
+                    }
+                    Err(http::ReadError::Refused(status, msg)) => {
+                        let cors = app.cors_origin(&req);
+                        let code = http::error_code_for_status(status);
+                        let retry_after = (status == 503).then_some(OVERLOAD_RETRY_AFTER_SECS);
+                        let (res, _) =
+                            http::with_response_options(req.method == "HEAD", false, Some(request_id.clone()), || http::respond_error_typed(&mut stream, status, code, msg, cors, retry_after));
+                        res?;
+                        (RequestOutcome::error(status, code, None), false, true)
+                    }
+                    Err(http::ReadError::Io(e)) => return Err(e),
+                }
+            }
+        };
         let route = obs::Route::from_path(&req.path);
         app.metrics.record_http_request(route, outcome.status);
         if let Some(stream_outcome) = outcome.stream_outcome {
             app.metrics.record_stream_outcome(route, stream_outcome);
         }
         app.logger.log(obs::HttpLogEntry::new(&req.method, &req.path, outcome.status, started.elapsed(), outcome.error_code, Some(request_id), outcome.generation_id));
+        if body_unread {
+            close_with_unread_body(&mut stream);
+        }
         if !keep_open || app.engine.draining() {
             return Ok(());
         }
     }
 }
 
-pub(super) fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http::Request, room: Option<limits::Taken>, fast_only: bool, started: Instant) -> std::io::Result<RequestOutcome> {
-    let raw = std::mem::take(&mut req.body);
-    let cors = app.cors_origin(req);
+enum PreBodyOutcome<'a> {
+    Respond(PreBodyAction<'a>),
+    ReadBody { spec: &'static routes::RouteSpec, turn: limits::Counted<u64> },
+}
+
+enum PreBodyAction<'a> {
+    FastOverload,
+    HostForbidden,
+    Options,
+    MethodNotAllowed(&'static [&'static str]),
+    NotFound,
+    MatchedNoBody(&'static routes::RouteSpec, Option<&'a str>),
+    UnsupportedEncoding,
+    UnsupportedContentType,
+    TooManyRequests,
+    EngineStopped,
+    EngineDraining,
+}
+
+fn validate_head<'a>(app: &App, stream: &TcpStream, req: &'a http::Request, fast_only: bool) -> PreBodyOutcome<'a> {
     use routes::{Gate, Resolution, RouteId};
     let resolved = routes::resolve(&req.method, &req.path, |gate| match gate {
         Gate::Always => true,
@@ -448,15 +513,57 @@ pub(super) fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http
         Gate::CodexCatalog => app.responses.as_ref().is_some_and(|r| r.catalog.is_some()),
     });
     if fast_only && !matches!(resolved, Resolution::Matched { spec, .. } if spec.fast_probe) {
-        http::respond_error_typed(stream, 503, "server_is_overloaded", "server busy: too many connections", cors, Some(OVERLOAD_RETRY_AFTER_SECS))?;
-        return Ok(RequestOutcome::error(503, "server_is_overloaded", None));
+        return PreBodyOutcome::Respond(PreBodyAction::FastOverload);
     }
     if !routes::is_fast_probe_path(&req.path) && !app.hosts.takes(req.host.as_deref()) {
-        http::respond_error(stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)")?;
-        return Ok(RequestOutcome::error(403, http::error_code_for_status(403), None));
+        return PreBodyOutcome::Respond(PreBodyAction::HostForbidden);
     }
     if req.method == "OPTIONS" {
-        return match cors {
+        return PreBodyOutcome::Respond(PreBodyAction::Options);
+    }
+    let (spec, param) = match resolved {
+        Resolution::Matched { spec, param } => (spec, param),
+        Resolution::MethodNotAllowed(allow) => return PreBodyOutcome::Respond(PreBodyAction::MethodNotAllowed(allow)),
+        Resolution::NotFound => return PreBodyOutcome::Respond(PreBodyAction::NotFound),
+    };
+    match spec.id {
+        RouteId::Health | RouteId::Ready | RouteId::Metrics | RouteId::Drained | RouteId::Models | RouteId::ModelById | RouteId::CodexModels => {
+            PreBodyOutcome::Respond(PreBodyAction::MatchedNoBody(spec, param))
+        }
+        RouteId::Responses | RouteId::Completions | RouteId::ChatCompletions | RouteId::Tokenize => {
+            if !is_supported_content_encoding(req.content_encoding.as_deref()) {
+                return PreBodyOutcome::Respond(PreBodyAction::UnsupportedEncoding);
+            }
+            if !is_json_content_type(req.content_type.as_deref()) {
+                return PreBodyOutcome::Respond(PreBodyAction::UnsupportedContentType);
+            }
+            let Some(turn) = client_turn(app, stream, req) else {
+                return PreBodyOutcome::Respond(PreBodyAction::TooManyRequests);
+            };
+            if spec.id != RouteId::Tokenize && !app.engine.running() {
+                return PreBodyOutcome::Respond(PreBodyAction::EngineStopped);
+            }
+            if app.engine.draining() {
+                return PreBodyOutcome::Respond(PreBodyAction::EngineDraining);
+            }
+            PreBodyOutcome::ReadBody { spec, turn }
+        }
+    }
+}
+
+fn respond_pre_body(app: &App, stream: &mut TcpStream, req: &http::Request, action: PreBodyAction<'_>) -> std::io::Result<RequestOutcome> {
+    use routes::RouteId;
+    let cors = app.cors_origin(req);
+    match action {
+        PreBodyAction::FastOverload => {
+            http::respond_error_typed(stream, 503, "server_is_overloaded", "server busy: too many connections", cors, Some(OVERLOAD_RETRY_AFTER_SECS))?;
+            Ok(RequestOutcome::error(503, "server_is_overloaded", None))
+        }
+        PreBodyAction::HostForbidden => {
+            http::respond_error(stream, 403, "this server does not go by the name in the Host header (allow it with --allowed-host or ASTRAL_ALLOWED_HOSTS)")?;
+            Ok(RequestOutcome::error(403, http::error_code_for_status(403), None))
+        }
+        PreBodyAction::Options => match cors {
             Some(origin) => {
                 http::respond_preflight(stream, origin, req.cors_request_headers.as_deref())?;
                 Ok(RequestOutcome::ok(200, None))
@@ -465,87 +572,94 @@ pub(super) fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http
                 http::respond_error(stream, 403, "CORS origin not allowed")?;
                 Ok(RequestOutcome::error(403, http::error_code_for_status(403), None))
             }
-        };
-    }
-    let (spec, param) = match resolved {
-        Resolution::Matched { spec, param } => (spec, param),
-        Resolution::MethodNotAllowed(allow) => {
+        },
+        PreBodyAction::MethodNotAllowed(allow) => {
             http::respond_method_not_allowed(stream, allow, cors, req.method == "HEAD")?;
-            return Ok(RequestOutcome::error(405, "method_not_allowed", None));
+            Ok(RequestOutcome::error(405, "method_not_allowed", None))
         }
-        Resolution::NotFound => {
+        PreBodyAction::NotFound => {
             http::respond_error_with_cors(stream, 404, "not found", cors)?;
-            return Ok(RequestOutcome::error(404, "not_found", None));
+            Ok(RequestOutcome::error(404, "not_found", None))
+        }
+        PreBodyAction::MatchedNoBody(spec, param) => match spec.id {
+            RouteId::Health => respond_health(app, stream, cors),
+            RouteId::Ready => respond_ready(app, stream, cors),
+            RouteId::Metrics => respond_metrics(app, stream, cors),
+            RouteId::Drained => match app.engine.drain_status(|| app.limits.client_requests.held()) {
+                Some((status, state)) => {
+                    http::respond_json(stream, status, &state)?;
+                    Ok(if status == 200 { RequestOutcome::ok(status, None) } else { RequestOutcome::error(status, "engine_unavailable", None) })
+                }
+                None => {
+                    http::respond_error(stream, 404, "not found")?;
+                    Ok(RequestOutcome::error(404, "not_found", None))
+                }
+            },
+            RouteId::Models => {
+                http::respond_json_with_cors(stream, 200, &json!({ "object": "list", "data": [model_object(app)] }), cors)?;
+                Ok(RequestOutcome::ok(200, None))
+            }
+            RouteId::ModelById => {
+                let err = match routes::percent_decode(param.unwrap_or_default()) {
+                    Ok(id) if id == app.model => {
+                        http::respond_json_with_cors(stream, 200, &model_object(app), cors)?;
+                        return Ok(RequestOutcome::ok(200, None));
+                    }
+                    Ok(id) => ApiErr::new(404, "model_not_found", Some("model"), format!("model {id:?} is not served here (this server serves {:?})", app.model)),
+                    Err(msg) => ApiErr::bad("model", msg),
+                };
+                err.respond(stream, cors)?;
+                Ok(RequestOutcome::from_api_err(&err, None))
+            }
+            RouteId::CodexModels => {
+                http::respond_with_cors(stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)?;
+                Ok(RequestOutcome::ok(200, None))
+            }
+            RouteId::Responses | RouteId::Completions | RouteId::ChatCompletions | RouteId::Tokenize => unreachable!(),
+        },
+        PreBodyAction::UnsupportedEncoding => {
+            http::respond_error_with_cors(stream, 415, "unsupported Content-Encoding: only uncompressed identity request bodies are supported", cors)?;
+            Ok(RequestOutcome::error(415, http::error_code_for_status(415), None))
+        }
+        PreBodyAction::UnsupportedContentType => {
+            http::respond_error_with_cors(stream, 415, "Content-Type must be application/json", cors)?;
+            Ok(RequestOutcome::error(415, http::error_code_for_status(415), None))
+        }
+        PreBodyAction::TooManyRequests => too_many(stream, cors),
+        PreBodyAction::EngineStopped => {
+            http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
+            Ok(RequestOutcome::error(503, "engine_unavailable", None))
+        }
+        PreBodyAction::EngineDraining => {
+            http::respond_error_typed(stream, 503, "engine_unavailable", "engine draining", cors, None)?;
+            Ok(RequestOutcome::error(503, "engine_unavailable", None))
+        }
+    }
+}
+
+fn dispatch_body_route(
+    app: &App,
+    stream: &mut TcpStream,
+    req: &http::Request,
+    spec: &'static routes::RouteSpec,
+    raw_body: (Vec<u8>, Option<limits::Taken>),
+    started: Instant,
+) -> std::io::Result<RequestOutcome> {
+    use routes::RouteId;
+    let (raw, room) = raw_body;
+    let cors = app.cors_origin(req);
+    let body = match parse(raw) {
+        Ok(json) => Body { json, _room: room },
+        Err(e) => {
+            http::respond_error_with_cors(stream, 400, &format!("invalid JSON: {e}"), cors)?;
+            return Ok(RequestOutcome::error(400, "invalid_request", None));
         }
     };
+    let caller = Caller::of(stream, req);
     match spec.id {
-        RouteId::Health => respond_health(app, stream, cors),
-        RouteId::Ready => respond_ready(app, stream, cors),
-        RouteId::Metrics => respond_metrics(app, stream, cors),
-        RouteId::Drained => match app.engine.drain_status(|| app.limits.client_requests.held()) {
-            Some((status, state)) => {
-                http::respond_json(stream, status, &state)?;
-                Ok(if status == 200 { RequestOutcome::ok(status, None) } else { RequestOutcome::error(status, "engine_unavailable", None) })
-            }
-            None => {
-                http::respond_error(stream, 404, "not found")?;
-                Ok(RequestOutcome::error(404, "not_found", None))
-            }
-        },
-        RouteId::Models => {
-            http::respond_json_with_cors(stream, 200, &json!({ "object": "list", "data": [model_object(app)] }), cors)?;
-            Ok(RequestOutcome::ok(200, None))
-        }
-        RouteId::ModelById => {
-            let err = match routes::percent_decode(param.unwrap_or_default()) {
-                Ok(id) if id == app.model => {
-                    http::respond_json_with_cors(stream, 200, &model_object(app), cors)?;
-                    return Ok(RequestOutcome::ok(200, None));
-                }
-                Ok(id) => ApiErr::new(404, "model_not_found", Some("model"), format!("model {id:?} is not served here (this server serves {:?})", app.model)),
-                Err(msg) => ApiErr::bad("model", msg),
-            };
-            err.respond(stream, cors)?;
-            Ok(RequestOutcome::from_api_err(&err, None))
-        }
-        RouteId::CodexModels => {
-            http::respond_with_cors(stream, 200, "application/json", app.responses.as_ref().and_then(|r| r.catalog.as_deref()).unwrap_or_default(), cors)?;
-            Ok(RequestOutcome::ok(200, None))
-        }
-        RouteId::Responses | RouteId::Completions | RouteId::ChatCompletions | RouteId::Tokenize => {
-            if !is_supported_content_encoding(req.content_encoding.as_deref()) {
-                http::respond_error_with_cors(stream, 415, "unsupported Content-Encoding: only uncompressed identity request bodies are supported", cors)?;
-                return Ok(RequestOutcome::error(415, http::error_code_for_status(415), None));
-            }
-            if !is_json_content_type(req.content_type.as_deref()) {
-                http::respond_error_with_cors(stream, 415, "Content-Type must be application/json", cors)?;
-                return Ok(RequestOutcome::error(415, http::error_code_for_status(415), None));
-            }
-            let Some(_turn) = client_turn(app, stream, req) else {
-                return too_many(stream, cors);
-            };
-            if spec.id != RouteId::Tokenize && !app.engine.running() {
-                http::respond_error_typed(stream, 503, "engine_unavailable", "engine unavailable: worker stopped", cors, None)?;
-                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
-            }
-            if app.engine.draining() {
-                http::respond_error_typed(stream, 503, "engine_unavailable", "engine draining", cors, None)?;
-                return Ok(RequestOutcome::error(503, "engine_unavailable", None));
-            }
-            let body = match parse(raw) {
-                Ok(json) => Body { json, _room: room },
-                Err(e) => {
-                    http::respond_error_with_cors(stream, 400, &format!("invalid JSON: {e}"), cors)?;
-                    return Ok(RequestOutcome::error(400, "invalid_request", None));
-                }
-            };
-            let caller = Caller::of(stream, req);
-            match spec.id {
-                RouteId::Responses => responses::handle(app, stream, body, caller, cors, started),
-                RouteId::Tokenize => tokenize(app, stream, body, cors),
-                RouteId::Completions | RouteId::ChatCompletions => generate(app, stream, body, spec.id == RouteId::ChatCompletions, caller, cors, started),
-                _ => unreachable!(),
-            }
-        }
+        RouteId::Responses => responses::handle(app, stream, body, caller, cors, started),
+        RouteId::Tokenize => tokenize(app, stream, body, cors),
+        RouteId::Completions | RouteId::ChatCompletions => generate(app, stream, body, spec.id == RouteId::ChatCompletions, caller, cors, started),
+        _ => unreachable!(),
     }
 }

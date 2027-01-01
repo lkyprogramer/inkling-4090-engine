@@ -220,19 +220,162 @@ fn read_exact_timed<R: BufRead>(r: &mut R, dst: &mut Vec<u8>, mut remaining: usi
     Ok(())
 }
 
-/// Reads one request with separate head and body deadlines, bodies of at most `max_body` bytes,
-/// and carry-over buffer `pending` for persistent connections. Once the head is in, `admit`
-/// receives `Some(len)` for `Content-Length` or `None` for `Transfer-Encoding: chunked`, and
-/// `grow` reserves incremental chunk bytes.
-pub(crate) fn read_request_buffered<G>(
-    stream: &TcpStream,
-    pending: &mut Vec<u8>,
-    head_time: Duration,
-    body_time: Duration,
-    max_body: usize,
-    admit: impl FnOnce(Option<usize>) -> Result<G, ReadError>,
-    mut grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
-) -> Result<Option<(Request, G)>, ReadError> {
+/// Body framing parsed from the request head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    None,
+    ContentLength(usize),
+    Chunked,
+}
+
+/// Resumable HTTP/1.1 request body reader returned by [`read_head_buffered`].
+///
+/// Holds the buffered reader state (including any bytes read past the header terminator) so the
+/// caller can validate the request head before reserving body memory, sending `100 Continue`, or
+/// reading the body.
+pub(crate) struct BodyReader<'a> {
+    reader: BufReader<io::Chain<Cursor<Vec<u8>>, Timed<'a>>>,
+    framing: BodyFraming,
+    expect_continue: bool,
+}
+
+impl<'a> BodyReader<'a> {
+    /// Returns `true` when the request head declared a non-empty body (`Content-Length > 0` or
+    /// `Transfer-Encoding: chunked`).
+    pub(crate) fn has_body(&self) -> bool {
+        matches!(self.framing, BodyFraming::ContentLength(n) if n > 0) || matches!(self.framing, BodyFraming::Chunked)
+    }
+
+    fn drain_pending(reader: BufReader<io::Chain<Cursor<Vec<u8>>, Timed<'a>>>, pending: &mut Vec<u8>) -> io::Result<()> {
+        let buf_rest = reader.buffer().to_vec();
+        let (cursor, timed) = reader.into_inner().into_inner();
+        let pos = cursor.position() as usize;
+        let cur_inner = cursor.into_inner();
+        pending.clear();
+        pending.extend_from_slice(&buf_rest);
+        if pos < cur_inner.len() {
+            pending.extend_from_slice(&cur_inner[pos..]);
+        }
+        timed.stream.set_read_timeout(None)
+    }
+
+    /// Completes a request that has no declared body, preserving any pipelined bytes in `pending`
+    /// for keep-alive reuse.
+    pub(crate) fn finish_no_body(self, pending: &mut Vec<u8>) -> io::Result<()> {
+        debug_assert!(!self.has_body());
+        Self::drain_pending(self.reader, pending)
+    }
+
+    /// Discards the body reader without reading a declared body, clearing the socket read timeout.
+    /// Callers must force `Connection: close` when discarding an unread body.
+    pub(crate) fn discard(self) {
+        let (_, timed) = self.reader.into_inner().into_inner();
+        let _ = timed.stream.set_read_timeout(None);
+    }
+
+    /// Admits body resources, writes `HTTP/1.1 100 Continue` if requested, reads the complete body
+    /// under `body_time` and `BODY_RATE`, and preserves any pipelined carry-over bytes in `pending`.
+    pub(crate) fn read_body<G>(
+        mut self,
+        pending: &mut Vec<u8>,
+        body_time: Duration,
+        max_body: usize,
+        admit: impl FnOnce(Option<usize>) -> Result<G, ReadError>,
+        mut grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
+    ) -> Result<(Vec<u8>, G), ReadError> {
+        let refused = |status, msg| Err(ReadError::Refused(status, msg));
+        let mut held = match self.framing {
+            BodyFraming::Chunked => admit(None)?,
+            BodyFraming::ContentLength(len) => {
+                if len > max_body {
+                    return refused(413, "request body too large");
+                }
+                admit(Some(len))?
+            }
+            BodyFraming::None => admit(Some(0))?,
+        };
+        if self.expect_continue {
+            send(self.reader.get_ref().get_ref().1.stream, b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        // Valid headers finished: from the short head deadline to the body's, which a body slower than BODY_RATE meets early.
+        let start = Instant::now();
+        let body = match self.framing {
+            BodyFraming::Chunked => {
+                let mut body = Vec::new();
+                loop {
+                    let got = body.len();
+                    let (size_line, _) = chunk_line(&mut self.reader, MAX_LINE, (400, "chunk size line too large"), |reader| {
+                        reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+                    })?;
+                    let chunk_size = parse_chunk_size(&size_line)?;
+                    if chunk_size == 0 {
+                        let mut trailer_lines = 0usize;
+                        let mut trailer_room = MAX_HEAD;
+                        loop {
+                            let cap = MAX_LINE.min(trailer_room);
+                            let got = body.len();
+                            let (tline, raw_len) = chunk_line(&mut self.reader, cap, (431, "request trailers too large"), |reader| {
+                                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+                            })?;
+                            trailer_room -= raw_len;
+                            if tline.is_empty() {
+                                break;
+                            }
+                            trailer_lines += 1;
+                            if trailer_lines > MAX_HEADERS {
+                                return refused(431, "too many request trailers");
+                            }
+                        }
+                        break;
+                    }
+                    if body.len().checked_add(chunk_size).is_none_or(|total| total > max_body) {
+                        return refused(413, "request body too large");
+                    }
+                    grow(&mut held, chunk_size)?;
+                    read_exact_timed(&mut self.reader, &mut body, chunk_size, "the chunked body is cut off", |reader, got| {
+                        reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
+                    })?;
+                    let mut crlf = Vec::with_capacity(2);
+                    let got_after = body.len();
+                    read_exact_timed(&mut self.reader, &mut crlf, 2, "the chunked body is cut off", |reader, _| {
+                        reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got_after));
+                    })?;
+                    if crlf != b"\r\n" {
+                        return refused(400, "malformed chunk CRLF");
+                    }
+                }
+                body
+            }
+            BodyFraming::ContentLength(len) => {
+                // The buffer grows with what arrives, not with what the header claims.
+                let mut body = Vec::with_capacity(len.min(1 << 20));
+                while body.len() < len {
+                    self.reader.get_mut().get_mut().1.until = start + body_time.min(slowest(body.len()));
+                    let n = match self.reader.fill_buf() {
+                        Ok([]) => return refused(400, "the request body is cut off"),
+                        Ok(b) => {
+                            let n = b.len().min(len - body.len());
+                            body.extend_from_slice(&b[..n]);
+                            n
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    self.reader.consume(n);
+                }
+                body
+            }
+            BodyFraming::None => Vec::new(),
+        };
+        Self::drain_pending(self.reader, pending)?;
+        Ok((body, held))
+    }
+}
+
+/// Reads and validates one HTTP/1.1 request head (request line and headers) under `head_time`,
+/// returning parsed head metadata (with an empty `body`) and a resumable [`BodyReader`] before
+/// reserving body memory or writing `100 Continue`.
+pub(crate) fn read_head_buffered<'a>(stream: &'a TcpStream, pending: &mut Vec<u8>, head_time: Duration, max_body: usize) -> Result<Option<(Request, BodyReader<'a>)>, ReadError> {
     let refused = |status, msg| Err(ReadError::Refused(status, msg));
     let mut r = BufReader::with_capacity(64 << 10, Cursor::new(std::mem::take(pending)).chain(Timed { stream, until: Instant::now() + head_time }));
     let mut room = MAX_HEAD;
@@ -349,98 +492,45 @@ pub(crate) fn read_request_buffered<G>(
     if expect_bad {
         return refused(417, "expectation failed: only 100-continue is supported");
     }
-    let keep_alive = !conn_close && (version.eq_ignore_ascii_case("HTTP/1.1") || (version.eq_ignore_ascii_case("HTTP/1.0") && conn_keep_alive));
-    let mut held = if chunked {
-        admit(None)?
+    let framing = if chunked {
+        BodyFraming::Chunked
     } else {
         let len = len.unwrap_or(0);
         if len > max_body {
             return refused(413, "request body too large");
         }
-        admit(Some(len))?
-    };
-    if expect_continue {
-        send(stream, b"HTTP/1.1 100 Continue\r\n\r\n")?;
-    }
-    // Valid headers finished: from the short head deadline to the body's, which a body slower than BODY_RATE meets early.
-    let start = Instant::now();
-    let body = if chunked {
-        let mut body = Vec::new();
-        loop {
-            let got = body.len();
-            let (size_line, _) = chunk_line(&mut r, MAX_LINE, (400, "chunk size line too large"), |reader| {
-                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
-            })?;
-            let chunk_size = parse_chunk_size(&size_line)?;
-            if chunk_size == 0 {
-                let mut trailer_lines = 0usize;
-                let mut trailer_room = MAX_HEAD;
-                loop {
-                    let cap = MAX_LINE.min(trailer_room);
-                    let got = body.len();
-                    let (tline, raw_len) = chunk_line(&mut r, cap, (431, "request trailers too large"), |reader| {
-                        reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
-                    })?;
-                    trailer_room -= raw_len;
-                    if tline.is_empty() {
-                        break;
-                    }
-                    trailer_lines += 1;
-                    if trailer_lines > MAX_HEADERS {
-                        return refused(431, "too many request trailers");
-                    }
-                }
-                break;
-            }
-            if body.len().checked_add(chunk_size).is_none_or(|total| total > max_body) {
-                return refused(413, "request body too large");
-            }
-            grow(&mut held, chunk_size)?;
-            read_exact_timed(&mut r, &mut body, chunk_size, "the chunked body is cut off", |reader, got| {
-                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got));
-            })?;
-            let mut crlf = Vec::with_capacity(2);
-            let got_after = body.len();
-            read_exact_timed(&mut r, &mut crlf, 2, "the chunked body is cut off", |reader, _| {
-                reader.get_mut().get_mut().1.until = start + body_time.min(slowest(got_after));
-            })?;
-            if crlf != b"\r\n" {
-                return refused(400, "malformed chunk CRLF");
-            }
+        if len == 0 {
+            BodyFraming::None
+        } else {
+            BodyFraming::ContentLength(len)
         }
-        body
-    } else {
-        let len = len.unwrap_or(0);
-        // The buffer grows with what arrives, not with what the header claims.
-        let mut body = Vec::with_capacity(len.min(1 << 20));
-        while body.len() < len {
-            r.get_mut().get_mut().1.until = start + body_time.min(slowest(body.len()));
-            let n = match r.fill_buf() {
-                Ok([]) => return refused(400, "the request body is cut off"),
-                Ok(b) => {
-                    let n = b.len().min(len - body.len());
-                    body.extend_from_slice(&b[..n]);
-                    n
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            };
-            r.consume(n);
-        }
-        body
     };
-    let buf_rest = r.buffer().to_vec();
-    let (cursor, _) = r.into_inner().into_inner();
-    let pos = cursor.position() as usize;
-    let cur_inner = cursor.into_inner();
-    pending.clear();
-    pending.extend_from_slice(&buf_rest);
-    if pos < cur_inner.len() {
-        pending.extend_from_slice(&cur_inner[pos..]);
-    }
-    stream.set_read_timeout(None)?;
+    let keep_alive = !conn_close && (version.eq_ignore_ascii_case("HTTP/1.1") || (version.eq_ignore_ascii_case("HTTP/1.0") && conn_keep_alive));
     let cors_request_headers = (!cors_req_headers.is_empty()).then(|| cors_req_headers.join(", "));
-    Ok(Some((Request { method: method.to_string(), path, body, origin, host, content_type, content_encoding, keep_alive, priority, subagent, client, request_id, cors_request_headers }, held)))
+    let req = Request { method: method.to_string(), path, body: Vec::new(), origin, host, content_type, content_encoding, keep_alive, priority, subagent, client, request_id, cors_request_headers };
+    Ok(Some((req, BodyReader { reader: r, framing, expect_continue })))
+}
+
+/// Reads one request with separate head and body deadlines, bodies of at most `max_body` bytes,
+/// and carry-over buffer `pending` for persistent connections. Once the head is in, `admit`
+/// receives `Some(len)` for `Content-Length` or `None` for `Transfer-Encoding: chunked`, and
+/// `grow` reserves incremental chunk bytes.
+#[cfg(test)]
+pub(crate) fn read_request_buffered<G>(
+    stream: &TcpStream,
+    pending: &mut Vec<u8>,
+    head_time: Duration,
+    body_time: Duration,
+    max_body: usize,
+    admit: impl FnOnce(Option<usize>) -> Result<G, ReadError>,
+    grow: impl FnMut(&mut G, usize) -> Result<(), ReadError>,
+) -> Result<Option<(Request, G)>, ReadError> {
+    let Some((mut req, reader)) = read_head_buffered(stream, pending, head_time, max_body)? else {
+        return Ok(None);
+    };
+    let (body, held) = reader.read_body(pending, body_time, max_body, admit, grow)?;
+    req.body = body;
+    Ok(Some((req, held)))
 }
 
 /// The longest the first `got` bytes of a body may have taken when the next ones come.
@@ -1485,5 +1575,45 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{head}");
         assert!(head.lines().any(|l| l == "Allow: POST"), "{head}");
         assert!(body.is_empty(), "{body}");
+    }
+
+    #[test]
+    fn read_head_defers_100_continue_and_preserves_pipelined_bytes() {
+        // 1. read_head_buffered parses head metadata and defers 100 Continue until read_body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n").unwrap();
+        let mut pending = Vec::new();
+        let (req, reader) = read_head_buffered(&server, &mut pending, HEAD_READ_TIME, crate::limits::MAX_BODY).unwrap().unwrap();
+        assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/v1/completions"));
+        assert!(req.body.is_empty());
+        assert!(reader.has_body());
+        client.set_nonblocking(true).unwrap();
+        assert_eq!(client.peek(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock, "must not send 100 Continue during head read");
+        client.set_nonblocking(false).unwrap();
+        reader.discard();
+        drop(server);
+        let mut trailing = Vec::new();
+        client.read_to_end(&mut trailing).unwrap();
+        assert!(trailing.is_empty(), "discarded reader must not send 100 Continue: {trailing:?}");
+
+        // 2. finish_no_body preserves pipelined follow-up request bytes in pending.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut pending = Vec::new();
+        let (req1, reader1) = read_head_buffered(&server, &mut pending, HEAD_READ_TIME, crate::limits::MAX_BODY).unwrap().unwrap();
+        assert_eq!((req1.method.as_str(), req1.path.as_str()), ("GET", "/health"));
+        assert!(!reader1.has_body());
+        reader1.finish_no_body(&mut pending).unwrap();
+        assert!(!pending.is_empty(), "pipelined second request must be carried over");
+        let (req2, reader2) = read_head_buffered(&server, &mut pending, HEAD_READ_TIME, crate::limits::MAX_BODY).unwrap().unwrap();
+        assert_eq!((req2.method.as_str(), req2.path.as_str()), ("GET", "/ready"));
+        assert!(!reader2.has_body());
+        reader2.finish_no_body(&mut pending).unwrap();
+        assert!(pending.is_empty());
     }
 }
