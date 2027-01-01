@@ -832,7 +832,7 @@ pub(crate) fn handle(app: &App, stream: &mut TcpStream, body: Body, caller: crat
             return Ok(crate::RequestOutcome::from_api_err(&err, Some(id)));
         }
     };
-    let names = q.tool_names(req.names.by_model.keys().map(String::as_str));
+    let names = q.tool_names_salted(req.names.by_model.keys().map(String::as_str), salt);
     let job = Job {
         prompt: prompt.clone(),
         max_tokens,

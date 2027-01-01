@@ -14,6 +14,8 @@ pub(crate) const SEG_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 pub(crate) const SEG_CACHE_SHARDS: usize = 16;
 pub(crate) const TOOLS_CACHE_BUDGET: usize = 4 * 1024 * 1024;
 pub(crate) const TOOLS_CACHE_MAX: usize = 64;
+pub(crate) const TOOL_NAME_CACHE_BUDGET: usize = 1024 * 1024;
+pub(crate) const TOOL_NAME_CACHE_MAX: usize = 4096;
 
 /// Reads the tokenizer cache toggle (`ASTRAL_Q4_TOK_CACHE=0` disables) and byte budget
 /// (`ASTRAL_Q4_TOK_CACHE_BYTES`, defaulting to [`SEG_CACHE_BUDGET`]).
@@ -515,6 +517,170 @@ impl ToolsCache {
     }
 }
 
+struct ToolNameNode {
+    key: SegKey,
+    name: String,
+    ids: Vec<u32>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded, salted O(1) LRU cache mapping `(salt, tool_name)` to encoded token IDs for `"\n<function={name}>\n"`.
+pub(crate) struct ToolNameCache {
+    hasher: RandomState,
+    nodes: Vec<Option<ToolNameNode>>,
+    free: Vec<usize>,
+    index: HashMap<SegKey, Bucket>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+    budget: usize,
+    len: usize,
+    #[cfg(test)]
+    pub(crate) hits: usize,
+}
+
+impl ToolNameCache {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+            bytes: 0,
+            budget,
+            len: 0,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    fn key(&self, salt: u64, name: &str) -> SegKey {
+        let hash = self.hasher.hash_one((salt, name));
+        SegKey { salt, hash, len: name.len() }
+    }
+
+    fn entry_bytes(name: &str, ids: &[u32]) -> usize {
+        name.len() + std::mem::size_of_val(ids) + std::mem::size_of::<ToolNameNode>()
+    }
+
+    fn find_slot(&self, key: SegKey, name: &str) -> Option<usize> {
+        match self.index.get(&key)? {
+            Bucket::One(slot) => self.nodes[*slot].as_ref().is_some_and(|n| n.key.salt == key.salt && n.name == name).then_some(*slot),
+            Bucket::Many(slots) => slots.iter().copied().find(|&slot| self.nodes[slot].as_ref().is_some_and(|n| n.key.salt == key.salt && n.name == name)),
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            (n.prev.take(), n.next.take())
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev live").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx].as_mut().expect("next live").prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[slot].as_mut().expect("live slot");
+            n.prev = None;
+            n.next = old_head;
+        }
+        match old_head {
+            Some(h) => self.nodes[h].as_mut().expect("head live").prev = Some(slot),
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn move_to_front(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(slot) = self.tail else { return false };
+        self.unlink(slot);
+        let node = self.nodes[slot].take().expect("tail live");
+        self.bytes = self.bytes.saturating_sub(node.bytes);
+        self.len -= 1;
+        if let Some(bucket) = self.index.get_mut(&node.key)
+            && bucket.remove(slot)
+        {
+            self.index.remove(&node.key);
+        }
+        self.free.push(slot);
+        true
+    }
+
+    pub(crate) fn get(&mut self, salt: u64, name: &str) -> Option<Vec<u32>> {
+        let key = self.key(salt, name);
+        let slot = self.find_slot(key, name)?;
+        let ids = self.nodes[slot].as_ref().expect("live slot").ids.clone();
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        self.move_to_front(slot);
+        Some(ids)
+    }
+
+    pub(crate) fn insert(&mut self, salt: u64, name: &str, ids: Vec<u32>) {
+        if self.budget == 0 {
+            return;
+        }
+        let key = self.key(salt, name);
+        if let Some(slot) = self.find_slot(key, name) {
+            self.move_to_front(slot);
+            return;
+        }
+        let entry_bytes = Self::entry_bytes(name, &ids);
+        if entry_bytes > self.budget {
+            return;
+        }
+        while self.bytes + entry_bytes > self.budget || self.len >= TOOL_NAME_CACHE_MAX {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        let slot = if let Some(s) = self.free.pop() {
+            s
+        } else {
+            let s = self.nodes.len();
+            self.nodes.push(None);
+            s
+        };
+        self.nodes[slot] = Some(ToolNameNode { key, name: name.to_string(), ids, bytes: entry_bytes, prev: None, next: None });
+        match self.index.get_mut(&key) {
+            Some(b) => b.push(slot),
+            None => {
+                self.index.insert(key, Bucket::One(slot));
+            }
+        }
+        self.push_front(slot);
+        self.bytes += entry_bytes;
+        self.len += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
 fn tool_specs_eq_ordered<T: ToolSpec>(specs: &[T], cached: &[Value]) -> bool {
     specs.len() == cached.len() && specs.iter().zip(cached.iter()).all(|(s, c)| s.eq_ordered(c))
 }
@@ -808,5 +974,40 @@ mod tests {
             assert_eq!(ids, query.bytes().take(expected).map(u32::from).collect::<Vec<_>>());
         }
         assert!(cache.find_prefix(3, &query).is_none());
+    }
+
+    #[test]
+    fn tool_name_cache_lru_budget_salt_and_oversized_skip() {
+        let entry_size = ToolNameCache::entry_bytes("tool_a", &[1, 2, 3, 4]);
+        // Budget fits exactly 2 entries.
+        let mut cache = ToolNameCache::new(entry_size * 2);
+        cache.insert(1, "tool_a", vec![1, 2, 3, 4]);
+        cache.insert(1, "tool_b", vec![5, 6, 7, 8]);
+        assert_eq!(cache.len(), 2);
+
+        // Salt isolation: salt 2 misses.
+        assert!(cache.get(2, "tool_a").is_none());
+        assert_eq!(cache.hits, 0);
+
+        // Touch tool_a so tool_b becomes LRU.
+        assert_eq!(cache.get(1, "tool_a"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(cache.hits, 1);
+
+        // Inserting tool_c evicts tool_b, keeping tool_a and tool_c.
+        cache.insert(1, "tool_c", vec![9, 10, 11, 12]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(1, "tool_b").is_none());
+        assert_eq!(cache.get(1, "tool_a"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(cache.get(1, "tool_c"), Some(vec![9, 10, 11, 12]));
+
+        // Oversized entry is skipped without evicting existing entries.
+        cache.insert(1, &"x".repeat(entry_size * 3), vec![99]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(1, "tool_a"), Some(vec![1, 2, 3, 4]));
+
+        // Zero budget never inserts.
+        let mut zero = ToolNameCache::new(0);
+        zero.insert(1, "tool_a", vec![1]);
+        assert_eq!(zero.len(), 0);
     }
 }

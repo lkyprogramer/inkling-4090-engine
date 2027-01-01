@@ -13,7 +13,9 @@
 
 use crate::chat::{Part, TokenDecoder};
 pub use crate::chat_cache::without_cache;
-use crate::chat_cache::{cache_budget_from_env, counting, hash_value, value_eq_ordered, SegCache, ToolSpec, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET};
+use crate::chat_cache::{
+    cache_budget_from_env, counting, hash_value, value_eq_ordered, SegCache, ToolNameCache, ToolSpec, ToolsCache, SEG_CACHE_BUDGET, SEG_CACHE_MIN, TOOLS_CACHE_BUDGET, TOOL_NAME_CACHE_BUDGET,
+};
 use crate::error::ApiErr;
 use crate::limits::Cap;
 use serde_json::{json, Map, Value};
@@ -138,6 +140,8 @@ struct StaticIds {
     effort_off: Vec<u32>,
     tools_header: Vec<u32>,
     tools_footer: Vec<u32>,
+    tool_name_empty: Vec<u32>,
+    tool_name_end: Vec<u32>,
 }
 
 impl StaticIds {
@@ -178,6 +182,8 @@ impl StaticIds {
             effort_off: dt("Reasoning effort is set to off.")?,
             tools_header: sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?,
             tools_footer,
+            tool_name_empty: dt("\n<function=")?,
+            tool_name_end: dt(">")?,
         })
     }
 
@@ -252,6 +258,8 @@ pub struct Qwen4Chat {
     seg_cache: Option<SegCache>,
     /// Bounded LRU cache of tokenized `tools_block` outputs keyed by ordered tool schema content.
     tools_cache: Option<Mutex<ToolsCache>>,
+    /// Bounded, salted LRU cache of tokenized `"\n<function={name}>\n"` tool-name prefixes.
+    tool_name_cache: Option<Mutex<ToolNameCache>>,
     /// Q4-21 (`ASTRAL_Q4_TOK_PREFIX=1`, default off, with TOK_CACHE): a segment that the cache does not hold but that shares a
     /// long start with one it holds keeps that segment's ids up to the last recorded cut inside the shared start and tokenises
     /// only the rest ([`Qwen4Chat::enc_cuts`]): a long first turn whose ask is reworded is not tokenised again.
@@ -424,7 +432,7 @@ impl Qwen4Chat {
         let par = astral_core::settings::var_os("ASTRAL_Q4_TOK_PAR").is_some_and(|v| v == "1");
         let par_min = astral_core::settings::var("ASTRAL_Q4_TOK_PAR_MIN").ok().and_then(|v| v.parse::<usize>().ok()).map_or(TOK_PAR_MIN, |v| v.max(4096));
         let prefix = astral_core::settings::var_os("ASTRAL_Q4_TOK_PREFIX").is_some_and(|v| v == "1");
-        let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, par, par_min, prefix, cap: Cap::NONE };
+        let q = Self { tok, data, static_ids, c, seg_cache: None, tools_cache: None, tool_name_cache: None, par, par_min, prefix, cap: Cap::NONE };
         Ok(match cache_budget_from_env() {
             Some(budget) => q.with_seg_cache_budget(budget),
             None => q,
@@ -436,14 +444,15 @@ impl Qwen4Chat {
         if on {
             self.with_seg_cache_budget(SEG_CACHE_BUDGET)
         } else {
-            Self { seg_cache: None, tools_cache: None, ..self }
+            Self { seg_cache: None, tools_cache: None, tool_name_cache: None, ..self }
         }
     }
 
-    /// Enables the segment and tools caches with an explicit byte budget.
+    /// Enables the segment, tools, and tool-name caches with an explicit byte budget.
     pub fn with_seg_cache_budget(mut self, bytes: usize) -> Self {
         self.seg_cache = Some(SegCache::new(bytes));
         self.tools_cache = Some(Mutex::new(ToolsCache::new(bytes.min(TOOLS_CACHE_BUDGET))));
+        self.tool_name_cache = Some(Mutex::new(ToolNameCache::new(bytes.min(TOOL_NAME_CACHE_BUDGET))));
         self
     }
 
@@ -465,20 +474,76 @@ impl Qwen4Chat {
     }
 
     /// How a call of each of `names` starts ([`crate::engine::ToolNames`]); None without names.
+    #[allow(dead_code)]
     pub(crate) fn tool_names<'a>(&self, names: impl Iterator<Item = &'a str>) -> Option<crate::engine::ToolNames> {
-        let ids = |text: &str| {
-            let mut v = Vec::new();
-            Self::enc(&self.data, &mut v, text).ok().map(|()| v)
-        };
-        let mut names = names.map(|n| ids(&format!("\n<function={n}>\n"))).collect::<Option<Vec<_>>>()?;
-        names.sort_unstable();
-        names.dedup();
-        let empty = ids("\n<function=")?;
-        let mut ends = ids(">")?;
-        ends.extend(names.iter().filter_map(|n| n.last()));
+        self.tool_names_salted(names, 0)
+    }
+
+    /// Like [`Qwen4Chat::tool_names`], isolating cached per-name token IDs by `salt`.
+    pub(crate) fn tool_names_salted<'a>(&self, names: impl Iterator<Item = &'a str>, salt: u64) -> Option<crate::engine::ToolNames> {
+        let mut raw: Vec<&str> = names.collect();
+        if raw.is_empty() {
+            return None;
+        }
+        raw.sort_unstable();
+        raw.dedup();
+
+        let cache = self.tool_name_cache.as_ref().filter(|_| !counting());
+        let mut encoded = Vec::with_capacity(raw.len());
+        let mut misses: Vec<&str> = Vec::new();
+        let mut cache_usable = false;
+        if let Some(cache) = cache {
+            if let Ok(mut c) = cache.lock() {
+                cache_usable = true;
+                for &n in &raw {
+                    if let Some(ids) = c.get(salt, n) {
+                        encoded.push(ids);
+                    } else {
+                        misses.push(n);
+                    }
+                }
+            } else {
+                misses = raw;
+            }
+        } else {
+            misses = raw;
+        }
+
+        if !misses.is_empty() {
+            let mut newly_encoded: Vec<(&str, Vec<u32>)> = Vec::with_capacity(misses.len());
+            let mut buf = String::new();
+            for &n in &misses {
+                buf.clear();
+                buf.push_str("\n<function=");
+                buf.push_str(n);
+                buf.push_str(">\n");
+                let mut v = Vec::new();
+                Self::enc(&self.data, &mut v, &buf).ok()?;
+                newly_encoded.push((n, v));
+            }
+            if cache_usable
+                && let Some(cache) = cache
+                && let Ok(mut c) = cache.lock()
+            {
+                for (n, v) in newly_encoded {
+                    c.insert(salt, n, v.clone());
+                    encoded.push(v);
+                }
+            } else {
+                for (_, v) in newly_encoded {
+                    encoded.push(v);
+                }
+            }
+        }
+
+        encoded.sort_unstable();
+        encoded.dedup();
+        let empty = self.static_ids.tool_name_empty.clone();
+        let mut ends = self.static_ids.tool_name_end.clone();
+        ends.extend(encoded.iter().filter_map(|n| n.last().copied()));
         ends.sort_unstable();
         ends.dedup();
-        (!names.is_empty()).then_some(crate::engine::ToolNames { tool_open: self.c.tool_open, empty, ends, names })
+        (!encoded.is_empty()).then_some(crate::engine::ToolNames { tool_open: self.c.tool_open, empty, ends, names: encoded })
     }
 
     fn enc(t: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
@@ -2316,5 +2381,75 @@ mod tests {
         let seg_ratio = seg_uncached_us as f64 / seg_warm_client_b_us.max(1) as f64;
         let tools_ratio = tools_uncached_us as f64 / tools_warm_client_b_us.max(1) as f64;
         assert!(seg_ratio < 5.0 && tools_ratio < 5.0, "unexpected cross-client speedup: seg_ratio={seg_ratio:.2} ({seg_uncached_us}us vs {seg_warm_client_b_us}us), tools_ratio={tools_ratio:.2} ({tools_uncached_us}us vs {tools_warm_client_b_us}us)");
+    }
+
+    #[test]
+    fn tool_names_cache_empty_parity_duplicates_salt_bypass_and_lru() {
+        let cached = toy();
+        let uncached = toy().with_seg_cache(false);
+        let cache = cached.tool_name_cache.as_ref().unwrap();
+
+        // Empty input returns None without touching the cache.
+        assert!(cached.tool_names([].into_iter()).is_none());
+        assert!(cached.tool_names_salted([].into_iter(), 42).is_none());
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        assert_eq!(cache.lock().unwrap().hits, 0);
+
+        // Cached (cold + warm) and duplicate inputs match uncached output exactly.
+        let list = ["write_stdin", "exec_command", "spawn_agent", "exec_command", "write_stdin"];
+        let want = uncached.tool_names(list.iter().copied()).unwrap();
+        let cold = cached.tool_names(list.iter().copied()).unwrap();
+        assert_eq!(cold, want);
+        assert_eq!(cache.lock().unwrap().len(), 3, "duplicates should only insert unique names once");
+        assert_eq!(cache.lock().unwrap().hits, 0);
+
+        let warm = cached.tool_names(list.iter().copied()).unwrap();
+        assert_eq!(warm, want);
+        assert_eq!(cache.lock().unwrap().hits, 3, "warm replay should hit all 3 unique names");
+
+        // Salt isolation: distinct client salt must not hit salt 0 or salt_a entries.
+        let (salt_a, salt_b) = (0x1111_2222_3333_4445u64, 0x9999_8888_7777_6667u64);
+        let hits_before = cache.lock().unwrap().hits;
+        assert_eq!(cached.tool_names_salted(list.iter().copied(), salt_a).unwrap(), want);
+        assert_eq!(cache.lock().unwrap().hits, hits_before, "salt_a must not hit salt 0 entries");
+        assert_eq!(cached.tool_names_salted(list.iter().copied(), salt_b).unwrap(), want);
+        assert_eq!(cache.lock().unwrap().hits, hits_before, "salt_b must not hit salt_a entries");
+        assert_eq!(cached.tool_names_salted(list.iter().copied(), salt_a).unwrap(), want);
+        assert_eq!(cache.lock().unwrap().hits, hits_before + 3, "same-salt replay must hit");
+
+        // without_cache bypass: exact output, no cache hits, no cache insertions.
+        let len_before = cache.lock().unwrap().len();
+        let hits_before = cache.lock().unwrap().hits;
+        let fresh = ["bypass_only_tool", "exec_command"];
+        let want_fresh = uncached.tool_names(fresh.iter().copied()).unwrap();
+        let got_fresh = without_cache(|| cached.tool_names_salted(fresh.iter().copied(), salt_a).unwrap());
+        assert_eq!(got_fresh, want_fresh);
+        assert_eq!(cache.lock().unwrap().len(), len_before, "without_cache must not insert");
+        assert_eq!(cache.lock().unwrap().hits, hits_before, "without_cache must not read hits");
+
+        // LRU budget eviction via with_seg_cache_budget:
+        // In toy(), each ASCII byte is 1 token (4 bytes). "\n<function=tool_X>\n" is 19 bytes -> 76 bytes of ids + 6 bytes name + node overhead (~96-112 bytes) = ~185 bytes.
+        // A budget of 450 bytes fits 2 entries and forces eviction on the 3rd.
+        let tight = toy().with_seg_cache_budget(450);
+        let tight_cache = tight.tool_name_cache.as_ref().unwrap();
+        let a = ["tool_a"];
+        let b = ["tool_b"];
+        let c = ["tool_c"];
+        assert_eq!(tight.tool_names(a.iter().copied()), uncached.tool_names(a.iter().copied()));
+        assert_eq!(tight.tool_names(b.iter().copied()), uncached.tool_names(b.iter().copied()));
+        assert_eq!(tight_cache.lock().unwrap().len(), 2);
+
+        // Touch tool_a so tool_b becomes LRU.
+        tight.tool_names(a.iter().copied()).unwrap();
+        assert_eq!(tight_cache.lock().unwrap().hits, 1);
+
+        // Insert tool_c: evicts tool_b, keeps tool_a and tool_c.
+        tight.tool_names(c.iter().copied()).unwrap();
+        assert_eq!(tight_cache.lock().unwrap().len(), 2);
+        let hits_before = tight_cache.lock().unwrap().hits;
+        tight.tool_names(a.iter().copied()).unwrap();
+        assert_eq!(tight_cache.lock().unwrap().hits, hits_before + 1, "MRU tool_a should remain cached");
+        tight.tool_names(b.iter().copied()).unwrap();
+        assert_eq!(tight_cache.lock().unwrap().hits, hits_before + 1, "LRU tool_b should have been evicted");
     }
 }
