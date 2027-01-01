@@ -792,6 +792,7 @@ impl Qwen4Chat {
 
     /// The parser of an answer to a prompt rendered with `opt`.
     pub fn parser(&self, opt: Options, tools: Option<&Value>) -> Qwen4Parser {
+        let tool_names = declared_tool_names(tools).into_iter().map(str::to_string).collect();
         Qwen4Parser {
             c: self.c,
             part: if opt.effort == Effort::Off { Part::Content } else { Part::Reasoning },
@@ -801,6 +802,7 @@ impl Qwen4Chat {
             calls: Vec::new(),
             // Q4-21 (audit F1): the tools as rendered, so that a bare definition's schema types its arguments too.
             tools: normalize_tools(tools).map_or(Value::Null, Value::Array),
+            tool_names,
             given: Borders::new(),
         }
     }
@@ -892,13 +894,29 @@ enum ToolView<'a> {
     Wrapped(&'a Value),
 }
 
-impl ToolView<'_> {
+impl<'a> ToolView<'a> {
+    fn function(&self) -> Option<&'a Value> {
+        match self {
+            ToolView::AsIs(v) => v.get("function"),
+            ToolView::Wrapped(inner) => Some(*inner),
+        }
+    }
+
+    fn name(&self) -> Option<&'a str> {
+        self.function()?.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
     fn to_owned_value(&self) -> Value {
         match self {
             ToolView::AsIs(v) => (*v).clone(),
             ToolView::Wrapped(inner) => json!({ "type": "function", "function": inner }),
         }
     }
+}
+
+/// Declared function tool names from a raw `tools` value (wrapped or bare).
+pub(crate) fn declared_tool_names(tools: Option<&Value>) -> Vec<&str> {
+    normalize_tools_view(tools).into_iter().flatten().filter_map(|t| t.name()).collect()
 }
 
 /// Zero-clone view of Python `_normalize_tools`.
@@ -1020,6 +1038,7 @@ pub struct Qwen4Parser {
     /// The text of each tool call (between the control tokens) and whether it was closed.
     calls: Vec<(String, bool)>,
     tools: Value,
+    tool_names: HashSet<String>,
     /// Parameter borders in the text the request gave the model ([`Borders`]).
     given: Borders,
 }
@@ -1145,7 +1164,7 @@ impl Qwen4Parser {
     /// and Codex then report the error to the model, which can write the call again, instead of the request failing.
     /// The format does not escape its own markup, so a value that holds it can read as another parameter: `parse_call` refuses
     /// the readings it can tell, among them a parameter that begins as one in the request's texts does
-    /// ([`Qwen4Parser::given`]); one that the model altered while copying is taken as its own. A call whose text does not start with `<function=NAME>` invalidates the batch.
+    /// ([`Qwen4Parser::given`]); one that the model altered while copying is taken as its own. A call whose text does not start with `<function=NAME>` or whose name is not in the request's tools invalidates the batch.
     pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
         for (i, (raw, closed)) in self.calls.iter().enumerate() {
@@ -1161,6 +1180,9 @@ impl Qwen4Parser {
                 Some((name, args)) => (name, Value::Object(args).to_string()),
                 None => (raw_call_name(raw).ok_or_else(|| format!("tool call {i}: no <function=NAME> markup"))?, raw.clone()),
             };
+            if !self.tool_names.contains(&name) {
+                return Err(format!("the answer calls {name:?}, which is not one of the request's tools"));
+            }
             v.push(json!({
                 "id": format!("call_{prefix}_{i}"),
                 "type": "function",
@@ -2316,5 +2338,83 @@ mod tests {
         let seg_ratio = seg_uncached_us as f64 / seg_warm_client_b_us.max(1) as f64;
         let tools_ratio = tools_uncached_us as f64 / tools_warm_client_b_us.max(1) as f64;
         assert!(seg_ratio < 5.0 && tools_ratio < 5.0, "unexpected cross-client speedup: seg_ratio={seg_ratio:.2} ({seg_uncached_us}us vs {seg_warm_client_b_us}us), tools_ratio={tools_ratio:.2} ({tools_uncached_us}us vs {tools_warm_client_b_us}us)");
+    }
+
+    #[test]
+    fn declared_tool_names_normalizes_wrapped_and_bare_tools() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "wrapped_fn", "parameters": {"type": "object"}}},
+            {"function": {"name": "function_only_fn"}},
+            {"name": "bare_fn", "parameters": {"type": "object"}},
+            {"type": "function", "name": "bare_typed_fn"}
+        ]);
+        assert_eq!(declared_tool_names(Some(&tools)), vec!["wrapped_fn", "function_only_fn", "bare_fn", "bare_typed_fn"]);
+        assert!(declared_tool_names(None).is_empty());
+        assert!(declared_tool_names(Some(&Value::Null)).is_empty());
+        assert!(declared_tool_names(Some(&json!([]))).is_empty());
+    }
+
+    #[test]
+    fn parser_enforces_declared_tool_membership() {
+        let q = toy();
+        let opt = Options { effort: Effort::Off, preserve_thinking: true };
+        let feed = |p: &mut Qwen4Parser, s: &str| {
+            for ch in s.chars() {
+                p.push(u32::from(ch as u8), &q.tok);
+            }
+        };
+        let bare_tools = json!([
+            {"name": "read_file", "parameters": {"properties": {"path": {"type": "string"}}}}
+        ]);
+
+        // Valid structured call and raw-markup fallback for a declared bare tool both succeed.
+        let mut p = q.parser(opt, Some(&bare_tools));
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n");
+        p.push(q.c.tool_close, &q.tok);
+        let raw_bad_args = "\n<function=read_file>\n<parameter=unknown_param>\n1\n</parameter>\n</function>\n";
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, raw_bad_args);
+        p.push(q.c.tool_close, &q.tok);
+        p.finish(&q.tok);
+        let calls = p.tool_calls("x").unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1]["function"]["name"], "read_file");
+        assert_eq!(calls[1]["function"]["arguments"], raw_bad_args);
+
+        // Structured call and raw-markup fallback to an unknown tool name both fail with the standard error.
+        for (raw, close) in [("\n<function=ghost>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", true), ("\n<function=ghost>\n<parameter=path>\na.rs", false)] {
+            let mut p = q.parser(opt, Some(&bare_tools));
+            p.push(q.c.tool_open, &q.tok);
+            feed(&mut p, raw);
+            if close {
+                p.push(q.c.tool_close, &q.tok);
+            }
+            p.finish(&q.tok);
+            assert_eq!(p.tool_calls("x").unwrap_err(), r#"the answer calls "ghost", which is not one of the request's tools"#);
+        }
+
+        // Mixed batch with one valid call and one unknown call fails the entire batch.
+        let mut p = q.parser(opt, Some(&bare_tools));
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n");
+        p.push(q.c.tool_close, &q.tok);
+        p.push(q.c.tool_open, &q.tok);
+        feed(&mut p, "\n<function=ghost>\n</function>\n");
+        p.push(q.c.tool_close, &q.tok);
+        p.finish(&q.tok);
+        assert_eq!(p.tool_calls("x").unwrap_err(), r#"the answer calls "ghost", which is not one of the request's tools"#);
+
+        // No declared tools: any emitted tool call fails.
+        for no_tools in [None, Some(json!([]))] {
+            let mut p = q.parser(opt, no_tools.as_ref());
+            p.push(q.c.tool_open, &q.tok);
+            feed(&mut p, "\n<function=read_file>\n</function>\n");
+            p.push(q.c.tool_close, &q.tok);
+            p.finish(&q.tok);
+            assert_eq!(p.tool_calls("x").unwrap_err(), r#"the answer calls "read_file", which is not one of the request's tools"#);
+        }
     }
 }

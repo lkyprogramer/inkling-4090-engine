@@ -357,6 +357,16 @@ fn a_tool_name_ended_early_is_completed_when_only_one_starts_so() {
         // A tool whose name another one goes on with is itself.
         assert_eq!(run(&["exec", "exec_command"], "\n<function=exec>\n", round), (None, "\n<function=exec>\n".into()));
     }
+    // Bare tool definitions normalize to the same ToolNames and auto-complete unique prefixes.
+    let bare_tools = serde_json::json!([
+        {"name": "exec_command", "parameters": {"type": "object"}},
+        {"type": "function", "name": "write_stdin"},
+        {"type": "function", "function": {"name": "spawn_agent"}}
+    ]);
+    let bare_names = crate::qwen4chat::declared_tool_names(Some(&bare_tools));
+    assert_eq!(bare_names, ["exec_command", "write_stdin", "spawn_agent"]);
+    assert_eq!(run(&bare_names, "\n<function=exec>\n<parameter=cmd>", 3), (Some("name"), "\n<function=exec_command>\n".into()));
+    assert_eq!(run(&bare_names, "\n<function=write>\n<parameter=chars>", 3), (Some("name"), "\n<function=write_stdin>\n".into()));
     assert!(q.tool_names([].into_iter()).is_none());
 }
 
