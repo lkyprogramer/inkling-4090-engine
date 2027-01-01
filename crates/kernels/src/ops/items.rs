@@ -849,7 +849,7 @@ impl Gemv {
     }
 
     /// Up to 8 single-matrix Q8_0 products with the same `k` for `ntok` (2..=8) tokens in one
-    /// launch (1 token: the decode form of the same kernel, see `ASTRAL_DECODE_MT`):
+    /// launch (1 token: the decode form of the same kernel):
     /// `y_i[t] = W_i x_i[t]` (activation rows 0..ntok of each `x_i`, outputs token-major
     /// `[ntok][n_i]`). Each weight row is read once for all tokens. Check [`Gemv::multi_t_ok`].
     pub fn launch_q_multi_t(&self, stream: &Stream, items: &mut [MultiItem], ntok: u32) -> Result<()> {

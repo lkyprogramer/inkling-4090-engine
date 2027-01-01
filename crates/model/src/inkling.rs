@@ -608,7 +608,7 @@ impl Exec<'_> {
     fn mm(&self, m: &GemvMatrix, qa: &QAct, y: &mut DeviceBuffer<f32>, ntok: usize, dense: DenseWorkView<'_>, allow_work4: bool) -> Result<()> {
         if ntok == 1 {
             let mut it = [MultiItem { m, x: qa, y }];
-            if decode_mt() && Gemv::multi_t_ok(&it, 1) {
+            if Gemv::multi_t_ok(&it, 1) {
                 return self.gemv.launch_q_multi_t(self.st, &mut it, 1);
             }
             let [MultiItem { y, .. }] = it;
@@ -644,9 +644,7 @@ impl Exec<'_> {
 
     /// `y[t] = W x[t]` with f32 activations (F32 / BF16 weights), `x` token-major of width k.
     fn mm_f32(&self, m: &GemvMatrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ntok: usize, zero_ids: &DeviceBuffer<i32>) -> Result<()> {
-        if ntok == 1 && !decode_mt() {
-            self.gemv.launch(self.st, m, x, 0, y)
-        } else if ntok >= GEMM_F32_MIN && m.ty == GemvType::F32 && m.n_mats == 1 && gemm_f32() {
+        if ntok >= GEMM_F32_MIN && m.ty == GemvType::F32 && m.n_mats == 1 && gemm_f32() {
             // Long prefill chunks: F32 projections as one deterministic GEMM instead of a GEMV
             // per token (below the threshold the GEMVs are as fast or faster).
             self.ops.gemm_f32_det(self.st, x, m.k as usize, m, y, ntok as u32)
@@ -1961,18 +1959,6 @@ fn kv8() -> bool {
     astral_core::settings::var_os("ASTRAL_KV8").is_some()
 }
 
-/// K12 / T45 (default; `ASTRAL_DECODE_LEGACY=1` restores the separate decode kernels below):
-/// a decode step runs as a one-row verify pass. Q8_0 products
-/// through the 1-row form of the verify kernel (`launch_q_multi_t`) instead of the tensor-core
-/// fused GEMV and the single-matrix dp4a GEMV; F32 products through `launch_ids`; attention with
-/// the verify passes' looped splits; MoE experts grouped into items as in verify; combine and
-/// post conv through `moe_combine_t` / `conv_res_par`. Decode then shares kernels and
-/// accumulation order with every row of a verify pass: speculative output equals plain greedy
-/// output token for token, and decode is ~6% faster on an RTX 4090 (149.9 vs 141.8 tok/s).
-fn decode_mt() -> bool {
-    astral_core::settings::var_os("ASTRAL_DECODE_LEGACY").is_none()
-}
-
 /// Whether the Q8_0 products of 2..=8-token passes (DSpark verify and draft) run on tensor cores
 /// (`launch_q_multi_mma`) or with dp4a (`launch_q_multi_t`). Tensor cores on most GPUs, dp4a on
 /// an RTX 4090 (sm_89), where the tensor-core kernel reads the 201024-row LM head
@@ -2296,7 +2282,7 @@ fn layer(
             }
         }
         // Decode: one fused GEMV, on tensor cores unless dp4a is asked for (decode_q8_mma).
-        if ntok == 1 && decode_mt() && Gemv::multi_t_ok(&items, 1) {
+        if ntok == 1 && Gemv::multi_t_ok(&items, 1) {
             ex.gemv.launch_q_multi_t(st, &mut items, 1)?;
         } else if ntok == 1 && s.decode_mma && l.wq.k.is_multiple_of(128) {
             ex.gemv.launch_q_multi_mma(st, &mut items, 1)?;
@@ -2412,23 +2398,11 @@ fn layer(
     } else if ntok > 1 && !small_batch(ntok) && hd == 128 && n_rel <= 16 && n_rel.is_multiple_of(4) && !split_prefill() {
         ex.ops.attn_prefill(st, &s.q, &s.r, &s.sinks, &*kc, &*vc, &l.rel_bias, &mut s.attn, &s.pos, shape, nt)?;
     } else {
-        // Decode: a fixed split count for the whole context (graph-capturable); prefill: enough
-        // splits for the chunk's last position.
-        // Small batches (verify passes, graph-captured at any position) use the decode split.
-        // (capped: each split loops over chunks, so a large context does not launch idle blocks.)
-        // Decode: one chunk per split over the whole capacity (measured fastest). Verify passes:
-        // a capped split count with each split looping over chunks (no idle blocks at large
-        // contexts). Prefill: exact splits for the chunk's last position.
-        let chunk_loop = small_batch(ntok) || (ntok == 1 && decode_mt());
-        // A sliding-window query spans at most the window: its splits past that exit at once.
-        let span = if l.swa { capacity.min(cfg.n_swa) } else { capacity };
-        let splits = if ntok == 1 && !chunk_loop {
-            span.div_ceil(ATT_CHUNK)
-        } else if chunk_loop {
-            capacity.div_ceil(ATT_CHUNK).min(graph_splits())
-        } else {
-            (pos0 + nt).div_ceil(ATT_CHUNK)
-        };
+        // Decode and small batches (verify passes, graph-captured at any position): a capped split
+        // count with each split looping over chunks (no idle blocks at large contexts). Prefill:
+        // exact splits for the chunk's last position.
+        let chunk_loop = small_batch(ntok) || ntok == 1;
+        let splits = if chunk_loop { capacity.div_ceil(ATT_CHUNK).min(graph_splits()) } else { (pos0 + nt).div_ceil(ATT_CHUNK) };
         // The merge also applies the output gate and quantises for the O projection (except
         // when the debug taps want the ungated attention output).
         let fuse_gate = s.dbg.is_none();
@@ -2452,17 +2426,13 @@ fn layer(
     {
         let mut bank_row = if starts_block { Some(s.bank.view_mut(*next_row * rs, rs)?) } else { None };
         let br = bank_row.as_mut().map(|b| b as &mut dyn DevMut<f32>);
-        if ntok == 1 && !decode_mt() {
-            ex.ops.conv_residual(st, &s.o, None, nt, &mut conv.view_mut(2 * kvw * 3, 3 * d)?, &l.attn_post_conv, &mut s.cur, br, du)?;
-        } else {
-            let mut ha = match (hist.as_mut(), hoff) {
-                (Some(h), Some(o)) => Some(h.buf.view_mut(o[2], ntok * d)?),
-                _ => None,
-            };
-            ex.ops.conv_res_par(st, &s.o, nt, &conv.view(2 * kvw * 3, 3 * d)?, &l.attn_post_conv, &mut s.cur, br, du, ha.as_mut().map(|v| v as &mut dyn DevMut<f32>))?;
-            if ha.is_none() {
-                ex.ops.conv_state(st, &s.o, d, nt, &mut conv.view_mut(2 * kvw * 3, 3 * d)?, du)?;
-            }
+        let mut ha = match (hist.as_mut(), hoff) {
+            (Some(h), Some(o)) => Some(h.buf.view_mut(o[2], ntok * d)?),
+            _ => None,
+        };
+        ex.ops.conv_res_par(st, &s.o, nt, &conv.view(2 * kvw * 3, 3 * d)?, &l.attn_post_conv, &mut s.cur, br, du, ha.as_mut().map(|v| v as &mut dyn DevMut<f32>))?;
+        if ha.is_none() {
+            ex.ops.conv_state(st, &s.o, d, nt, &mut conv.view_mut(2 * kvw * 3, 3 * d)?, du)?;
         }
     }
     if starts_block {
@@ -2530,129 +2500,118 @@ fn layer(
         p.f(st, "router.w", &s.w, 0, k as usize, Vec::new())?;
     }
     let pairs = ntok * k as usize;
-    if ntok == 1 && !decode_mt() {
-        let ids = s.ids.view(0, k as usize)?;
-        ex.gemv.launch_q(st, &l.gate_up, &s.qa[0], &mut s.gu, Some(&ids as &dyn Dev<i32>))?;
-        ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, k, cfg.situ_beta, cfg.situ_lb)?;
-        ex.gemv.launch_q(st, &l.down, &s.qa_ff, &mut s.y, Some(&ids as &dyn Dev<i32>))?;
-    } else {
-        let p32 = pairs as u32;
-        if small_batch(ntok) || ntok == 1 {
-            // Few tokens (verify passes): dp4a grouped GEMV, each used expert read once, grouped
-            // on the GPU (graph-capturable).
-            let mi = astral_kernels::inkling::moe_items_bound(p32, cfg.n_expert as u32);
-            ex.ops.moe_group_q(st, &s.ids, p32, k, cfg.n_expert as u32, &mut s.items_gu, &mut s.items_dn, mi)?;
-            // K25: one token routes each used expert once, so every item holds one row.
-            let one = ntok == 1 && nvfp4_items1() && l.gate_up.ty == GemvType::Nvfp4 && l.down.ty == GemvType::Nvfp4;
-            if one {
-                static SEEN: std::sync::Once = std::sync::Once::new();
-                SEEN.call_once(|| eprintln!("K25 nvfp4 items1 path taken"));
-                ex.gemv.launch_items1(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
-            } else {
-                ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
-            }
-            ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-            if one {
-                ex.gemv.launch_items1(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
-            } else {
-                ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
-            }
-        } else if use_mma() && !host_group() {
-            // Group the (token, expert) pairs by expert on the GPU: no host sync.
-            // Few tokens (verify passes): launch only as many items as can be used.
-            // K22-B: NVFP4 experts take the 128 x 128 tile GEMM (mma4) on items of up to 128 tokens
-            // where launch_mma would take its f16 path. Same dequantisation, MMAs and K order per
-            // output as mma3 (MoE launches never split K), so outputs stay bit-identical.
-            let big = moe_mma4()
-                && l.gate_up.ty == GemvType::Nvfp4
-                && l.down.ty == GemvType::Nvfp4
-                && l.gate_up.n.is_multiple_of(128)
-                && l.down.n.is_multiple_of(128)
-                && l.gate_up.k.is_multiple_of(64)
-                && l.down.k.is_multiple_of(64)
-                && s.qa[0].has_f16()
-                && s.qa_ff.has_f16()
-                && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none();
-            let tok: u32 = if big { 128 } else { 64 };
-            let max_items = ((s.work[1].items.len() / 3) as u32).min((p32.div_ceil(tok) + cfg.n_expert as u32).min(p32));
-            let [_, w1, w2] = &mut s.work;
-            ex.ops.moe_group(st, &s.ids, p32, k, cfg.n_expert as u32, (&mut w1.items, &mut w1.xidx, &mut w1.yidx), (&mut w2.items, &mut w2.xidx, &mut w2.yidx), max_items, tok)?;
-            let (w1, w2) = (&s.work[1], &s.work[2]);
-            if big {
-                // K22-C: SiTU and its quantisation in the gate_up GEMM's epilogue (bit-identical;
-                // ASTRAL_MOE_SITU_FUSE=0 keeps the separate astral_ink_situ_q8).
-                if moe_situ_fuse() && l.gate_up.n == 2 * s.qa_ff.k && s.qa_ff.k.is_multiple_of(64) {
-                    ex.gemv.launch_mma4_situ(st, &l.gate_up, &s.qa[0], nt, &mut s.qa_ff, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32, cfg.situ_beta, cfg.situ_lb)?;
-                } else {
-                    ex.gemv.launch_mma4(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
-                    ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-                }
-                ex.gemv.launch_mma4(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
-            } else {
-                ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
-                ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-                ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
-            }
+    let p32 = pairs as u32;
+    if small_batch(ntok) || ntok == 1 {
+        // Few tokens (decode and verify passes): dp4a grouped GEMV, each used expert read once,
+        // grouped on the GPU (graph-capturable).
+        let mi = astral_kernels::inkling::moe_items_bound(p32, cfg.n_expert as u32);
+        ex.ops.moe_group_q(st, &s.ids, p32, k, cfg.n_expert as u32, &mut s.items_gu, &mut s.items_dn, mi)?;
+        // K25: one token routes each used expert once, so every item holds one row.
+        let one = ntok == 1 && nvfp4_items1() && l.gate_up.ty == GemvType::Nvfp4 && l.down.ty == GemvType::Nvfp4;
+        if one {
+            static SEEN: std::sync::Once = std::sync::Once::new();
+            SEEN.call_once(|| eprintln!("K25 nvfp4 items1 path taken"));
+            ex.gemv.launch_items1(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
         } else {
-            // Group the (token, expert) pairs by expert on the host, so each expert's weights are
-            // read once per 8 (dp4a) or 64 (tensor cores) of its tokens.
-            st.synchronize()?;
-            let mut ids = s.ids.to_vec()?;
-            ids.truncate(pairs);
-            if use_mma() {
-                let (mut gu, mut dn) = (MmaWork::default(), MmaWork::default());
-                let mut by_e: Vec<Vec<u32>> = vec![Vec::new(); cfg.n_expert];
-                for (p, &e) in ids.iter().enumerate() {
-                    by_e[(e.max(0) as usize).min(cfg.n_expert - 1)].push(p as u32);
-                }
-                for (e, ps) in by_e.iter().enumerate() {
-                    if ps.is_empty() {
-                        continue;
-                    }
-                    let g: Vec<(u32, u32)> = ps.iter().map(|&p| (p / k, p)).collect();
-                    let dd: Vec<(u32, u32)> = ps.iter().map(|&p| (p, p)).collect();
-                    gu.push(e as u32, &g);
-                    dn.push(e as u32, &dd);
-                }
-                s.work[1].upload(&gu)?;
-                s.work[2].upload(&dn)?;
-                let (w1, w2) = (&s.work[1], &s.work[2]);
-                ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, w1.n_items, &w1.xidx, &w1.yidx, w1.idx_len)?;
-                ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-                ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, w2.n_items, &w2.xidx, &w2.yidx, w2.idx_len)?;
+            ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, mi)?;
+        }
+        ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+        if one {
+            ex.gemv.launch_items1(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
+        } else {
+            ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, mi)?;
+        }
+    } else if use_mma() && !host_group() {
+        // Group the (token, expert) pairs by expert on the GPU: no host sync.
+        // Few tokens (verify passes): launch only as many items as can be used.
+        // K22-B: NVFP4 experts take the 128 x 128 tile GEMM (mma4) on items of up to 128 tokens
+        // where launch_mma would take its f16 path. Same dequantisation, MMAs and K order per
+        // output as mma3 (MoE launches never split K), so outputs stay bit-identical.
+        let big = moe_mma4()
+            && l.gate_up.ty == GemvType::Nvfp4
+            && l.down.ty == GemvType::Nvfp4
+            && l.gate_up.n.is_multiple_of(128)
+            && l.down.n.is_multiple_of(128)
+            && l.gate_up.k.is_multiple_of(64)
+            && l.down.k.is_multiple_of(64)
+            && s.qa[0].has_f16()
+            && s.qa_ff.has_f16()
+            && astral_core::settings::var_os("ASTRAL_MMA_INT8").is_none();
+        let tok: u32 = if big { 128 } else { 64 };
+        let max_items = ((s.work[1].items.len() / 3) as u32).min((p32.div_ceil(tok) + cfg.n_expert as u32).min(p32));
+        let [_, w1, w2] = &mut s.work;
+        ex.ops.moe_group(st, &s.ids, p32, k, cfg.n_expert as u32, (&mut w1.items, &mut w1.xidx, &mut w1.yidx), (&mut w2.items, &mut w2.xidx, &mut w2.yidx), max_items, tok)?;
+        let (w1, w2) = (&s.work[1], &s.work[2]);
+        if big {
+            // K22-C: SiTU and its quantisation in the gate_up GEMM's epilogue (bit-identical;
+            // ASTRAL_MOE_SITU_FUSE=0 keeps the separate astral_ink_situ_q8).
+            if moe_situ_fuse() && l.gate_up.n == 2 * s.qa_ff.k && s.qa_ff.k.is_multiple_of(64) {
+                ex.gemv.launch_mma4_situ(st, &l.gate_up, &s.qa[0], nt, &mut s.qa_ff, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32, cfg.situ_beta, cfg.situ_lb)?;
             } else {
-                let (gu_items, dn_items) = moe_items(&ids, k as usize, cfg.n_expert);
-                for (items, buf) in [(&gu_items, &mut s.items_gu), (&dn_items, &mut s.items_dn)] {
-                    let mut words = QItem::words(items);
-                    if words.len() > buf.len() {
-                        return Err(bad("moe: too many work items".into()));
-                    }
-                    words.resize(buf.len(), 0);
-                    buf.copy_from_slice(&words)?;
-                }
-                ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, gu_items.len() as u32)?;
+                ex.gemv.launch_mma4(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
                 ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
-                ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, dn_items.len() as u32)?;
             }
+            ex.gemv.launch_mma4(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
+        } else {
+            ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, max_items, &w1.xidx, &w1.yidx, p32)?;
+            ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+            ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, max_items, &w2.xidx, &w2.yidx, p32)?;
+        }
+    } else {
+        // Group the (token, expert) pairs by expert on the host, so each expert's weights are
+        // read once per 8 (dp4a) or 64 (tensor cores) of its tokens.
+        st.synchronize()?;
+        let mut ids = s.ids.to_vec()?;
+        ids.truncate(pairs);
+        if use_mma() {
+            let (mut gu, mut dn) = (MmaWork::default(), MmaWork::default());
+            let mut by_e: Vec<Vec<u32>> = vec![Vec::new(); cfg.n_expert];
+            for (p, &e) in ids.iter().enumerate() {
+                by_e[(e.max(0) as usize).min(cfg.n_expert - 1)].push(p as u32);
+            }
+            for (e, ps) in by_e.iter().enumerate() {
+                if ps.is_empty() {
+                    continue;
+                }
+                let g: Vec<(u32, u32)> = ps.iter().map(|&p| (p / k, p)).collect();
+                let dd: Vec<(u32, u32)> = ps.iter().map(|&p| (p, p)).collect();
+                gu.push(e as u32, &g);
+                dn.push(e as u32, &dd);
+            }
+            s.work[1].upload(&gu)?;
+            s.work[2].upload(&dn)?;
+            let (w1, w2) = (&s.work[1], &s.work[2]);
+            ex.gemv.launch_mma(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &w1.items, w1.n_items, &w1.xidx, &w1.yidx, w1.idx_len)?;
+            ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+            ex.gemv.launch_mma(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &w2.items, w2.n_items, &w2.xidx, &w2.yidx, w2.idx_len)?;
+        } else {
+            let (gu_items, dn_items) = moe_items(&ids, k as usize, cfg.n_expert);
+            for (items, buf) in [(&gu_items, &mut s.items_gu), (&dn_items, &mut s.items_dn)] {
+                let mut words = QItem::words(items);
+                if words.len() > buf.len() {
+                    return Err(bad("moe: too many work items".into()));
+                }
+                words.resize(buf.len(), 0);
+                buf.copy_from_slice(&words)?;
+            }
+            ex.gemv.launch_items(st, &l.gate_up, &s.qa[0], nt, &mut s.gu, p32, &s.items_gu, gu_items.len() as u32)?;
+            ex.ops.situ_q8(st, &s.gu, &mut s.qa_ff, p32, cfg.situ_beta, cfg.situ_lb)?;
+            ex.gemv.launch_items(st, &l.down, &s.qa_ff, p32, &mut s.y, p32, &s.items_dn, dn_items.len() as u32)?;
         }
     }
     // Combine, post conv and the residual add.
     let wv = s.w.view(0, pairs)?;
     let st_off = (2 * kvw + d) * 3;
-    if ntok == 1 && !decode_mt() {
-        ex.ops.conv_residual(st, &s.y, Some((&wv as &dyn Dev<f32>, k)), nt, &mut conv.view_mut(st_off, 3 * d)?, &l.ffn_post_conv, &mut s.cur, None, du)
-    } else {
-        ex.ops.moe_combine_t(st, &s.y, &wv, &mut s.o, du, k, nt)?;
-        let mut hf = match (hist.as_mut(), hoff) {
-            (Some(h), Some(o)) => Some(h.buf.view_mut(o[3], ntok * d)?),
-            _ => None,
-        };
-        ex.ops.conv_res_par(st, &s.o, nt, &conv.view(st_off, 3 * d)?, &l.ffn_post_conv, &mut s.cur, None, du, hf.as_mut().map(|v| v as &mut dyn DevMut<f32>))?;
-        if hf.is_none() {
-            ex.ops.conv_state(st, &s.o, d, nt, &mut conv.view_mut(st_off, 3 * d)?, du)?;
-        }
-        Ok(())
+    ex.ops.moe_combine_t(st, &s.y, &wv, &mut s.o, du, k, nt)?;
+    let mut hf = match (hist.as_mut(), hoff) {
+        (Some(h), Some(o)) => Some(h.buf.view_mut(o[3], ntok * d)?),
+        _ => None,
+    };
+    ex.ops.conv_res_par(st, &s.o, nt, &conv.view(st_off, 3 * d)?, &l.ffn_post_conv, &mut s.cur, None, du, hf.as_mut().map(|v| v as &mut dyn DevMut<f32>))?;
+    if hf.is_none() {
+        ex.ops.conv_state(st, &s.o, d, nt, &mut conv.view_mut(st_off, 3 * d)?, du)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

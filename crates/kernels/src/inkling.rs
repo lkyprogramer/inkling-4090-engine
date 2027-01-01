@@ -80,7 +80,6 @@ pub struct InklingOps {
     ctrl_combine: Function,
     gate_q8: Function,
     situ_q8: Function,
-    conv_residual: Function,
     conv_par: Function,
     conv_res_par: Function,
     conv_state: Function,
@@ -240,7 +239,6 @@ impl InklingOps {
             ctrl_combine: f("astral_ink_ctrl_combine")?,
             gate_q8: f("astral_ink_gate_q8")?,
             situ_q8: f("astral_ink_situ_q8")?,
-            conv_residual: f("astral_ink_conv_residual")?,
             conv_par: f("astral_ink_conv_par")?,
             conv_res_par: f("astral_ink_conv_res_par")?,
             conv_state: f("astral_ink_conv_state")?,
@@ -815,46 +813,6 @@ impl InklingOps {
         let (mut pg, mut n, mut sl, mut b, mut l) = (gu.dptr(), n_ff, slots, beta, lb);
         let mut p = [param(&mut pg), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut n), param(&mut sl), param(&mut b), param(&mut l)];
         Self::go(&self.situ_q8, s, LaunchConfig { grid: ((slots * n_ff / 32).div_ceil(8), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 }, &mut p)
-    }
-    /// Short conv of `x` (or of the MoE combine: `moe = (weights [t][slots], slots)`, `x [t][slot][c]`)
-    /// into the residual stream over `ntok` tokens: `bank_row = cur, cur = y` when `bank_row` is
-    /// given, else `cur += y`. All token-major.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv_residual(
-        &self,
-        s: &Stream,
-        x: &dyn Dev<f32>,
-        moe: Option<(&dyn Dev<f32>, u32)>,
-        ntok: u32,
-        state: &mut dyn DevMut<f32>,
-        weight: &dyn Dev<f32>,
-        cur: &mut dyn DevMut<f32>,
-        bank_row: Option<&mut dyn DevMut<f32>>,
-        channels: u32,
-    ) -> Result<()> {
-        let (c, nt) = (channels as usize, ntok as usize);
-        let slots = moe.map_or(1, |m| m.1);
-        if nt == 0 || slots == 0 {
-            return Err(invalid("conv_residual: no tokens".into()));
-        }
-        need("conv_residual x", x.dlen(), nt * c * slots as usize)?;
-        if let Some((w, _)) = moe {
-            need("conv_residual moe weights", w.dlen(), nt * slots as usize)?;
-        }
-        need("conv_residual state", state.dlen(), 3 * c)?;
-        need("conv_residual weight", weight.dlen(), 4 * c)?;
-        need("conv_residual cur", cur.dlen(), nt * c)?;
-        let pb = match bank_row {
-            Some(b) => {
-                need("conv_residual bank row", b.dlen(), nt * c)?;
-                b.dptr()
-            }
-            None => 0,
-        };
-        let (mut px, mut pm, mut sl, mut nn, mut ps, mut pw, mut pc, mut pb, mut ch) = (x.dptr(), moe.map_or(0, |m| m.0.dptr()), slots, ntok, state.dptr(), weight.dptr(), cur.dptr(), pb, channels);
-        let mut p = [param(&mut px), param(&mut pm), param(&mut sl), param(&mut nn), param(&mut ps), param(&mut pw), param(&mut pc), param(&mut pb), param(&mut ch)];
-        let cfg = if nt == 1 { elementwise(channels) } else { LaunchConfig { grid: (channels.div_ceil(128), 1, 1), block: (128, 1, 1), shared_mem_bytes: 0 } };
-        Self::go(&self.conv_residual, s, cfg, &mut p)
     }
     /// Split-K (flash-decode) attention for `ntok` causal queries at positions `pos[0]..`;
     /// `head_dim` must be 128 and `n_rel <= 32`. `max_splits` must cover the longest query's

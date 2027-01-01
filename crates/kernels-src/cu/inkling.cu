@@ -782,49 +782,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_ink_situ_q8(const float
     q8_store(a * (lb > 0.0f ? lb * tanhf(u / lb) : u), xq, xd, b, lane, xh);
 }
 
-// Short conv (no dynamic taps) of `x` into the residual stream:
-//   y = conv(x)   (x = sum_s w[s] y_s[c] when `moe_w` is set: the MoE combine first)
-//   bank_row ? (bank_row = cur, cur = y) : (cur += y)
-extern "C" __global__ void astral_ink_conv_residual(const float* __restrict__ x, const float* __restrict__ moe_w, unsigned slots,
-                                                    unsigned ntok, float* __restrict__ state, const float* __restrict__ weight,
-                                                    float* __restrict__ cur, float* __restrict__ bank_row, unsigned channels) { PDL_WAIT();
-    // Over `ntok` consecutive tokens (token-major x / cur / bank_row), one thread per channel.
-    // With moe_w: x is [t][slot][c] and the input is sum_s moe_w[t * slots + s] x[t][s][c].
-    const float norm = rsqrtf(5.0f);
-    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < channels; c += gridDim.x * blockDim.x) {
-        float in0 = state[c * 3 + 0], in1 = state[c * 3 + 1], in2 = state[c * 3 + 2];
-        const float* w = weight + (u64)c * 4;
-        const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-        for (unsigned t = 0; t < ntok; ++t) {
-            float xin;
-            if (moe_w) {
-                xin = 0.0f;
-                for (unsigned s = 0; s < slots; ++s) xin += moe_w[(u64)t * slots + s] * x[((u64)t * slots + s) * channels + c];
-            } else {
-                xin = x[(u64)t * channels + c];
-            }
-            float out = in0 * w0;
-            out += in1 * w1;
-            out += in2 * w2;
-            out += xin * w3;
-            in0 = in1;
-            in1 = in2;
-            in2 = xin;
-            const float y = (xin + out) * norm;
-            const u64 o = (u64)t * channels + c;
-            if (bank_row) {
-                bank_row[o] = cur[o];
-                cur[o] = y;
-            } else {
-                cur[o] = cur[o] + y;
-            }
-        }
-        state[c * 3 + 0] = in0;
-        state[c * 3 + 1] = in1;
-        state[c * 3 + 2] = in2;
-    }
-}
-
 // =============================================================================================
 // Split-K decode attention (flash-decode). Same maths as astral_ink_attn_decode:
 //   logit_j = scale * q.k_j + bias(h, pos - j) - sink_h, softmax with an extra zero sink logit.

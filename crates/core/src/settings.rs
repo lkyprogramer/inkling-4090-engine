@@ -60,7 +60,7 @@ pub const SETTINGS: &[(&str, Kind)] = &[
     ("ASTRAL_CTX", Text),
     ("ASTRAL_CUDA_ARCHS", Text),
     ("ASTRAL_DECODE_DP4A", Set),
-    ("ASTRAL_DECODE_LEGACY", Set),
+    ("ASTRAL_DECODE_LEGACY", Fixed("0")),
     ("ASTRAL_DF2_C1K", Text),
     ("ASTRAL_DRAFT_HEAD_FP4", Set),
     ("ASTRAL_DRAFT_KV_F32", Set),
