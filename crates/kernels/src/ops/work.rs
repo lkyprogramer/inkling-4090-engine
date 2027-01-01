@@ -137,6 +137,8 @@ pub struct QAct {
     pub(super) d: DeviceBuffer<f32>,
     /// The same activations in f16 (prefill tensor-core GEMM); written only when allocated.
     pub(super) h: Option<DeviceBuffer<u16>>,
+    /// Per-16-element scaled activation sums (`d * sum16`, `k / 16` floats per slot, for Q4_K); written only when allocated.
+    pub(super) s: Option<DeviceBuffer<f32>>,
     pub k: u32,
     pub max_slots: u32,
     /// Vectors held by the last [`Gemv::quantize`] (1 = shared by every slot).
@@ -198,9 +200,19 @@ impl QAct {
         (self.q.device_ptr(), self.d.device_ptr())
     }
 
+    /// Device pointer of the per-16-element scaled activation sums (`0` when not allocated).
+    pub fn sum_plane(&self) -> DevicePtr {
+        self.s.as_ref().map_or(0, |s| s.device_ptr())
+    }
+
     /// Host copy of the f16 plane, when kept (tests).
     pub fn f16_to_host(&self) -> Result<Option<Vec<u16>>> {
         self.h.as_ref().map(|h| h.to_vec()).transpose()
+    }
+
+    /// Host copy of the per-16-element scaled activation sums, when kept (tests).
+    pub fn sums_to_host(&self) -> Result<Option<Vec<f32>>> {
+        self.s.as_ref().map(|s| s.to_vec()).transpose()
     }
 
     /// Host copies of the int8 values and the per-32 scales (tests and kernel benchmarks).
@@ -215,9 +227,16 @@ impl QAct {
         Ok(a)
     }
 
+    /// Like [`QAct::new`], also keeping per-16-element scaled activation sums (`k / 16` floats per slot, for Q4_K).
+    pub fn with_sums(ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, max_slots: u32) -> Result<Self> {
+        let mut a = Self::new(ctx, k, max_slots)?;
+        a.s = Some(DeviceBuffer::zeroed(ctx, plane_len(k, max_slots)? / 16)?);
+        Ok(a)
+    }
+
     pub fn new(ctx: &std::sync::Arc<astral_gpu::Context>, k: u32, max_slots: u32) -> Result<Self> {
         let n = Self::elements(k, max_slots)?;
-        Ok(Self { q: DeviceBuffer::zeroed(ctx, n)?, d: DeviceBuffer::zeroed(ctx, n / 32)?, h: None, k, max_slots, slots: 0 })
+        Ok(Self { q: DeviceBuffer::zeroed(ctx, n)?, d: DeviceBuffer::zeroed(ctx, n / 32)?, h: None, s: None, k, max_slots, slots: 0 })
     }
 }
 

@@ -894,7 +894,8 @@ extern "C" __global__ void astral_qw_attn_merge(const float* __restrict__ part, 
 // SwiGLU: y = silu(g) * u for T rows of n, quantised (int8 + f16) per 32. One warp per block of 32.
 extern "C" __global__ void __launch_bounds__(256) astral_qw_swiglu_q8(const float* __restrict__ g, const float* __restrict__ u,
                                                                       unsigned n, unsigned stride, signed char* __restrict__ xq,
-                                                                      float* __restrict__ xd, __half* __restrict__ xh, u64 total) { PDL_WAIT();
+                                                                      float* __restrict__ xd, __half* __restrict__ xh,
+                                                                      float* __restrict__ xs, u64 total) { PDL_WAIT();
     // grid = (ceil(n / 256), T): one warp per 32-value block of row t (n % 32 == 0); g and u
     // rows are `stride` apart. (`total` = T * n, kept for the launcher's checks.)
     (void)total;
@@ -902,7 +903,7 @@ extern "C" __global__ void __launch_bounds__(256) astral_qw_swiglu_q8(const floa
     if (c >= n) return;
     const u64 r = (u64)t * stride + c;
     const u64 i = (u64)t * n + c;
-    q8_store(silu(g[r]) * u[r], xq, xd, i >> 5, lane, xh);
+    q8_store(silu(g[r]) * u[r], xq, xd, i >> 5, lane, xh, xs);
 }
 
 // x += y

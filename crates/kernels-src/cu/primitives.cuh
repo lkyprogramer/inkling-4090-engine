@@ -78,13 +78,19 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 // width: 64 bits where 32 will do cost instructions.
 template <class I>
 __device__ __forceinline__ void q8_store(float v, signed char* __restrict__ xq, float* __restrict__ xd, I blk, unsigned lane,
-                                         __half* __restrict__ xh) {
+                                         __half* __restrict__ xh, float* __restrict__ xs = nullptr) {
     if (xh) xh[blk * 32u + lane] = __float2half_rn(v);
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     const float d = a * (1.0f / 127.0f);
-    xq[blk * 32u + lane] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+    const signed char q = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+    xq[blk * 32u + lane] = q;
     if (lane == 0) xd[blk] = d;
+    if (xs) {
+        int sum = (int)q;
+        for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        if ((lane & 15u) == 0u) xs[blk * 2u + (lane >> 4)] = d * (float)sum;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

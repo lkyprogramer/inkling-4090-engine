@@ -228,6 +228,7 @@ impl Gemv {
         let (mut pq, mut pxq, mut pxd, mut py) = (m.qs.device_ptr(), xq, xd, y.dptr());
         let (mut n, mut k, mut mq, mut xv, mut pid, mut nm, mut sl) = (m.n, m.k, (rq * m.n as usize) as u64, xdiv, ids.dptr(), m.n_mats, slots);
         let mut psc = m.mat_scale.as_ref().map_or(0, |b| b.device_ptr());
+        let mut pxs = x.sum_plane();
         let mut params = [
             param(&mut pq),
             param(&mut pxq),
@@ -241,6 +242,7 @@ impl Gemv {
             param(&mut psc),
             param(&mut nm),
             param(&mut sl),
+            param(&mut pxs),
         ];
         // L4 (v3.0.436): IQ3_S under ASTRAL_Q4_IQ_DQ3, by window 41: gate_up-like (k >= 1024) a at 9..=32 slots, b above, the dq
         // kernel up to 8; down-like (k < 1024) a at 9..=16 slots, c otherwise. a / b: 16 rows a block, c: 32 (n must divide).
@@ -257,15 +259,16 @@ impl Gemv {
         };
         if let Some((vi, rows)) = v3 {
             let cfg = LaunchConfig { grid: (m.n / rows, slots, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-            // SAFETY: params match GEMV_IQ3_DQ3_ENTRY in gemv.cu (the GEMV_IQ_DQ_ENTRY list); as below, and n % rows == 0, k % 512
+            // SAFETY: params[..12] match GEMV_IQ3_DQ3_ENTRY in gemv.cu (the GEMV_IQ_DQ_ENTRY list); as below, and n % rows == 0, k % 512
             // == 0 (the kernels' grid has no partial blocks and each lane's 32-unit steps cover whole pairs of IQ3_S blocks).
-            return unsafe { self.dq3_iq3s[vi].launch(cfg, stream, &mut params) };
+            return unsafe { self.dq3_iq3s[vi].launch(cfg, stream, &mut params[..12]) };
         }
         let cfg = LaunchConfig { grid: (m.n.div_ceil(Self::ROWS_PER_BLOCK * 2), slots, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match GEMV_IQ_DQ_ENTRY in gemv.cu; the weight planes were validated at upload, x holds the rows the
-        // slots read ((slots - 1) / xdiv < x.slots, k values and k / 32 scales each) and y slots x n values; slots <= 64 (two
-        // ballots), device ids clamped to n_mats - 1 in the kernel.
-        unsafe { self.dq_iq[fi].launch(cfg, stream, &mut params) }
+        let n_params = if fi == 3 { 13 } else { 12 };
+        // SAFETY: params[..n_params] match GEMV_IQ_DQ_ENTRY (12 params) or astral_gemv_q4_k_dq (13 params, with optional xs sum plane) in
+        // gemv.cu; the weight planes were validated at upload, x holds the rows the slots read ((slots - 1) / xdiv < x.slots, k values,
+        // k / 32 scales, and k / 16 sums when allocated) and y slots x n values; slots <= 64 (two ballots), device ids clamped to n_mats - 1.
+        unsafe { self.dq_iq[fi].launch(cfg, stream, &mut params[..n_params]) }
     }
 
     /// Q4-14b: [`Gemv::launch_ids`] for an NVFP4 launch of 2 to 64 slots (a verify): the slots that chose the same

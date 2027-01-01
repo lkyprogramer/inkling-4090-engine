@@ -355,7 +355,8 @@ ROUTER_REG(16)
 template <unsigned J, bool SEL>
 __device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits,
                                              unsigned E, unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w,
-                                             unsigned* __restrict__ cnt, signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) {
+                                             unsigned* __restrict__ cnt, signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh,
+                                             float* __restrict__ xsum) {
     __shared__ unsigned last;
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, s = blockIdx.y;
     const unsigned n = blockIdx.x * 8u + warp;
@@ -380,10 +381,15 @@ __device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const f
             float a = fabsf(v);
             for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
             const float d = a * (1.0f / 127.0f);
-            const int q = a == 0.0f ? 0 : __float2int_rn(v / d);
-            xq[(u64)s * K + kb * 32u + lane] = (signed char)q;
+            const signed char q = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+            xq[(u64)s * K + kb * 32u + lane] = q;
             if (lane == 0) xd[(u64)s * per + kb] = d;
             if (xh) xh[(u64)s * K + kb * 32u + lane] = __float2half_rn(v);
+            if (xsum) {
+                int sum = (int)q;
+                for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                if ((lane & 15u) == 0u) xsum[((u64)s * per + kb) * 2u + (lane >> 4)] = d * (float)sum;
+            }
         }
     }
     __threadfence();
@@ -399,8 +405,8 @@ __device__ __forceinline__ void router_fused(const u16* __restrict__ wr, const f
     extern "C" __global__ void __launch_bounds__(256) NAME(                                                                     \
         const u16* __restrict__ wr, const float* __restrict__ x, unsigned x_stride, float* __restrict__ logits, unsigned E,     \
         unsigned K, unsigned k, unsigned norm, int* __restrict__ ids, float* __restrict__ w, unsigned* __restrict__ cnt,       \
-        signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh) { PDL_WAIT();                           \
-        router_fused<J, SEL>(wr, x, x_stride, logits, E, K, k, norm, ids, w, cnt, xq, xd, xh);                                  \
+        signed char* __restrict__ xq, float* __restrict__ xd, __half* __restrict__ xh, float* __restrict__ xsum) { PDL_WAIT(); \
+        router_fused<J, SEL>(wr, x, x_stride, logits, E, K, k, norm, ids, w, cnt, xq, xd, xh, xsum);                            \
     }
 ROUTER_FUSED(astral_q4_router_fused_r4, 4, false)
 ROUTER_FUSED(astral_q4_router_fused_r8, 8, false)

@@ -1085,7 +1085,7 @@ impl Session {
             route_visit: ROUTE_LOG_VISITS,
             route_force: None,
             par: if flag("ASTRAL_Q4_PAR")? { Some(Par::new(ctx)?) } else { None },
-            iq_dq: if flag("ASTRAL_Q4_IQ_DQ")? { Some((QAct::new(ctx, h as u32, 8)?, QAct::new(ctx, inter as u32, (8 * k) as u32)?)) } else { None },
+            iq_dq: if flag("ASTRAL_Q4_IQ_DQ")? { Some((QAct::with_sums(ctx, h as u32, 8)?, QAct::with_sums(ctx, inter as u32, (8 * k) as u32)?)) } else { None },
             router_cnt: if ops.q4.router_fuse() { Some(DeviceBuffer::zeroed(ctx, 1)?) } else { None },
         };
         let ple_history = vec![i64::from(s.eos[0]); (s.ple.ngram - 1) as usize];

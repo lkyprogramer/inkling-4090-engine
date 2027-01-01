@@ -1792,10 +1792,13 @@ impl Qwen4Ops {
         need("router_fused ids", ids.dlen(), nt * k as usize)?;
         need("router_fused weights", w.dlen(), nt * k as usize)?;
         need("router_fused counter", cnt.dlen(), 1)?;
-        let (mut qq, mut qd, mut qh) = match q {
-            Some(q) if q.k == m.k => q.planes_for(ntok)?,
+        let (mut qq, mut qd, mut qh, mut qsum) = match q {
+            Some(q) if q.k == m.k => {
+                let (qq, qd, qh) = q.planes_for(ntok)?;
+                (qq, qd, qh, q.sum_plane())
+            }
             Some(q) => return Err(invalid(format!("qwen4 router_fused: activations of {} values for a router over {}", q.k, m.k))),
-            None => (0, 0, 0),
+            None => (0, 0, 0, 0),
         };
         let (mut pw, mut px, mut xs, mut pl, mut e, mut kd) = (m.qs.device_ptr(), x.dptr(), m.k, logits.dptr(), experts, m.k);
         let (mut kk, mut nm, mut pi, mut pr, mut pc) = (k, u32::from(norm_topk), ids.dptr(), w.dptr(), cnt.dptr());
@@ -1814,6 +1817,7 @@ impl Qwen4Ops {
             param(&mut qq),
             param(&mut qd),
             param(&mut qh),
+            param(&mut qsum),
         ];
         Self::go(f, s, Self::cfg((experts / 8, ntok, 1), 256, 0), &mut p)
     }

@@ -9,9 +9,11 @@
 // issued ahead of use. Mirrored by Gemv::{quantize, launch_q} in crates/kernels/src/ops.rs.
 
 // One warp per 32-value block; total_blocks = slots * K / 32. Also writes the f16 copy of x when
-// xh is non-null (the plane the prefill tensor-core GEMM reads).
+// xh is non-null (the plane the prefill tensor-core GEMM reads) and per-16 scaled activation sums
+// when xs is non-null (for Q4_K decode GEMV).
 extern "C" __global__ void __launch_bounds__(256) astral_quantize_x_q8(const float* __restrict__ x, signed char* __restrict__ xq,
-                                                                        float* __restrict__ xd, __half* __restrict__ xh, unsigned K,
+                                                                        float* __restrict__ xd, __half* __restrict__ xh,
+                                                                        float* __restrict__ xs, unsigned K,
                                                                         unsigned x_stride, unsigned total_blocks) { PDL_WAIT();
     const unsigned b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (b >= total_blocks) return;
@@ -20,10 +22,15 @@ extern "C" __global__ void __launch_bounds__(256) astral_quantize_x_q8(const flo
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     const float d = a * (1.0f / 127.0f);
-    const int q = a == 0.0f ? 0 : __float2int_rn(v / d);
-    xq[(u64)s * K + kb * 32u + lane] = (signed char)q;
+    const signed char q = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
+    xq[(u64)s * K + kb * 32u + lane] = q;
     if (lane == 0) xd[b] = d;
     if (xh) xh[(u64)s * K + kb * 32u + lane] = __float2half_rn(v);
+    if (xs) {
+        int sum = (int)q;
+        for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        if ((lane & 15u) == 0u) xs[(u64)b * 2u + (lane >> 4)] = d * (float)sum;
+    }
 }
 
 // 16-entry int8 table lookup of the 8 nibbles of q4: .x = low nibbles of bytes 0..3,

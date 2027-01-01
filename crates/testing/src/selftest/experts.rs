@@ -788,9 +788,103 @@ pub(super) fn q4_iq_group_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -
                     let nonzero = b.iter().filter(|v| **v != 0.0).count();
                     let case = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots): xdiv 8 == replicated rows, rms error vs launch_ids < 2%");
                     out.push(exact("astral_gemv_iq dq", case, same && rel < 0.02 && nonzero > b.len() / 2, Some(format!("relative rms error {rel:.3e}"))));
+                    if ty == GemvType::Q4K {
+                        let (mut qts, mut qrs) = (QAct::with_sums(ctx, k as u32, t as u32)?, QAct::with_sums(ctx, k as u32, slots as u32)?);
+                        gd.quantize(&stream, &dt, k as u32, t as u32, &mut qts)?;
+                        gd.quantize(&stream, &dr, k as u32, slots as u32, &mut qrs)?;
+                        let (mut ys8, mut ys1) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+                        gd.launch_ids_dq(&stream, &m, &qts, 8, &mut ys8, &dids)?;
+                        gd.launch_ids_dq(&stream, &m, &qrs, 1, &mut ys1, &dids)?;
+                        stream.synchronize()?;
+                        let (bs, cs) = (ys8.to_vec()?, ys1.to_vec()?);
+                        let same_sums = b.iter().zip(&bs).chain(c.iter().zip(&cs)).all(|(p, q)| p.to_bits() == q.to_bits());
+                        let case_s = format!("{ty:?} n{n} k{k} verify {t} tokens ({slots} slots): with_sums (xdiv 8 and 1) == null-xs fallback, bit for bit");
+                        out.push(exact("astral_gemv_q4_k dq sums", case_s, same_sums, None));
+                    }
                 }
             }
         }
+    }
+    // Q4_K odd-bpr edge case (K = 256, bpr = 1): final K-loop iteration has only lanes 0..15 in bounds.
+    {
+        let (n, k) = (128usize, 256usize);
+        let raw = random_ggml(&mut rng, GemvType::Q4K, mats, n, k);
+        let scales: Vec<f32> = (0..mats).map(|e| 0.5 + 0.125 * e as f32).collect();
+        let m = GemvMatrix::upload(ctx, GemvType::Q4K, n as u32, k as u32, mats as u32, &raw, &[], Some(&scales))?;
+        for t in [1usize, 2, 8] {
+            let ids = verify(t);
+            let slots = ids.len();
+            let xt = rng.vec_f32(t * k, 1.0);
+            let rep: Vec<f32> = (0..slots).flat_map(|sl| xt[(sl / 8) * k..(sl / 8 + 1) * k].iter().copied()).collect();
+            let (dt, dr) = (DeviceBuffer::from_slice(ctx, &xt)?, DeviceBuffer::from_slice(ctx, &rep)?);
+            let dids = DeviceBuffer::from_slice(ctx, &ids)?;
+            let (mut qt, mut qr) = (QAct::new(ctx, k as u32, t as u32)?, QAct::new(ctx, k as u32, slots as u32)?);
+            let (mut qts, mut qrs) = (QAct::with_sums(ctx, k as u32, t as u32)?, QAct::with_sums(ctx, k as u32, slots as u32)?);
+            gd.quantize(&stream, &dt, k as u32, t as u32, &mut qt)?;
+            gd.quantize(&stream, &dr, k as u32, slots as u32, &mut qr)?;
+            gd.quantize(&stream, &dt, k as u32, t as u32, &mut qts)?;
+            gd.quantize(&stream, &dr, k as u32, slots as u32, &mut qrs)?;
+            let mut y0 = DeviceBuffer::<f32>::zeroed(ctx, slots * n)?;
+            let (mut y1, mut y2) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+            let (mut ys1, mut ys2) = (DeviceBuffer::<f32>::zeroed(ctx, slots * n)?, DeviceBuffer::<f32>::zeroed(ctx, slots * n)?);
+            g.launch_ids(&stream, &m, &dr, k as u32, &mut y0, &dids)?;
+            gd.launch_ids_dq(&stream, &m, &qt, 8, &mut y1, &dids)?;
+            gd.launch_ids_dq(&stream, &m, &qr, 1, &mut y2, &dids)?;
+            gd.launch_ids_dq(&stream, &m, &qts, 8, &mut ys1, &dids)?;
+            gd.launch_ids_dq(&stream, &m, &qrs, 1, &mut ys2, &dids)?;
+            stream.synchronize()?;
+            let (a, b, c, bs, cs) = (y0.to_vec()?, y1.to_vec()?, y2.to_vec()?, ys1.to_vec()?, ys2.to_vec()?);
+            let same = b.iter().zip(&c).chain(b.iter().zip(&bs)).chain(c.iter().zip(&cs)).all(|(p, q)| p.to_bits() == q.to_bits());
+            let (num, den) = a.iter().zip(&bs).fold((0f64, 0f64), |(nu, de), (p, q)| (nu + f64::from(p - q).powi(2), de + f64::from(*p).powi(2)));
+            let rel = (num / den.max(1e-30)).sqrt();
+            out.push(exact(
+                "astral_gemv_q4_k dq odd bpr",
+                format!("Q4K n{n} k{k} (bpr 1) verify {t} tokens ({slots} slots): with_sums == null-xs fallback, rms < 2%"),
+                same && rel < 0.02,
+                Some(format!("relative rms error {rel:.3e}")),
+            ));
+        }
+    }
+    // Sum-plane parity for router_fused and swiglu_q8 producers.
+    {
+        use astral_kernels::qwen::QwenOps;
+        use astral_kernels::qwen4::Qwen4Ops;
+        let mut q4 = Qwen4Ops::new(&reg)?;
+        q4.set_fast_small(true);
+        let qw = QwenOps::new(&reg)?;
+        let (e, kd, top) = (128usize, 2048usize, 8usize);
+        let raw_r = random_ggml(&mut rng, GemvType::Bf16, 1, e, kd);
+        let mr = GemvMatrix::upload(ctx, GemvType::Bf16, e as u32, kd as u32, 1, &raw_r, &[], None)?;
+        let mut cnt = DeviceBuffer::<u32>::zeroed(ctx, 1)?;
+        for nt in [1usize, 8] {
+            let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * kd, 1.0))?;
+            let (mut lg, mut id, mut wt) = (DeviceBuffer::<f32>::zeroed(ctx, nt * e)?, DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut qa, mut qb) = (QAct::with_sums(ctx, kd as u32, nt as u32)?, QAct::with_sums(ctx, kd as u32, nt as u32)?);
+            gd.quantize(&stream, &dx, kd as u32, nt as u32, &mut qa)?;
+            q4.router_fused(&stream, &mr, &dx, &mut lg, top as u32, true, &mut id, &mut wt, nt as u32, &mut cnt, Some(&mut qb))?;
+            stream.synchronize()?;
+            let (sa, sb) = (qa.sums_to_host()?.unwrap_or_default(), qb.sums_to_host()?.unwrap_or_default());
+            let same = sa.len() == nt * (kd / 16) && sa.iter().zip(&sb).all(|(p, q)| p.to_bits() == q.to_bits());
+            out.push(exact("router_fused q4_k sums", format!("{e} experts x {kd}, {nt} tokens: sum plane == Gemv::quantize, bit for bit"), same, None));
+        }
+        let (inter, slots) = (512usize, 16usize);
+        let gu = DeviceBuffer::from_slice(ctx, &rng.vec_f32(slots * 2 * inter, 1.0))?;
+        let (mut qa, mut qb) = (QAct::with_sums(ctx, inter as u32, slots as u32)?, QAct::new(ctx, inter as u32, slots as u32)?);
+        qw.swiglu_q8(&stream, &gu, 2 * inter, &mut qa, slots as u32)?;
+        qw.swiglu_q8(&stream, &gu, 2 * inter, &mut qb, slots as u32)?;
+        let raw_d = random_ggml(&mut rng, GemvType::Q4K, mats, 128, inter);
+        let md = GemvMatrix::upload(ctx, GemvType::Q4K, 128, inter as u32, mats as u32, &raw_d, &[], None)?;
+        let dids = DeviceBuffer::from_slice(ctx, &verify(2))?;
+        let (mut ya, mut yb) = (DeviceBuffer::<f32>::zeroed(ctx, slots * 128)?, DeviceBuffer::<f32>::zeroed(ctx, slots * 128)?);
+        gd.launch_ids_dq(&stream, &md, &qa, 1, &mut ya, &dids)?;
+        gd.launch_ids_dq(&stream, &md, &qb, 1, &mut yb, &dids)?;
+        stream.synchronize()?;
+        let (q_host, d_host) = qa.to_host()?;
+        let sums = qa.sums_to_host()?.unwrap_or_default();
+        let cpu_sums: Vec<f32> = q_host.as_chunks::<16>().0.iter().enumerate().map(|(u, ch)| d_host[u / 2] * ch.iter().map(|&v| i32::from(v)).sum::<i32>() as f32).collect();
+        let sums_ok = sums.len() == cpu_sums.len() && sums.iter().zip(&cpu_sums).all(|(p, q)| p.to_bits() == q.to_bits());
+        let gemv_ok = ya.to_vec()?.iter().zip(&yb.to_vec()?).all(|(p, q)| p.to_bits() == q.to_bits());
+        out.push(exact("swiglu_q8 q4_k sums", format!("inter {inter}, {slots} slots: sum plane == CPU d*sum16 and Q4K dq == null-xs fallback, bit for bit"), sums_ok && gemv_ok, None));
     }
     Ok(())
 }

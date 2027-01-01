@@ -147,11 +147,12 @@ impl Gemv {
         }
         let total = slots * out.k / 32;
         let (mut pq, mut pd, mut ph) = out.planes_for(slots)?;
+        let mut psum = out.sum_plane();
         let (mut px, mut k, mut xs, mut tb) = (x.dptr(), out.k, x_stride, total);
-        let mut p = [param(&mut px), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut k), param(&mut xs), param(&mut tb)];
+        let mut p = [param(&mut px), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut psum), param(&mut k), param(&mut xs), param(&mut tb)];
         let cfg = LaunchConfig { grid: (total.div_ceil(8), 1, 1), block: (256, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: params match astral_quantize_x_q8; x and the output planes (f16 included, when
-        // allocated: max_slots rows of k) were size-checked.
+        // SAFETY: params match astral_quantize_x_q8; x and the output planes (f16 and sum planes,
+        // when allocated: max_slots rows of k and k / 16) were size-checked.
         unsafe { self.quant.launch(cfg, stream, &mut p) }
     }
 

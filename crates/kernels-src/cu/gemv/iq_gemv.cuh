@@ -452,18 +452,11 @@ __device__ __forceinline__ float iq_unit_q<10>(const u8* b, unsigned g, unsigned
     for (unsigned q = 0; q < 4u; ++q) wq[q] = (int)iq4nl4(iq4_xs_word(b, g, q), h);
     return iq4_xs_scale(iq_u16(b, 0), iq_u16(b, 2), __ldg(b + 4u + (g >> 1)), g);
 }
-// Q4_K: the 4-bit values, scale and offset; the caller adds offset x (sum of the unit's activations).
-__device__ __forceinline__ Q4kScale q4k_unit_q(const u8* b, unsigned g, unsigned h, int* wq) {
-    const uint4 hd = __ldg(reinterpret_cast<const uint4*>(b)), qw = __ldg(reinterpret_cast<const uint4*>(b + 16u + 32u * (g >> 1) + 16u * h));
-    wq[0] = (int)q4k_vals(qw.x, g); wq[1] = (int)q4k_vals(qw.y, g); wq[2] = (int)q4k_vals(qw.z, g); wq[3] = (int)q4k_vals(qw.w, g);
-    return q4k_scale(hd.x, hd.y, hd.z, hd.w, g);
-}
-
 template <int F, int R, int P>
 __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd,
                                               float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, unsigned xdiv,
                                               const int* __restrict__ ids, const float* __restrict__ mat_scale, unsigned n_mats,
-                                              unsigned slots) {
+                                              unsigned slots, const float* __restrict__ xsum = nullptr) {
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned n0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
     if (n0 >= N) return;
@@ -473,7 +466,7 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
     const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
     u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
     if ((unsigned)(__ffsll((long long)m) - 1) != s) return;
-    const unsigned bpr = K >> 8, kb = K >> 5;
+    const unsigned bpr = K >> 8, kb = K >> 5, ks = K >> 4;
     const u64 rb = (u64)bpr * IqBlock<F>::B;
     const u8* row = qs + e * mat_qs + (u64)n0 * rb;
     const unsigned nr = min((unsigned)R, N - n0);
@@ -489,20 +482,28 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
         for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int i = 0; i < P; ++i) acc[r][i] = 0.0f;
-        for (unsigned u = lane; u < 16u * bpr; u += 32u) {
+        for (unsigned u0 = 0; u0 < 16u * bpr; u0 += 32u) {
+            const unsigned u = u0 + lane;
+            const bool valid = u < 16u * bpr;
             int4 xv[P];
             float dx[P];
+            float xs[P];   // Q4_K: the unit's activations summed, once for all rows
 #pragma unroll
             for (int i = 0; i < P; ++i) {
-                xv[i] = (unsigned)i < rc ? __ldg(reinterpret_cast<const int4*>(xq + (u64)xr[i] * K + (u64)u * 16u)) : make_int4(0, 0, 0, 0);
-                dx[i] = (unsigned)i < rc ? __ldg(xd + (u64)xr[i] * kb + (u >> 1)) : 0.0f;
-            }
-            float xs[P];   // Q4_K: the unit's activations summed, once for all rows
-            if constexpr (F == 11) {
-#pragma unroll
-                for (int i = 0; i < P; ++i) {
-                    const int s1 = __dp4a(0x01010101, xv[i].y, __dp4a(0x01010101, xv[i].x, 0));
-                    xs[i] = dx[i] * (float)__dp4a(0x01010101, xv[i].w, __dp4a(0x01010101, xv[i].z, s1));
+                const bool active = valid && (unsigned)i < rc;
+                xv[i] = active ? __ldg(reinterpret_cast<const int4*>(xq + (u64)xr[i] * K + (u64)u * 16u)) : make_int4(0, 0, 0, 0);
+                dx[i] = active ? __ldg(xd + (u64)xr[i] * kb + (u >> 1)) : 0.0f;
+                if constexpr (F == 11) {
+                    if (active) {
+                        if (xsum) {
+                            xs[i] = __ldg(xsum + (u64)xr[i] * ks + u);
+                        } else {
+                            const int s1 = __dp4a(0x01010101, xv[i].y, __dp4a(0x01010101, xv[i].x, 0));
+                            xs[i] = dx[i] * (float)__dp4a(0x01010101, xv[i].w, __dp4a(0x01010101, xv[i].z, s1));
+                        }
+                    } else {
+                        xs[i] = 0.0f;
+                    }
                 }
             }
             (void)xs;
@@ -510,25 +511,41 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
             for (int r = 0; r < R; ++r) {
                 if ((unsigned)r < nr) {
                     int wq[4];
-                    float scale, off = 0.0f;
+                    float scale = 0.0f, off = 0.0f;
                     const u8* blk = row + r * rb + (u >> 4) * IqBlock<F>::B;
                     if constexpr (F == 11) {
-                        const Q4kScale q = q4k_unit_q(blk, (u >> 1) & 7u, u & 1u, wq);
-                        scale = q.sc;
-                        off = q.off;
-                    } else {
+                        uint4 hd = make_uint4(0u, 0u, 0u, 0u);
+                        if (valid && (lane & 15u) == 0u) hd = __ldg(reinterpret_cast<const uint4*>(blk));
+                        const unsigned src = lane & 16u;
+                        const unsigned hd0 = __shfl_sync(0xffffffffu, hd.x, src);
+                        const unsigned hd1 = __shfl_sync(0xffffffffu, hd.y, src);
+                        const unsigned hd2 = __shfl_sync(0xffffffffu, hd.z, src);
+                        const unsigned hd3 = __shfl_sync(0xffffffffu, hd.w, src);
+                        const unsigned g = (u >> 1) & 7u;
+                        Q4kScale q = {0.0f, 0.0f};
+                        if (valid && (lane & 1u) == 0u) q = q4k_scale(hd0, hd1, hd2, hd3, g);
+                        scale = __shfl_sync(0xffffffffu, q.sc, lane & ~1u);
+                        off = __shfl_sync(0xffffffffu, q.off, lane & ~1u);
+                        if (valid) {
+                            const uint4 qw = __ldg(reinterpret_cast<const uint4*>(blk + 16u + 32u * (g >> 1) + 16u * (u & 1u)));
+                            wq[0] = (int)q4k_vals(qw.x, g); wq[1] = (int)q4k_vals(qw.y, g);
+                            wq[2] = (int)q4k_vals(qw.z, g); wq[3] = (int)q4k_vals(qw.w, g);
+                        }
+                    } else if (valid) {
                         scale = iq_unit_q<F>(blk, (u >> 1) & 7u, u & 1u, wq);
                     }
                     (void)off;
+                    if (valid) {
 #pragma unroll
-                    for (int i = 0; i < P; ++i) {
-                        if ((unsigned)i < rc) {
-                            int sm = __dp4a(wq[0], xv[i].x, 0);
-                            sm = __dp4a(wq[1], xv[i].y, sm);
-                            sm = __dp4a(wq[2], xv[i].z, sm);
-                            sm = __dp4a(wq[3], xv[i].w, sm);
-                            acc[r][i] = fmaf(scale * dx[i], (float)sm, acc[r][i]);
-                            if constexpr (F == 11) acc[r][i] = fmaf(off, xs[i], acc[r][i]);
+                        for (int i = 0; i < P; ++i) {
+                            if ((unsigned)i < rc) {
+                                int sm = __dp4a(wq[0], xv[i].x, 0);
+                                sm = __dp4a(wq[1], xv[i].y, sm);
+                                sm = __dp4a(wq[2], xv[i].z, sm);
+                                sm = __dp4a(wq[3], xv[i].w, sm);
+                                acc[r][i] = fmaf(scale * dx[i], (float)sm, acc[r][i]);
+                                if constexpr (F == 11) acc[r][i] = fmaf(off, xs[i], acc[r][i]);
+                            }
                         }
                     }
                 }
@@ -558,7 +575,12 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
 GEMV_IQ_DQ_ENTRY(iq3_xxs, 8)
 GEMV_IQ_DQ_ENTRY(iq3_s, 9)
 GEMV_IQ_DQ_ENTRY(iq4_xs, 10)
-GEMV_IQ_DQ_ENTRY(q4_k, 11)
+extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_q4_k_dq(
+    const u8* __restrict__ qs, const signed char* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y,
+    unsigned N, unsigned K, u64 mat_qs, unsigned xdiv, const int* __restrict__ ids, const float* __restrict__ mat_scale,
+    unsigned n_mats, unsigned slots, const float* __restrict__ xs) { PDL_WAIT();
+    iq_grouped_dq<11, 2, 2>(qs, xq, xd, y, N, K, mat_qs, xdiv, ids, mat_scale, n_mats, slots, xs);
+}
 
 // L4 (v3.0.436, A class, ASTRAL_Q4_IQ_DQ3=1): astral_gemv_iq3_s_dq's outputs bit for bit with fewer integer instructions (the
 // kernel is ALU-bound, ncu window 39: 78% of the ALU pipe from L2). (1) The signs without the emulated __vcmpne4 / __vsub4: bit j

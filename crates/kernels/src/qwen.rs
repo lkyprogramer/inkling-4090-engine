@@ -434,9 +434,10 @@ impl QwenOps {
         }
         need("swiglu gu", gu.dlen(), (ntok as usize - 1) * stride + 2 * n)?;
         let (mut pq, mut pd, mut ph) = qa.planes_for(ntok)?;
+        let mut psum = qa.sum_plane();
         let total = n as u64 * ntok as u64;
         let (mut pg, mut pu, mut nn, mut ss, mut tt) = (gu.dptr(), gu.dptr() + n as u64 * 4, n as u32, stride as u32, total);
-        let mut p = [param(&mut pg), param(&mut pu), param(&mut nn), param(&mut ss), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut tt)];
+        let mut p = [param(&mut pg), param(&mut pu), param(&mut nn), param(&mut ss), param(&mut pq), param(&mut pd), param(&mut ph), param(&mut psum), param(&mut tt)];
         if !n.is_multiple_of(32) {
             return Err(invalid(format!("swiglu: n {n} must be a multiple of 32")));
         }
