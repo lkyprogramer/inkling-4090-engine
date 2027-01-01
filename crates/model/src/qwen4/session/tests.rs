@@ -299,6 +299,175 @@ fn parallel_experts_overlay_and_error_cases() {
 }
 
 #[test]
+fn per_projection_expert_loaders_skip_unused_tensors_and_match_serial() {
+    let (experts, inter, hidden) = (13usize, 32usize, 64usize);
+    let base = "layers.1.mlp.experts";
+    let owned = make_expert_tensors(base, experts, inter, hidden, 99);
+
+    let d_full = temp_dir("part-full");
+    let full_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d_full.0, &full_refs);
+    let full_set = super::SafetensorsSet::open(&d_full.0).unwrap();
+    let ref_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let want = serial_reference_experts(&full_set, None, &ref_ov, base, experts, inter, hidden).unwrap();
+
+    // Safetensors set omitting gate_proj and up_proj: down-only loader must succeed without touching them.
+    let d_down = temp_dir("part-down-only");
+    let down_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().filter(|(n, _, _, _)| n.contains(".down_proj.")).map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d_down.0, &down_refs);
+    let down_set = super::SafetensorsSet::open(&d_down.0).unwrap();
+    assert!(super::load_expert_gate_up_planes(&down_set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 1).is_err());
+
+    // Safetensors set omitting down_proj: gate_up-only loader must succeed without touching it.
+    let d_gu = temp_dir("part-gu-only");
+    let gu_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().filter(|(n, _, _, _)| !n.contains(".down_proj.")).map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d_gu.0, &gu_refs);
+    let gu_set = super::SafetensorsSet::open(&d_gu.0).unwrap();
+    assert!(super::load_expert_down_planes(&gu_set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 1).is_err());
+
+    for threads in [1usize, 2, 4] {
+        let ov_d = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let got_d = super::load_expert_down_planes(&down_set, None, &ov_d, base, experts, inter, hidden, threads).unwrap();
+        assert_eq!(got_d.q, want.dq, "down q threads={threads}");
+        assert_eq!(got_d.a, want.da, "down a threads={threads}");
+        assert_eq!(got_d.s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "down s threads={threads}");
+        assert_eq!(got_d.q.capacity(), experts * inter * hidden / 2);
+        assert_eq!(got_d.a.capacity(), experts * inter * hidden / 16);
+        assert_eq!(got_d.s.capacity(), experts);
+        assert!(ov_d.into_inner().unwrap().is_empty());
+
+        let ov_gu = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let got_gu = super::load_expert_gate_up_planes(&gu_set, None, &ov_gu, base, experts, inter, hidden, threads).unwrap();
+        assert_eq!(got_gu.q, want.gq, "gu q threads={threads}");
+        assert_eq!(got_gu.a, want.ga, "gu a threads={threads}");
+        assert_eq!(got_gu.s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "gu s threads={threads}");
+        assert_eq!(got_gu.q.capacity(), experts * inter * hidden);
+        assert_eq!(got_gu.a.capacity(), experts * inter * hidden / 8);
+        assert_eq!(got_gu.s.capacity(), experts);
+        assert!(ov_gu.into_inner().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn per_projection_expert_loaders_overlay_validation_and_edge_cases() {
+    let (experts, inter, hidden) = (8usize, 16usize, 32usize);
+    let base = "layers.4.mlp.experts";
+    let d_base = temp_dir("part-ov-base");
+    let owned = make_expert_tensors(base, experts, inter, hidden, 17);
+    let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d_base.0, &refs);
+    let set = super::SafetensorsSet::open(&d_base.0).unwrap();
+
+    // Valid overlay covering one gate_proj tensor and one down_proj tensor: each loader records only its own.
+    let d_ov = temp_dir("part-ov-good");
+    let ov_gate_name = format!("{}{base}.2.gate_proj.weight", super::PREFIX);
+    let ov_down_sc_name = format!("{}{base}.5.down_proj.weight_scale", super::PREFIX);
+    let ov_tensors = vec![
+        (ov_gate_name.as_str(), "U8", vec![inter as u64, (hidden / 2) as u64], vec![0x5a; inter * hidden / 2]),
+        (ov_down_sc_name.as_str(), "F8_E4M3", vec![hidden as u64, (inter / 16) as u64], vec![0x38; hidden * inter / 16]),
+    ];
+    write_safetensors(&d_ov.0, &ov_tensors);
+    let ov_set = super::SafetensorsSet::open(&d_ov.0).unwrap();
+
+    let ref_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let want = serial_reference_experts(&set, Some(&ov_set), &ref_ov, base, experts, inter, hidden).unwrap();
+
+    let gu_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let got_gu = super::load_expert_gate_up_planes(&set, Some(&ov_set), &gu_ov, base, experts, inter, hidden, 4).unwrap();
+    assert_eq!((got_gu.q, got_gu.a), (want.gq, want.ga));
+    assert_eq!(gu_ov.into_inner().unwrap(), std::collections::BTreeSet::from([ov_gate_name.clone()]));
+
+    let d_ov_used = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let got_d = super::load_expert_down_planes(&set, Some(&ov_set), &d_ov_used, base, experts, inter, hidden, 4).unwrap();
+    assert_eq!((got_d.q, got_d.a), (want.dq, want.da));
+    assert_eq!(d_ov_used.into_inner().unwrap(), std::collections::BTreeSet::from([ov_down_sc_name.clone()]));
+
+    // Mismatched dtype/shape overlay on active projection is rejected; on skipped projection it is not read.
+    let d_bad_gate = temp_dir("part-ov-bad-gate");
+    write_safetensors(&d_bad_gate.0, &[(ov_gate_name.as_str(), "I8", vec![inter as u64, (hidden / 2) as u64], vec![0; inter * hidden / 2])]);
+    let bad_gate_set = super::SafetensorsSet::open(&d_bad_gate.0).unwrap();
+    let err = super::load_expert_gate_up_planes(&set, Some(&bad_gate_set), &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).err().unwrap().to_string();
+    assert!(err.contains(&format!("overlay {ov_gate_name}: I8")), "{err}");
+    let skipped_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    super::load_expert_down_planes(&set, Some(&bad_gate_set), &skipped_ov, base, experts, inter, hidden, 4).unwrap();
+    assert!(skipped_ov.into_inner().unwrap().is_empty());
+
+    let d_bad_down = temp_dir("part-ov-bad-down");
+    write_safetensors(&d_bad_down.0, &[(ov_down_sc_name.as_str(), "U8", vec![hidden as u64, (inter / 16) as u64], vec![0; hidden * inter / 16])]);
+    let bad_down_set = super::SafetensorsSet::open(&d_bad_down.0).unwrap();
+    let err = super::load_expert_down_planes(&set, Some(&bad_down_set), &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).err().unwrap().to_string();
+    assert!(err.contains(&format!("overlay {ov_down_sc_name}: U8")), "{err}");
+    let skipped_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    super::load_expert_gate_up_planes(&set, Some(&bad_down_set), &skipped_ov, base, experts, inter, hidden, 4).unwrap();
+    assert!(skipped_ov.into_inner().unwrap().is_empty());
+
+    // Zero experts returns empty buffers without spawning threads; non-multiple-of-16 dims are rejected.
+    let empty_gu = super::load_expert_gate_up_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, 0, inter, hidden, 4).unwrap();
+    assert!(empty_gu.q.is_empty() && empty_gu.a.is_empty() && empty_gu.s.is_empty());
+    let empty_d = super::load_expert_down_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, 0, inter, hidden, 4).unwrap();
+    assert!(empty_d.q.is_empty() && empty_d.a.is_empty() && empty_d.s.is_empty());
+
+    let err_gu = super::load_expert_gate_up_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, 24, hidden, 2).err().unwrap().to_string();
+    assert!(err_gu.contains("multiples of 16"), "{err_gu}");
+    let err_d = super::load_expert_down_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, 24, 2).err().unwrap().to_string();
+    assert!(err_d.contains("multiples of 16"), "{err_d}");
+}
+
+#[test]
+#[ignore]
+fn bench_qwen4_1layer_hybrid_experts() {
+    use std::time::Instant;
+    let (experts, inter, hidden) = (256usize, 512usize, 2048usize);
+    let base = "layers.0.mlp.experts";
+    let d = temp_dir("bench-hybrid");
+    let owned = make_expert_tensors(base, experts, inter, hidden, 12345);
+    let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d.0, &refs);
+    drop(refs);
+    drop(owned);
+    let set = super::SafetensorsSet::open(&d.0).unwrap();
+
+    let median = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    // Warmup
+    let _ = super::load_experts_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).unwrap();
+
+    let iters = 5;
+    let (mut all_ms, mut gu_ms, mut down_ms) = (Vec::with_capacity(iters), Vec::with_capacity(iters), Vec::with_capacity(iters));
+    let (mut all_bytes, mut gu_bytes, mut down_bytes) = (0usize, 0usize, 0usize);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let p = super::load_experts_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).unwrap();
+        all_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        all_bytes = p.gq.capacity() + p.ga.capacity() + p.gs.capacity() * 4 + p.dq.capacity() + p.da.capacity() + p.ds.capacity() * 4;
+        std::hint::black_box(p);
+
+        let t0 = Instant::now();
+        let p = super::load_expert_gate_up_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).unwrap();
+        gu_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        gu_bytes = p.q.capacity() + p.a.capacity() + p.s.capacity() * 4;
+        std::hint::black_box(p);
+
+        let t0 = Instant::now();
+        let p = super::load_expert_down_planes(&set, None, &std::sync::Mutex::new(std::collections::BTreeSet::new()), base, experts, inter, hidden, 4).unwrap();
+        down_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        down_bytes = p.q.capacity() + p.a.capacity() + p.s.capacity() * 4;
+        std::hint::black_box(p);
+    }
+
+    let a_med = median(all_ms.clone());
+    let g_med = median(gu_ms.clone());
+    let d_med = median(down_ms.clone());
+    eprintln!("=== Qwen4-35B-A3B 1-layer hybrid partial-load benchmark (256 experts, inter=512, hidden=2048, 4 threads) ===");
+    eprintln!("All 3 projections : {a_med:.2} ms (host {:.2} MiB, runs: {all_ms:.1?})", all_bytes as f64 / (1024.0 * 1024.0));
+    eprintln!("gate_up only      : {g_med:.2} ms (host {:.2} MiB, speedup: {:.2}x, runs: {gu_ms:.1?})", gu_bytes as f64 / (1024.0 * 1024.0), a_med / g_med);
+    eprintln!("down only         : {d_med:.2} ms (host {:.2} MiB, speedup: {:.2}x, runs: {down_ms:.1?})", down_bytes as f64 / (1024.0 * 1024.0), a_med / d_med);
+}
+
+#[test]
 #[ignore]
 fn bench_qwen4_1layer_experts() {
     use std::time::Instant;

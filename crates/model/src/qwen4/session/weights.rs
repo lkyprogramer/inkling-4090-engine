@@ -403,13 +403,19 @@ impl Load<'_> {
             None => None,
             Some((dt, ty)) => Some(GemvMatrix::upload(self.ctx, *ty, hidden as u32, inter as u32, experts as u32, &g.read_tensor(dt)?, &[], None)?),
         };
-        let (gate_up, down) = match (gate_up, down) {
-            (Some(gu), Some(d)) => (gu, d),
-            (gu, d) => {
-                let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
-                let p = load_experts_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads)?;
-                let nv = |rows: usize, cols: usize, q: &[u8], a: &[u8], s: &[f32]| GemvMatrix::upload(self.ctx, GemvType::Nvfp4, rows as u32, cols as u32, experts as u32, q, a, Some(s));
-                (gu.map_or_else(|| nv(2 * inter, hidden, &p.gq, &p.ga, &p.gs), Ok)?, d.map_or_else(|| nv(hidden, inter, &p.dq, &p.da, &p.ds), Ok)?)
+        let threads = || std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let gate_up = match gate_up {
+            Some(gu) => gu,
+            None => {
+                let p = load_expert_gate_up_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads())?;
+                GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &p.q, &p.a, Some(&p.s))?
+            }
+        };
+        let down = match down {
+            Some(d) => d,
+            None => {
+                let p = load_expert_down_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads())?;
+                GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &p.q, &p.a, Some(&p.s))?
             }
         };
         self.bytes += gate_up.bytes() + down.bytes();
@@ -465,6 +471,12 @@ pub(super) fn expert_table(g: &Gguf, layers: usize, experts: usize, inter: usize
     Ok(out)
 }
 
+pub(super) struct ExpertPartPlanes {
+    pub(super) q: Vec<u8>,
+    pub(super) a: Vec<u8>,
+    pub(super) s: Vec<f32>,
+}
+
 pub(super) struct ExpertPlanes {
     pub(super) gq: Vec<u8>,
     pub(super) ga: Vec<u8>,
@@ -511,7 +523,69 @@ fn read_located_f32(set: &SafetensorsSet, overlay: Option<&SafetensorsSet>, over
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_experts_planes(
+fn load_expert_part_planes<F>(
+    overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    base: &str,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    per_expert_q: usize,
+    per_expert_a: usize,
+    threads: usize,
+    load_chunk: F,
+) -> Result<ExpertPartPlanes>
+where
+    F: Fn(usize, &mut [u8], &mut [u8], &mut [f32]) -> Result<Vec<String>> + Sync,
+{
+    if experts == 0 {
+        return Ok(ExpertPartPlanes { q: Vec::new(), a: Vec::new(), s: Vec::new() });
+    }
+    if !hidden.is_multiple_of(16) || !inter.is_multiple_of(16) {
+        return Err(bad(format!("experts {base}: inter {inter} and hidden {hidden} must be multiples of 16")));
+    }
+    let mut q = vec![0u8; experts * per_expert_q];
+    let mut a = vec![0u8; experts * per_expert_a];
+    let mut s = vec![0f32; experts];
+
+    let workers = threads.clamp(1, 16).min(experts);
+    let chunk = experts.div_ceil(workers);
+    let lost = || bad("experts load: a worker panicked".into());
+
+    let overlaid_chunks: Vec<Result<Vec<String>>> = if workers == 1 {
+        vec![load_chunk(0, &mut q, &mut a, &mut s)]
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut q_rest = q.as_mut_slice();
+            let mut a_rest = a.as_mut_slice();
+            let mut s_rest = s.as_mut_slice();
+            for e0 in (0..experts).step_by(chunk) {
+                let count = (experts - e0).min(chunk);
+                let (q_c, r) = q_rest.split_at_mut(count * per_expert_q);
+                q_rest = r;
+                let (a_c, r) = a_rest.split_at_mut(count * per_expert_a);
+                a_rest = r;
+                let (s_c, r) = s_rest.split_at_mut(count);
+                s_rest = r;
+                let load_chunk = &load_chunk;
+                handles.push(scope.spawn(move || load_chunk(e0, q_c, a_c, s_c)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
+        })
+    };
+
+    let mut all_overlaid = Vec::new();
+    for res in overlaid_chunks {
+        all_overlaid.extend(res?);
+    }
+    if !all_overlaid.is_empty() {
+        overlaid.lock().map_err(|_| bad("overlay lock".into()))?.extend(all_overlaid);
+    }
+    Ok(ExpertPartPlanes { q, a, s })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_expert_gate_up_planes(
     set: &SafetensorsSet,
     overlay: Option<&SafetensorsSet>,
     overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -520,34 +594,16 @@ pub(super) fn load_experts_planes(
     inter: usize,
     hidden: usize,
     threads: usize,
-) -> Result<ExpertPlanes> {
-    if experts == 0 {
-        return Ok(ExpertPlanes { gq: Vec::new(), ga: Vec::new(), gs: Vec::new(), dq: Vec::new(), da: Vec::new(), ds: Vec::new() });
-    }
-    if !hidden.is_multiple_of(16) || !inter.is_multiple_of(16) {
-        return Err(bad(format!("experts {base}: inter {inter} and hidden {hidden} must be multiples of 16")));
-    }
+) -> Result<ExpertPartPlanes> {
     let proj_q = inter * hidden / 2;
     let proj_a = inter * hidden / 16;
     let gu_q = 2 * proj_q;
     let gu_a = 2 * proj_a;
-    let mut gq = vec![0u8; experts * gu_q];
-    let mut ga = vec![0u8; experts * gu_a];
-    let mut gs = vec![0f32; experts];
-    let mut dq = vec![0u8; experts * proj_q];
-    let mut da = vec![0u8; experts * proj_a];
-    let mut ds = vec![0f32; experts];
-
-    let workers = threads.clamp(1, 16).min(experts);
-    let chunk = experts.div_ceil(workers);
-    let lost = || bad("experts load: a worker panicked".into());
-
-    let run_chunk = |e0: usize, gq_c: &mut [u8], ga_c: &mut [u8], gs_c: &mut [f32], dq_c: &mut [u8], da_c: &mut [u8], ds_c: &mut [f32]| -> Result<Vec<String>> {
+    load_expert_part_planes(overlaid, base, experts, inter, hidden, gu_q, gu_a, threads, |e0, gq_c, ga_c, gs_c| {
         let mut w_buf = Vec::with_capacity(proj_q);
         let mut s_buf = Vec::with_capacity(proj_a);
         let mut local_overlaid = Vec::new();
-        let count = gs_c.len();
-        for i in 0..count {
+        for (i, gs_out) in gs_c.iter_mut().enumerate() {
             let e = e0 + i;
             let b = format!("{base}.{e}");
 
@@ -569,57 +625,56 @@ pub(super) fn load_experts_planes(
             if g_s2.to_bits() != u_s2.to_bits() {
                 return Err(AstralError::Invalid(format!("stack nvfp4: mat_scale {g_s2} and {u_s2} differ")));
             }
-            gs_c[i] = g_s2;
+            *gs_out = g_s2;
+        }
+        Ok(local_overlaid)
+    })
+}
 
-            let dp = format!("{b}.down_proj");
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_expert_down_planes(
+    set: &SafetensorsSet,
+    overlay: Option<&SafetensorsSet>,
+    overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    base: &str,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    threads: usize,
+) -> Result<ExpertPartPlanes> {
+    let proj_q = inter * hidden / 2;
+    let proj_a = inter * hidden / 16;
+    load_expert_part_planes(overlaid, base, experts, inter, hidden, proj_q, proj_a, threads, |e0, dq_c, da_c, ds_c| {
+        let mut w_buf = Vec::with_capacity(proj_q);
+        let mut s_buf = Vec::with_capacity(proj_a);
+        let mut local_overlaid = Vec::new();
+        for (i, ds_out) in ds_c.iter_mut().enumerate() {
+            let e = e0 + i;
+            let dp = format!("{base}.{e}.down_proj");
             read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight"), &mut w_buf)?;
             read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale"), &mut s_buf)?;
             let d_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale_2"))?;
             modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, d_s2, hidden, inter, &mut dq_c[i * proj_q..(i + 1) * proj_q], &mut da_c[i * proj_a..(i + 1) * proj_a])?;
-            ds_c[i] = d_s2;
+            *ds_out = d_s2;
         }
         Ok(local_overlaid)
-    };
+    })
+}
 
-    let overlaid_chunks: Vec<Result<Vec<String>>> = if workers == 1 {
-        vec![run_chunk(0, &mut gq, &mut ga, &mut gs, &mut dq, &mut da, &mut ds)]
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            let mut gq_rest = gq.as_mut_slice();
-            let mut ga_rest = ga.as_mut_slice();
-            let mut gs_rest = gs.as_mut_slice();
-            let mut dq_rest = dq.as_mut_slice();
-            let mut da_rest = da.as_mut_slice();
-            let mut ds_rest = ds.as_mut_slice();
-            for e0 in (0..experts).step_by(chunk) {
-                let count = (experts - e0).min(chunk);
-                let (gq_c, r) = gq_rest.split_at_mut(count * gu_q);
-                gq_rest = r;
-                let (ga_c, r) = ga_rest.split_at_mut(count * gu_a);
-                ga_rest = r;
-                let (gs_c, r) = gs_rest.split_at_mut(count);
-                gs_rest = r;
-                let (dq_c, r) = dq_rest.split_at_mut(count * proj_q);
-                dq_rest = r;
-                let (da_c, r) = da_rest.split_at_mut(count * proj_a);
-                da_rest = r;
-                let (ds_c, r) = ds_rest.split_at_mut(count);
-                ds_rest = r;
-                handles.push(s.spawn(move || run_chunk(e0, gq_c, ga_c, gs_c, dq_c, da_c, ds_c)));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
-        })
-    };
-
-    let mut all_overlaid = Vec::new();
-    for res in overlaid_chunks {
-        all_overlaid.extend(res?);
-    }
-    if !all_overlaid.is_empty() {
-        overlaid.lock().map_err(|_| bad("overlay lock".into()))?.extend(all_overlaid);
-    }
-    Ok(ExpertPlanes { gq, ga, gs, dq, da, ds })
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_experts_planes(
+    set: &SafetensorsSet,
+    overlay: Option<&SafetensorsSet>,
+    overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    base: &str,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    threads: usize,
+) -> Result<ExpertPlanes> {
+    let gu = load_expert_gate_up_planes(set, overlay, overlaid, base, experts, inter, hidden, threads)?;
+    let d = load_expert_down_planes(set, overlay, overlaid, base, experts, inter, hidden, threads)?;
+    Ok(ExpertPlanes { gq: gu.q, ga: gu.a, gs: gu.s, dq: d.q, da: d.a, ds: d.s })
 }
 
 /// Q4-13M: the MTP block on the device: its layer (the BF16 experts quantised to NVFP4 on load, one factor per expert
