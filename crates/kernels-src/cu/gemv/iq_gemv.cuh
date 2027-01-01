@@ -216,6 +216,54 @@ GEMV_IQ_ENTRY(astral_gemv_iq3_s, 9)
 GEMV_IQ_ENTRY(astral_gemv_iq4_xs, 10)
 GEMV_IQ_ENTRY(astral_gemv_q4_k, 11)
 
+// Composable device helpers for grouped and sorted MoE GEMV kernels.
+__device__ __forceinline__ bool grouped_slot_mask(const int* __restrict__ ids, unsigned n_mats, unsigned slots, unsigned s, unsigned lane, unsigned& e, u64& m) {
+    const unsigned top = n_mats - 1u;
+    e = min((unsigned)ids[s], top);
+    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
+    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
+    m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
+    return (unsigned)(__ffsll((long long)m) - 1) == s;
+}
+template <int P>
+__device__ __forceinline__ unsigned pop_slot_batch(u64& m, unsigned (&sl)[P]) {
+    unsigned rc = 0u;
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; rc = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
+    }
+    return rc;
+}
+template <int P>
+__device__ __forceinline__ void reduce_store_slots(const float (&acc)[P], const unsigned (&sl)[P], unsigned rc, float* __restrict__ y,
+                                                   unsigned N, unsigned n, unsigned lane, const float* __restrict__ mat_scale, unsigned e) {
+#pragma unroll
+    for (int i = 0; i < P; ++i) if ((unsigned)i < rc) {
+        const float a = warp_sum(acc[i]);
+        if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
+    }
+}
+template <int R, int P>
+__device__ __forceinline__ void reduce_store_rows(const float (&acc)[R][P], const unsigned (&sl)[P], unsigned rc, float* __restrict__ y,
+                                                  unsigned N, unsigned n0, unsigned nr, unsigned lane, const float* __restrict__ mat_scale, unsigned e) {
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int i = 0; i < P; ++i) if ((unsigned)i < rc) {
+            const float a = warp_sum(acc[r][i]);
+            if (lane == 0 && (unsigned)r < nr) y[(u64)sl[i] * N + n0 + r] = mat_scale ? a * mat_scale[e] : a;
+        }
+}
+__device__ __forceinline__ bool sorted_slot_range(const int* __restrict__ start, unsigned e, unsigned slots, unsigned& b, unsigned& end) {
+    end = min((unsigned)start[e + 1], slots); b = min((unsigned)start[e], end);
+    return b < end;
+}
+__device__ __forceinline__ unsigned load_sorted_batch4(const int* __restrict__ order, unsigned i0, unsigned end, unsigned slots, unsigned (&sl)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sl[i] = min((unsigned)order[min(i0 + (unsigned)i, end - 1u)], slots - 1u);
+    return min(4u, end - i0);
+}
+
 // Q4-17Q H2b step 1: gemv_iq's arithmetic for r <= 4 slots (sl) of expert e that share each block decode: per slot the
 // same lane split, order and reduction, so each output is astral_gemv_iq*'s bit for bit (C0 against H2a).
 template <int F>
@@ -243,14 +291,7 @@ __device__ __forceinline__ void iq_slots4(const u8* __restrict__ row, const floa
             }
         }
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if ((unsigned)i < r) {
-            float a = acc[i];
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
-        }
-    }
+    reduce_store_slots<4>(acc, sl, r, y, N, n, lane, mat_scale, e);
 }
 
 // astral_gemv_nvfp4_grouped / _sorted for the IQ types (same parameters, aux unused).
@@ -263,18 +304,13 @@ __device__ __forceinline__ void iq_slots4(const u8* __restrict__ row, const floa
         const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;                                          \
         const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;                                                  \
         if (n >= N) return;                                                                                        \
-        const unsigned s = blockIdx.y, top = n_mats - 1u;                                                          \
-        const unsigned e = min((unsigned)ids[s], top);                                                             \
-        const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;                                      \
-        const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;                          \
-        u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);            \
-        if ((unsigned)(__ffsll((long long)m) - 1) != s) return;                                                    \
+        unsigned e;                                                                                                \
+        u64 m;                                                                                                     \
+        if (!grouped_slot_mask(ids, n_mats, slots, blockIdx.y, lane, e, m)) return;                                \
         const u8* row = qs + e * mat_qs + (u64)n * (K >> 8) * IqBlock<F>::B;                                       \
         while (m) {                                                                                                \
-            unsigned sl[4], r = 0u;                                                                                \
-            _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                        \
-                if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; r = (unsigned)i + 1u; } else { sl[i] = sl[0]; } \
-            }                                                                                                      \
+            unsigned sl[4];                                                                                        \
+            const unsigned r = pop_slot_batch<4>(m, sl);                                                           \
             iq_slots4<F>(row, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);                                 \
         }                                                                                                          \
     }                                                                                                              \
@@ -287,13 +323,12 @@ __device__ __forceinline__ void iq_slots4(const u8* __restrict__ row, const floa
         const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;                                                  \
         if (n >= N) return;                                                                                        \
         const unsigned e = blockIdx.y;                                                                             \
-        const unsigned end = min((unsigned)start[e + 1], slots), b = min((unsigned)start[e], end);                 \
-        if (b == end) return;                                                                                      \
+        unsigned b, end;                                                                                           \
+        if (!sorted_slot_range(start, e, slots, b, end)) return;                                                   \
         const u8* row = qs + e * mat_qs + (u64)n * (K >> 8) * IqBlock<F>::B;                                       \
         for (unsigned i0 = b; i0 < end; i0 += 4u) {                                                                \
-            const unsigned r = min(4u, end - i0);                                                                  \
             unsigned sl[4];                                                                                        \
-            _Pragma("unroll") for (int i = 0; i < 4; ++i) sl[i] = min((unsigned)order[min(i0 + (unsigned)i, end - 1u)], slots - 1u); \
+            const unsigned r = load_sorted_batch4(order, i0, end, slots, sl);                                      \
             iq_slots4<F>(row, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);                                 \
         }                                                                                                          \
     }
@@ -319,22 +354,16 @@ __device__ __forceinline__ void iq_grouped_mrx(const u8* __restrict__ qs, const 
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned n0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
     if (n0 >= N) return;
-    const unsigned s = blockIdx.y, top = n_mats - 1u;
-    const unsigned e = min((unsigned)ids[s], top);
-    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
-    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
-    u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
-    if ((unsigned)(__ffsll((long long)m) - 1) != s) return;
+    unsigned e;
+    u64 m;
+    if (!grouped_slot_mask(ids, n_mats, slots, blockIdx.y, lane, e, m)) return;
     const unsigned bpr = K >> 8;
     const u64 rb = (u64)bpr * IqBlock<F>::B;
     const u8* row = qs + e * mat_qs + (u64)n0 * rb;
     const unsigned nr = min((unsigned)R, N - n0);
     while (m) {
-        unsigned sl[P], rc = 0u;
-#pragma unroll
-        for (int i = 0; i < P; ++i) {
-            if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; rc = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
-        }
+        unsigned sl[P];
+        const unsigned rc = pop_slot_batch<P>(m, sl);
         float acc[R][P];
 #pragma unroll
         for (int r = 0; r < R; ++r)
@@ -367,16 +396,7 @@ __device__ __forceinline__ void iq_grouped_mrx(const u8* __restrict__ qs, const 
                 }
             }
         }
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int i = 0; i < P; ++i) {
-                if ((unsigned)i < rc) {
-                    float a = acc[r][i];
-                    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-                    if (lane == 0 && (unsigned)r < nr) y[(u64)sl[i] * N + n0 + r] = mat_scale ? a * mat_scale[e] : a;
-                }
-            }
+        reduce_store_rows<R, P>(acc, sl, rc, y, N, n0, nr, lane, mat_scale, e);
     }
 }
 
@@ -467,12 +487,9 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned n0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
     if (n0 >= N) return;
-    const unsigned s = blockIdx.y, top = n_mats - 1u;
-    const unsigned e = min((unsigned)ids[s], top);
-    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
-    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
-    u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
-    if ((unsigned)(__ffsll((long long)m) - 1) != s) return;
+    unsigned e;
+    u64 m;
+    if (!grouped_slot_mask(ids, n_mats, slots, blockIdx.y, lane, e, m)) return;
     const unsigned bpr = K >> 8, kb = K >> 5;
     const u64 rb = (u64)bpr * IqBlock<F>::B;
     const u8* row = qs + e * mat_qs + (u64)n0 * rb;
@@ -534,16 +551,7 @@ __device__ __forceinline__ void iq_grouped_dq(const u8* __restrict__ qs, const s
                 }
             }
         }
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int i = 0; i < P; ++i) {
-                if ((unsigned)i < rc) {
-                    float a = acc[r][i];
-                    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-                    if (lane == 0 && (unsigned)r < nr) y[(u64)sl[i] * N + n0 + r] = mat_scale ? a * mat_scale[e] : a;
-                }
-            }
+        reduce_store_rows<R, P>(acc, sl, rc, y, N, n0, nr, lane, mat_scale, e);
     }
 }
 
@@ -728,14 +736,7 @@ __device__ __forceinline__ void nvfp4_slots4(const u8* __restrict__ wq, const u8
             }
         }
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if ((unsigned)i < r) {
-            float a = acc[i];
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) y[(u64)sl[i] * N + n] = mat_scale ? a * mat_scale[e] : a;
-        }
-    }
+    reduce_store_slots<4>(acc, sl, r, y, N, n, lane, mat_scale, e);
 }
 
 // Q4-14b: astral_gemv_nvfp4 over routed slots (ids) for launches of at most 64 slots (a verify). The slots that chose
@@ -748,20 +749,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_grouped(
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
     if (n >= N) return;
-    const unsigned s = blockIdx.y, top = n_mats - 1u;
-    const unsigned e = min((unsigned)ids[s], top);
-    const bool in_a = lane < slots && min((unsigned)ids[lane], top) == e;
-    const bool in_b = lane + 32u < slots && min((unsigned)ids[lane + 32u], top) == e;
-    u64 m = (u64)__ballot_sync(0xffffffffu, in_a) | ((u64)__ballot_sync(0xffffffffu, in_b) << 32);
-    if ((unsigned)(__ffsll((long long)m) - 1) != s) return;  // not the first slot of e
+    unsigned e;
+    u64 m;
+    if (!grouped_slot_mask(ids, n_mats, slots, blockIdx.y, lane, e, m)) return;  // not the first slot of e
     const u8* wq = qs + e * mat_qs + (u64)n * (K >> 1);
     const u8* wd = aux + e * mat_aux + (u64)n * (K >> 4);
     while (m) {
-        unsigned sl[4], r = 0u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (m) { sl[i] = (unsigned)(__ffsll((long long)m) - 1); m &= m - 1ull; r = (unsigned)i + 1u; } else { sl[i] = sl[0]; }
-        }
+        unsigned sl[4];
+        const unsigned r = pop_slot_batch<4>(m, sl);
         nvfp4_slots4(wq, wd, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);
     }
 }
@@ -799,15 +794,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) astral_gemv_nvfp4_sorted(
     const unsigned n = blockIdx.x * (blockDim.x >> 5) + warp;
     if (n >= N) return;
     const unsigned e = blockIdx.y;
-    const unsigned end = min((unsigned)start[e + 1], slots), b = min((unsigned)start[e], end);
-    if (b == end) return;
+    unsigned b, end;
+    if (!sorted_slot_range(start, e, slots, b, end)) return;
     const u8* wq = qs + e * mat_qs + (u64)n * (K >> 1);
     const u8* wd = aux + e * mat_aux + (u64)n * (K >> 4);
     for (unsigned i0 = b; i0 < end; i0 += 4u) {
-        const unsigned r = min(4u, end - i0);
         unsigned sl[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) sl[i] = min((unsigned)order[min(i0 + (unsigned)i, end - 1u)], slots - 1u);
+        const unsigned r = load_sorted_batch4(order, i0, end, slots, sl);
         nvfp4_slots4(wq, wd, x, y, N, K, x_stride, sl, r, n, lane, mat_scale, e);
     }
 }
