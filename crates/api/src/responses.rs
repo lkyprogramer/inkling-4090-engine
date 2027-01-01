@@ -650,6 +650,17 @@ impl Output<'_> {
         }
     }
 
+    /// Sends a comment keepalive (streaming); a failed write marks the client gone.
+    fn keepalive(&mut self) {
+        if !self.streaming || self.gone {
+            return;
+        }
+        self.last = Instant::now();
+        if self.stream.keepalive().is_err() {
+            self.gone = true;
+        }
+    }
+
     /// Announces an item; every earlier item is done by then, so its place in the output is the next one.
     fn open_item(&mut self, item: Value) -> usize {
         let index = self.items.len();
@@ -926,8 +937,7 @@ fn run(
             checked = Instant::now();
         }
         if out.streaming && out.last.elapsed() >= app.keepalive {
-            let o = out.object("in_progress");
-            out.emit("response.in_progress", json!({ "response": o }));
+            out.keepalive();
             if out.gone {
                 return Ok(crate::RequestOutcome::disconnected(true, Some(id.to_string())));
             }
@@ -1744,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_responses_stream_emits_in_progress_keepalive() {
+    fn stalled_responses_stream_emits_comment_keepalive() {
         let c = toy().c;
         let (mut a, jobs) = app(None);
         a.keepalive = Duration::from_millis(30);
@@ -1767,9 +1777,10 @@ mod tests {
         client.read_to_string(&mut wire).unwrap();
         handler.join().unwrap().unwrap();
         let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(body.contains(": keepalive\n\n"), "expected SSE comment keepalive: {body}");
         let evs = events(body);
         let in_progress = evs.iter().filter(|e| e["type"] == "response.in_progress").count();
-        assert!(in_progress >= 2, "expected initial + keepalive response.in_progress events: {evs:?}");
+        assert_eq!(in_progress, 1, "expected only initial response.in_progress event: {evs:?}");
         assert_eq!(deltas(&evs, "response.output_text.delta"), "ok");
         assert_eq!(evs.last().unwrap()["type"], "response.completed");
     }

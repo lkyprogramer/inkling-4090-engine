@@ -91,7 +91,7 @@ While a streaming request waits for its first token or next token (for example d
 
 - `/v1/completions`: SSE comment frames (`: keepalive\n\n`)
 - `/v1/chat/completions`: empty-delta `chat.completion.chunk` events (`choices[0].delta = {}`, `finish_reason = null`)
-- `/v1/responses`: `response.in_progress` events
+- `/v1/responses`: SSE comment frames (`: keepalive\n\n`)
 
 ### Errors
 
