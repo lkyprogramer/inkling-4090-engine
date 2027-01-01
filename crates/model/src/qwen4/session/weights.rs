@@ -369,7 +369,7 @@ impl Load<'_> {
         let p = load_experts_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads)?;
         let gate_up = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, 2 * inter as u32, hidden as u32, experts as u32, &p.gq, &p.ga, Some(&p.gs))?;
         let down = GemvMatrix::upload(self.ctx, GemvType::Nvfp4, hidden as u32, inter as u32, experts as u32, &p.dq, &p.da, Some(&p.ds))?;
-        self.bytes += gate_up.bytes() + down.bytes() + 8 * experts;
+        self.bytes += gate_up.bytes() + down.bytes();
         Ok((gate_up, down))
     }
 
@@ -407,7 +407,7 @@ impl Load<'_> {
             (Some(gu), Some(d)) => (gu, d),
             (gu, d) => {
                 let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
-                let p = load_experts_planes(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads)?;
+                let p = load_experts_planes_parts(self.set, self.overlay, &self.overlaid, base, experts, inter, hidden, threads, gu.is_none(), d.is_none())?;
                 let nv = |rows: usize, cols: usize, q: &[u8], a: &[u8], s: &[f32]| GemvMatrix::upload(self.ctx, GemvType::Nvfp4, rows as u32, cols as u32, experts as u32, q, a, Some(s));
                 (gu.map_or_else(|| nv(2 * inter, hidden, &p.gq, &p.ga, &p.gs), Ok)?, d.map_or_else(|| nv(hidden, inter, &p.dq, &p.da, &p.ds), Ok)?)
             }
@@ -521,7 +521,23 @@ pub(super) fn load_experts_planes(
     hidden: usize,
     threads: usize,
 ) -> Result<ExpertPlanes> {
-    if experts == 0 {
+    load_experts_planes_parts(set, overlay, overlaid, base, experts, inter, hidden, threads, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_experts_planes_parts(
+    set: &SafetensorsSet,
+    overlay: Option<&SafetensorsSet>,
+    overlaid: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    base: &str,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    threads: usize,
+    load_gate_up: bool,
+    load_down: bool,
+) -> Result<ExpertPlanes> {
+    if experts == 0 || (!load_gate_up && !load_down) {
         return Ok(ExpertPlanes { gq: Vec::new(), ga: Vec::new(), gs: Vec::new(), dq: Vec::new(), da: Vec::new(), ds: Vec::new() });
     }
     if !hidden.is_multiple_of(16) || !inter.is_multiple_of(16) {
@@ -531,58 +547,57 @@ pub(super) fn load_experts_planes(
     let proj_a = inter * hidden / 16;
     let gu_q = 2 * proj_q;
     let gu_a = 2 * proj_a;
-    let mut gq = vec![0u8; experts * gu_q];
-    let mut ga = vec![0u8; experts * gu_a];
-    let mut gs = vec![0f32; experts];
-    let mut dq = vec![0u8; experts * proj_q];
-    let mut da = vec![0u8; experts * proj_a];
-    let mut ds = vec![0f32; experts];
+    let (mut gq, mut ga, mut gs) = if load_gate_up { (vec![0u8; experts * gu_q], vec![0u8; experts * gu_a], vec![0f32; experts]) } else { (Vec::new(), Vec::new(), Vec::new()) };
+    let (mut dq, mut da, mut ds) = if load_down { (vec![0u8; experts * proj_q], vec![0u8; experts * proj_a], vec![0f32; experts]) } else { (Vec::new(), Vec::new(), Vec::new()) };
 
     let workers = threads.clamp(1, 16).min(experts);
     let chunk = experts.div_ceil(workers);
     let lost = || bad("experts load: a worker panicked".into());
 
-    let run_chunk = |e0: usize, gq_c: &mut [u8], ga_c: &mut [u8], gs_c: &mut [f32], dq_c: &mut [u8], da_c: &mut [u8], ds_c: &mut [f32]| -> Result<Vec<String>> {
+    let run_chunk = |e0: usize, count: usize, gq_c: &mut [u8], ga_c: &mut [u8], gs_c: &mut [f32], dq_c: &mut [u8], da_c: &mut [u8], ds_c: &mut [f32]| -> Result<Vec<String>> {
         let mut w_buf = Vec::with_capacity(proj_q);
         let mut s_buf = Vec::with_capacity(proj_a);
         let mut local_overlaid = Vec::new();
-        let count = gs_c.len();
         for i in 0..count {
             let e = e0 + i;
             let b = format!("{base}.{e}");
 
-            let (gate_q, up_q) = gq_c[i * gu_q..(i + 1) * gu_q].split_at_mut(proj_q);
-            let (gate_a, up_a) = ga_c[i * gu_a..(i + 1) * gu_a].split_at_mut(proj_a);
+            if load_gate_up {
+                let (gate_q, up_q) = gq_c[i * gu_q..(i + 1) * gu_q].split_at_mut(proj_q);
+                let (gate_a, up_a) = ga_c[i * gu_a..(i + 1) * gu_a].split_at_mut(proj_a);
 
-            let gp = format!("{b}.gate_proj");
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight"), &mut w_buf)?;
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale"), &mut s_buf)?;
-            let g_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale_2"))?;
-            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, g_s2, inter, hidden, gate_q, gate_a)?;
+                let gp = format!("{b}.gate_proj");
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight"), &mut w_buf)?;
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale"), &mut s_buf)?;
+                let g_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{gp}.weight_scale_2"))?;
+                modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, g_s2, inter, hidden, gate_q, gate_a)?;
 
-            let up = format!("{b}.up_proj");
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight"), &mut w_buf)?;
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale"), &mut s_buf)?;
-            let u_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale_2"))?;
-            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, u_s2, inter, hidden, up_q, up_a)?;
+                let up = format!("{b}.up_proj");
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight"), &mut w_buf)?;
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale"), &mut s_buf)?;
+                let u_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{up}.weight_scale_2"))?;
+                modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, u_s2, inter, hidden, up_q, up_a)?;
 
-            if g_s2.to_bits() != u_s2.to_bits() {
-                return Err(AstralError::Invalid(format!("stack nvfp4: mat_scale {g_s2} and {u_s2} differ")));
+                if g_s2.to_bits() != u_s2.to_bits() {
+                    return Err(AstralError::Invalid(format!("stack nvfp4: mat_scale {g_s2} and {u_s2} differ")));
+                }
+                gs_c[i] = g_s2;
             }
-            gs_c[i] = g_s2;
 
-            let dp = format!("{b}.down_proj");
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight"), &mut w_buf)?;
-            read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale"), &mut s_buf)?;
-            let d_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale_2"))?;
-            modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, d_s2, hidden, inter, &mut dq_c[i * proj_q..(i + 1) * proj_q], &mut da_c[i * proj_a..(i + 1) * proj_a])?;
-            ds_c[i] = d_s2;
+            if load_down {
+                let dp = format!("{b}.down_proj");
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight"), &mut w_buf)?;
+                read_located_into(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale"), &mut s_buf)?;
+                let d_s2 = read_located_f32(set, overlay, &mut local_overlaid, &format!("{dp}.weight_scale_2"))?;
+                modelopt_nvfp4_to_planes_into(&w_buf, &s_buf, d_s2, hidden, inter, &mut dq_c[i * proj_q..(i + 1) * proj_q], &mut da_c[i * proj_a..(i + 1) * proj_a])?;
+                ds_c[i] = d_s2;
+            }
         }
         Ok(local_overlaid)
     };
 
     let overlaid_chunks: Vec<Result<Vec<String>>> = if workers == 1 {
-        vec![run_chunk(0, &mut gq, &mut ga, &mut gs, &mut dq, &mut da, &mut ds)]
+        vec![run_chunk(0, experts, &mut gq, &mut ga, &mut gs, &mut dq, &mut da, &mut ds)]
     } else {
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
@@ -594,19 +609,29 @@ pub(super) fn load_experts_planes(
             let mut ds_rest = ds.as_mut_slice();
             for e0 in (0..experts).step_by(chunk) {
                 let count = (experts - e0).min(chunk);
-                let (gq_c, r) = gq_rest.split_at_mut(count * gu_q);
-                gq_rest = r;
-                let (ga_c, r) = ga_rest.split_at_mut(count * gu_a);
-                ga_rest = r;
-                let (gs_c, r) = gs_rest.split_at_mut(count);
-                gs_rest = r;
-                let (dq_c, r) = dq_rest.split_at_mut(count * proj_q);
-                dq_rest = r;
-                let (da_c, r) = da_rest.split_at_mut(count * proj_a);
-                da_rest = r;
-                let (ds_c, r) = ds_rest.split_at_mut(count);
-                ds_rest = r;
-                handles.push(s.spawn(move || run_chunk(e0, gq_c, ga_c, gs_c, dq_c, da_c, ds_c)));
+                let (gq_c, ga_c, gs_c) = if load_gate_up {
+                    let (gq_c, r) = gq_rest.split_at_mut(count * gu_q);
+                    gq_rest = r;
+                    let (ga_c, r) = ga_rest.split_at_mut(count * gu_a);
+                    ga_rest = r;
+                    let (gs_c, r) = gs_rest.split_at_mut(count);
+                    gs_rest = r;
+                    (gq_c, ga_c, gs_c)
+                } else {
+                    (&mut [][..], &mut [][..], &mut [][..])
+                };
+                let (dq_c, da_c, ds_c) = if load_down {
+                    let (dq_c, r) = dq_rest.split_at_mut(count * proj_q);
+                    dq_rest = r;
+                    let (da_c, r) = da_rest.split_at_mut(count * proj_a);
+                    da_rest = r;
+                    let (ds_c, r) = ds_rest.split_at_mut(count);
+                    ds_rest = r;
+                    (dq_c, da_c, ds_c)
+                } else {
+                    (&mut [][..], &mut [][..], &mut [][..])
+                };
+                handles.push(s.spawn(move || run_chunk(e0, count, gq_c, ga_c, gs_c, dq_c, da_c, ds_c)));
             }
             handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
         })
@@ -676,7 +701,7 @@ impl MtpWeights {
         let (dq, da, ds) = quant(&format!("{m}.experts.down_proj"), h, inter)?;
         let gate_up = GemvMatrix::upload(l.ctx, GemvType::Nvfp4, 2 * inter as u32, h as u32, ne as u32, &gq, &ga, Some(&gs))?;
         let down = GemvMatrix::upload(l.ctx, GemvType::Nvfp4, h as u32, inter as u32, ne as u32, &dq, &da, Some(&ds))?;
-        l.bytes += gate_up.bytes() + down.bytes() + 8 * ne;
+        l.bytes += gate_up.bytes() + down.bytes();
         let moe = Moe {
             router: l.mat(&[format!("{m}.gate.weight")])?,
             gate_up,
