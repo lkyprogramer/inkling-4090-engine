@@ -116,6 +116,20 @@ pub fn preflight_head(dir: &Path, draft: Option<&Path>) -> Result<()> {
     check_head_selection(head, ids.as_deref(), vocab, spec.as_ref())
 }
 
+/// Validate `ASTRAL_Q4_EXPERTS_GGUF` headers, `Q4_K` policy flags, and hybrid fallback alignment on CPU before starting the GPU engine.
+pub fn preflight_experts(dir: &Path) -> Result<()> {
+    let Some(path) = astral_core::settings::var_os("ASTRAL_Q4_EXPERTS_GGUF") else {
+        return Ok(());
+    };
+    let s = Qwen4Spec::from_file(dir.join("config.json"))?;
+    let g = Gguf::open(path)?;
+    let validated = validate_experts_gguf(&g, &s, astral_kernels::ops::IqS8Policy::from_settings())?;
+    if validated.summary.has_base_fallback() {
+        check_nvfp4_alignment(&s)?;
+    }
+    Ok(())
+}
+
 fn check_head_selection(head: HeadKind, ids: Option<&[u32]>, vocab: usize, draft: Option<&DraftSpec>) -> Result<()> {
     let low = astral_core::settings::var("ASTRAL_Q4_DENSE_LOW").unwrap_or_default();
     let packed = astral_core::settings::var("ASTRAL_Q4_DENSE_Q6").as_deref() == Ok("1") && low.split(',').any(|g| g == "lm_head");
@@ -381,7 +395,7 @@ impl Load<'_> {
         let g = self.experts_gguf.as_ref().ok_or_else(|| bad("no experts GGUF".into()))?;
         let q4k = [src.gate_up.as_ref().map(|x| x.2), src.down.as_ref().map(|x| x.1)].contains(&Some(GemvType::Q4K));
         if q4k && !astral_kernels::ops::IqS8Policy::from_settings().eligible(GemvType::Q4K, 64, 256) {
-            return Err(bad("Q4_K experts need ASTRAL_Q4_IQ_S8=1, ASTRAL_Q4_IQ_T128=1 and ASTRAL_Q4_IQ_RAW=1".into()));
+            return Err(bad(Q4K_POLICY_ERR.into()));
         }
         let gate_up = match &src.gate_up {
             None => None,
@@ -421,11 +435,91 @@ impl Load<'_> {
 /// from the NVFP4 checkpoint. A tensor that is neither in the file nor listed is an error, and so is a listed one that is there.
 pub(super) const BASE_EXPERTS: &str = "astral.qwen4.base_experts";
 
+pub(super) const Q4K_POLICY_ERR: &str = "Q4_K experts need ASTRAL_Q4_IQ_S8=1, ASTRAL_Q4_IQ_T128=1 and ASTRAL_Q4_IQ_RAW=1";
+
 /// Where one trunk layer's routed experts come from: `None` is the checkpoint.
 pub(super) struct LayerExperts {
     /// Gate, up and their common type.
     pub(super) gate_up: Option<(astral_loader::TensorInfo, astral_loader::TensorInfo, GemvType)>,
     pub(super) down: Option<(astral_loader::TensorInfo, GemvType)>,
+}
+
+/// Verified header summary for an `ASTRAL_Q4_EXPERTS_GGUF` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExpertsGgufSummary {
+    pub(super) layers: usize,
+    pub(super) gguf_tensors: usize,
+    pub(super) base_fallback_tensors: usize,
+    pub(super) base_fallback_layers: usize,
+    pub(super) tensor_types: std::collections::BTreeMap<String, usize>,
+    pub(super) has_q4k: bool,
+}
+
+impl ExpertsGgufSummary {
+    pub(super) fn has_base_fallback(&self) -> bool {
+        self.base_fallback_tensors > 0
+    }
+}
+
+pub(super) struct ValidatedExpertsGguf {
+    pub(super) table: Vec<LayerExperts>,
+    pub(super) summary: ExpertsGgufSummary,
+}
+
+pub(super) fn check_nvfp4_alignment(s: &Qwen4Spec) -> Result<()> {
+    // GemvMatrix::upload consumes gate/up with k=hidden and down with k=inter.
+    if !s.hidden.is_multiple_of(64) || !s.moe.inter.is_multiple_of(64) {
+        return Err(bad("NVFP4 expert hidden and intermediate sizes must be multiples of 64".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn summarize_experts_gguf(table: &[LayerExperts]) -> ExpertsGgufSummary {
+    let mut gguf_tensors = 0usize;
+    let mut base_fallback_tensors = 0usize;
+    let mut base_fallback_layers = 0usize;
+    let mut tensor_types = std::collections::BTreeMap::<String, usize>::new();
+    let mut has_q4k = false;
+    for layer in table {
+        let mut layer_fallback = false;
+        match &layer.gate_up {
+            Some((_, _, ty)) => {
+                gguf_tensors += 2;
+                *tensor_types.entry(format!("{ty:?}")).or_default() += 2;
+                has_q4k |= *ty == GemvType::Q4K;
+            }
+            None => {
+                base_fallback_tensors += 2;
+                layer_fallback = true;
+            }
+        }
+        match &layer.down {
+            Some((_, ty)) => {
+                gguf_tensors += 1;
+                *tensor_types.entry(format!("{ty:?}")).or_default() += 1;
+                has_q4k |= *ty == GemvType::Q4K;
+            }
+            None => {
+                base_fallback_tensors += 1;
+                layer_fallback = true;
+            }
+        }
+        if layer_fallback {
+            base_fallback_layers += 1;
+        }
+    }
+    ExpertsGgufSummary { layers: table.len(), gguf_tensors, base_fallback_tensors, base_fallback_layers, tensor_types, has_q4k }
+}
+
+/// Shared CPU header validator for `ASTRAL_Q4_EXPERTS_GGUF`: parses the expert table,
+/// summarizes `astral.qwen4.base_experts` fallback coverage, and enforces `Q4_K` policy flags.
+pub(super) fn validate_experts_gguf(g: &Gguf, s: &Qwen4Spec, policy: astral_kernels::ops::IqS8Policy) -> Result<ValidatedExpertsGguf> {
+    let table = expert_table(g, s.n_layers() as usize, s.moe.experts as usize, s.moe.inter as usize, s.hidden as usize)?;
+    let summary = summarize_experts_gguf(&table);
+    if summary.has_q4k && !policy.eligible(GemvType::Q4K, 64, 256) {
+        return Err(bad(Q4K_POLICY_ERR.into()));
+    }
+    Ok(ValidatedExpertsGguf { table, summary })
 }
 
 /// The experts of every trunk layer, from the tensor headers only (the offline plane report and the device upload read the same table).
@@ -949,11 +1043,16 @@ impl Weights {
         if astral_core::settings::var("ASTRAL_Q4_HC_Q8").as_deref() == Ok("1") && astral_core::settings::var("ASTRAL_Q4_PF_F16S").as_deref() == Ok("1") {
             return Err(bad("ASTRAL_Q4_HC_Q8=1 requires ASTRAL_Q4_PF_F16S=0".into()));
         }
-        let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
         // Q4-17Q H-S (default unset): ASTRAL_Q4_EXPERTS_GGUF=<file> loads the routed experts of every trunk layer from
         // that GGUF's IQ blocks instead of the NVFP4 checkpoint (a numeric change, gated by H0), but for the tensors its
         // metadata leaves to the checkpoint (BASE_EXPERTS); the MTP block's experts stay as they are.
+        // Validate headers, Q4_K policy flags, and checkpoint fallback alignment on CPU before reserving the VMM arena.
         let experts_gguf = astral_core::settings::var_os("ASTRAL_Q4_EXPERTS_GGUF").map(Gguf::open).transpose()?;
+        let expert_src = experts_gguf.as_ref().map(|g| validate_experts_gguf(g, &s, astral_kernels::ops::IqS8Policy::from_settings())).transpose()?;
+        if expert_src.as_ref().is_none_or(|v| v.summary.has_base_fallback()) {
+            check_nvfp4_alignment(&s)?;
+        }
+        let scope = if arena { Some(ctx.bump_scope(ctx.mem_info()?.1)?) } else { None };
         // C1 (default 0): ASTRAL_Q4_HC_Q8=1 loads the trunk's HC down / inject stacks (and the final mixer's) in Q8_0.
         let hc_q8 = match astral_core::settings::var("ASTRAL_Q4_HC_Q8").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => false,
@@ -967,7 +1066,6 @@ impl Weights {
         let mut l =
             Load { set: &set, ctx, bytes: 0, dense_q8, dense_keep, dense_low, dense_low_max, dense_q6, q6_max: 0, experts_gguf, hc_q8, overlay: overlay.as_ref(), overlaid: Default::default() };
         let mut expert_types = std::collections::BTreeMap::<String, usize>::new();
-        let expert_src = l.experts_gguf.as_ref().map(|g| expert_table(g, s.n_layers() as usize, s.moe.experts as usize, s.moe.inter as usize, h)).transpose()?;
         let hc = |l: &mut Load, base: &str, inject: bool| -> Result<Hc> {
             let mut dz = vec![format!("{base}.input_mix_weight_down.weight")];
             if inject {
@@ -1062,7 +1160,7 @@ impl Weights {
             let m = format!("{b}.mlp");
             let base = format!("{m}.experts");
             let (gate_up, down) = match &expert_src {
-                Some(t) => l.experts_iq(&t[li], &base, s.moe.experts as usize, s.moe.inter as usize, h)?,
+                Some(v) => l.experts_iq(&v.table[li], &base, s.moe.experts as usize, s.moe.inter as usize, h)?,
                 None => l.experts(&base, s.moe.experts as usize, s.moe.inter as usize, h)?,
             };
             *expert_types.entry(format!("{:?}/{:?}", gate_up.ty, down.ty)).or_default() += 1;
@@ -1155,6 +1253,63 @@ mod expert_tests {
         assert!(err(&half, names(&["1.ffn_up"])).contains("differ"));
         let mixed = [all[0], (0, "up", Iq3Xxs), all[2], all[3], all[4], all[5]];
         assert!(err(&mixed, None).contains("differ"));
+    }
+
+    fn tiny_spec() -> Qwen4Spec {
+        let mut cfg = crate::qwen4::config::tests::release();
+        cfg["text_config"]["layer_types"] = serde_json::json!(["linear_attention", "linear_attention"]);
+        cfg["text_config"]["num_hidden_layers"] = serde_json::json!(2);
+        cfg["text_config"]["hidden_size"] = serde_json::json!(256);
+        cfg["text_config"]["ple_embed_dim"] = serde_json::json!(256);
+        cfg["text_config"]["moe_intermediate_size"] = serde_json::json!(256);
+        cfg["text_config"]["num_experts"] = serde_json::json!(1);
+        cfg["text_config"]["num_experts_per_tok"] = serde_json::json!(1);
+        Qwen4Spec::from_value(&cfg).unwrap()
+    }
+
+    fn gguf(tensors: &[(usize, &str, GgmlType)], base: Option<Value>) -> Gguf {
+        let t = tensors.iter().map(|(l, n, ty)| (format!("blk.{l}.ffn_{n}_exps.weight"), vec![256, 256, 1], *ty)).collect();
+        let meta = base.map(|v| (BASE_EXPERTS.to_string(), v)).into_iter().collect();
+        Gguf::converted("experts".into(), meta, t, Box::new(|_| Err(bad("headers only".into())))).unwrap()
+    }
+
+    #[test]
+    fn q4k_preflight_requires_s8_t128_and_raw_flags() {
+        use astral_kernels::ops::IqS8Policy;
+        use astral_quant::GgmlType::Q4K;
+
+        let s = tiny_spec();
+        let off = IqS8Policy { s8: false, t128: false, raw: false, lb: false };
+        let valid_q4k = IqS8Policy { s8: true, t128: true, raw: true, lb: false };
+
+        // Pure non-Q4_K GGUF passes even with all IQ S8 policy flags disabled.
+        let iq3 = gguf(&[(0, "gate", Iq3S), (0, "up", Iq3S), (0, "down", Iq3Xxs), (1, "gate", Iq3Xxs), (1, "up", Iq3Xxs), (1, "down", Iq3S)], None);
+        let v = validate_experts_gguf(&iq3, &s, off).unwrap();
+        assert!(!v.summary.has_q4k);
+        assert!(!v.summary.has_base_fallback());
+        assert_eq!((v.summary.layers, v.summary.gguf_tensors, v.summary.base_fallback_tensors, v.summary.base_fallback_layers), (2, 6, 0, 0));
+
+        // Q4_K in either gate_up or down requires s8, t128, and raw.
+        for tensors in [
+            [(0, "gate", Q4K), (0, "up", Q4K), (0, "down", Iq3S), (1, "gate", Iq3S), (1, "up", Iq3S), (1, "down", Iq3S)],
+            [(0, "gate", Iq3S), (0, "up", Iq3S), (0, "down", Iq3S), (1, "gate", Iq3S), (1, "up", Iq3S), (1, "down", Q4K)],
+        ] {
+            let g = gguf(&tensors, None);
+            for missing in
+                [IqS8Policy { s8: false, t128: true, raw: true, lb: true }, IqS8Policy { s8: true, t128: false, raw: true, lb: true }, IqS8Policy { s8: true, t128: true, raw: false, lb: true }]
+            {
+                let err = validate_experts_gguf(&g, &s, missing).err().expect("missing Q4_K policy flag").to_string();
+                assert!(err.contains(Q4K_POLICY_ERR), "{err}");
+            }
+            let ok = validate_experts_gguf(&g, &s, valid_q4k).unwrap();
+            assert!(ok.summary.has_q4k);
+        }
+
+        // Hybrid base_experts fallback summary counts layers and tensors accurately.
+        let hybrid = gguf(&[(0, "gate", Iq3S), (0, "up", Iq3S), (0, "down", Iq3S), (1, "gate", Iq3S), (1, "up", Iq3S)], names(&["1.ffn_down"]));
+        let ok = validate_experts_gguf(&hybrid, &s, off).unwrap();
+        assert!(ok.summary.has_base_fallback());
+        assert_eq!((ok.summary.gguf_tensors, ok.summary.base_fallback_tensors, ok.summary.base_fallback_layers), (5, 1, 1));
     }
 }
 

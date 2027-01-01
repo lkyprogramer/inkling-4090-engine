@@ -11,18 +11,15 @@ use crate::qwen4::weights::{ExpertFormat, PleTableFormat};
 use astral_core::settings;
 use serde_json::{json, Value};
 
-fn check_experts(s: &Qwen4Spec, format: ExpertFormat, gguf: bool) -> Result<()> {
-    if gguf {
+fn check_experts(s: &Qwen4Spec, format: ExpertFormat, gguf: Option<&ExpertsGgufSummary>) -> Result<()> {
+    if gguf.is_some_and(|g| !g.has_base_fallback()) {
         return Ok(());
     }
     if format != ExpertFormat::Nvfp4PerExpert {
-        return Err(bad("the serving loader needs NVFP4 experts or an experts GGUF".into()));
+        let msg = if gguf.is_some() { "astral.qwen4.base_experts fallback requires NVFP4 checkpoint experts" } else { "the serving loader needs NVFP4 experts or an experts GGUF" };
+        return Err(bad(msg.into()));
     }
-    // GemvMatrix::upload consumes gate/up with k=hidden and down with k=inter.
-    if !s.hidden.is_multiple_of(64) || !s.moe.inter.is_multiple_of(64) {
-        return Err(bad("NVFP4 expert hidden and intermediate sizes must be multiples of 64".into()));
-    }
-    Ok(())
+    check_nvfp4_alignment(s)
 }
 
 /// Use the same preset and environment as the planned serving process. A success reports
@@ -83,14 +80,20 @@ pub fn inspect_assets(dir: &Path, draft: Option<&Path>, tmax: usize) -> Result<V
     let lm = set.tensor("lm_head.weight").ok_or_else(|| bad("missing target LM head".into()))?;
     let embed = set.tensor(&format!("{PREFIX}embed_tokens.weight")).ok_or_else(|| bad("missing target embedding".into()))?;
     let cat = crate::qwen4::catalog(&s, &set).map_err(|e| bad(format!("target trunk catalog: {} problem(s) with tensor names, dtypes or shapes", e.len())))?;
-    let gguf = settings::var_os("ASTRAL_Q4_EXPERTS_GGUF");
-    if gguf.as_ref().is_some_and(|p| !Path::new(p).is_file()) {
-        return Err(bad("ASTRAL_Q4_EXPERTS_GGUF must be a file".into()));
-    }
+    let gguf = match settings::var_os("ASTRAL_Q4_EXPERTS_GGUF") {
+        None => None,
+        Some(p) => {
+            if !Path::new(&p).is_file() {
+                return Err(bad("ASTRAL_Q4_EXPERTS_GGUF must be a file".into()));
+            }
+            let g = Gguf::open(&p).map_err(|_| bad("missing or invalid experts GGUF".into()))?;
+            Some(validate_experts_gguf(&g, &s, astral_kernels::ops::IqS8Policy::from_settings())?.summary)
+        }
+    };
     if cat.ple_format != PleTableFormat::Fp8E4m3 {
         return Err(bad("the serving loader needs an FP8 PLE table".into()));
     }
-    check_experts(&s, cat.expert_format, gguf.is_some())?;
+    check_experts(&s, cat.expert_format, gguf.as_ref())?;
     let overlay = settings::var_os("ASTRAL_Q4_OVERLAY").map(SafetensorsSet::open).transpose().map_err(|_| bad("missing or invalid overlay safetensors index or shard".into()))?;
     if let Some(o) = &overlay {
         for name in o.names() {
@@ -104,12 +107,21 @@ pub fn inspect_assets(dir: &Path, draft: Option<&Path>, tmax: usize) -> Result<V
         HeadKind::Hybrid => "hybrid",
     };
     Ok(json!({
-        "schema": "astral.qwen4.assets.v1", "stage": "cpu_metadata", "tmax": tmax,
+        "schema": "astral.qwen4.assets.v2", "stage": "cpu_metadata", "tmax": tmax,
         "target": {
             "tensors": set.len(), "shards": set.shard_names().count(), "layers": s.n_layers(), "hidden": s.hidden, "vocab": s.vocab,
             "embedding_shape": embed.shape, "embedding_dtype": embed.dtype,
             "base_experts": format!("{:?}", cat.expert_format), "ple_table": format!("{:?}", cat.ple_format),
-            "overlay_tensors": overlay.as_ref().map(SafetensorsSet::len), "experts_gguf": gguf.map(|_| "file_only"),
+            "overlay_tensors": overlay.as_ref().map(SafetensorsSet::len),
+            "experts_gguf": gguf.as_ref().map(|g| json!({
+                "status": "headers_checked",
+                "layers": g.layers,
+                "gguf_tensors": g.gguf_tensors,
+                "base_fallback_tensors": g.base_fallback_tensors,
+                "base_fallback_layers": g.base_fallback_layers,
+                "tensor_types": g.tensor_types,
+                "has_q4k": g.has_q4k,
+            })),
         },
         "head": {"requested": kind, "source_dtype": lm.dtype, "shape": lm.shape, "distinct_vocab_rows": ids.as_ref().map(Vec::len)},
         "draft": draft_info,
@@ -119,7 +131,7 @@ pub fn inspect_assets(dir: &Path, draft: Option<&Path>, tmax: usize) -> Result<V
             "taps": taps,
         },
         "unchecked": [
-            "weight contents, scales, PLE constants and asset identity", "GGUF contents and overlay consumption",
+            "weight contents, scales, PLE constants and asset identity", "GGUF tensor payloads and overlay consumption",
             "looped target, vision and MTP tensors, tokenizer and template", "device and runtime settings, conversion, CUDA, capacity, warm-up and actual attachment",
         ],
     }))
@@ -129,16 +141,34 @@ pub fn inspect_assets(dir: &Path, draft: Option<&Path>, tmax: usize) -> Result<V
 mod tests {
     use super::*;
 
+    fn summary(base_fallback_tensors: usize, base_fallback_layers: usize) -> ExpertsGgufSummary {
+        ExpertsGgufSummary { layers: 2, gguf_tensors: 6 - base_fallback_tensors, base_fallback_tensors, base_fallback_layers, tensor_types: Default::default(), has_q4k: false }
+    }
+
     #[test]
     fn nvfp4_expert_alignment_applies_only_to_checkpoint_experts() {
         let mut s = Qwen4Spec::from_value(&crate::qwen4::config::tests::release()).unwrap();
-        let format = ExpertFormat::Nvfp4PerExpert;
-        assert!(check_experts(&s, format, false).is_ok());
+        let nvfp4 = ExpertFormat::Nvfp4PerExpert;
+        let bf16 = ExpertFormat::Bf16Fused;
+        let pure_gguf = summary(0, 0);
+        let hybrid_gguf = summary(1, 1);
+
+        assert!(check_experts(&s, nvfp4, None).is_ok());
+        assert!(check_experts(&s, nvfp4, Some(&hybrid_gguf)).is_ok());
+        assert!(check_experts(&s, bf16, None).is_err());
+        assert!(check_experts(&s, bf16, Some(&hybrid_gguf)).is_err());
+        assert!(check_experts(&s, bf16, Some(&pure_gguf)).is_ok());
+
         s.moe.inter = 528;
-        assert!(check_experts(&s, format, false).is_err());
-        assert!(check_experts(&s, format, true).is_ok());
+        assert!(check_experts(&s, nvfp4, None).is_err());
+        assert!(check_experts(&s, nvfp4, Some(&hybrid_gguf)).is_err());
+        assert!(check_experts(&s, nvfp4, Some(&pure_gguf)).is_ok());
+        assert!(check_experts(&s, bf16, Some(&pure_gguf)).is_ok());
+
         s.moe.inter = 512;
         s.hidden = 2080;
-        assert!(check_experts(&s, format, false).is_err());
+        assert!(check_experts(&s, nvfp4, None).is_err());
+        assert!(check_experts(&s, nvfp4, Some(&hybrid_gguf)).is_err());
+        assert!(check_experts(&s, nvfp4, Some(&pure_gguf)).is_ok());
     }
 }

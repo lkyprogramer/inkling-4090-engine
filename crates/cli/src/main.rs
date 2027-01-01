@@ -840,6 +840,10 @@ fn cmd_build_draft_vocab(a: &[String]) -> std::result::Result<bool, CliError> {
 
 /// Token ids from the arguments, or from a file of whitespace-separated ids (`@path`).
 fn read_ids(ids: &[String]) -> Result<Vec<u32>> {
+    // An option after the ids would not be read, and its value would count as an id.
+    if let Some(o) = ids.iter().find(|a| a.starts_with("--")) {
+        return Err(astral_core::AstralError::Invalid(format!("{o}: options go before the token ids")));
+    }
     let words: Vec<String> = match ids {
         [one] if one.starts_with('@') => std::fs::read_to_string(&one[1..])?.split_whitespace().map(str::to_string).collect(),
         _ => ids.to_vec(),
@@ -866,6 +870,14 @@ mod tests {
             Err(CliError::Usage { cmd: Some(cmd), msg }) => (cmd, msg),
             Err(CliError::Usage { cmd: None, msg }) => panic!("expected command-scoped usage error, got {msg}"),
             Err(CliError::Runtime(e)) => panic!("expected usage error, got runtime error: {e}"),
+        }
+    }
+
+    #[test]
+    fn an_option_after_the_token_ids_is_an_error() {
+        assert_eq!(read_ids(&strs(&["1", "2,", "[3]"])).unwrap(), vec![1, 2, 3]);
+        for late in [&["@ids", "--n", "64"][..], &["1", "2", "--n=64"]] {
+            assert!(read_ids(&strs(late)).unwrap_err().to_string().contains("options go before the token ids"));
         }
     }
 
