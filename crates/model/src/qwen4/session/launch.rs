@@ -674,6 +674,11 @@ impl Session {
         let el = st.emb.len();
         self.pin.emb.as_mut_slice()[..el].copy_from_slice(&st.emb);
         self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, el, &self.stream)?;
+        #[cfg(debug_assertions)]
+        {
+            self.emb_tokens.clear();
+            self.emb_tokens.extend_from_slice(tokens);
+        }
         if let Some(b) = &st.ple {
             let pl = b.len();
             self.pin.ple.as_mut_slice()[..pl].copy_from_slice(b);
@@ -1126,6 +1131,37 @@ impl Session {
     }
 }
 
+/// Gathers `tokens.len()` BF16 embedding rows of width `h` into `out` (`out.len() == tokens.len() * h`).
+///
+/// Uses read-only `RowMaps` when available and falls back to pre-located `TensorLoc` `read_located`
+/// (`pread`) with `scratch` (sized lazily to `2 * h` bytes only when needed) otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gather_embed_rows_into(tokens: &[u32], vocab: u32, h: usize, set: &SafetensorsSet, emb_loc: &TensorLoc, maps: Option<&RowMaps>, scratch: &mut Vec<u8>, out: &mut [u16]) -> Result<()> {
+    if let Some(&t) = tokens.iter().find(|&&t| t >= vocab) {
+        return Err(bad(format!("token {t} outside the vocabulary")));
+    }
+    if out.len() != tokens.len() * h {
+        return Err(bad(format!("embed output len {} for {} tokens of width {h}", out.len(), tokens.len())));
+    }
+    let row_bytes = 2 * h;
+    for (&t, dst) in tokens.iter().zip(out.chunks_exact_mut(h)) {
+        let row = match maps.and_then(|m| m.row(m.emb, t as usize * row_bytes, row_bytes)) {
+            Some(r) => r,
+            None => {
+                if scratch.len() != row_bytes {
+                    scratch.resize(row_bytes, 0);
+                }
+                set.read_located(emb_loc, u64::from(t) * row_bytes as u64, scratch)?;
+                scratch.as_slice()
+            }
+        };
+        for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*c);
+        }
+    }
+    Ok(())
+}
+
 /// Gathers `tokens.len()` BF16 embedding rows of width `h` into a packed `Vec<u16>`.
 ///
 /// Uses read-only `RowMaps` when available and falls back to pre-located `TensorLoc` `read_located`
@@ -1139,25 +1175,9 @@ pub(super) fn gather_embed_rows(tokens: &[u32], vocab: u32, h: usize, set: &Safe
     if tokens.is_empty() {
         return Ok(rows);
     }
-    let row_bytes = 2 * h;
     let read_chunk = |toks: &[u32], out: &mut [u16]| -> Result<()> {
-        let mut b = if maps.is_none() { vec![0u8; row_bytes] } else { Vec::new() };
-        for (&t, dst) in toks.iter().zip(out.chunks_exact_mut(h)) {
-            let row = match maps.and_then(|m| m.row(m.emb, t as usize * row_bytes, row_bytes)) {
-                Some(r) => r,
-                None => {
-                    if b.is_empty() {
-                        b.resize(row_bytes, 0);
-                    }
-                    set.read_located(emb_loc, u64::from(t) * row_bytes as u64, &mut b)?;
-                    &b
-                }
-            };
-            for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
-                *d = u16::from_le_bytes(*c);
-            }
-        }
-        Ok(())
+        let mut scratch = Vec::new();
+        gather_embed_rows_into(toks, vocab, h, set, emb_loc, maps, &mut scratch, out)
     };
     let n = readers.clamp(1, 64).min(tokens.len().div_ceil(EMB_ROWS_PER_READER)).max(1);
     if n == 1 {

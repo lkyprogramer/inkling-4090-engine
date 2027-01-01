@@ -208,9 +208,21 @@ const PLE_ROWS_PER_READER: usize = 512;
 /// Embedding rows per reader thread before a launch's rows are split across worker threads.
 const EMB_ROWS_PER_READER: usize = 256;
 
+/// M4-A2: writes the launch's first position and those of its later `SPARSE_ROWS` blocks into `dst`,
+/// returning the number of entries written.
+pub(super) fn fill_row_positions(pos: u32, t: usize, dst: &mut [i32]) -> usize {
+    let n = t.div_ceil(SPARSE_ROWS);
+    for (j, d) in dst[..n].iter_mut().enumerate() {
+        *d = (pos as usize + j * SPARSE_ROWS) as i32;
+    }
+    n
+}
+
 /// M4-A2: the launch's first position and those of its later `SPARSE_ROWS` blocks, `pos + j SPARSE_ROWS`.
 fn row_positions(pos: u32, t: usize) -> Vec<i32> {
-    (0..t.div_ceil(SPARSE_ROWS)).map(|j| (pos as usize + j * SPARSE_ROWS) as i32).collect()
+    let mut out = vec![0i32; t.div_ceil(SPARSE_ROWS)];
+    fill_row_positions(pos, t, &mut out);
+    out
 }
 
 /// Q4-21 (`ASTRAL_Q4_MIX_Q`): the int8 activations the fused mix writes: the dense int8 GEMM's workspace (the mixer's input
@@ -800,6 +812,9 @@ pub struct Session {
     taps_nth: u64,
     dlazy: bool,
     row_maps: Option<RowMaps>,
+    /// Debug-only mirror of the token IDs currently uploaded to `self.s.emb` to guard `feed_mtp` reuse.
+    #[cfg(debug_assertions)]
+    emb_tokens: Vec<u32>,
 }
 
 /// Element counts shared by the initial allocation and the CPU pool inspection.
@@ -1164,6 +1179,8 @@ impl Session {
             taps_nth: 0,
             dlazy: false,
             row_maps: None,
+            #[cfg(debug_assertions)]
+            emb_tokens: Vec::new(),
         })
     }
 

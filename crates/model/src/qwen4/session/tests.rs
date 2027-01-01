@@ -748,3 +748,211 @@ fn a_prefix_cache_hits_what_a_continue_or_a_rewind_would_skip() {
     (pc.hist, pc.ck) = (None, None);
     assert_eq!(pc.hit(&[1, 2, 3, 9], 42), 0, "no checkpoint, no rewind");
 }
+
+#[test]
+fn fill_row_positions_matches_row_positions() {
+    for (pos, t) in [(0u32, 1usize), (5, 1), (5, SPARSE_ROWS), (5, SPARSE_ROWS + 1), (1000, 1024)] {
+        let want = row_positions(pos, t);
+        let mut buf = vec![-1i32; want.len() + 3];
+        let written = super::fill_row_positions(pos, t, &mut buf);
+        assert_eq!(written, want.len());
+        assert_eq!(&buf[..written], want.as_slice());
+        assert!(buf[written..].iter().all(|&v| v == -1));
+    }
+}
+
+#[test]
+fn gather_embed_rows_into_matches_baseline_and_reuses_scratch() {
+    let vocab = 256u32;
+    let h = 32usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let mut raw = Vec::with_capacity(vocab as usize * 2 * h);
+    let mut s = 0xfeed_face_cafe_babeu64;
+    for _ in 0..(vocab as usize * h) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        raw.extend_from_slice(&((s >> 48) as u16).to_le_bytes());
+    }
+    let dir = temp_dir("mtp-embed-into");
+    write_safetensors(&dir.0, &[(&emb_name, "BF16", vec![u64::from(vocab), h as u64], raw)]);
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+
+    // Mapped single-token gather never allocates scratch and matches serial baseline bit-for-bit.
+    let mut scratch_map = Vec::new();
+    let mut pin_emb = vec![0u16; h];
+    for tok in [0u32, 1, 17, 127, 255] {
+        super::launch::gather_embed_rows_into(&[tok], vocab, h, &set, &emb_loc, Some(&maps), &mut scratch_map, &mut pin_emb).unwrap();
+        let want = serial_read_range_embed_rows(&[tok], vocab, h, &set, &emb_name).unwrap();
+        assert_eq!(pin_emb, want);
+        assert_eq!(scratch_map.capacity(), 0, "mapped path should not allocate scratch");
+    }
+
+    // Unmapped single-token gather allocates scratch once and reuses it across draft steps.
+    let mut scratch_unmap = Vec::new();
+    let mut first_ptr = std::ptr::null();
+    for (i, tok) in [0u32, 5, 42, 200, 255].into_iter().enumerate() {
+        super::launch::gather_embed_rows_into(&[tok], vocab, h, &set, &emb_loc, None, &mut scratch_unmap, &mut pin_emb).unwrap();
+        let want = serial_read_range_embed_rows(&[tok], vocab, h, &set, &emb_name).unwrap();
+        assert_eq!(pin_emb, want);
+        assert_eq!(scratch_unmap.len(), 2 * h);
+        if i == 0 {
+            first_ptr = scratch_unmap.as_ptr();
+        } else {
+            assert_eq!(scratch_unmap.as_ptr(), first_ptr, "unmapped scratch should be reused");
+        }
+    }
+
+    // Out-of-vocab and length mismatch errors are reported cleanly.
+    let err_oob = super::launch::gather_embed_rows_into(&[vocab], vocab, h, &set, &emb_loc, Some(&maps), &mut scratch_map, &mut pin_emb).unwrap_err();
+    assert!(err_oob.to_string().contains("outside the vocabulary"));
+    let mut short = vec![0u16; h - 1];
+    let err_len = super::launch::gather_embed_rows_into(&[0], vocab, h, &set, &emb_loc, Some(&maps), &mut scratch_map, &mut short).unwrap_err();
+    assert!(err_len.to_string().contains("embed output len"));
+}
+
+#[test]
+fn mtp_feed_plan_and_device_emb_reuse_match_baseline_across_lifecycle() {
+    use super::drafts::{mtp_feed_plan, MtpFeedPlan};
+
+    let vocab = 128u32;
+    let h = 16usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let mut raw = Vec::with_capacity(vocab as usize * 2 * h);
+    let mut s = 0x0123_4567_89ab_cdefu64;
+    for _ in 0..(vocab as usize * h) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        raw.extend_from_slice(&((s >> 48) as u16).to_le_bytes());
+    }
+    let dir = temp_dir("mtp-lifecycle");
+    write_safetensors(&dir.0, &[(&emb_name, "BF16", vec![u64::from(vocab), h as u64], raw)]);
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+
+    // Error cases.
+    assert!(mtp_feed_plan(false, 1, 2).is_err());
+    assert!(mtp_feed_plan(true, 0, 1).is_err());
+    // Single-token initial prompt sets carry without launching MTP.
+    assert_eq!(mtp_feed_plan(false, 0, 1).unwrap(), MtpFeedPlan { rows: 0, emb_start_row: 1, pos: 0 });
+
+    // Simulate multi-chunk prefill, step_greedy, commit (StateOnly partial accept, Replay partial accept,
+    // full accept), and propose_mtp (mapped and unmapped).
+    let mut has_carry = false;
+    let mut pos = 0u32;
+    let mut pin_pos = vec![0i32; 8];
+    let mut assert_feed = |uploaded: &[u32], committed: &[u32]| {
+        let s_emb = super::launch::gather_embed_rows(uploaded, vocab, h, &set, &emb_loc, Some(&maps), 4).unwrap();
+        let plan = mtp_feed_plan(has_carry, pos, committed.len()).unwrap();
+        has_carry = true;
+        if plan.rows > 0 {
+            let reused = &s_emb[plan.emb_start_row * h..(plan.emb_start_row + plan.rows) * h];
+            let baseline_toks = &committed[plan.emb_start_row..];
+            let baseline = serial_read_range_embed_rows(baseline_toks, vocab, h, &set, &emb_name).unwrap();
+            assert_eq!(reused, baseline.as_slice(), "device emb view must match baseline at pos {pos}");
+            let rl = super::fill_row_positions(plan.pos, plan.rows, &mut pin_pos);
+            assert_eq!(&pin_pos[..rl], row_positions(plan.pos, plan.rows).as_slice());
+        }
+        pos += committed.len() as u32;
+    };
+
+    // 1. Multi-chunk prefill: chunk 0 at pos=0 (drops tokens[0]), chunk 1 with carry.
+    let chunk0 = [10u32, 20, 30, 40];
+    let chunk1 = [50u32, 60, 70];
+    assert_feed(&chunk0, &chunk0);
+    assert_feed(&chunk1, &chunk1);
+    // 2. step_greedy: single token with carry.
+    let step_tok = [77u32];
+    assert_feed(&step_tok, &step_tok);
+    // 3. commit(StateOnly): verify uploaded 4 tokens, 2 committed (anchor + 1 draft); s.emb still holds all 4.
+    let verify_toks = [80u32, 81, 82, 83];
+    assert_feed(&verify_toks, &verify_toks[..2]);
+    // 4. commit(Replay): replay uploaded only the 2 committed tokens.
+    let replay_toks = [90u32, 91];
+    assert_feed(&replay_toks, &replay_toks);
+    // 5. commit (all drafts accepted): s.emb holds all verified tokens.
+    let all_ok = [100u32, 101, 102];
+    assert_feed(&all_ok, &all_ok);
+
+    // 6. propose_mtp: single-token gather into pin_emb with row_maps Some and None.
+    let mut pin_emb = vec![0u16; h];
+    let mut scratch = Vec::new();
+    for maps_opt in [Some(&maps), None] {
+        for (i, &tok) in [11u32, 22, 33].iter().enumerate() {
+            super::launch::gather_embed_rows_into(&[tok], vocab, h, &set, &emb_loc, maps_opt, &mut scratch, &mut pin_emb).unwrap();
+            let baseline = serial_read_range_embed_rows(&[tok], vocab, h, &set, &emb_name).unwrap();
+            assert_eq!(pin_emb, baseline);
+            let rl = super::fill_row_positions(pos - 1 + i as u32, 1, &mut pin_pos);
+            assert_eq!(&pin_pos[..rl], &[(pos - 1 + i as u32) as i32]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "host microbenchmark comparing baseline MTP serial read_located+alloc vs RowMaps pinned-staging gather"]
+fn bench_mtp_host_gather() {
+    let vocab = 16_384u32;
+    let h = 2_048usize;
+    let emb_name = format!("{}embed_tokens.weight", super::PREFIX);
+    let total_bytes = vocab as usize * 2 * h;
+    let dir = temp_dir("mtp-host-bench");
+    write_safetensors(&dir.0, &[(&emb_name, "BF16", vec![u64::from(vocab), h as u64], vec![0x3cu8; total_bytes])]);
+    let set = super::SafetensorsSet::open(&dir.0).unwrap();
+    let emb_loc = set.locate(&emb_name).unwrap();
+    let maps = super::RowMaps::from_locs(&set, &emb_loc, &[]).unwrap();
+    let _ = maps.maps[maps.emb.0].populate(maps.emb.1, maps.emb.2);
+
+    let baseline_mtp_gather = |tokens: &[u32]| -> Vec<u16> {
+        let mut b = vec![0u8; 2 * h];
+        let mut rows = vec![0u16; tokens.len() * h];
+        for (i, &tok) in tokens.iter().enumerate() {
+            set.read_located(&emb_loc, u64::from(tok) * 2 * h as u64, &mut b).unwrap();
+            for (d, c) in rows[i * h..(i + 1) * h].iter_mut().zip(b.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes(*c);
+            }
+        }
+        rows
+    };
+
+    // 1-token propose_mtp draft gather (2000 iterations).
+    let single_iters = 2_000usize;
+    let t0 = std::time::Instant::now();
+    for i in 0..single_iters {
+        let tok = ((i * 7919 + 13) % vocab as usize) as u32;
+        std::hint::black_box(baseline_mtp_gather(&[tok]));
+    }
+    let base_1_us = t0.elapsed().as_secs_f64() * 1e6 / single_iters as f64;
+
+    let mut pin_emb = vec![0u16; h];
+    let mut scratch = Vec::new();
+    let t1 = std::time::Instant::now();
+    for i in 0..single_iters {
+        let tok = ((i * 7919 + 13) % vocab as usize) as u32;
+        super::launch::gather_embed_rows_into(&[tok], vocab, h, &set, &emb_loc, Some(&maps), &mut scratch, &mut pin_emb).unwrap();
+        std::hint::black_box(&pin_emb);
+    }
+    let map_1_us = t1.elapsed().as_secs_f64() * 1e6 / single_iters as f64;
+
+    let t2 = std::time::Instant::now();
+    for i in 0..single_iters {
+        let tok = ((i * 7919 + 13) % vocab as usize) as u32;
+        super::launch::gather_embed_rows_into(&[tok], vocab, h, &set, &emb_loc, None, &mut scratch, &mut pin_emb).unwrap();
+        std::hint::black_box(&pin_emb);
+    }
+    let unmap_1_us = t2.elapsed().as_secs_f64() * 1e6 / single_iters as f64;
+
+    // 256-token feed_mtp chunk gather (baseline serial read_located+alloc vs 0 host work on device reuse).
+    let chunk: Vec<u32> = (0..256).map(|i| ((i * 7919 + 13) % vocab as usize) as u32).collect();
+    let chunk_iters = 50usize;
+    let t3 = std::time::Instant::now();
+    for _ in 0..chunk_iters {
+        std::hint::black_box(baseline_mtp_gather(&chunk));
+    }
+    let base_256_us = t3.elapsed().as_secs_f64() * 1e6 / chunk_iters as f64;
+
+    println!("MTP host gather microbenchmark ({vocab}x{h} BF16):");
+    println!("  propose_mtp 1-tok baseline (read_located + alloc): {base_1_us:.2} us/step");
+    println!("  propose_mtp 1-tok RowMaps into pin_emb:            {map_1_us:.2} us/step ({:.2}x)", base_1_us / map_1_us);
+    println!("  propose_mtp 1-tok unmapped reused scratch:         {unmap_1_us:.2} us/step ({:.2}x)", base_1_us / unmap_1_us);
+    println!("  feed_mtp 256-tok baseline (read_located + alloc):  {base_256_us:.2} us/chunk (now 0 us host gather via s.emb.view)");
+}

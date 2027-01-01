@@ -483,6 +483,8 @@ impl Session {
         }
         self.pin.emb.as_mut_slice()[..emb.len()].copy_from_slice(&emb);
         self.s.emb.copy_prefix_from_pinned_async(&self.pin.emb, emb.len(), &self.stream)?;
+        #[cfg(debug_assertions)]
+        self.emb_tokens.clear();
         if !ple.is_empty() {
             self.pin.ple.as_mut_slice()[..ple.len()].copy_from_slice(&ple);
             self.s.ple_rows.copy_prefix_from_pinned_async(&self.pin.ple, ple.len(), &self.stream)?;

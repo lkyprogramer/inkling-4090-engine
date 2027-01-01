@@ -5,6 +5,33 @@
 use super::*;
 use crate::qwen4::draft_ref::DraftSpec;
 
+/// Host-testable slice and position plan for [`Session::feed_mtp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MtpFeedPlan {
+    pub(super) rows: usize,
+    pub(super) emb_start_row: usize,
+    pub(super) pos: u32,
+}
+
+pub(super) fn mtp_feed_plan(has_carry: bool, pos: u32, n: usize) -> Result<MtpFeedPlan> {
+    if has_carry {
+        let p0 = pos.checked_sub(1).ok_or_else(|| bad("MTP carry at position 0".into()))?;
+        Ok(MtpFeedPlan { rows: n, emb_start_row: 0, pos: p0 })
+    } else if pos == 0 {
+        Ok(MtpFeedPlan { rows: n - 1, emb_start_row: 1, pos: 0 })
+    } else {
+        Err(bad(format!("MTP feed at {pos} without a carry")))
+    }
+}
+
+/// Source of the BF16 embedding rows consumed by [`Session::mtp_run`].
+enum MtpEmb<'a> {
+    /// Reuse `tokens.len()` rows already resident in `self.s.emb` starting at `start_row`.
+    Device { start_row: usize, tokens: &'a [u32] },
+    /// Gather one draft token's row into `MtpDraft::pin_emb` and upload asynchronously to `MtpDraft::emb1`.
+    Single(u32),
+}
+
 /// The plan used at attachment and by offline preflight. Each feature must be produced
 /// exactly once and in FC column order, without changing any weight visit or state slot.
 pub(super) fn draft_plan(s: &Qwen4Spec, trunk: &ExecutionPlan, draft: &DraftSpec) -> Result<ExecutionPlan> {
@@ -142,6 +169,11 @@ impl Session {
             ones: DeviceBuffer::from_slice(&self.ctx, &vec![1.0f32; t * st])?,
             zids: DeviceBuffer::zeroed(&self.ctx, t * st)?,
             emb1: DeviceBuffer::zeroed(&self.ctx, h)?,
+            pin_emb: PinnedBuffer::zeroed(&self.ctx, h)?,
+            pin_pos: PinnedBuffer::zeroed(&self.ctx, t.div_ceil(SPARSE_ROWS))?,
+            emb_scratch: Vec::new(),
+            h2d_done: Event::new_untimed(&self.ctx)?,
+            h2d_pending: false,
         };
         // MTP uses NVFP4 for both routed matrices and feeds full chunks through the
         // trunk scratch, even when P1 has only been temporarily switched off.
@@ -182,61 +214,80 @@ impl Session {
         if n == 0 {
             return Ok(());
         }
+        #[cfg(debug_assertions)]
+        debug_assert!(self.emb_tokens.len() >= n && self.emb_tokens[..n] == *tokens, "feed_mtp requires self.s.emb to hold the committed tokens");
         let sh = (self.w.spec.hidden * self.w.spec.hc.streams) as usize;
         let st = &self.stream;
-        let (rows, toks, p0) = if m.has_carry {
+        let plan = mtp_feed_plan(m.has_carry, pos, n)?;
+        if m.has_carry {
             m.hin.copy_range_from_async(0, &m.carry, 0, sh, st)?;
             m.hin.copy_range_from_async(sh, &m.th, 0, (n - 1) * sh, st)?;
-            (n, tokens, pos.checked_sub(1).ok_or_else(|| bad("MTP carry at position 0".into()))?)
-        } else if pos == 0 {
-            m.hin.copy_range_from_async(0, &m.th, 0, (n - 1) * sh, st)?;
-            (n - 1, &tokens[1..], 0)
         } else {
-            return Err(bad(format!("MTP feed at {pos} without a carry")));
-        };
+            m.hin.copy_range_from_async(0, &m.th, 0, (n - 1) * sh, st)?;
+        }
         m.carry.copy_range_from_async(0, &m.th, (n - 1) * sh, sh, st)?;
         m.has_carry = true;
-        if rows > 0 {
-            self.mtp_run(toks, p0, false)?;
+        if plan.rows > 0 {
+            self.mtp_run(MtpEmb::Device { start_row: plan.emb_start_row, tokens: &tokens[plan.emb_start_row..] }, plan.pos, false)?;
         }
         Ok(())
     }
 
-    /// Q4-13M: one MTP launch of `tokens.len()` rows at `pos..`: the input streams in `hin`'s first rows, the
-    /// tokens' embeddings. Keeps the last row's output streams in `selfh`; with `head`, the last row's draft
-    /// logits go to `s.logits` (row 0).
-    fn mtp_run(&mut self, tokens: &[u32], pos: u32, head: bool) -> Result<()> {
-        let Session { w, stream, ops, s, capacity, mtp, .. } = self;
+    /// Q4-13M: one MTP launch of `emb`'s rows at `pos..`: the input streams in `hin`'s first rows, the
+    /// tokens' embeddings from either `self.s.emb` (for committed `feed_mtp` tokens) or `MtpDraft::pin_emb`
+    /// (for single-token `propose_mtp` drafts). Keeps the last row's output streams in `selfh`; with `head`,
+    /// the last row's draft logits go to `s.logits` (row 0). Enqueues asynchronously on `self.stream`.
+    fn mtp_run(&mut self, emb: MtpEmb<'_>, pos: u32, head: bool) -> Result<()> {
+        let Session { w, stream, ops, s, capacity, mtp, row_maps, .. } = self;
         let m = mtp.as_mut().ok_or_else(|| bad("no MTP draft attached".into()))?;
         let sp = &w.spec;
         let (h, stn) = (sp.hidden, sp.hc.streams);
         let (hu, shw) = (h as usize, (h * stn) as usize);
-        let t = tokens.len();
+        let t = match emb {
+            MtpEmb::Device { tokens, .. } => tokens.len(),
+            MtpEmb::Single(_) => 1,
+        };
         if t == 0 || t > s.tmax || pos as usize + t > *capacity as usize {
             return Err(bad(format!("MTP launch of {t} rows at {pos} (tmax {}, capacity {capacity})", s.tmax)));
         }
-        let nt = t as u32;
-        let eps = sp.rms_eps as f32;
-        // Embedding rows.
-        let mut b = vec![0u8; 2 * hu];
-        let mut rows = vec![0u16; t * hu];
-        for (i, &tok) in tokens.iter().enumerate() {
-            if tok >= sp.vocab {
+        match emb {
+            MtpEmb::Device { tokens, .. } => {
+                if let Some(&tok) = tokens.iter().find(|&&tok| tok >= sp.vocab) {
+                    return Err(bad(format!("token {tok} outside the vocabulary")));
+                }
+            }
+            MtpEmb::Single(tok) if tok >= sp.vocab => {
                 return Err(bad(format!("token {tok} outside the vocabulary")));
             }
-            w.set.read_located(&w.emb_loc, u64::from(tok) * 2 * hu as u64, &mut b)?;
-            for (d, c) in rows[i * hu..(i + 1) * hu].iter_mut().zip(b.as_chunks::<2>().0) {
-                *d = u16::from_le_bytes(*c);
+            MtpEmb::Single(_) => {}
+        }
+        let nt = t as u32;
+        let eps = sp.rms_eps as f32;
+        if m.h2d_pending {
+            m.h2d_done.synchronize()?;
+            m.h2d_pending = false;
+        }
+        let rl = fill_row_positions(pos, t, m.pin_pos.as_mut_slice());
+        match emb {
+            MtpEmb::Device { start_row, .. } => {
+                s.pos.copy_prefix_from_pinned_async(&m.pin_pos, rl, stream)?;
+                m.h2d_done.record(stream)?;
+                m.h2d_pending = true;
+                let view = s.emb.view(start_row * hu, t * hu)?;
+                ops.q4.embed_streams(stream, &view, &mut s.inp, h, 1, nt)?;
+            }
+            MtpEmb::Single(tok) => {
+                gather_embed_rows_into(&[tok], sp.vocab, hu, &w.set, &w.emb_loc, row_maps.as_ref(), &mut m.emb_scratch, m.pin_emb.as_mut_slice())?;
+                let copy = m.emb1.copy_prefix_from_pinned_async(&m.pin_emb, hu, stream).and_then(|()| s.pos.copy_prefix_from_pinned_async(&m.pin_pos, rl, stream));
+                let rec = m.h2d_done.record(stream);
+                if rec.is_ok() {
+                    m.h2d_pending = true;
+                }
+                copy?;
+                rec?;
+                ops.q4.embed_streams(stream, &m.emb1, &mut s.inp, h, 1, 1)?;
             }
         }
-        if t == 1 {
-            m.emb1.copy_from_slice(&rows)?;
-            ops.q4.embed_streams(stream, &m.emb1, &mut s.inp, h, 1, 1)?;
-        } else {
-            s.emb.copy_prefix_from_slice(&rows)?;
-            ops.q4.embed_streams(stream, &s.emb, &mut s.inp, h, 1, nt)?;
-        }
-        s.pos.copy_prefix_from_slice(&row_positions(pos, t))?;
         // e: fc_embedding . enorm(embedding), per row.
         ops.q4.rms_groups(stream, &s.inp, hu, &m.w.enorm, &mut s.o, hu, h, 1, eps, nt)?;
         mm(ops, stream, &m.w.fc_e, &s.o, &mut m.ep, t, &s.zero_ids)?;
@@ -260,7 +311,7 @@ impl Session {
             let last = s.inp.view((t - 1) * hu, hu)?;
             mm(ops, stream, &w.lm_head, &last, &mut s.logits, 1, &s.zero_ids)?;
         }
-        stream.synchronize()
+        Ok(())
     }
 
     /// Q4-13M: the MTP draft's `depth` tokens after `anchor` (sampled from the last logits, not yet consumed) at the
@@ -287,16 +338,23 @@ impl Session {
                 let MtpDraft { hin, carry, selfh, .. } = self.mtp.as_mut().expect("checked above");
                 hin.copy_range_from_async(0, if i == 0 { carry } else { selfh }, 0, sh, &self.stream)?;
             }
-            self.mtp_run(&[tok], self.pos - 1 + i as u32, true)?;
+            self.mtp_run(MtpEmb::Single(tok), self.pos - 1 + i as u32, true)?;
             tok = match logits.as_deref_mut() {
                 // The checks keep the logits; the host picks from them.
                 Some(out) => {
+                    self.stream.synchronize()?;
                     let l = self.s.logits.to_vec_range(0, v)?;
                     out.extend_from_slice(&l);
                     first_max(&l)
                 }
-                None => self.greedy_rows(1)?[0],
+                None => {
+                    if !self.gpu_greedy {
+                        self.stream.synchronize()?;
+                    }
+                    self.greedy_rows(1)?[0]
+                }
             };
+            self.mtp.as_mut().expect("checked above").h2d_pending = false;
             drafts.push(tok);
         }
         Ok(drafts)

@@ -725,6 +725,23 @@ pub(super) struct MtpDraft {
     pub(super) zids: DeviceBuffer<i32>,
     /// One embedding row (single-row launches).
     pub(super) emb1: DeviceBuffer<u16>,
+    /// Dedicated page-locked host staging for single-token draft embeddings and MTP row positions.
+    pub(super) pin_emb: PinnedBuffer<u16>,
+    pub(super) pin_pos: PinnedBuffer<i32>,
+    /// Reusable host scratch for unmapped single-token `read_located` fallback.
+    pub(super) emb_scratch: Vec<u8>,
+    /// Untimed CUDA event guarding `pin_emb` and `pin_pos` while an async H2D copy is in flight.
+    pub(super) h2d_done: Event,
+    pub(super) h2d_pending: bool,
+}
+
+impl Drop for MtpDraft {
+    fn drop(&mut self) {
+        if self.h2d_pending {
+            let _ = self.h2d_done.synchronize();
+            self.h2d_pending = false;
+        }
+    }
 }
 
 impl MtpDraft {

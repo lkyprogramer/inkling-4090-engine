@@ -1628,6 +1628,11 @@ impl Session {
             *has_carry = false;
         }
         self.stream.synchronize()?;
+        if let Some(m) = self.mtp.as_mut() {
+            m.h2d_pending = false;
+        }
+        #[cfg(debug_assertions)]
+        self.emb_tokens.clear();
         self.ple_history.fill(i64::from(self.w.spec.eos[0]));
         self.pos = 0;
         self.txn.reset();
