@@ -269,7 +269,8 @@ impl GemvMatrix {
     pub fn bytes(&self) -> usize {
         let split = self.split.as_ref().map_or(0, |s| s.q8.bytes() + s.nv.bytes() + s.map.bytes() + s.ya.bytes() + s.yb.bytes());
         let mx_values = self.mx_values.as_ref().map_or(0, |b| b.bytes());
-        mx_values + self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes()) + split
+        let mat_scale = self.mat_scale.as_ref().map_or(0, |b| b.bytes());
+        mx_values + mat_scale + self.qs.bytes() + self.aux.bytes() + self.frag.as_ref().map_or(0, |(f, s)| f.bytes() + s.bytes()) + self.mx_scale.as_ref().map_or(0, |b| b.bytes()) + split
     }
 
     /// Adds the prefill fragment layout of an NVFP4 matrix from its host planes (`qs`, `aux` as

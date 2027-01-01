@@ -1358,5 +1358,19 @@ pub(super) fn gemv_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) -> Resul
         let error = err_vs_l1(&got, &want, &l1);
         out.push(CaseResult { kernel: "astral_gemv (ids)", case: format!("{ty:?} n{n} k{k}"), error, tolerance: 4e-6, pass: error.max_scaled <= 4e-6, info: None });
     }
+    let (n, k, mats) = (64usize, 64usize, 3usize);
+    let raw = random_ggml(&mut rng, GemvType::Nvfp4, mats, n, k);
+    let (qs, aux) = astral_quant::repack_nvfp4(&raw)?;
+    let scales = [0.5f32, 2.0, 1.25];
+    let no_scale = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, None)?;
+    let with_scale = GemvMatrix::upload(ctx, GemvType::Nvfp4, n as u32, k as u32, mats as u32, &qs, &aux, Some(&scales))?;
+    let want_base = qs.len() + aux.len();
+    let want_scaled = want_base + 4 * mats;
+    out.push(exact(
+        "GemvMatrix::bytes",
+        format!("Nvfp4 n{n} k{k} x{mats}: mat_scale adds 4 * n_mats bytes"),
+        no_scale.bytes() == want_base && with_scale.bytes() == want_scaled,
+        Some(format!("without mat_scale {} (expected {want_base}), with mat_scale {} (expected {want_scaled})", no_scale.bytes(), with_scale.bytes())),
+    ));
     Ok(())
 }

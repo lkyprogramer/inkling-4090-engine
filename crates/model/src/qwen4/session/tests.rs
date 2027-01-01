@@ -299,6 +299,77 @@ fn parallel_experts_overlay_and_error_cases() {
 }
 
 #[test]
+fn parallel_experts_parts_load_only_requested_halves_and_overlays() {
+    let (experts, inter, hidden) = (9usize, 16usize, 32usize);
+    let base = "layers.5.mlp.experts";
+    let d_full = temp_dir("parts-full");
+    let owned = make_expert_tensors(base, experts, inter, hidden, 99);
+    let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = owned.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+    write_safetensors(&d_full.0, &refs);
+    let full_set = super::SafetensorsSet::open(&d_full.0).unwrap();
+
+    // Checkpoints containing only gate_proj+up_proj or only down_proj verify unrequested tensors are never read.
+    let d_gu_only = temp_dir("parts-gu-only");
+    let gu_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = refs.iter().filter(|(n, _, _, _)| !n.contains(".down_proj.")).cloned().collect();
+    write_safetensors(&d_gu_only.0, &gu_refs);
+    let gu_only_set = super::SafetensorsSet::open(&d_gu_only.0).unwrap();
+
+    let d_down_only = temp_dir("parts-down-only");
+    let down_refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = refs.iter().filter(|(n, _, _, _)| n.contains(".down_proj.")).cloned().collect();
+    write_safetensors(&d_down_only.0, &down_refs);
+    let down_only_set = super::SafetensorsSet::open(&d_down_only.0).unwrap();
+
+    // Overlay touching one gate_proj tensor and one down_proj tensor.
+    let d_ov = temp_dir("parts-ov");
+    let ov_gate_name = format!("{}{base}.2.gate_proj.weight", super::PREFIX);
+    let ov_down_name = format!("{}{base}.6.down_proj.weight_scale", super::PREFIX);
+    let ov_tensors = vec![
+        (ov_gate_name.as_str(), "U8", vec![inter as u64, (hidden / 2) as u64], vec![0x5a; inter * hidden / 2]),
+        (ov_down_name.as_str(), "F8_E4M3", vec![hidden as u64, (inter / 16) as u64], vec![0x38; hidden * inter / 16]),
+    ];
+    write_safetensors(&d_ov.0, &ov_tensors);
+    let ov_set = super::SafetensorsSet::open(&d_ov.0).unwrap();
+
+    let ref_ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let want = serial_reference_experts(&full_set, Some(&ov_set), &ref_ov, base, experts, inter, hidden).unwrap();
+
+    for threads in [1usize, 4] {
+        // gate_up-only: exact gate_up planes, zero-capacity down buffers, tolerates missing down tensors, only records gate_proj overlay.
+        for set in [&full_set, &gu_only_set] {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let got = super::load_experts_planes_parts(set, Some(&ov_set), &ov, base, experts, inter, hidden, threads, true, false).unwrap();
+            assert_eq!(got.gq, want.gq, "gu-only gq threads={threads}");
+            assert_eq!(got.ga, want.ga, "gu-only ga threads={threads}");
+            assert_eq!(got.gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.gs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "gu-only gs threads={threads}");
+            assert_eq!((got.dq.len(), got.dq.capacity()), (0, 0));
+            assert_eq!((got.da.len(), got.da.capacity()), (0, 0));
+            assert_eq!((got.ds.len(), got.ds.capacity()), (0, 0));
+            assert_eq!(ov.into_inner().unwrap(), std::collections::BTreeSet::from([ov_gate_name.clone()]));
+        }
+
+        // down-only: exact down planes, zero-capacity gate_up buffers, tolerates missing gate_up tensors, only records down_proj overlay.
+        for set in [&full_set, &down_only_set] {
+            let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let got = super::load_experts_planes_parts(set, Some(&ov_set), &ov, base, experts, inter, hidden, threads, false, true).unwrap();
+            assert_eq!((got.gq.len(), got.gq.capacity()), (0, 0));
+            assert_eq!((got.ga.len(), got.ga.capacity()), (0, 0));
+            assert_eq!((got.gs.len(), got.gs.capacity()), (0, 0));
+            assert_eq!(got.dq, want.dq, "down-only dq threads={threads}");
+            assert_eq!(got.da, want.da, "down-only da threads={threads}");
+            assert_eq!(got.ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "down-only ds threads={threads}");
+            assert_eq!(ov.into_inner().unwrap(), std::collections::BTreeSet::from([ov_down_name.clone()]));
+        }
+
+        // neither part: returns immediately with all zero-capacity buffers and leaves overlaid untouched.
+        let ov = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let got = super::load_experts_planes_parts(&down_only_set, Some(&ov_set), &ov, base, experts, inter, hidden, threads, false, false).unwrap();
+        assert_eq!((got.gq.len(), got.gq.capacity(), got.ga.len(), got.ga.capacity(), got.gs.len(), got.gs.capacity()), (0, 0, 0, 0, 0, 0));
+        assert_eq!((got.dq.len(), got.dq.capacity(), got.da.len(), got.da.capacity(), got.ds.len(), got.ds.capacity()), (0, 0, 0, 0, 0, 0));
+        assert!(ov.into_inner().unwrap().is_empty());
+    }
+}
+
+#[test]
 #[ignore]
 fn bench_qwen4_1layer_experts() {
     use std::time::Instant;
