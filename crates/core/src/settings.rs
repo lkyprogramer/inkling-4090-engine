@@ -507,6 +507,55 @@ const RTX4090_2: [(&str, &str); 118] = with(RTX4090_1, [("ASTRAL_Q4_ATTN_SHARE",
 /// of a conversation moved to or from the host beside a round. The index scores rounded keys, so outputs may differ from version 2's.
 const RTX4090_3: [(&str, &str); 120] = changed(with(RTX4090_2, [("ASTRAL_Q4_IDX_K16", "1"), ("ASTRAL_Q4_SESSIONS_MOVE", "32")]), ("ASTRAL_Q4_KVPOOL", "5840"));
 
+/// Version 4: version 3 without the 23 retired `Kind::Fixed` shims; runtime behavior is identical to version 3.
+const RTX4090_4: [(&str, &str); 97] = without(
+    RTX4090_3,
+    [
+        "ASTRAL_Q4_ATTN_FUSE",
+        "ASTRAL_Q4_CAND_AHEAD",
+        "ASTRAL_Q4_COMB_INJ",
+        "ASTRAL_Q4_DFEED_TAIL",
+        "ASTRAL_Q4_DRAFT_ATTN_TC",
+        "ASTRAL_Q4_DRAFT_FUSE",
+        "ASTRAL_Q4_DRAFT_PAR",
+        "ASTRAL_Q4_GDN_FUSE",
+        "ASTRAL_Q4_HC_FUSE",
+        "ASTRAL_Q4_HC_IRMS",
+        "ASTRAL_Q4_HC_LAZY",
+        "ASTRAL_Q4_HC_MMA",
+        "ASTRAL_Q4_IDX_FUSE",
+        "ASTRAL_Q4_IQ_SWQ",
+        "ASTRAL_Q4_MIX_Q",
+        "ASTRAL_Q4_P1_ROUTER",
+        "ASTRAL_Q4_PF_OVERLAP",
+        "ASTRAL_Q4_PREQ",
+        "ASTRAL_Q4_QX_SHARE",
+        "ASTRAL_Q4_REC_DIRECT",
+        "ASTRAL_Q4_SAMPLE_SEL",
+        "ASTRAL_Q4_SNAP_BATCH",
+        "ASTRAL_Q4_SWQ8",
+    ],
+);
+
+/// `old` without the sorted `drop` names.
+const fn without<'a, const N: usize, const M: usize, const K: usize>(old: [(&'a str, &'a str); N], drop: [&'a str; M]) -> [(&'a str, &'a str); K] {
+    assert!(K + M == N);
+    let mut out = [("", ""); K];
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < N {
+        if j < M && !before(old[i].0.as_bytes(), drop[j].as_bytes()) && !before(drop[j].as_bytes(), old[i].0.as_bytes()) {
+            j += 1;
+        } else {
+            assert!(k < K);
+            out[k] = old[i];
+            k += 1;
+        }
+        i += 1;
+    }
+    assert!(j == M && k == K);
+    out
+}
+
 /// `old` with another value for one of its names.
 const fn changed<'a, const N: usize>(mut old: [(&'a str, &'a str); N], new: (&'a str, &'a str)) -> [(&'a str, &'a str); N] {
     let (mut i, mut found) = (0, false);
@@ -545,7 +594,7 @@ const fn before(a: &[u8], b: &[u8]) -> bool {
     i < b.len() && (i == a.len() || a[i] < b[i])
 }
 
-pub const PRESETS: &[Preset] = &[rtx4090(1, &RTX4090_1), rtx4090(2, &RTX4090_2), rtx4090(3, &RTX4090_3)];
+pub const PRESETS: &[Preset] = &[rtx4090(1, &RTX4090_1), rtx4090(2, &RTX4090_2), rtx4090(3, &RTX4090_3), rtx4090(4, &RTX4090_4)];
 
 const fn rtx4090(version: u32, values: &'static [(&'static str, &'static str)]) -> Preset {
     Preset { name: "qwen4-rtx4090", version, given: &["ASTRAL_Q4_EXPERTS_GGUF", "ASTRAL_Q4_OVERLAY"], ctx: 206_848, tmax: 4096, values }
@@ -810,8 +859,8 @@ mod tests {
         }
     }
 
-    /// docs/configuration/qwen4_settings.md has one row for every ASTRAL_Q4_* variable, with the newest preset's value; a fixed one has the
-    /// same value in every preset.
+    /// docs/configuration/qwen4_settings.md has one row for every ASTRAL_Q4_* variable, with the newest preset's value; retired `Kind::Fixed`
+    /// entries are absent from the newest preset, and other fixed rows keep the same value in every preset.
     #[test]
     fn the_page_of_qwen4_settings_matches_the_table() {
         let page = include_str!("../../../docs/configuration/qwen4_settings.md");
@@ -829,12 +878,17 @@ mod tests {
         let value = |p: &Preset, n: &str| p.values.iter().find(|v| v.0 == n).map_or("", |v| v.1);
         let table: Vec<&str> = SETTINGS.iter().map(|s| s.0).filter(|n| n.starts_with("ASTRAL_Q4_")).collect();
         assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), table);
+        let latest = PRESETS.last().unwrap();
         for (n, role, v) in &rows {
             assert!(["Deploy", "Rollback", "Diagnose", "Fixed"].contains(role), "{n}: {role}");
-            assert_eq!(*v, value(PRESETS.last().unwrap(), n), "{n}");
+            assert_eq!(*v, value(latest, n), "{n}");
             let kind = SETTINGS.iter().find(|s| s.0 == n).unwrap().1;
-            assert!(!matches!(kind, Fixed(only) if *role != "Fixed" || only != *v), "{n}");
-            assert!(*role != "Fixed" || PRESETS.iter().all(|p| value(p, n) == *v), "{n} is not fixed");
+            if let Fixed(_) = kind {
+                assert_eq!(*role, "Fixed", "{n}");
+                assert!(v.is_empty(), "{n} is retired and must be absent from {latest}");
+            } else {
+                assert!(*role != "Fixed" || PRESETS.iter().all(|p| value(p, n) == *v), "{n} is not fixed");
+            }
         }
     }
 
@@ -883,7 +937,10 @@ mod tests {
             }
             format!("{p} {h:016x}")
         };
-        assert_eq!(PRESETS.iter().map(sum).collect::<Vec<_>>(), ["qwen4-rtx4090@1 50a3b0550c2c0487", "qwen4-rtx4090@2 283916180ec4ece3", "qwen4-rtx4090@3 eff28d959cdbe4ef"]);
+        assert_eq!(
+            PRESETS.iter().map(sum).collect::<Vec<_>>(),
+            ["qwen4-rtx4090@1 50a3b0550c2c0487", "qwen4-rtx4090@2 283916180ec4ece3", "qwen4-rtx4090@3 eff28d959cdbe4ef", "qwen4-rtx4090@4 d8341ca5501e37e3"]
+        );
     }
 
     #[test]
@@ -929,11 +986,13 @@ mod tests {
 
     #[test]
     fn a_fixed_variable_takes_its_value_and_no_other() {
-        let p = preset("qwen4-rtx4090@1").unwrap();
         let own = |v| env(&[("ASTRAL_Q4_EXPERTS_GGUF", "/"), ("ASTRAL_Q4_HC_MMA", v), ("ASTRAL_Q4_HEAD", "nvfp4"), ("ASTRAL_Q4_OVERLAY", "/")]);
-        assert_eq!(problems(&own("1"), Some(p)), Vec::<String>::new());
-        for v in ["0", ""] {
-            assert_eq!(problems(&own(v), Some(p)), [format!("ASTRAL_Q4_HC_MMA={v}: 1, the only value left: leave it out")]);
+        for name in ["qwen4-rtx4090@1", "qwen4-rtx4090@4"] {
+            let p = preset(name).unwrap();
+            assert_eq!(problems(&own("1"), Some(p)), Vec::<String>::new(), "{name}");
+            for v in ["0", ""] {
+                assert_eq!(problems(&own(v), Some(p)), [format!("ASTRAL_Q4_HC_MMA={v}: 1, the only value left: leave it out")], "{name}");
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B on one RTX 4090 with the latest production preset
-# (qwen4-rtx4090 -> qwen4-rtx4090@3: 120 settings, 5,840 MiB KV pool, rounded f16 index keys).
+# (qwen4-rtx4090 -> qwen4-rtx4090@4: 97 settings, 5,840 MiB KV pool, rounded f16 index keys).
 # Set PRESET=qwen4-rtx4090@1 to reproduce the historical benchmark baseline in
 # docs/benchmarks/qwen4_35b_a3b_rtx4090.md, or PRESET=qwen4-rtx4090@2 for bit-identical @2.
 #
@@ -12,7 +12,7 @@
 #   qwen4-gsq-rco/  ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF: the IQ3_S shards (routed experts)
 #   swift-attn/     the 130 BF16 attention projections of ukisai/Swift-Qwen4-35B-A3B as a safetensors
 #                   set (ASTRAL_Q4_OVERLAY replaces the checkpoint's tensors of the same names)
-# Optional: PRESET=<name[@version]> (defaults to qwen4-rtx4090, resolving to qwen4-rtx4090@3).
+# Optional: PRESET=<name[@version]> (defaults to qwen4-rtx4090, resolving to qwen4-rtx4090@4).
 # DRAFT_VOCAB=<file> (token ids the draft's LM head scores for the measured hybrid head;
 # when unset, falls back to ASTRAL_Q4_HEAD=nvfp4). CODEX_CATALOG=<file> (served at GET /v1/codex/models).
 set -euo pipefail

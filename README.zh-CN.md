@@ -25,11 +25,11 @@
 
 构建于上游 `49a0a2b` 之上（`15` 个 Rust crate 共约 `65K` 行 Rust + 约 `17K` 行手写 CUDA C++，零 Python 运行时依赖），围绕 `8.1 GB/s` PCIe Gen3 主机链路与 `62.46 GiB` 无 swap 主机内存两道硬边界进行全栈协同设计：
 
-- **Qwen4-35B-A3B 满血 206,848 上下文服务（`astral serve-qwen4 --preset qwen4-rtx4090@3`）：** 将 40 层混合线性递推（`30` 层 Gated DeltaNet）+ 索引稀疏注意力（`10` 层 `QSA`）、256 专家 MoE 的每步激活权重全部常驻显存，仅将 `20.02 GiB` 的第 2 层 3-gram `PLE` + 词嵌入表以及降级休眠会话置于主机内存。
+- **Qwen4-35B-A3B 满血 206,848 上下文服务（`astral serve-qwen4 --preset qwen4-rtx4090@4`）：** 将 40 层混合线性递推（`30` 层 Gated DeltaNet）+ 索引稀疏注意力（`10` 层 `QSA`）、256 专家 MoE 的每步激活权重全部常驻显存，仅将 `20.02 GiB` 的第 2 层 3-gram `PLE` + 词嵌入表以及降级休眠会话置于主机内存。
 - **200K 上下文下亚 100 ms 的 Coding Agent 多轮续写体验：** 依托四锚点递推状态检查点（`PREFIX_FIRST` 共享工具前缀锚点、`8,192` token 固定网格、`end − 256` 尾部检查点配尾内二分、以及提示词末尾检查点）与长消息分段分词缓存，在 `200K` 上下文下将工具返回追加压至 **`53 ms`**、新建会话压至 **`78 ms`**、末尾提问编辑压至 **`89–108 ms`**，CUDA VMM `2 MiB` 块池内的活跃会话显存切换压至 **`0.6–0.9 ms`**。
 - **零快照 `Lazy` 投机解码与跨会话合并 Verify：** 将 GDN 与 PLE 的原地递推状态提交延迟至下一轮接受长度揭晓之后（草稿被拒时 **0 字节快照、0 字节回滚**），并通过设备基址偏移表 `tab` 将最多 `4` 个并发会话（总计 `≤ 8` 行）合并进同一张预捕获 CUDA Graph 验证，在叠加 `1 / 2 / 3` 个后台会话并发时使交互主会话仍保持单跑 **`0.91 / 0.81 / 0.82×`** 的解码速度。
 - **Inkling 2 Mini 循环 MoE 引擎（`astral serve`）：** 原生 `sm_89` 移植（无草稿吞吐达 `llama.cpp` 的 `1.90–1.92×`，开启 DSpark 达 `2.28×`），通过 `3,072` 行 SWA 环形缓冲 + `FP8 (E4M3)` 全局 KV 解锁单卡 `205,824` 上下文（`200K` DFlash2 达 `192.5 tok/s`），`131K` 冷预填充降至 `19.2 s`，并支持可变循环遍数（`ASTRAL_PASSES=1..10`）与零扰动位级一致的循环动力学探针（`astral trace`）。
-- **严密数值验证与生产工程治理：** 三层数值门控契约（逐位一致、参考引擎自噪声、`420 + 105` 配对任务集）、无 GPU 的 CPU 符号驻留与故障注入模拟器（`3,000` 个随机种子、`487,286` 次请求、`198,196` 次主动故障注入零泄漏零串扰）、加载前全量校验的 `120` 项不可变版本化预设，以及编译期 `cuobjdump` SASS 硬件操作码静态门控。
+- **严密数值验证与生产工程治理：** 三层数值门控契约（逐位一致、参考引擎自噪声、`420 + 105` 配对任务集）、无 GPU 的 CPU 符号驻留与故障注入模拟器（`3,000` 个随机种子、`487,286` 次请求、`198,196` 次主动故障注入零泄漏零串扰）、加载前全量校验的 `97` 项不可变版本化预设，以及编译期 `cuobjdump` SASS 硬件操作码静态门控。
 
 完整的双池内存公式、内核宽度特化分派表与证伪实验档案请参阅：**[《单张 RTX 4090 上的 200K 上下文 MoE 推理引擎：底层架构、内核与系统技术报告》](docs/design/rtx4090-architecture-and-systems-report.zh-CN.md)**（[English Version](docs/design/rtx4090-architecture-and-systems-report.md)）。
 
@@ -41,7 +41,7 @@
 
 ### 单张 RTX 4090 实测性能（`24,564 MiB`，PCIe Gen3 x16）
 
-使用 `ASTRAL_CUDA_ARCHS=89 cargo build --release` 编译，并通过 [examples/qwen4_rtx4090_serve.sh](examples/qwen4_rtx4090_serve.sh) 一键启动最新锁定生产预设（`qwen4-rtx4090@3`，`120` 项参数、`5,840 MiB` KV 池）。下方历史基准评测表基于 `qwen4-rtx4090@1` 采集（设置 `PRESET=qwen4-rtx4090@1` 可复现）；详细评测方法、负载定义与台账回执链接见：**[docs/benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md](docs/benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)**。
+使用 `ASTRAL_CUDA_ARCHS=89 cargo build --release` 编译，并通过 [examples/qwen4_rtx4090_serve.sh](examples/qwen4_rtx4090_serve.sh) 一键启动最新锁定生产预设（`qwen4-rtx4090@4`，`97` 项参数、`5,840 MiB` KV 池）。下方历史基准评测表基于 `qwen4-rtx4090@1` 采集（设置 `PRESET=qwen4-rtx4090@1` 可复现）；详细评测方法、负载定义与台账回执链接见：**[docs/benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md](docs/benchmarks/qwen4_35b_a3b_rtx4090.zh-CN.md)**。
 
 | 评测维度 | 负载与测量口径 | 实测结果 |
 |---|---|---|
@@ -65,7 +65,7 @@
 ### 核心底层设计机制
 
 1. **按张量族精细配比的混合精度预算：** 路由专家采用 `GSQ-RCO IQ3_S`（立省 `4.66 GiB`，解锁 `--tmax 4096`），稠密主干组（`gdn,qsa,shared,ple`）采用 `6-bit` 紧凑打包，注意力投影叠加 `130` 个 Swift BF16 覆盖张量（缩短 `24%` 思考长度），LM Head 采用 `Q8_0`（`64K` 高频词）+ `NVFP4`（`182,751` 长尾词）混合头，K/V 采用 `FP8`（每 `4,096` token 仅 `40 MiB`），DFlash2 草稿采用 `6-bit` Tensor Core。
-2. **CUDA VMM `2 MiB` `BlockPool` 与主机 `256 MiB` 锁页区间池 `Arena`：** 启动期预分配 `2,920 × 2 MiB`（`qwen4-rtx4090@3` 为 `5,840 MiB`，较 `@1` 的 `2,560 × 2 MiB` 扩容）物理显存块并按需映射至固定虚拟地址槽位 `StateSlot`（`~408 MiB` 固定递推/索引态 + 动态 K/V），使预捕获 CUDA Graph 在零拷贝会话切换下始终有效，并通过 `MemAvailable ≥ floor + host_table_bytes` 水位护栏保护主机侧 `20.02 GiB` PLE 页缓存不被锁页内存挤出。
+2. **CUDA VMM `2 MiB` `BlockPool` 与主机 `256 MiB` 锁页区间池 `Arena`：** 启动期预分配 `2,920 × 2 MiB`（`qwen4-rtx4090@4` 为 `5,840 MiB`，较 `@1` 的 `2,560 × 2 MiB` 扩容）物理显存块并按需映射至固定虚拟地址槽位 `StateSlot`（`~408 MiB` 固定递推/索引态 + 动态 K/V），使预捕获 CUDA Graph 在零拷贝会话切换下始终有效，并通过 `MemAvailable ≥ floor + host_table_bytes` 水位护栏保护主机侧 `20.02 GiB` PLE 页缓存不被锁页内存挤出。
 3. **零快照 `Lazy` 延迟递推提交与基址表合并 Verify：** `LazyRec[2]` 将 GDN 与 PLE 的原地状态写入推迟到下一轮确认接受前缀后捎带执行；设备侧行基址表 `tab` 将 `1–4` 个会话的最多 `8` 行合并进单张 Verify 图（单会话 `8` 行 `8.10 ms` vs 4 会话 `8` 行 `8.52 ms`）。
 4. **面向 Coding Agent 的生产服务栈：** 同时提供 `/v1/chat/completions` 与无状态 Codex `/v1/responses`，支持 `reasoning_effort`（`xhigh` / `high` / `low` / `off`）、`thinking_token_budget`（默认 `16,384` 并自动注入闭合思考标签）、工具调用未转义分隔符的原始参数兜底、带预填充发射边界抢占的分类加权虚拟时间调度（交互 TTFT `3.4 s → 0.23 s`）、`Host` 头 DNS 重绑定拦截与 `cache_salt` 租户前缀隔离。
 
@@ -106,10 +106,10 @@
 ASTRAL_CUDA_ARCHS=89 cargo build --release
 ./target/release/astral hw                        # 检查 sm89 硬件配置档与频率
 ./target/release/astral selftest                  # 对照 CPU 参考实现运行 GPU 内核全量自检
-./target/release/astral settings qwen4-rtx4090    # 查看 qwen4-rtx4090@3 锁定的 120 项参数
+./target/release/astral settings qwen4-rtx4090    # 查看 qwen4-rtx4090@4 锁定的 97 项参数
 ```
 
-以锁定生产预设（`qwen4-rtx4090@3`、`--ctx 206848 --tmax 4096`、`5,840 MiB` VMM K/V 块池、多级会话驻留、DFlash2、Chat + Responses 双接口）启动 **Qwen4-35B-A3B**：
+以锁定生产预设（`qwen4-rtx4090@4`、`--ctx 206848 --tmax 4096`、`5,840 MiB` VMM K/V 块池、多级会话驻留、DFlash2、Chat + Responses 双接口）启动 **Qwen4-35B-A3B**：
 
 首次启动无需额外词表即可直接运行（未设置 `DRAFT_VOCAB` 时自动回退至 `ASTRAL_Q4_HEAD=nvfp4`）：
 

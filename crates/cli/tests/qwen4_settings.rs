@@ -80,13 +80,14 @@ fn preview_supports_reordered_equals_and_delimited_checkpoint_paths() {
 #[test]
 fn resolved_preset_cli_environment_and_explicit_removals() {
     let j = json(&preset().output().unwrap());
-    assert_eq!(j["preset"], "qwen4-rtx4090@3");
+    assert_eq!(j["preset"], "qwen4-rtx4090@4");
     assert_eq!(j["ctx"], 206848);
     assert_eq!(j["tmax"], 4096);
     assert_eq!(j["draft"], true);
     assert_eq!(j["settings"]["ASTRAL_Q4_GRAPH"], "2");
     assert_eq!(j["settings"]["ASTRAL_Q4_DENSE_LOW"], "gdn,qsa,shared,ple");
     assert_eq!(j["settings"]["ASTRAL_Q4_DRAFT_VOCAB"], "<file>");
+    assert_eq!(j["settings"].get("ASTRAL_Q4_HC_MMA"), None);
     let o = preset().args(["--ctx", "4096", "--tmax", "256"]).env("ASTRAL_Q4_SESSIONS", "2").env("ASTRAL_Q4_GRAPH", "").output().unwrap();
     let j = json(&o);
     assert_eq!(j["ctx"], 4096);
@@ -186,11 +187,15 @@ fn settings_subcommand_prints_resolved_preset_header_comment() {
 
     let latest = run("qwen4-rtx4090");
     let mut lines = latest.lines();
-    assert_eq!(lines.next(), Some("# preset qwen4-rtx4090@3 (120 values, --ctx 206848 --tmax 4096)"));
+    assert_eq!(lines.next(), Some("# preset qwen4-rtx4090@4 (97 values, --ctx 206848 --tmax 4096)"));
     let kv: Vec<&str> = lines.filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(kv.len(), 120);
+    assert_eq!(kv.len(), 97);
     assert!(kv.iter().all(|l| l.contains('=')), "all non-comment lines must be NAME=value");
 
     let v1 = run("qwen4-rtx4090@1");
     assert_eq!(v1.lines().next(), Some("# preset qwen4-rtx4090@1 (114 values, --ctx 206848 --tmax 4096)"));
+    let v2 = run("qwen4-rtx4090@2");
+    assert_eq!(v2.lines().next(), Some("# preset qwen4-rtx4090@2 (118 values, --ctx 206848 --tmax 4096)"));
+    let v3 = run("qwen4-rtx4090@3");
+    assert_eq!(v3.lines().next(), Some("# preset qwen4-rtx4090@3 (120 values, --ctx 206848 --tmax 4096)"));
 }

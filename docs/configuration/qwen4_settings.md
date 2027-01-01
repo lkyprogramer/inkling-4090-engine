@@ -1,12 +1,12 @@
 # Qwen4 settings by role
 
-Every `ASTRAL_Q4_*` variable (written here without that prefix), its value in `qwen4-rtx4090@3` (empty: not set) and what it does. [Environment variables](environment_variables.md) explains presets; `astral settings` prints the values each one takes. A test in `crates/core/src/settings.rs` compares this page with the sources, so a new variable needs a row here.
+Every `ASTRAL_Q4_*` variable (written here without that prefix), its value in `qwen4-rtx4090@4` (empty: not set) and what it does. [Environment variables](environment_variables.md) explains presets; `astral settings` prints the values each one takes. A test in `crates/core/src/settings.rs` compares this page with the sources, so a new variable needs a row here.
 
 ## Deploy
 
 A machine or its traffic decides the value: files, formats, memory, scheduling, request defaults.
 
-| Variable | `@3` | What it does |
+| Variable | `@4` | What it does |
 |---|---|---|
 | `DEFAULT_SAMPLING` | `1` | a request without sampling fields takes the release's |
 | `DENSE` | `q8` | format of the dense trunk matrices |
@@ -54,7 +54,7 @@ A machine or its traffic decides the value: files, formats, memory, scheduling, 
 
 Off, or its default, goes back to a simpler or older path that is still maintained.
 
-| Variable | `@3` | What it does |
+| Variable | `@4` | What it does |
 |---|---|---|
 | `ATTN_SHARE` | `1` | K and V of a verify read once for the heads that share them (@2) |
 | `COMB_RMS` | `1` | the same for decode and verify, with the norm (@2) |
@@ -72,7 +72,7 @@ Off, or its default, goes back to a simpler or older path that is still maintain
 
 For tests, ablations and measurements. Not for serving.
 
-| Variable | `@3` | What it does |
+| Variable | `@4` | What it does |
 |---|---|---|
 | `AHEAD_MB` |  | most MiB one read-ahead launch reads (64) |
 | `ARGMAX_MB` |  | greedy choice over 128 blocks a row |
@@ -92,16 +92,16 @@ For tests, ablations and measurements. Not for serving.
 
 ## Fixed
 
-Every published preset has the same value, and nothing else is measured any more. Do not change them on their own. Where `astral settings` prints `Fixed`, the sources no longer have the other path: the variable is still accepted with this value, so presets and scripts keep working, and refused with another.
+Every published preset has the same value, and nothing else is measured any more. Do not change them on their own. Where `astral settings` prints `Fixed`, the sources no longer have the other path: `qwen4-rtx4090@4` omits those retired shims (empty below), while the variable is still accepted with its fixed value, so older presets and scripts keep working, and refused with another.
 
-| Variable | `@3` | What it does |
+| Variable | `@4` | What it does |
 |---|---|---|
 | `AHEAD` | `16` | weight read-ahead into the L2 cache for one-token launches, in blocks |
 | `AHEAD_UP` | `1` | also read ahead the mixers' BF16 up matrices |
 | `AHEAD_V` | `16` | read-ahead for verify launches, in blocks |
 | `AHEAD_VMAX` | `3` | largest verify the read-ahead runs for |
 | `ARENA` | `1` | all weights in one reserved address range |
-| `ATTN_FUSE` | `1` | sparse attention, merge and gate of a verify in one launch |
+| `ATTN_FUSE` |  | sparse attention, merge and gate of a verify in one launch |
 | `ATTN_KV1` | `1` | prefill attention with one shared K / V buffer |
 | `ATTN_MMA` | `1` | prefill attention on tensor cores |
 | `ATTN_NS` | `4` | splits a prefill attention block takes |
@@ -110,28 +110,28 @@ Every published preset has the same value, and nothing else is measured any more
 | `BF16_M` | `1` | the same in 64 x 64 tiles where the grid is small |
 | `BF16_MW` | `1` | form of the 64 x 64 kernel |
 | `BF16_TC_MIN` | `2` | a verify of more rows than this runs BF16 matrices on tensor cores |
-| `CAND_AHEAD` | `1` | sampling candidates selected behind the verify's own kernels |
-| `COMB_INJ` | `1` | expert combine kept in registers by the stream inject (prefill) |
+| `CAND_AHEAD` |  | sampling candidates selected behind the verify's own kernels |
+| `COMB_INJ` |  | expert combine kept in registers by the stream inject (prefill) |
 | `DENSE_MMA` | `f16` | operand type of the dense prefill GEMM |
 | `DENSE_S8` | `1` | dense prefill GEMM on int8 tensor cores |
 | `DENSE_TC_MIN` | `2` | a verify of more rows than this runs six-bit matrices on tensor cores |
 | `DFEED_LAST` | `1` | the draft is fed only before the last mark and the end of a prefill |
-| `DFEED_TAIL` | `1` | the draft is fed only its window before each stop |
+| `DFEED_TAIL` |  | the draft is fed only its window before each stop |
 | `DRAFT_ATTN2` | `1` | the draft's attention in two launches |
-| `DRAFT_ATTN_TC` | `1` | the draft's attention on tensor cores |
-| `DRAFT_FUSE` | `1` | the draft's small kernels joined |
-| `DRAFT_PAR` | `1` | the draft's context rows on a stream of their own |
+| `DRAFT_ATTN_TC` |  | the draft's attention on tensor cores |
+| `DRAFT_FUSE` |  | the draft's small kernels joined |
+| `DRAFT_PAR` |  | the draft's context rows on a stream of their own |
 | `FAST_SMALL` | `1` | kernels for the shapes of a few rows |
-| `GDN_FUSE` | `1` | convolution, preparation and state update of a verify in one launch |
+| `GDN_FUSE` |  | convolution, preparation and state update of a verify in one launch |
 | `GEMM_L` | `1` | f16 prefill GEMM in 128 x 128 tiles |
-| `HC_FUSE` | `1` | the mixer's GEMM and combine in one prefill kernel |
-| `HC_IRMS` | `1` | stream inject and norm in one kernel |
-| `HC_LAZY` | `1` | stream norms applied where the streams are read |
+| `HC_FUSE` |  | the mixer's GEMM and combine in one prefill kernel |
+| `HC_IRMS` |  | stream inject and norm in one kernel |
+| `HC_LAZY` |  | stream norms applied where the streams are read |
 | `HC_MIX2` | `1` | prefill mixer kernel with two blocks per SM |
 | `HC_MIX64` | `1` | prefill mixer kernel in 64-row blocks |
 | `HC_MIX_TC` | `2` | a verify of more rows than this mixes on tensor cores |
-| `HC_MMA` | `1` | the prefill mixer on tensor cores |
-| `IDX_FUSE` | `1` | index top-k of a verify in one launch |
+| `HC_MMA` |  | the prefill mixer on tensor cores |
+| `IDX_FUSE` |  | index top-k of a verify in one launch |
 | `IDX_G` | `1` | prefill index launches in groups of 128 queries |
 | `IDX_MMA` | `1` | prefill index scores on tensor cores |
 | `IDX_ROWS` |  | index scores of a few rows with the keys read once |
@@ -142,30 +142,30 @@ Every published preset has the same value, and nothing else is measured any more
 | `IQ_MRX` | `1` | routed experts of a verify, a kernel per number of rows |
 | `IQ_RAW` | `1` | expert blocks copied whole to shared memory |
 | `IQ_S8` | `1` | int8 prefill kernels for the routed experts |
-| `IQ_SWQ` | `1` | SwiGLU and quantisation at the end of the gate and up kernel |
+| `IQ_SWQ` |  | SwiGLU and quantisation at the end of the gate and up kernel |
 | `IQ_T128` | `1` | prefill work items of up to 128 tokens |
 | `IQ_W8` | `1` | the same on 8 warps |
-| `MIX_Q` | `1` | the prefill mixer writes quantised activations |
+| `MIX_Q` |  | the prefill mixer writes quantised activations |
 | `MOE_NOREP` | `1` | prefill experts read each token's activations in place |
-| `P1_ROUTER` | `1` | the prefill router on tensor cores |
+| `P1_ROUTER` |  | the prefill router on tensor cores |
 | `PF_F16S` | `1` | f16 residual streams in a prefill |
 | `PF_NL0` | `1` | only the last prefill launch computes logits |
-| `PF_OVERLAP` | `1` | the next launch's host rows are built while one runs |
-| `PREQ` | `1` | gated norms write quantised activations |
+| `PF_OVERLAP` |  | the next launch's host rows are built while one runs |
+| `PREQ` |  | gated norms write quantised activations |
 | `Q6MMA_PIPE` | `1` | six-bit kernel with loads ahead for small matrices |
-| `QX_SHARE` | `1` | the shared expert reads the routed experts' activations |
-| `REC_DIRECT` | `1` | a verify's projections write the state record themselves |
+| `QX_SHARE` |  | the shared expert reads the routed experts' activations |
+| `REC_DIRECT` |  | a verify's projections write the state record themselves |
 | `REUSE_END_IN` | `1` | that checkpoint inside the last launch |
 | `ROUTER_FUSE` | `2` | the router of a verify in one kernel |
 | `ROW_MAP` | `1` | host tables read through a memory map |
 | `S8_LW` | `1` | form of the int8 dense prefill kernel |
 | `S8_SC` | `1` | the same with scales read ahead |
-| `SAMPLE_SEL` | `1` | candidate selection with one wait |
+| `SAMPLE_SEL` |  | candidate selection with one wait |
 | `SCRATCH_ALIAS` | `1` | work buffers that are never live together share memory |
-| `SNAP_BATCH` | `1` | snapshot copies in one launch |
+| `SNAP_BATCH` |  | snapshot copies in one launch |
 | `SPARSE_G` |  | prefill attention with a block per K / V head |
 | `SPEC_SAMPLE_LEAD` | `0` | plain steps before them |
-| `SWQ8` | `1` | SwiGLU writes quantised activations |
+| `SWQ8` |  | SwiGLU writes quantised activations |
 | `TOK_CACHE` | `1` | token ids of prompt segments are cached |
 | `TOK_PAR` | `1` | long segments are tokenised in parallel |
 | `TOK_PAR_MIN` | `16384` | shortest segment for that |
