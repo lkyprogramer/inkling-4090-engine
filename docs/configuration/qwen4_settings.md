@@ -17,7 +17,7 @@ A machine or its traffic decides the value: files, formats, memory, scheduling, 
 | `DRAFT_TEMP` | `0.7` | a sampled request's drafts are drawn at this many times its temperature |
 | `DRAFT_VOCAB` |  | file with the token ids proposals score |
 | `DROP_LOAD_CACHE` | `1` | page cache of files read only at the start is given back |
-| `EXPERTS_GGUF` |  | file with the routed experts |
+| `EXPERTS_GGUF` |  | file with the routed experts (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`; `Q4_K` requires `IQ_S8=1`, `IQ_T128=1`, `IQ_RAW=1`; tensors listed in `astral.qwen4.base_experts` fall back to NVFP4 checkpoint experts with 64-multiple dimensions) |
 | `HEAD` | `hybrid` | how the LM head is held and which rows proposals score |
 | `HOST_PARK` | `30720` | MiB of host memory for parked conversations |
 | `HOST_PARK_FLOOR` |  | MiB of host memory left free |
@@ -140,10 +140,10 @@ Every published preset has the same value, and nothing else is measured any more
 | `IQ_LB` | `1` | int8 prefill kernels for the formats under three bits |
 | `IQ_MMA` |  | routed experts of a prefill on tensor cores |
 | `IQ_MRX` | `1` | routed experts of a verify, a kernel per number of rows |
-| `IQ_RAW` | `1` | expert blocks copied whole to shared memory |
-| `IQ_S8` | `1` | int8 prefill kernels for the routed experts |
+| `IQ_RAW` | `1` | expert blocks copied whole to shared memory (required for `Q4_K` experts) |
+| `IQ_S8` | `1` | int8 prefill kernels for the routed experts (required for `Q4_K` experts) |
 | `IQ_SWQ` | `1` | SwiGLU and quantisation at the end of the gate and up kernel |
-| `IQ_T128` | `1` | prefill work items of up to 128 tokens |
+| `IQ_T128` | `1` | prefill work items of up to 128 tokens (required for `Q4_K` experts) |
 | `IQ_W8` | `1` | the same on 8 warps |
 | `MIX_Q` | `1` | the prefill mixer writes quantised activations |
 | `MOE_NOREP` | `1` | prefill experts read each token's activations in place |
