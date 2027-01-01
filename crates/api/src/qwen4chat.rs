@@ -663,15 +663,22 @@ impl Qwen4Chat {
                 .iter()
                 .map(|p| match p {
                     Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
-                    Value::Object(o) => match o.get("type").and_then(Value::as_str) {
-                        Some("text") => Ok(Cow::Borrowed(o.get("text").and_then(Value::as_str).unwrap_or(""))),
-                        Some(t @ ("image" | "image_url" | "video" | "video_url" | "audio" | "audio_url")) => Err(format!("content part {t}: this server takes text only")),
-                        t => Err(format!("unsupported content part type {t:?}")),
-                    },
+                    Value::Object(o) => {
+                        let ty = match o.get("type") {
+                            None => "text",
+                            Some(Value::String(t)) => t.as_str(),
+                            Some(_) => return Err("content part type must be a string".into()),
+                        };
+                        match ty {
+                            "text" | "input_text" => Ok(Cow::Borrowed(o.get("text").and_then(Value::as_str).unwrap_or(""))),
+                            "image" | "input_image" | "image_url" | "video" | "video_url" | "audio" | "input_audio" | "audio_url" => Err(format!("content part {ty}: this server takes text only")),
+                            _ => Err(format!("unsupported content part type {ty}")),
+                        }
+                    }
                     v => Err(format!("unsupported content part {v}")),
                 })
                 .collect(),
-            Some(v) => Ok(vec![Cow::Owned(py_json(v))]),
+            Some(_) => Err("content must be a string or an array".into()),
         }
     }
 
@@ -951,7 +958,8 @@ fn normalize_messages_view(messages: &Value, preserve: bool) -> Result<Vec<MsgVi
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
             Some("tool") => Role::Tool,
-            r => return Err(format!("unsupported message role {r:?}: Qwen4 takes system, developer, user, assistant and tool")),
+            Some(r) => return Err(format!("unsupported message role {r}: Qwen4 takes system, developer, user, assistant and tool")),
+            None => return Err("message role must be a string: Qwen4 takes system, developer, user, assistant and tool".into()),
         };
         let reasoning = if obj.contains_key("reasoning_content") { obj.get("reasoning_content") } else { obj.get("reasoning") };
         msgs.push(MsgView { role, obj, reasoning });
@@ -1761,6 +1769,54 @@ mod tests {
         assert!(t.find("tool\nB").unwrap() < t.find("tool\nX").unwrap());
         assert!(q.render(&json!([{"role": "user", "content": [{"type": "image_url"}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
         assert!(q.render(&json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}]), None, Options { effort: Effort::High, preserve_thinking: true }).is_err());
+    }
+
+    #[test]
+    fn role_and_content_validation_errors_are_plain_and_aligned_with_inkling() {
+        let q = toy();
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+
+        // Missing, null, and non-string roles return a plain error without Option debug syntax.
+        for bad_role_msg in [json!([{"content": "hi"}]), json!([{"role": null, "content": "hi"}]), json!([{"role": 42, "content": "hi"}])] {
+            let err = q.render(&bad_role_msg, None, opt).unwrap_err();
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+            assert!(err.contains("role"), "unexpected error: {err}");
+        }
+
+        // Unknown string roles return a plain error without Option debug syntax.
+        let err = q.render(&json!([{"role": "function", "content": "hi"}]), None, opt).unwrap_err();
+        assert_eq!(err, "unsupported message role function: Qwen4 takes system, developer, user, assistant and tool");
+        assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+
+        // `input_text` and omitted `type` render identically to `text`.
+        let want = q.render(&json!([{"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": " world"}]}]), None, opt).unwrap();
+        let got = q.render(&json!([{"role": "user", "content": [{"type": "input_text", "text": "hello"}, {"text": " world"}]}]), None, opt).unwrap();
+        assert_eq!(got, want);
+
+        // `input_image` and `input_audio` are rejected by the text-only media branch.
+        for media in ["input_image", "input_audio", "image", "image_url", "audio", "audio_url"] {
+            let err = q.render(&json!([{"role": "user", "content": [{"type": media}]}]), None, opt).unwrap_err();
+            assert_eq!(err, format!("content part {media}: this server takes text only"));
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+        }
+
+        // Non-string `type` values are rejected explicitly rather than defaulting to `text`.
+        for bad_ty in [json!(123), json!(true), json!(null), json!([])] {
+            let err = q.render(&json!([{"role": "user", "content": [{"type": bad_ty, "text": "hi"}]}]), None, opt).unwrap_err();
+            assert_eq!(err, "content part type must be a string");
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+        }
+
+        // Unknown string part types return a plain error without Option debug syntax.
+        let err = q.render(&json!([{"role": "user", "content": [{"type": "file"}]}]), None, opt).unwrap_err();
+        assert_eq!(err, "unsupported content part type file");
+        assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+
+        // Non-string, non-array content is rejected instead of stringified via py_json.
+        for bad_content in [json!(123), json!(true), json!({"text": "hi"})] {
+            let err = q.render(&json!([{"role": "user", "content": bad_content}]), None, opt).unwrap_err();
+            assert_eq!(err, "content must be a string or an array");
+        }
     }
 
     #[test]
