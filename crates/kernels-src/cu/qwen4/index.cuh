@@ -366,6 +366,157 @@ __device__ __forceinline__ unsigned topk2_warp_excl(unsigned* wc, unsigned v, un
     const unsigned incl = __shfl_sync(0xffffffffu, x, warp);
     return incl - v;
 }
+// 4-wide score load with float4 fast path when the row is 16-byte aligned.
+__device__ __forceinline__ void topk_load4(const float* __restrict__ sc, unsigned nb, bool v4, unsigned b0, unsigned* u) {
+    if (v4 && b0 + 3u < nb) {
+        const float4 f = *reinterpret_cast<const float4*>(sc + b0);
+        u[0] = score_key(f.x); u[1] = score_key(f.y); u[2] = score_key(f.z); u[3] = score_key(f.w);
+    } else {
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) u[j] = b0 + j < nb ? score_key(sc[b0 + j]) : 0u;
+    }
+}
+// Warp-aggregated histogram update over all 32 lanes (0xffffffffu marks inactive lanes for both 256-bin and 8192-bin histograms).
+__device__ __forceinline__ void topk_hist_add(unsigned* hist, bool in, unsigned bin, unsigned lt) {
+    const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 0xffffffffu);
+    if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
+}
+// Warp-0 256-bin radix threshold selection (8 bins per lane, descending): writes the selected bin, keys above it,
+// and optionally the selected bin's count into caller-owned shared memory.
+__device__ __forceinline__ void topk_select_bin256(const unsigned* hist, unsigned remaining, unsigned warp, unsigned lane,
+                                                   unsigned* sel_bin, unsigned* sel_above, unsigned* sel_cnt = nullptr) {
+    if (warp != 0u) return;
+    // lane l holds bins 255 - 8l down to 248 - 8l; the first bin (from the top) whose running count reaches
+    // `remaining` is selected, bin 0 when none before it does (as the one-thread loop).
+    unsigned hb[8], s = 0u;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) { hb[j] = hist[255u - 8u * lane - j]; s += hb[j]; }
+    unsigned x = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= (unsigned)o) x += u;
+    }
+    const unsigned excl = x - s;
+    const unsigned hit = __ballot_sync(0xffffffffu, x >= remaining);
+    const unsigned owner = hit ? (unsigned)(__ffs(hit) - 1) : 31u;
+    if (lane == owner) {
+        unsigned above = excl, cnt = hb[7];
+        int bin = (int)(255u - 8u * lane - 7u);
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            const int bj = (int)(255u - 8u * lane - j);
+            if (bj == 0 || above + hb[j] >= remaining) { bin = bj; cnt = hb[j]; break; }
+            above += hb[j];
+        }
+        *sel_bin = (unsigned)bin;
+        *sel_above = above;
+        if (sel_cnt) *sel_cnt = cnt;
+    }
+}
+// 4-pass radix-256 selection and two-ballot ordered compaction over n items (1024 threads, caller-owned shared memory).
+template <typename KeyFn, typename IdxFn>
+__device__ __forceinline__ void topk_radix256_select_compact(unsigned n, unsigned K, int* __restrict__ out, unsigned* hist,
+                                                             unsigned* wq, unsigned* wt, unsigned* sel_bin, unsigned* sel_above,
+                                                             unsigned tid, unsigned lane, unsigned warp, KeyFn key_at, IdxFn idx_at) {
+    const unsigned lt = (1u << lane) - 1u;
+    unsigned prefix = 0u, mask = 0u, remaining = K;
+    for (int d = 24; d >= 0; d -= 8) {
+        if (tid < 256u) hist[tid] = 0u;
+        __syncthreads();
+        for (unsigned base = 0; base < n; base += blockDim.x) {
+            const unsigned i = base + tid;
+            const unsigned u = i < n ? key_at(i) : 0u;
+            const bool in = i < n && (u & mask) == prefix;
+            topk_hist_add(hist, in, (u >> d) & 255u, lt);
+        }
+        __syncthreads();
+        topk_select_bin256(hist, remaining, warp, lane, sel_bin, sel_above);
+        __syncthreads();
+        prefix |= *sel_bin << d;
+        mask |= 255u << d;
+        remaining -= *sel_above;
+        __syncthreads();
+    }
+    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept.
+    unsigned eq_carry = 0u, sel_carry = 0u;
+    for (unsigned base = 0; base < n; base += blockDim.x) {
+        const unsigned i = base + tid;
+        const unsigned u = i < n ? key_at(i) : 0u;
+        const bool gt = i < n && u > prefix, eq = i < n && u == prefix;
+        const unsigned eb = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wq[warp] = __popc(eb);
+        __syncthreads();
+        unsigned eq_tot;
+        const unsigned eq_rank = eq_carry + topk2_warp_excl(wq, __popc(eb), warp, lane, &eq_tot) + __popc(eb & lt);
+        const bool take = gt || (eq && eq_rank < remaining);
+        const unsigned tb = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) wt[warp] = __popc(tb);
+        __syncthreads();
+        unsigned sel_tot;
+        const unsigned at = sel_carry + topk2_warp_excl(wt, __popc(tb), warp, lane, &sel_tot) + __popc(tb & lt);
+        if (take) out[at] = (int)idx_at(i);
+        eq_carry += eq_tot;
+        sel_carry += sel_tot;
+        __syncthreads();   // wq / wt are rewritten by the next round
+    }
+}
+// Inclusive scan of v over the block (1024 threads); *total = the block's sum. Ends with a barrier (wsum may be reused).
+__device__ __forceinline__ unsigned topk5_scan(unsigned v, unsigned* wsum, unsigned lane, unsigned warp, unsigned* total) {
+    unsigned x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= (unsigned)o) x += u;
+    }
+    if (lane == 31u) wsum[warp] = x;
+    __syncthreads();
+    const unsigned wv = wsum[lane];
+    unsigned y = wv;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, y, o);
+        if (lane >= (unsigned)o) y += u;
+    }
+    *total = __shfl_sync(0xffffffffu, y, 31);
+    const unsigned wex = __shfl_sync(0xffffffffu, y - wv, warp);
+    __syncthreads();
+    return wex + x;
+}
+// Packed (greater, equal) 4-wide tie-breaking compaction pass (1024 threads, 4096 elements per round).
+// Element positions: the taken greater keys before it plus min(equal keys before it, remaining).
+template <typename Load4Fn>
+__device__ __forceinline__ void topk_compact4_packed(unsigned n_src, unsigned prefix, unsigned remaining, unsigned* wsum,
+                                                     int* __restrict__ out, unsigned tid, unsigned lane, unsigned warp,
+                                                     Load4Fn load4_fn) {
+    unsigned gcar = 0u, ecar = 0u;
+    for (unsigned base = 0; base < n_src; base += 4096u) {
+        const unsigned i0 = base + 4u * tid;
+        unsigned u[4], ix[4], gm = 0u, em = 0u;
+        load4_fn(i0, u, ix);
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (i0 + j < n_src && u[j] > prefix) gm |= 1u << j;
+            if (i0 + j < n_src && u[j] == prefix) em |= 1u << j;
+        }
+        const unsigned cnt = (unsigned)__popc(gm) | ((unsigned)__popc(em) << 16);
+        unsigned tot;
+        const unsigned ex = topk5_scan(cnt, wsum, lane, warp, &tot) - cnt;
+        unsigned G = gcar + (ex & 0xffffu), E = ecar + (ex >> 16);
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (gm & (1u << j)) {
+                out[G + min(E, remaining)] = (int)ix[j];
+                ++G;
+            } else if (em & (1u << j)) {
+                if (E < remaining) out[G + E] = (int)ix[j];
+                ++E;
+            }
+        }
+        gcar += tot & 0xffffu;
+        ecar += tot >> 16;
+    }
+}
 extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk2(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
                                                                        int* __restrict__ nkept, const int* __restrict__ pos_p, unsigned c,
                                                                        unsigned K, unsigned t0) { PDL_WAIT();
@@ -381,76 +532,9 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk2(const flo
         if (tid == 0) nkept[tq] = (int)nb;
         return;
     }
-    const unsigned lt = (1u << lane) - 1u;
-    unsigned prefix = 0u, mask = 0u, remaining = K;
-    for (int d = 24; d >= 0; d -= 8) {
-        if (tid < 256u) hist[tid] = 0u;
-        __syncthreads();
-        for (unsigned base = 0; base < nb; base += blockDim.x) {
-            const unsigned b = base + tid;
-            const unsigned u = b < nb ? score_key(sc[b]) : 0u;
-            const bool in = b < nb && (u & mask) == prefix;
-            const unsigned bin = in ? (u >> d) & 255u : 256u;
-            const unsigned peers = __match_any_sync(0xffffffffu, bin);
-            if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
-        }
-        __syncthreads();
-        if (warp == 0) {
-            // lane l holds bins 255 - 8l down to 248 - 8l; the first bin (from the top) whose running count reaches
-            // `remaining` is selected, bin 0 when none before it does (as the one-thread loop).
-            unsigned hb[8], s = 0u;
-#pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) { hb[j] = hist[255u - 8u * lane - j]; s += hb[j]; }
-            unsigned x = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
-                if (lane >= (unsigned)o) x += u;
-            }
-            const unsigned excl = x - s;
-            const unsigned hit = __ballot_sync(0xffffffffu, x >= remaining);
-            const unsigned owner = hit ? (unsigned)(__ffs(hit) - 1) : 31u;
-            if (lane == owner) {
-                unsigned above = excl;
-                int bin = (int)(255u - 8u * lane - 7u);
-#pragma unroll
-                for (unsigned j = 0; j < 8u; ++j) {
-                    const int bj = (int)(255u - 8u * lane - j);
-                    if (bj == 0 || above + hb[j] >= remaining) { bin = bj; break; }
-                    above += hb[j];
-                }
-                sel_bin = (unsigned)bin;
-                sel_above = above;
-            }
-        }
-        __syncthreads();
-        prefix |= sel_bin << d;
-        mask |= 255u << d;
-        remaining -= sel_above;
-        __syncthreads();
-    }
-    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept.
-    unsigned eq_carry = 0u, sel_carry = 0u;
-    for (unsigned base = 0; base < nb; base += blockDim.x) {
-        const unsigned b = base + tid;
-        const unsigned u = b < nb ? score_key(sc[b]) : 0u;
-        const bool gt = b < nb && u > prefix, eq = b < nb && u == prefix;
-        const unsigned eb = __ballot_sync(0xffffffffu, eq);
-        if (lane == 0) wq[warp] = __popc(eb);
-        __syncthreads();
-        unsigned eq_tot;
-        const unsigned eq_rank = eq_carry + topk2_warp_excl(wq, __popc(eb), warp, lane, &eq_tot) + __popc(eb & lt);
-        const bool take = gt || (eq && eq_rank < remaining);
-        const unsigned tb = __ballot_sync(0xffffffffu, take);
-        if (lane == 0) wt[warp] = __popc(tb);
-        __syncthreads();
-        unsigned sel_tot;
-        const unsigned at = sel_carry + topk2_warp_excl(wt, __popc(tb), warp, lane, &sel_tot) + __popc(tb & lt);
-        if (take) out[at] = (int)b;
-        eq_carry += eq_tot;
-        sel_carry += sel_tot;
-        __syncthreads();   // wq / wt are rewritten by the next round
-    }
+    topk_radix256_select_compact(nb, K, out, hist, wq, wt, &sel_bin, &sel_above, tid, lane, warp,
+                                 [&](unsigned b) { return score_key(sc[b]); },
+                                 [](unsigned b) { return b; });
     if (tid == 0) nkept[tq] = (int)K;
 }
 
@@ -476,19 +560,6 @@ __device__ __forceinline__ void topk3_row(const float* __restrict__ sc, unsigned
     }
     const unsigned lt = (1u << lane) - 1u;
     const bool v4 = (reinterpret_cast<size_t>(sc) & 15u) == 0u;
-    auto load4 = [&](unsigned b0, unsigned (&u)[4]) {
-        if (v4 && b0 + 3u < nb) {
-            const float4 f = *reinterpret_cast<const float4*>(sc + b0);
-            u[0] = score_key(f.x); u[1] = score_key(f.y); u[2] = score_key(f.z); u[3] = score_key(f.w);
-        } else {
-#pragma unroll
-            for (unsigned j = 0; j < 4u; ++j) u[j] = b0 + j < nb ? score_key(sc[b0 + j]) : 0u;
-        }
-    };
-    auto hadd = [&](bool in, unsigned bin) {   // all 32 lanes
-        const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 256u);
-        if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
-    };
     unsigned prefix = 0u, mask = 0u, remaining = K, cnt_sel = 0xffffffffu, nc = 0u;
     bool use_c = false;
     for (int d = 24; d >= 0; d -= 8) {
@@ -500,11 +571,11 @@ __device__ __forceinline__ void topk3_row(const float* __restrict__ sc, unsigned
             for (unsigned base = 0; base < nb; base += 4096u) {
                 const unsigned b0 = base + 4u * tid;
                 unsigned u[4];
-                load4(b0, u);
+                topk_load4(sc, nb, v4, b0, u);
 #pragma unroll
                 for (unsigned j = 0; j < 4u; ++j) {
                     const bool in = b0 + j < nb && (u[j] & mask) == prefix;
-                    hadd(in, (u[j] >> d) & 255u);
+                    topk_hist_add(hist, in, (u[j] >> d) & 255u, lt);
                     if (compact) {
                         const unsigned bal = __ballot_sync(0xffffffffu, in);
                         if (bal) {
@@ -520,37 +591,11 @@ __device__ __forceinline__ void topk3_row(const float* __restrict__ sc, unsigned
             for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
                 const unsigned i = i0 + tid;
                 const unsigned u = i < nc ? cand[i] : 0u;
-                hadd(i < nc && (u & mask) == prefix, (u >> d) & 255u);
+                topk_hist_add(hist, i < nc && (u & mask) == prefix, (u >> d) & 255u, lt);
             }
         }
         __syncthreads();
-        if (warp == 0) {   // as astral_q4_idx_topk2, also keeping the selected bin's count
-            unsigned hb[8], s = 0u;
-#pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) { hb[j] = hist[255u - 8u * lane - j]; s += hb[j]; }
-            unsigned x = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
-                if (lane >= (unsigned)o) x += u;
-            }
-            const unsigned excl = x - s;
-            const unsigned hit = __ballot_sync(0xffffffffu, x >= remaining);
-            const unsigned owner = hit ? (unsigned)(__ffs(hit) - 1) : 31u;
-            if (lane == owner) {
-                unsigned above = excl, cnt = hb[7];
-                int bin = (int)(255u - 8u * lane - 7u);
-#pragma unroll
-                for (unsigned j = 0; j < 8u; ++j) {
-                    const int bj = (int)(255u - 8u * lane - j);
-                    if (bj == 0 || above + hb[j] >= remaining) { bin = bj; cnt = hb[j]; break; }
-                    above += hb[j];
-                }
-                sel_bin = (unsigned)bin;
-                sel_above = above;
-                sel_cnt = cnt;
-            }
-        }
+        topk_select_bin256(hist, remaining, warp, lane, &sel_bin, &sel_above, &sel_cnt);
         __syncthreads();
         prefix |= sel_bin << d;
         mask |= 255u << d;
@@ -559,52 +604,13 @@ __device__ __forceinline__ void topk3_row(const float* __restrict__ sc, unsigned
         if (compact) { use_c = true; nc = ncand; }
         __syncthreads();
     }
-    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept. Element positions: the taken
-    // greater keys before it plus min(equal keys before it, remaining).
-    unsigned gcar = 0u, ecar = 0u;
-    for (unsigned base = 0; base < nb; base += 4096u) {
-        const unsigned b0 = base + 4u * tid;
-        unsigned u[4], gm = 0u, em = 0u;
-        load4(b0, u);
+    // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept.
+    topk_compact4_packed(nb, prefix, remaining, wsum, out, tid, lane, warp,
+                         [&](unsigned i0, unsigned* u, unsigned* ix) {
+                             topk_load4(sc, nb, v4, i0, u);
 #pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (b0 + j < nb && u[j] > prefix) gm |= 1u << j;
-            if (b0 + j < nb && u[j] == prefix) em |= 1u << j;
-        }
-        const unsigned cnt = (unsigned)__popc(gm) | ((unsigned)__popc(em) << 16);
-        unsigned x = cnt;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned v = __shfl_up_sync(0xffffffffu, x, o);
-            if (lane >= (unsigned)o) x += v;
-        }
-        if (lane == 31u) wsum[warp] = x;
-        __syncthreads();
-        const unsigned wv = wsum[lane];
-        unsigned y = wv;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned v = __shfl_up_sync(0xffffffffu, y, o);
-            if (lane >= (unsigned)o) y += v;
-        }
-        const unsigned tot = __shfl_sync(0xffffffffu, y, 31);
-        const unsigned wex = __shfl_sync(0xffffffffu, y - wv, warp);
-        const unsigned ex = wex + x - cnt;
-        unsigned G = gcar + (ex & 0xffffu), E = ecar + (ex >> 16);
-#pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (gm & (1u << j)) {
-                out[G + min(E, remaining)] = (int)(b0 + j);
-                ++G;
-            } else if (em & (1u << j)) {
-                if (E < remaining) out[G + E] = (int)(b0 + j);
-                ++E;
-            }
-        }
-        gcar += tot & 0xffffu;
-        ecar += tot >> 16;
-        __syncthreads();   // wsum is rewritten by the next round
-    }
+                             for (unsigned j = 0; j < 4u; ++j) ix[j] = i0 + j;
+                         });
     if (tid == 0) *nk = (int)K;
 }
 extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const float* __restrict__ scores, unsigned nbmax, int* __restrict__ kept,
@@ -626,28 +632,6 @@ extern "C" __global__ void __launch_bounds__(1024) astral_q4_idx_topk3(const flo
 // TOPK5_SMEM bytes of dynamic shared memory (one block per SM, as topk3).
 #define TOPK5_BINS 8192u
 #define TOPK5_CAP 8192u
-// Inclusive scan of v over the block (1024 threads); *total = the block's sum. Ends with a barrier (wsum may be reused).
-__device__ __forceinline__ unsigned topk5_scan(unsigned v, unsigned* wsum, unsigned lane, unsigned warp, unsigned* total) {
-    unsigned x = v;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= (unsigned)o) x += u;
-    }
-    if (lane == 31u) wsum[warp] = x;
-    __syncthreads();
-    const unsigned wv = wsum[lane];
-    unsigned y = wv;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const unsigned u = __shfl_up_sync(0xffffffffu, y, o);
-        if (lane >= (unsigned)o) y += u;
-    }
-    *total = __shfl_sync(0xffffffffu, y, 31);
-    const unsigned wex = __shfl_sync(0xffffffffu, y - wv, warp);
-    __syncthreads();
-    return wex + x;
-}
 // The bin of the remaining-th largest key counted in hist[0, nbins), as topk3 picks it (bins descending, the first where the keys
 // above it plus its own reach `remaining`, else bin 0): sel = {bin, keys in higher bins, keys in the bin}. All 1024 threads; ends
 // with a barrier.
@@ -699,19 +683,6 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
     }
     const unsigned lt = (1u << lane) - 1u;
     const bool v4 = (reinterpret_cast<size_t>(sc) & 15u) == 0u;
-    auto load4 = [&](unsigned b0, unsigned* u) {
-        if (v4 && b0 + 3u < nb) {
-            const float4 f = *reinterpret_cast<const float4*>(sc + b0);
-            u[0] = score_key(f.x); u[1] = score_key(f.y); u[2] = score_key(f.z); u[3] = score_key(f.w);
-        } else {
-#pragma unroll
-            for (unsigned j = 0; j < 4u; ++j) u[j] = b0 + j < nb ? score_key(sc[b0 + j]) : 0u;
-        }
-    };
-    auto hadd = [&](bool in, unsigned bin) {   // all 32 lanes
-        const unsigned peers = __match_any_sync(0xffffffffu, in ? bin : 0xffffffffu);
-        if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
-    };
     // The keys at or above bin lo (top 13 bits) and their indexes, in index order, into the copy (the first TOPK5_CAP of them):
     // returns how many there are.
     auto copy_from = [&](unsigned lo) {
@@ -719,7 +690,7 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
         for (unsigned base = 0; base < nb; base += 4096u) {
             const unsigned b0 = base + 4u * tid;
             unsigned u[4], m = 0u;
-            load4(b0, u);
+            topk_load4(sc, nb, v4, b0, u);
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j)
                 if (b0 + j < nb && (u[j] >> 19) >= lo) m |= 1u << j;
@@ -749,10 +720,10 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
         for (unsigned s0 = 0; s0 < nb; s0 += 65536u) {
             const unsigned b0 = s0 + 64u * tid;
             unsigned u[8];
-            load4(b0, u);
-            load4(b0 + 4u, u + 4);
+            topk_load4(sc, nb, v4, b0, u);
+            topk_load4(sc, nb, v4, b0 + 4u, u + 4);
 #pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) hadd(b0 + j < nb, u[j] >> 19);
+            for (unsigned j = 0; j < 8u; ++j) topk_hist_add(hist, b0 + j < nb, u[j] >> 19, lt);
         }
         __syncthreads();
         const unsigned ns = (nb / 64u) * 8u + min(8u, nb % 64u), rs = max(1u, K / 4u);
@@ -765,7 +736,7 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
                 __syncthreads();
                 for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
                     const unsigned i = i0 + tid;
-                    hadd(i < nc, i < nc ? ckey[i] >> 19 : 0u);
+                    topk_hist_add(hist, i < nc, i < nc ? ckey[i] >> 19 : 0u, lt);
                 }
                 __syncthreads();
                 topk5_select(hist, TOPK5_BINS, K, wsum, sel, tid, lane, warp);
@@ -783,10 +754,10 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
         __syncthreads();
         for (unsigned base = 0; base < nb; base += 8192u) {
             unsigned u[8];
-            load4(base + 4u * tid, u);
-            load4(base + 4096u + 4u * tid, u + 4);
+            topk_load4(sc, nb, v4, base + 4u * tid, u);
+            topk_load4(sc, nb, v4, base + 4096u + 4u * tid, u + 4);
 #pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) hadd(base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19);
+            for (unsigned j = 0; j < 8u; ++j) topk_hist_add(hist, base + (j >> 2) * 4096u + 4u * tid + (j & 3u) < nb, u[j] >> 19, lt);
         }
         __syncthreads();
         topk5_select(hist, TOPK5_BINS, K, wsum, sel, tid, lane, warp);
@@ -807,15 +778,15 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
             for (unsigned i0 = 0; i0 < nc; i0 += 1024u) {
                 const unsigned i = i0 + tid;
                 const unsigned u = i < nc ? ckey[i] : 0u;
-                hadd(i < nc && (u & mask) == prefix, (u >> d) & bm);
+                topk_hist_add(hist, i < nc && (u & mask) == prefix, (u >> d) & bm, lt);
             }
         } else {
             for (unsigned base = 0; base < nb; base += 4096u) {
                 const unsigned b0 = base + 4u * tid;
                 unsigned u[4];
-                load4(b0, u);
+                topk_load4(sc, nb, v4, b0, u);
 #pragma unroll
-                for (unsigned j = 0; j < 4u; ++j) hadd(b0 + j < nb && (u[j] & mask) == prefix, (u[j] >> d) & bm);
+                for (unsigned j = 0; j < 4u; ++j) topk_hist_add(hist, b0 + j < nb && (u[j] & mask) == prefix, (u[j] >> d) & bm, lt);
             }
         }
         __syncthreads();
@@ -827,43 +798,20 @@ __device__ __forceinline__ void topk5_body(const float* __restrict__ scores, uns
     // prefix is the K-th largest key; remaining = how many of the keys equal to it are kept. Element positions as topk3: the taken
     // greater keys before it plus min(equal keys before it, remaining), over the copy (index order) or the row.
     const unsigned n_src = fit ? nc : nb;
-    unsigned gcar = 0u, ecar = 0u;
-    for (unsigned base = 0; base < n_src; base += 4096u) {
-        const unsigned i0 = base + 4u * tid;
-        unsigned u[4], ix[4], gm = 0u, em = 0u;
-        if (fit) {
+    topk_compact4_packed(n_src, prefix, remaining, wsum, out, tid, lane, warp,
+                         [&](unsigned i0, unsigned* u, unsigned* ix) {
+                             if (fit) {
 #pragma unroll
-            for (unsigned j = 0; j < 4u; ++j) {
-                u[j] = i0 + j < nc ? ckey[i0 + j] : 0u;
-                ix[j] = i0 + j < nc ? cidx[i0 + j] : 0u;
-            }
-        } else {
-            load4(i0, u);
+                                 for (unsigned j = 0; j < 4u; ++j) {
+                                     u[j] = i0 + j < nc ? ckey[i0 + j] : 0u;
+                                     ix[j] = i0 + j < nc ? cidx[i0 + j] : 0u;
+                                 }
+                             } else {
+                                 topk_load4(sc, nb, v4, i0, u);
 #pragma unroll
-            for (unsigned j = 0; j < 4u; ++j) ix[j] = i0 + j;
-        }
-#pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (i0 + j < n_src && u[j] > prefix) gm |= 1u << j;
-            if (i0 + j < n_src && u[j] == prefix) em |= 1u << j;
-        }
-        const unsigned cnt = (unsigned)__popc(gm) | ((unsigned)__popc(em) << 16);
-        unsigned tot;
-        const unsigned ex = topk5_scan(cnt, wsum, lane, warp, &tot) - cnt;
-        unsigned G = gcar + (ex & 0xffffu), E = ecar + (ex >> 16);
-#pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (gm & (1u << j)) {
-                out[G + min(E, remaining)] = (int)ix[j];
-                ++G;
-            } else if (em & (1u << j)) {
-                if (E < remaining) out[G + E] = (int)ix[j];
-                ++E;
-            }
-        }
-        gcar += tot & 0xffffu;
-        ecar += tot >> 16;
-    }
+                                 for (unsigned j = 0; j < 4u; ++j) ix[j] = i0 + j;
+                             }
+                         });
     if (tid == 0) nkept[tq] = (int)K;
 }
 
@@ -921,73 +869,10 @@ __device__ __forceinline__ void topk_merge_row(const float* __restrict__ sc, con
         }
     }
     __syncthreads();
-    const unsigned n = soff[P], lt = (1u << lane) - 1u;
-    unsigned prefix = 0u, mask = 0u, remaining = K;
-    for (int d = 24; d >= 0; d -= 8) {   // as astral_q4_idx_topk2, over the candidates
-        if (tid < 256u) hist[tid] = 0u;
-        __syncthreads();
-        for (unsigned i0 = 0; i0 < n; i0 += blockDim.x) {
-            const unsigned i = i0 + tid;
-            const unsigned u = i < n ? keys[i] : 0u;
-            const bool in = i < n && (u & mask) == prefix;
-            const unsigned bin = in ? (u >> d) & 255u : 256u;
-            const unsigned peers = __match_any_sync(0xffffffffu, bin);
-            if (in && (peers & lt) == 0u) atomicAdd(&hist[bin], __popc(peers));
-        }
-        __syncthreads();
-        if (warp == 0) {
-            unsigned hb[8], s = 0u;
-#pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) { hb[j] = hist[255u - 8u * lane - j]; s += hb[j]; }
-            unsigned x = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_up_sync(0xffffffffu, x, o);
-                if (lane >= (unsigned)o) x += u;
-            }
-            const unsigned excl = x - s;
-            const unsigned hit = __ballot_sync(0xffffffffu, x >= remaining);
-            const unsigned owner = hit ? (unsigned)(__ffs(hit) - 1) : 31u;
-            if (lane == owner) {
-                unsigned above = excl;
-                int bin = (int)(255u - 8u * lane - 7u);
-#pragma unroll
-                for (unsigned j = 0; j < 8u; ++j) {
-                    const int bj = (int)(255u - 8u * lane - j);
-                    if (bj == 0 || above + hb[j] >= remaining) { bin = bj; break; }
-                    above += hb[j];
-                }
-                sel_bin = (unsigned)bin;
-                sel_above = above;
-            }
-        }
-        __syncthreads();
-        prefix |= sel_bin << d;
-        mask |= 255u << d;
-        remaining -= sel_above;
-        __syncthreads();
-    }
-    unsigned eq_carry = 0u, sel_carry = 0u;
-    for (unsigned i0 = 0; i0 < n; i0 += blockDim.x) {
-        const unsigned i = i0 + tid;
-        const unsigned u = i < n ? keys[i] : 0u;
-        const bool gt = i < n && u > prefix, eq = i < n && u == prefix;
-        const unsigned eb = __ballot_sync(0xffffffffu, eq);
-        if (lane == 0) wq[warp] = __popc(eb);
-        __syncthreads();
-        unsigned eq_tot;
-        const unsigned eq_rank = eq_carry + topk2_warp_excl(wq, __popc(eb), warp, lane, &eq_tot) + __popc(eb & lt);
-        const bool take = gt || (eq && eq_rank < remaining);
-        const unsigned tb = __ballot_sync(0xffffffffu, take);
-        if (lane == 0) wt[warp] = __popc(tb);
-        __syncthreads();
-        unsigned sel_tot;
-        const unsigned at = sel_carry + topk2_warp_excl(wt, __popc(tb), warp, lane, &sel_tot) + __popc(tb & lt);
-        if (take) out[at] = (int)sidx[i];
-        eq_carry += eq_tot;
-        sel_carry += sel_tot;
-        __syncthreads();
-    }
+    const unsigned n = soff[P];
+    topk_radix256_select_compact(n, K, out, hist, wq, wt, &sel_bin, &sel_above, tid, lane, warp,
+                                 [&](unsigned i) { return keys[i]; },
+                                 [&](unsigned i) { return sidx[i]; });
     if (tid == 0) *nk = (int)K;
 }
 template <bool TB>
