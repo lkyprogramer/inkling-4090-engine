@@ -224,7 +224,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         _ => None,
     };
     let names = match &app.proto {
-        Proto::Qwen4(q) if chat_req => q.tool_names(body["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str())),
+        Proto::Qwen4(q) if chat_req => q.tool_names(qwen4chat::declared_tool_names(body.get("tools")).into_iter()),
         _ => None,
     };
     // The request is read: nothing of it is held while it waits and runs.

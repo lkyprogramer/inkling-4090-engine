@@ -663,11 +663,18 @@ impl Qwen4Chat {
                 .iter()
                 .map(|p| match p {
                     Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
-                    Value::Object(o) => match o.get("type").and_then(Value::as_str) {
-                        Some("text") => Ok(Cow::Borrowed(o.get("text").and_then(Value::as_str).unwrap_or(""))),
-                        Some(t @ ("image" | "image_url" | "video" | "video_url" | "audio" | "audio_url")) => Err(format!("content part {t}: this server takes text only")),
-                        t => Err(format!("unsupported content part type {t:?}")),
-                    },
+                    Value::Object(o) => {
+                        let ty = match o.get("type") {
+                            None => "text",
+                            Some(Value::String(t)) => t.as_str(),
+                            Some(_) => return Err("content part type must be a string".into()),
+                        };
+                        match ty {
+                            "text" | "input_text" => Ok(Cow::Borrowed(o.get("text").and_then(Value::as_str).unwrap_or(""))),
+                            "image" | "input_image" | "image_url" | "video" | "video_url" | "audio" | "input_audio" | "audio_url" => Err(format!("content part {ty}: this server takes text only")),
+                            _ => Err(format!("unsupported content part type {ty}")),
+                        }
+                    }
                     v => Err(format!("unsupported content part {v}")),
                 })
                 .collect(),
@@ -892,13 +899,29 @@ enum ToolView<'a> {
     Wrapped(&'a Value),
 }
 
-impl ToolView<'_> {
+impl<'a> ToolView<'a> {
+    fn function(&self) -> Option<&'a Value> {
+        match self {
+            ToolView::AsIs(v) => v.get("function"),
+            ToolView::Wrapped(inner) => Some(*inner),
+        }
+    }
+
+    fn name(&self) -> Option<&'a str> {
+        self.function()?.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
     fn to_owned_value(&self) -> Value {
         match self {
             ToolView::AsIs(v) => (*v).clone(),
             ToolView::Wrapped(inner) => json!({ "type": "function", "function": inner }),
         }
     }
+}
+
+/// Declared function tool names from a raw `tools` value (wrapped or bare).
+pub(crate) fn declared_tool_names(tools: Option<&Value>) -> Vec<&str> {
+    normalize_tools_view(tools).into_iter().flatten().filter_map(|t| t.name()).collect()
 }
 
 /// Zero-clone view of Python `_normalize_tools`.
@@ -951,7 +974,8 @@ fn normalize_messages_view(messages: &Value, preserve: bool) -> Result<Vec<MsgVi
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
             Some("tool") => Role::Tool,
-            r => return Err(format!("unsupported message role {r:?}: Qwen4 takes system, developer, user, assistant and tool")),
+            Some(r) => return Err(format!("unsupported message role {r}: Qwen4 takes system, developer, user, assistant and tool")),
+            None => return Err("message role must be a string: Qwen4 takes system, developer, user, assistant and tool".into()),
         };
         let reasoning = if obj.contains_key("reasoning_content") { obj.get("reasoning_content") } else { obj.get("reasoning") };
         msgs.push(MsgView { role, obj, reasoning });
@@ -1145,7 +1169,7 @@ impl Qwen4Parser {
     /// and Codex then report the error to the model, which can write the call again, instead of the request failing.
     /// The format does not escape its own markup, so a value that holds it can read as another parameter: `parse_call` refuses
     /// the readings it can tell, among them a parameter that begins as one in the request's texts does
-    /// ([`Qwen4Parser::given`]); one that the model altered while copying is taken as its own. A call whose text does not start with `<function=NAME>` invalidates the batch.
+    /// ([`Qwen4Parser::given`]); one that the model altered while copying is taken as its own. A call whose text does not start with `<function=NAME>` invalidates the batch. A name that is not one of the request's tools is passed on too: the client reports it to the model.
     pub fn tool_calls(&self, prefix: &str) -> Result<Vec<Value>, String> {
         let mut v = Vec::new();
         for (i, (raw, closed)) in self.calls.iter().enumerate() {
@@ -1764,6 +1788,54 @@ mod tests {
     }
 
     #[test]
+    fn role_and_content_validation_errors_are_plain_and_aligned_with_inkling() {
+        let q = toy();
+        let opt = Options { effort: Effort::High, preserve_thinking: true };
+
+        // Missing, null, and non-string roles return a plain error without Option debug syntax.
+        for bad_role_msg in [json!([{"content": "hi"}]), json!([{"role": null, "content": "hi"}]), json!([{"role": 42, "content": "hi"}])] {
+            let err = q.render(&bad_role_msg, None, opt).unwrap_err();
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+            assert!(err.contains("role"), "unexpected error: {err}");
+        }
+
+        // Unknown string roles return a plain error without Option debug syntax.
+        let err = q.render(&json!([{"role": "function", "content": "hi"}]), None, opt).unwrap_err();
+        assert_eq!(err, "unsupported message role function: Qwen4 takes system, developer, user, assistant and tool");
+        assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+
+        // `input_text` and omitted `type` render identically to `text`.
+        let want = q.render(&json!([{"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": " world"}]}]), None, opt).unwrap();
+        let got = q.render(&json!([{"role": "user", "content": [{"type": "input_text", "text": "hello"}, {"text": " world"}]}]), None, opt).unwrap();
+        assert_eq!(got, want);
+
+        // `input_image` and `input_audio` are rejected by the text-only media branch.
+        for media in ["input_image", "input_audio", "image", "image_url", "audio", "audio_url"] {
+            let err = q.render(&json!([{"role": "user", "content": [{"type": media}]}]), None, opt).unwrap_err();
+            assert_eq!(err, format!("content part {media}: this server takes text only"));
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+        }
+
+        // Non-string `type` values are rejected explicitly rather than defaulting to `text`.
+        for bad_ty in [json!(123), json!(true), json!(null), json!([])] {
+            let err = q.render(&json!([{"role": "user", "content": [{"type": bad_ty, "text": "hi"}]}]), None, opt).unwrap_err();
+            assert_eq!(err, "content part type must be a string");
+            assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+        }
+
+        // Unknown string part types return a plain error without Option debug syntax.
+        let err = q.render(&json!([{"role": "user", "content": [{"type": "file"}]}]), None, opt).unwrap_err();
+        assert_eq!(err, "unsupported content part type file");
+        assert!(!err.contains("Some(") && !err.contains("None"), "leaked Option debug syntax: {err}");
+
+        // Other content (a tool result sent as an object) still renders as its JSON text.
+        for (content, text) in [(json!(123), "123"), (json!({"ok": true}), r#"{"ok": true}"#)] {
+            let got = q.render(&json!([{"role": "user", "content": content}]), None, opt).unwrap();
+            assert_eq!(got, q.render(&json!([{"role": "user", "content": text}]), None, opt).unwrap());
+        }
+    }
+
+    #[test]
     fn parser_splits_reasoning_content_and_tool_calls() {
         let q = toy();
         let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"properties": {"n": {"type": "integer"}, "s": {"type": "string"}, "o": {"type": "object"}, "z": {}}}}}]);
@@ -2316,5 +2388,19 @@ mod tests {
         let seg_ratio = seg_uncached_us as f64 / seg_warm_client_b_us.max(1) as f64;
         let tools_ratio = tools_uncached_us as f64 / tools_warm_client_b_us.max(1) as f64;
         assert!(seg_ratio < 5.0 && tools_ratio < 5.0, "unexpected cross-client speedup: seg_ratio={seg_ratio:.2} ({seg_uncached_us}us vs {seg_warm_client_b_us}us), tools_ratio={tools_ratio:.2} ({tools_uncached_us}us vs {tools_warm_client_b_us}us)");
+    }
+
+    #[test]
+    fn declared_tool_names_normalizes_wrapped_and_bare_tools() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "wrapped_fn", "parameters": {"type": "object"}}},
+            {"function": {"name": "function_only_fn"}},
+            {"name": "bare_fn", "parameters": {"type": "object"}},
+            {"type": "function", "name": "bare_typed_fn"}
+        ]);
+        assert_eq!(declared_tool_names(Some(&tools)), vec!["wrapped_fn", "function_only_fn", "bare_fn", "bare_typed_fn"]);
+        assert!(declared_tool_names(None).is_empty());
+        assert!(declared_tool_names(Some(&Value::Null)).is_empty());
+        assert!(declared_tool_names(Some(&json!([]))).is_empty());
     }
 }

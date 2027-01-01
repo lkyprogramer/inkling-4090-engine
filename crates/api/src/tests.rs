@@ -3306,3 +3306,71 @@ fn thinking_param_validation_and_precedence_across_models_and_routes() {
     // Qwen4 chat still accepts positive thinking budgets.
     run_ok_prompt(&q4_app, &q4_jobs, &q4_tok, "/v1/chat/completions", json!({"messages": msgs, "thinking_token_budget": 16}));
 }
+
+#[test]
+fn qwen4_chat_completions_reads_bare_tool_names_and_passes_unknown_ones_on() {
+    let q = crate::qwen4chat::toy();
+    let c = q.c;
+    let expected_bare_names = q.tool_names(["exec_command", "read_file"].into_iter());
+    let text_ids = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+    let (engine, jobs) = super::Engine::test_engine();
+    let app = super::Arc::new(super::App {
+        engine,
+        tok: q.tok.clone(),
+        proto: super::Proto::Qwen4(Box::new(q)),
+        model: "qwen4".into(),
+        next_id: Default::default(),
+        boot: 0xab,
+        responses: None,
+        cors_allowed_origins: Vec::new(),
+        hosts: crate::Hosts::any(),
+        keepalive: super::http::SSE_KEEPALIVE,
+        limits: Limits::default(),
+        metrics: Default::default(),
+        logger: Default::default(),
+    });
+
+    let run = |body: Value, tokens: Vec<u32>| -> (String, String, Option<crate::engine::ToolNames>) {
+        let raw = body.to_string();
+        std::thread::scope(|s| {
+            let req = s.spawn(|| post(&app, "/v1/chat/completions", &raw));
+            let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+            let names = job.names.clone();
+            for t in tokens {
+                if job.tx.send(super::Event::Token(t)).is_err() {
+                    break;
+                }
+            }
+            let _ = job.tx.send(super::Event::Done { finish: "stop", cached: 0 });
+            let wire = req.join().unwrap();
+            let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+            (head.lines().next().unwrap().to_string(), data.to_string(), names)
+        })
+    };
+
+    let msgs = json!([{"role": "user", "content": "run it"}]);
+    let bare_tools = json!([
+        {"name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+    ]);
+
+    // 1. Bare tool definitions populate Job.names with every bare tool name, and valid calls succeed.
+    let valid_call = [vec![c.think_close, c.tool_open], text_ids("\n<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n"), vec![c.tool_close]].concat();
+    let (status, data, job_names) = run(json!({"messages": msgs, "tools": bare_tools}), valid_call);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{data}");
+    assert_eq!(job_names, expected_bare_names);
+    let resp: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "exec_command");
+    assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], r#"{"cmd":"ls"}"#);
+
+    // 2. A call to a name that is not in the request (or of a request without tools) reaches the client as it is, which reports it to the model.
+    let unknown = [vec![c.think_close, c.tool_open], text_ids("\n<function=hallucinated>\n<parameter=cmd>\nls\n</parameter>\n</function>\n"), vec![c.tool_close]].concat();
+    for body in [json!({"messages": msgs, "tools": bare_tools}), json!({"messages": msgs})] {
+        let (status, data, _) = run(body, unknown.clone());
+        assert_eq!(status, "HTTP/1.1 200 OK", "{data}");
+        let resp: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls", "{resp}");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "hallucinated", "{resp}");
+    }
+}
