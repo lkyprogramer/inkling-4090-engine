@@ -460,6 +460,49 @@ fn parse_shutdown_timeout(value: &str) -> std::result::Result<std::time::Duratio
         .ok_or_else(|| format!("--shutdown-timeout {value} must be positive integer seconds within the supported deadline range"))
 }
 
+struct CommonServeArgs {
+    host: String,
+    port: u16,
+    model_name: String,
+    queue: usize,
+    shutdown_timeout: Option<std::time::Duration>,
+    cors_allowed_origins: Vec<String>,
+    allowed_hosts: Vec<String>,
+}
+
+impl CommonServeArgs {
+    fn new(default_name: &str) -> Self {
+        Self { host: "127.0.0.1".to_string(), port: 8000, model_name: default_name.to_string(), queue: 64, shutdown_timeout: None, cors_allowed_origins: Vec::new(), allowed_hosts: Vec::new() }
+    }
+
+    fn try_parse_option(&mut self, opt: &str, p: &mut args::ArgParser<'_>, bad: impl Fn(String) -> CliError, invalid: impl Fn(&str, String) -> CliError) -> std::result::Result<bool, CliError> {
+        match opt {
+            "--host" => self.host = p.take_value("--host").map_err(bad)?.to_string(),
+            "--port" => {
+                let v = p.take_value("--port").map_err(bad)?;
+                self.port = v.parse().map_err(|_| invalid("--port", format!("--port must be a number (0..=65535), got '{v}'")))?;
+            }
+            "--name" => self.model_name = p.take_value("--name").map_err(bad)?.to_string(),
+            "--queue" => {
+                let v = p.take_value("--queue").map_err(bad)?;
+                let parsed: usize = v.parse().map_err(|_| invalid("--queue", format!("--queue must be a number (>= 1), got '{v}'")))?;
+                if parsed == 0 {
+                    return Err(invalid("--queue", "--queue must be >= 1".into()));
+                }
+                self.queue = parsed;
+            }
+            "--shutdown-timeout" => {
+                let v = p.take_value("--shutdown-timeout").map_err(bad)?;
+                self.shutdown_timeout = Some(parse_shutdown_timeout(v).map_err(|e| invalid("--shutdown-timeout", e))?);
+            }
+            "--cors-allow-origin" => self.cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
+            "--allowed-host" => self.allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 /// `serve <model> [--checkpoint <dir>] [--no-draft] [--k N] [--host H] [--port P] [--ctx N]
 /// [--name S] [--queue N] [--shutdown-timeout N] [--cors-allow-origin O] [--allowed-host H]`: the OpenAI-compatible server. `<model>` is a `.gguf` file or a
 /// safetensors checkpoint directory. The checkpoint directory provides the tokenizer and the
@@ -470,10 +513,8 @@ fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool
     let mut model = None::<String>;
     let mut draft_dir = None::<String>;
     let (mut alt_dir, mut alt_from) = (None::<String>, None::<usize>);
-    let (mut ckpt, mut draft, mut k, mut host, mut port, mut ctx, mut name, mut queue) =
-        (None::<String>, true, 6usize, "127.0.0.1".to_string(), 8000u16, 8192u32, "inkling-2-mini".to_string(), 64usize);
-    let mut shutdown_timeout = None::<std::time::Duration>;
-    let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
+    let (mut ckpt, mut draft, mut k, mut ctx) = (None::<String>, true, 6usize, 8192u32);
+    let mut common = CommonServeArgs::new("inkling-2-mini");
 
     let mut p = args::ArgParser::new(a);
     while let Some(arg) = p.next_arg() {
@@ -503,11 +544,6 @@ fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool
                 let v = p.take_value("--k").map_err(bad)?;
                 k = v.parse().map_err(|_| bad(format!("--k must be a number in 1..=7, got '{v}'")))?;
             }
-            args::Arg::Option("--host") => host = p.take_value("--host").map_err(bad)?.to_string(),
-            args::Arg::Option("--port") => {
-                let v = p.take_value("--port").map_err(bad)?;
-                port = v.parse().map_err(|_| bad(format!("--port must be a number (0..=65535), got '{v}'")))?;
-            }
             args::Arg::Option("--ctx") => {
                 let v = p.take_value("--ctx").map_err(bad)?;
                 let parsed: u32 = v.parse().map_err(|_| bad(format!("--ctx must be a number in 1..={MAX_CTX}, got '{v}'")))?;
@@ -516,20 +552,12 @@ fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool
                 }
                 ctx = parsed;
             }
-            args::Arg::Option("--name") => name = p.take_value("--name").map_err(bad)?.to_string(),
-            args::Arg::Option("--queue") => {
-                let v = p.take_value("--queue").map_err(bad)?;
-                let parsed: usize = v.parse().map_err(|_| bad(format!("--queue must be a number (>= 1), got '{v}'")))?;
-                if parsed == 0 {
-                    return Err(bad("--queue must be >= 1".into()));
-                }
-                queue = parsed;
-            }
-            args::Arg::Option("--shutdown-timeout") => shutdown_timeout = Some(p.take_value("--shutdown-timeout").and_then(parse_shutdown_timeout).map_err(bad)?),
-            args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
-            args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
             args::Arg::Option("--dflash2") => return Err(bad("unknown option --dflash2; use --draft <dir> (auto-detects DFlash2 checkpoints)".into())),
-            args::Arg::Option(o) => return Err(bad(p.unknown_option(o))),
+            args::Arg::Option(o) => {
+                if !common.try_parse_option(o, &mut p, &bad, |_, detail| bad(detail))? {
+                    return Err(bad(p.unknown_option(o)));
+                }
+            }
         }
     }
 
@@ -548,10 +576,18 @@ fn parse_serve_args_with(a: &[String], is_dir: impl Fn(&std::path::Path) -> bool
         draft_alt: alt_dir.map(|d| (std::path::PathBuf::from(d), alt_from.unwrap_or(4096))),
         k,
         ctx,
-        queue,
+        queue: common.queue,
     };
-    let config = astral_api::ServerConfig { engine, tokenizer_dir: ckpt, host, port, model_name: name, cors_allowed_origins, allowed_hosts };
-    Ok((config, shutdown_timeout))
+    let config = astral_api::ServerConfig {
+        engine,
+        tokenizer_dir: ckpt,
+        host: common.host,
+        port: common.port,
+        model_name: common.model_name,
+        cors_allowed_origins: common.cors_allowed_origins,
+        allowed_hosts: common.allowed_hosts,
+    };
+    Ok((config, common.shutdown_timeout))
 }
 
 fn parse_serve_args(a: &[String]) -> std::result::Result<(astral_api::ServerConfig, Option<std::time::Duration>), CliError> {
@@ -593,10 +629,8 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
     let mut export = None;
     let mut dir = None::<String>;
     let (mut draft, mut no_draft, mut ctx, mut tmax, mut preset) = (None::<String>, false, None::<u32>, None::<usize>, None);
-    let (mut host, mut port, mut name, mut queue) = ("127.0.0.1".to_string(), 8000u16, "qwen4-35b-a3b".to_string(), 64usize);
-    let mut shutdown_timeout = None::<std::time::Duration>;
+    let mut common = CommonServeArgs::new("qwen4-35b-a3b");
     let (mut loop_dir, mut passes) = (None::<String>, None::<u32>);
-    let (mut cors_allowed_origins, mut allowed_hosts) = (Vec::new(), Vec::new());
 
     let mut p = args::ArgParser::new(a).reject_separate_options(exporting);
     while let Some(arg) = p.next_arg() {
@@ -637,28 +671,16 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
                 let v = p.take_value("--preset").map_err(bad)?;
                 preset = Some(settings::preset(v).map_err(|e| invalid("--preset", e.to_string()))?);
             }
-            args::Arg::Option("--host") => host = p.take_value("--host").map_err(bad)?.to_string(),
-            args::Arg::Option("--port") => {
-                let v = p.take_value("--port").map_err(bad)?;
-                port = v.parse().map_err(|_| invalid("--port", format!("--port must be a number (0..=65535), got '{v}'")))?;
-            }
-            args::Arg::Option("--name") => name = p.take_value("--name").map_err(bad)?.to_string(),
-            args::Arg::Option("--queue") => {
-                let v = p.take_value("--queue").map_err(bad)?;
-                queue = v.parse().ok().filter(|&q: &usize| q > 0).ok_or_else(|| invalid("--queue", format!("--queue {v} must be >= 1")))?;
-            }
-            args::Arg::Option("--shutdown-timeout") => {
-                let v = p.take_value("--shutdown-timeout").map_err(bad)?;
-                shutdown_timeout = Some(parse_shutdown_timeout(v).map_err(|e| invalid("--shutdown-timeout", e))?);
-            }
-            args::Arg::Option("--cors-allow-origin") => cors_allowed_origins.push(p.take_value("--cors-allow-origin").map_err(bad)?.to_string()),
-            args::Arg::Option("--allowed-host") => allowed_hosts.push(p.take_value("--allowed-host").map_err(bad)?.to_string()),
             args::Arg::Option("--loop") => loop_dir = Some(p.take_value("--loop").map_err(bad)?.to_string()),
             args::Arg::Option("--passes") => {
                 let v = p.take_value("--passes").map_err(bad)?;
                 passes = Some(v.parse().ok().filter(|&n: &u32| n > 0).ok_or_else(|| invalid("--passes", format!("--passes {v} must be >= 1")))?);
             }
-            args::Arg::Option(o) => return Err(invalid("option", p.unknown_option(o))),
+            args::Arg::Option(o) => {
+                if !common.try_parse_option(o, &mut p, &bad, &invalid)? {
+                    return Err(invalid("option", p.unknown_option(o)));
+                }
+            }
         }
     }
 
@@ -675,10 +697,18 @@ fn parse_serve_qwen4_args(a: &[String]) -> std::result::Result<ParsedServeQwen4,
     }
     let looped = loop_dir.map(|d| (std::path::PathBuf::from(d), passes));
     let (ctx, tmax) = (ctx.unwrap_or(preset.map_or(8192, |p| p.ctx)), tmax.unwrap_or(preset.map_or(128, |p| p.tmax)));
-    let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue, looped };
+    let engine = astral_api::qwen4engine::Qwen4Config { dir: dir.clone(), draft: draft.map(std::path::PathBuf::from), ctx, tmax, queue: common.queue, looped };
     let tokenizer = dir.join("tokenizer-compat").join("tokenizer.json");
-    let config = astral_api::Qwen4ServerConfig { engine, tokenizer, host, port, model_name: name, cors_allowed_origins, allowed_hosts };
-    Ok(ParsedServeQwen4 { config, preset, shutdown_timeout, export })
+    let config = astral_api::Qwen4ServerConfig {
+        engine,
+        tokenizer,
+        host: common.host,
+        port: common.port,
+        model_name: common.model_name,
+        cors_allowed_origins: common.cors_allowed_origins,
+        allowed_hosts: common.allowed_hosts,
+    };
+    Ok(ParsedServeQwen4 { config, preset, shutdown_timeout: common.shutdown_timeout, export })
 }
 
 fn cmd_serve_qwen4(a: &[String]) -> std::result::Result<bool, CliError> {
@@ -945,6 +975,9 @@ mod tests {
             (vec!["model_dir", "--k", "0"], "--k"),
             (vec!["model_dir", "--k", "8"], "--k"),
             (vec!["model_dir", "--queue", "0"], "--queue"),
+            (vec!["model_dir", "--queue", "abc"], "--queue"),
+            (vec!["model_dir", "--port", "abc"], "--port"),
+            (vec!["model_dir", "--port", "70000"], "--port"),
             (vec!["model_dir", "--alt-from", "4096"], "--draft-alt"),
             (vec!["model_dir", "--draft-alt", "alt", "--alt-from", "0"], "--alt-from"),
             (vec!["--port=8080"], "missing model"),
@@ -1004,6 +1037,9 @@ mod tests {
             (vec!["qwen_dir", "--no-draft", "--tmax=0"], "--tmax"),
             (vec!["qwen_dir", "--no-draft", "--tmax=8193"], "--tmax"),
             (vec!["qwen_dir", "--no-draft", "--queue=0"], "--queue"),
+            (vec!["qwen_dir", "--no-draft", "--queue=abc"], "--queue"),
+            (vec!["qwen_dir", "--no-draft", "--port=abc"], "--port"),
+            (vec!["qwen_dir", "--no-draft", "--port=70000"], "--port"),
             (vec!["qwen_dir", "--no-draft", "--port"], "needs a value"),
             (vec!["qwen_dir", "--no-draft=true"], "does not take a value"),
             (vec!["qwen_dir", "--no-draft", "--bogus"], "unknown option --bogus"),

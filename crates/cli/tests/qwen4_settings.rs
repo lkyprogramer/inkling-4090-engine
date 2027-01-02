@@ -141,6 +141,19 @@ fn malformed_export_options_cannot_fall_through_to_serving() {
 }
 
 #[test]
+fn malformed_shared_server_options_redact_private_values_during_print_settings() {
+    for (args, expected) in [
+        (&["private-dir", "--no-draft", "--print-settings", "--port", "private-port"][..], "invalid --port"),
+        (&["private-dir", "--no-draft", "--print-settings", "--port=private-port"], "invalid --port"),
+        (&["private-dir", "--no-draft", "--print-settings", "--queue", "private-queue"], "invalid --queue"),
+        (&["private-dir", "--no-draft", "--print-settings", "--queue=private-queue"], "invalid --queue"),
+        (&["private-dir", "--no-draft", "--print-settings", "--queue=0"], "invalid --queue"),
+    ] {
+        rejected(serve().args(args).output().unwrap(), 2, expected);
+    }
+}
+
+#[test]
 fn rejects_invalid_settings_and_known_cross_dependencies_before_export() {
     let reject = |vars: &[(&str, &str)], why: &str| rejected(preview().arg("--no-draft").envs(vars.iter().copied()).output().unwrap(), 1, why);
     reject(&[("ASTRAL_Q4_OVERLAY", "private-nonexistent")], "ASTRAL_Q4_OVERLAY");
