@@ -231,11 +231,13 @@ fn incremental_decode_http_and_sse() {
         ("chat unfinished stop", true, both(partial_stop), "stop", json!("停止"), "答案 🦀停", "stop", None),
     ] {
         for stream in [false, true] {
-            let body = json!({
-                "model": "fixture", "stream": stream, "stream_options": { "include_usage": true }, "stop": stops,
+            let mut body = json!({
+                "model": "fixture", "stream": stream, "stop": stops,
                 "prompt": [1], "messages": chat.then(|| json!([{ "role": "user", "content": "hello" }]))
             });
-            let mut body = body;
+            if stream {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
             if !chat {
                 body.as_object_mut().unwrap().remove("messages");
             }
@@ -302,15 +304,25 @@ fn output_budget() {
     assert_eq!(budget(&json!({})), Ok(None));
     assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
     assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
+    assert_eq!(super::budget_param(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(("max_completion_tokens", 5))));
+    assert_eq!(super::budget_param(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(("max_tokens", 7))));
+    assert_eq!(super::budget_param(&json!({"max_completion_tokens": 5, "max_tokens": null})), Ok(Some(("max_completion_tokens", 5))));
     // Q4-23: past the room, an overflow error clients recognise, or the room with the clamp.
-    assert!(fit_budget(Some(10), 9, true, false, 100).unwrap_err().contains("exceeds the context window"));
-    assert_eq!(fit_budget(Some(10), 9, true, true, 100), Ok(9));
-    assert_eq!(fit_budget(Some(5), 9, true, false, 100), Ok(5));
+    let err = fit_budget(Some(("max_tokens", 10)), 9, true, false, 100).unwrap_err();
+    assert!(err.contains("max_tokens") && err.contains("exceeds the context window"), "{err}");
+    let err = fit_budget(Some(("max_completion_tokens", 10)), 9, true, false, 100).unwrap_err();
+    assert!(err.contains("max_completion_tokens") && err.contains("exceeds the context window"), "{err}");
+    assert_eq!(fit_budget(Some(("max_completion_tokens", 10)), 9, true, true, 100), Ok(9));
+    assert_eq!(fit_budget(Some(("max_tokens", 5)), 9, true, false, 100), Ok(5));
     assert_eq!(fit_budget(None, 9, true, false, 100), Ok(9));
     assert_eq!(fit_budget(None, 40, false, false, 100), Ok(16));
     for bad in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
-        assert!(budget(&json!({ "max_tokens": bad })).is_err(), "{bad}");
-        assert!(budget(&json!({ "max_completion_tokens": bad, "max_tokens": 7 })).is_err(), "{bad}");
+        let err = super::budget_param(&json!({ "max_tokens": bad })).unwrap_err();
+        assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("max_tokens")), "{bad}");
+        let err = super::budget_param(&json!({ "max_completion_tokens": bad, "max_tokens": 7 })).unwrap_err();
+        assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("max_completion_tokens")), "{bad}");
+        let err = super::budget_param(&json!({ "max_completion_tokens": 5, "max_tokens": bad })).unwrap_err();
+        assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("max_tokens")), "{bad}");
     }
 }
 
@@ -395,7 +407,11 @@ fn a_stop_string_ends_the_job_without_cancelling_it() {
     for streaming in [false, true] {
         let vocab = [("[UNK]".to_string(), 0u32), ("a".to_string(), 7), ("END".to_string(), 8)].into_iter().collect();
         let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
-        let (mut client, job, exit) = stalled(tok, json!({"model": "fixture", "prompt": [1, 1, 1, 1], "stream": streaming, "stream_options": {"include_usage": true}, "stop": "END", "max_tokens": 9}));
+        let mut body = json!({"model": "fixture", "prompt": [1, 1, 1, 1], "stream": streaming, "stop": "END", "max_tokens": 9});
+        if streaming {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        let (mut client, job, exit) = stalled(tok, body);
         for t in [7, 8] {
             job.tx.send(super::Event::Token(t)).unwrap();
         }
@@ -1331,11 +1347,13 @@ fn context_length_exceeded_and_queue_full_errors() {
     assert_eq!(status, 400, "{resp}");
     assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
     assert_eq!(resp["error"]["param"], "max_tokens", "{resp}");
+    assert!(resp["error"]["message"].as_str().unwrap().contains("max_tokens"), "{resp}");
 
     let (status, resp) = http_post(&app, "/v1/chat/completions", &json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }], "max_completion_tokens": 9000 }));
     assert_eq!(status, 400, "{resp}");
     assert_eq!(resp["error"]["code"], "context_length_exceeded", "{resp}");
     assert_eq!(resp["error"]["param"], "max_completion_tokens", "{resp}");
+    assert!(resp["error"]["message"].as_str().unwrap().contains("max_completion_tokens"), "{resp}");
 
     // Queue full -> 503 server_is_overloaded
     let (tx, _rx) = super::mpsc::channel();
@@ -1399,17 +1417,20 @@ fn boolean_and_unsupported_parameter_validation() {
     let cmpl_base = json!({ "model": "fixture", "prompt": [1] });
 
     // Strict boolean rejection -> 400 invalid_value with exact param path
-    for (field, val, param) in [
-        ("stream", json!("true"), "stream"),
-        ("stream", json!(1), "stream"),
-        ("ignore_eos", json!("false"), "ignore_eos"),
-        ("speculative", json!("true"), "speculative"),
-        ("stream_options", json!(true), "stream_options"),
-        ("stream_options", json!({ "include_usage": "true" }), "stream_options.include_usage"),
-        ("parallel_tool_calls", json!("false"), "parallel_tool_calls"),
+    for (field, val, stream, param) in [
+        ("stream", json!("true"), false, "stream"),
+        ("stream", json!(1), false, "stream"),
+        ("ignore_eos", json!("false"), false, "ignore_eos"),
+        ("speculative", json!("true"), false, "speculative"),
+        ("stream_options", json!(true), true, "stream_options"),
+        ("stream_options", json!({ "include_usage": "true" }), true, "stream_options.include_usage"),
+        ("parallel_tool_calls", json!("false"), false, "parallel_tool_calls"),
     ] {
         for (path, base) in [("/v1/chat/completions", &chat_base), ("/v1/completions", &cmpl_base)] {
             let mut body = base.clone();
+            if stream {
+                body["stream"] = json!(true);
+            }
             body[field] = val.clone();
             let (status, resp) = http_post(&app, path, &body);
             assert_eq!(status, 400, "{path} {field}={val}: {resp}");
@@ -3372,5 +3393,110 @@ fn qwen4_chat_completions_reads_bare_tool_names_and_passes_unknown_ones_on() {
         let resp: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls", "{resp}");
         assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "hallucinated", "{resp}");
+    }
+}
+
+#[test]
+fn strict_request_param_validation() {
+    let tok = fixture_tokenizer();
+    let sp = crate::chat::Specials::from_tokenizer(&tok).unwrap();
+    let (engine, jobs) = super::Engine::test_engine();
+    let app = super::App {
+        engine,
+        tok: tok.clone(),
+        proto: super::Proto::Inkling(Box::new(super::InklingChat::with_specials(tok.clone(), tok.clone(), sp))),
+        model: "fixture".into(),
+        next_id: Default::default(),
+        boot: 0,
+        responses: None,
+        cors_allowed_origins: Vec::new(),
+        hosts: crate::Hosts::any(),
+        keepalive: super::http::SSE_KEEPALIVE,
+        limits: Limits::default(),
+        metrics: Default::default(),
+        logger: Default::default(),
+    };
+
+    // 1. parse_stream_options helper unit checks
+    assert_eq!(super::parse_stream_options(json!({}).as_object().unwrap(), false), Ok(false));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": null}).as_object().unwrap(), false), Ok(false));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": null}).as_object().unwrap(), true), Ok(false));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": {}}).as_object().unwrap(), true), Ok(false));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": {"include_usage": null}}).as_object().unwrap(), true), Ok(false));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": {"include_usage": true}}).as_object().unwrap(), true), Ok(true));
+    assert_eq!(super::parse_stream_options(json!({"stream_options": {"include_usage": false}}).as_object().unwrap(), true), Ok(false));
+    let err = super::parse_stream_options(json!({"stream_options": {"include_usage": true}}).as_object().unwrap(), false).unwrap_err();
+    assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("stream_options")));
+    let err = super::parse_stream_options(json!({"stream_options": {"include_usage": true, "unknown_key": 1}}).as_object().unwrap(), true).unwrap_err();
+    assert_eq!((err.status, err.code, err.param.as_deref()), (400, "invalid_value", Some("stream_options.unknown_key")));
+
+    // 2. Valid max_completion_tokens alongside invalid max_tokens fails with param "max_tokens"
+    let chat_base = json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] });
+    let cmpl_base = json!({ "model": "fixture", "prompt": [1] });
+    for (path, base) in [("/v1/chat/completions", &chat_base), ("/v1/completions", &cmpl_base)] {
+        let mut body = base.clone();
+        body["max_completion_tokens"] = json!(5);
+        body["max_tokens"] = json!(0);
+        let (status, resp) = http_post(&app, path, &body);
+        assert_eq!((status, &resp["error"]["code"], &resp["error"]["param"]), (400, &json!("invalid_value"), &json!("max_tokens")), "{path}: {resp}");
+
+        // stream_options with stream: false or omitted stream -> 400 invalid_value, param "stream_options"
+        for stream_val in [None, Some(json!(false))] {
+            let mut body = base.clone();
+            if let Some(sv) = stream_val {
+                body["stream"] = sv;
+            }
+            body["stream_options"] = json!({ "include_usage": true });
+            let (status, resp) = http_post(&app, path, &body);
+            assert_eq!((status, &resp["error"]["code"], &resp["error"]["param"]), (400, &json!("invalid_value"), &json!("stream_options")), "{path}: {resp}");
+        }
+
+        // stream: true with unknown key inside stream_options -> 400 invalid_value, param "stream_options.unknown_key"
+        let mut body = base.clone();
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true, "unknown_key": 1 });
+        let (status, resp) = http_post(&app, path, &body);
+        assert_eq!((status, &resp["error"]["code"], &resp["error"]["param"]), (400, &json!("invalid_value"), &json!("stream_options.unknown_key")), "{path}: {resp}");
+    }
+
+    // 3. /v1/completions rejects non-null messages (with or without prompt)
+    for body in [
+        json!({ "model": "fixture", "messages": [{ "role": "user", "content": "hello" }] }),
+        json!({ "model": "fixture", "prompt": [1], "messages": [{ "role": "user", "content": "hello" }] }),
+        json!({ "model": "fixture", "prompt": [1], "messages": [] }),
+    ] {
+        let (status, resp) = http_post(&app, "/v1/completions", &body);
+        assert_eq!((status, &resp["error"]["code"], &resp["error"]["param"]), (400, &json!("invalid_value"), &json!("messages")), "{body}: {resp}");
+    }
+
+    // 4. Null values for messages on /v1/completions and stream_options with stream: false are treated as absent; both valid budgets select max_completion_tokens
+    std::thread::scope(|s| {
+        let req = s.spawn(|| {
+            post(
+                &app,
+                "/v1/completions",
+                &json!({
+                    "model": "fixture",
+                    "prompt": [1],
+                    "messages": null,
+                    "stream": false,
+                    "stream_options": null,
+                    "max_completion_tokens": 5,
+                    "max_tokens": 12
+                })
+                .to_string(),
+            )
+        });
+        let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(job.max_tokens, 5);
+        job.tx.send(super::Event::Done { finish: "stop", cached: 0 }).unwrap();
+        assert!(req.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+    });
+
+    // 5. /tokenize continues to support both messages and prompt payloads
+    for body in [json!({ "messages": [{ "role": "user", "content": "hello" }] }), json!({ "prompt": "hello" })] {
+        let (status, resp) = http_post(&app, "/tokenize", &body);
+        assert_eq!(status, 200, "{body}: {resp}");
+        assert!(resp["tokens"].is_array() && !resp["tokens"].as_array().unwrap().is_empty(), "{body}: {resp}");
     }
 }

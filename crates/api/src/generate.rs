@@ -136,13 +136,9 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         Ok(b) => b,
         Err(e) => return fail_api(stream, e, None),
     };
-    let include_usage = match o.get("stream_options") {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(so)) => match error::opt_bool(so, "include_usage", "stream_options.include_usage", false) {
-            Ok(b) => b,
-            Err(e) => return fail_api(stream, e, None),
-        },
-        Some(v) => return fail_api(stream, ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")), None),
+    let include_usage = match parse_stream_options(o, streaming) {
+        Ok(b) => b,
+        Err(e) => return fail_api(stream, e, None),
     };
     let asked_think = match &app.proto {
         Proto::Qwen4(_) if chat_req => match error::parse_think_budget(body) {
@@ -192,7 +188,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
-    let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
+    let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
         Ok(m) => m.min(app.limits.max_output),
         Err(e) => return fail_api(stream, ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e), None),
     };

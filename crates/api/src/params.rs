@@ -144,7 +144,7 @@ pub(super) fn prompt_ids(app: &App, body: &Value, chat_req: bool) -> std::result
 /// none otherwise), together with validated Qwen4 chat options when rendered for Qwen4.
 pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt: u64) -> std::result::Result<PreparedPrompt, ApiErr> {
     let o = body.as_object().ok_or_else(|| ApiErr::bad("body", "the request body must be a JSON object"))?;
-    if chat_req || o.contains_key("messages") {
+    if chat_req {
         let msgs = o.get("messages").ok_or_else(|| ApiErr::bad("messages", "missing messages"))?;
         error::validate_tool_choice(o)?;
         error::validate_chat_tools(o)?;
@@ -162,6 +162,9 @@ pub(super) fn prompt_ids_anchored(app: &App, body: &Value, chat_req: bool, salt:
                 Ok(PreparedPrompt { ids, anchors: Vec::new(), qwen4: None })
             }
         };
+    }
+    if o.get("messages").is_some_and(|v| !v.is_null()) {
+        return Err(ApiErr::bad("messages", "messages is only supported on /v1/chat/completions"));
     }
     let text = match o.get("prompt") {
         Some(Value::String(s)) => s,
@@ -236,25 +239,50 @@ pub(super) fn shown(text: &str, stops: &[String]) -> (usize, bool) {
     }
 }
 
+/// Parses `stream_options` for `/v1/chat/completions` and `/v1/completions`, returning whether usage should be streamed.
+/// Non-null `stream_options` requires `stream: true`, and only `include_usage` is accepted inside the object.
+pub(super) fn parse_stream_options(o: &serde_json::Map<String, Value>, streaming: bool) -> std::result::Result<bool, ApiErr> {
+    let Some(v) = o.get("stream_options").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    if !streaming {
+        return Err(ApiErr::bad("stream_options", "stream_options is only allowed when stream is true"));
+    }
+    let Some(so) = v.as_object() else {
+        return Err(ApiErr::bad("stream_options", format!("stream_options must be an object, got {v}")));
+    };
+    for k in so.keys() {
+        if k != "include_usage" {
+            return Err(ApiErr::bad(&format!("stream_options.{k}"), format!("unknown stream_options field: {k}")));
+        }
+    }
+    error::opt_bool(so, "include_usage", "stream_options.include_usage", false)
+}
+
 /// The output budget a request runs with: the one asked for (cut to `room` when `clamp`; an error past it otherwise, worded as a
 /// context overflow so that clients compact and retry), else the room (chat) or 16 (completions).
-pub(super) fn fit_budget(asked: Option<usize>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
+pub(super) fn fit_budget(asked: Option<(&str, usize)>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
     match asked {
-        Some(m) if m > room && !clamp => Err(format!("max_tokens {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
-        Some(m) => Ok(m.min(room)),
+        Some((param, m)) if m > room && !clamp => Err(format!("{param} {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
+        Some((_, m)) => Ok(m.min(room)),
         None => Ok(if chat_req { room } else { 16.min(room) }),
     }
 }
 
 /// The output budget asked for along with its parameter name: `max_completion_tokens`, else `max_tokens`; null means absent.
+/// Both keys are validated whenever non-null; `max_completion_tokens` takes precedence when both are valid.
 pub(super) fn budget_param(body: &Value) -> std::result::Result<Option<(&'static str, usize)>, ApiErr> {
+    let mut chosen = None;
     for k in ["max_completion_tokens", "max_tokens"] {
         match body.get(k) {
             None | Some(Value::Null) => {}
-            Some(v) => return v.as_u64().filter(|&m| m >= 1).map(|m| Some((k, m as usize))).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a positive integer, got {v}"))),
+            Some(v) => {
+                let m = v.as_u64().filter(|&m| m >= 1).and_then(|m| usize::try_from(m).ok()).ok_or_else(|| ApiErr::bad(k, format!("{k} must be a positive integer, got {v}")))?;
+                chosen.get_or_insert((k, m));
+            }
         }
     }
-    Ok(None)
+    Ok(chosen)
 }
 
 /// The output budget asked for: `max_completion_tokens`, else `max_tokens`; null means absent.
