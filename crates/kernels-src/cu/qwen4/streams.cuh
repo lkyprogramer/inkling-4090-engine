@@ -38,11 +38,6 @@ __device__ __forceinline__ float e4m3fn(u8 b) {
     return (b & 0x80u) ? -v : v;
 }
 
-// x += y over n values.
-extern "C" __global__ void astral_q4_add(float* __restrict__ x, const float* __restrict__ y, u64 n) { PDL_WAIT();
-    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) x[i] += y[i];
-}
-
 // L4 (ASTRAL_Q4_SNAP_BATCH=1): copies a list of chunks, one per block; desc holds [chunk][dst, src, 16-byte units]. The speculative
 // snapshot / restore of the GDN and PLE state in one launch instead of one cuMemcpyDtoDAsync per buffer (the same bytes).
 extern "C" __global__ void __launch_bounds__(256) astral_q4_copy_chunks(const u64* __restrict__ desc) { PDL_WAIT();
@@ -73,15 +68,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_mul_sigmoid_q8(const
     const float d = a * (1.0f / 127.0f);
     xq[i] = (signed char)(a == 0.0f ? 0 : __float2int_rn(v / d));
     if (lane == 0u) xd[b] = d;
-}
-
-// Embedding rows (BF16, gathered on the host) repeated into every stream: x[t][s][i] = e[t][i].
-// grid = (ceil(hidden / 256), T).
-extern "C" __global__ void astral_q4_embed_streams(const u16* __restrict__ e, float* __restrict__ x, unsigned hidden, unsigned streams) { PDL_WAIT();
-    const unsigned t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= hidden) return;
-    const float v = bf16f(e[(u64)t * hidden + i]);
-    for (unsigned s = 0; s < streams; ++s) x[((u64)t * streams + s) * hidden + i] = v;
 }
 
 // RMSNorm of each group of `group` values: y[t][g group + i] = x * rsqrt(mean(x^2) + eps) * w[(g group + i) % w_period].
@@ -245,52 +231,10 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_mix_tiled(const f
     }
 }
 
-// x[t][k][i] += y[t][i] * inj[t][k]. grid = (ceil(S H / 256), T).
-extern "C" __global__ void astral_q4_hc_inject(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ inj, unsigned S, unsigned H) { PDL_WAIT();
-    const unsigned t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= S * H) return;
-    x[(u64)t * S * H + c] = fmaf(y[(u64)t * H + c % H], inj[(u64)t * S + c / H], x[(u64)t * S * H + c]);
-}
-
 // ---------------------------------------------------------------------------------------------
 // PLE (Q4-05). FP8 E4M3 table rows (gathered on the host) to f32: out[i] = e4m3(rows[i]) * scale.
 extern "C" __global__ void astral_q4_fp8_rows(const u8* __restrict__ rows, float* __restrict__ out, float scale, u64 n) { PDL_WAIT();
     for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) out[i] = e4m3fn(rows[i]) * scale;
-}
-
-// Per token and stream k: key = rms(key[t][k]) nk, query = rms(x[t][k]) nq, dot = key . query / sqrt(H),
-// g = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))); gated[t][k][i] = g value[t][i] (the PLE output
-// before the conv term) and line[t][k][i] = rms(gated[t][k]) nc (the conv input).
-// grid = (S, T), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_ple_gate(const float* __restrict__ key, const float* __restrict__ x,
-                                                                     const float* __restrict__ value, const float* __restrict__ nk,
-                                                                     const float* __restrict__ nq, const float* __restrict__ nc,
-                                                                     float* __restrict__ gated, float* __restrict__ line,
-                                                                     unsigned S, unsigned H, float eps) { PDL_WAIT();
-    const unsigned k = blockIdx.x, t = blockIdx.y;
-    const u64 base = ((u64)t * S + k) * H;
-    const float* kr = key + base;
-    const float* xr = x + base;
-    const float* vr = value + (u64)t * H;
-    float sk = 0.0f, sq = 0.0f, sv = 0.0f;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
-        sk = fmaf(kr[i], kr[i], sk);
-        sq = fmaf(xr[i], xr[i], sq);
-        sv = fmaf(vr[i], vr[i], sv);
-    }
-    const float ik = rsqrtf(block_sum(sk) / (float)H + eps), iq = rsqrtf(block_sum(sq) / (float)H + eps);
-    const float mv = block_sum(sv) / (float)H;
-    float dot = 0.0f;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) dot = fmaf(kr[i] * ik * nk[(u64)k * H + i], xr[i] * iq * nq[(u64)k * H + i], dot);
-    dot = block_sum(dot) / sqrtf((float)H);
-    const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);   // torch.sign(0) = 0
-    const float g = sigm(sqrtf(fmaxf(fabsf(dot), 1e-6f)) * sign);
-    const float ig = rsqrtf(g * g * mv + eps);
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
-        const float v = g * vr[i];
-        gated[base + i] = v;
-        line[base + i] = v * ig * nc[(u64)k * H + i];
-    }
 }
 
 // Dilated causal depthwise conv over the conv inputs (state rows [hist][C], oldest first, then
