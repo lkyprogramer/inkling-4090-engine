@@ -199,6 +199,41 @@ fn check_overlay(base: &StTensor, over: &StTensor) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct StackedQuant {
+    pub(super) vals: Vec<u8>,
+    pub(super) sc: Vec<u8>,
+    pub(super) n: u32,
+    pub(super) k: u32,
+    pub(super) q6_elems: usize,
+}
+
+pub(super) fn stack_bf16_quant_planes(mut read: impl FnMut(&str) -> Result<(String, Vec<u64>, Vec<u8>)>, names: &[String], max: u8, pack_q6: bool, threads: usize) -> Result<StackedQuant> {
+    let (mut vals, mut sc, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
+    for name in names {
+        let (dtype, shape, b) = read(name)?;
+        let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
+        if dtype != "BF16" || (k != 0 && k != *cols) || *cols == 0 || !cols.is_multiple_of(32) || rows.checked_mul(*cols).and_then(|v| v.checked_mul(2)) != Some(b.len() as u64) {
+            return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with {k} columns, a multiple of 32)", b.len())));
+        }
+        k = *cols;
+        n = n.checked_add(*rows).ok_or_else(|| bad(format!("{name}: stacked row count overflows")))?;
+        let cols = usize::try_from(k).map_err(|_| bad(format!("{name}: row width {k} overflows")))?;
+        let (v0, s0) = (vals.len(), sc.len());
+        sc.resize(s0 + b.len() / 32, 0);
+        if pack_q6 {
+            vals.resize(v0 + b.len() / 8 * 3, 0);
+            astral_quant::quantize_bf16_q6_planes_into(&b, cols, max, threads, &mut vals[v0..], &mut sc[s0..])?;
+        } else {
+            vals.resize(v0 + b.len() / 2, 0);
+            astral_quant::quantize_bf16_q8_0_planes_into(&b, cols, max, threads, &mut vals[v0..], &mut sc[s0..])?;
+        }
+    }
+    let n = u32::try_from(n).map_err(|_| bad(format!("Q8 stack: row count {n} overflows")))?;
+    let k = u32::try_from(k).map_err(|_| bad(format!("Q8 stack: row width {k} overflows")))?;
+    let q6_elems = if pack_q6 { (n as usize).checked_mul(k as usize).ok_or_else(|| bad(format!("Q6 stack: element count {n}x{k} overflows")))? } else { 0 };
+    Ok(StackedQuant { vals, sc, n, k, q6_elems })
+}
+
 impl Load<'_> {
     pub(super) fn full(name: &str) -> String {
         if name == "lm_head.weight" || name.starts_with("mtp.") {
@@ -280,32 +315,15 @@ impl Load<'_> {
         self.q8(names)
     }
 
-    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`astral_quant::quantize_bf16_q8_0_planes_into`]; `ASTRAL_Q4_DENSE_LOW`).
+    /// L4 (v3.0.435): [`Self::q8`] with the values limited to ±`max` ([`astral_quant::quantize_bf16_q8_0_planes_into`] or [`astral_quant::quantize_bf16_q6_planes_into`]; `ASTRAL_Q4_DENSE_LOW`).
     fn q8_stack(&mut self, names: &[String], max: u8, pack_q6: bool) -> Result<GemvMatrix> {
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
-        let (mut qs, mut sc, mut n, mut k) = (Vec::new(), Vec::new(), 0u64, 0u64);
-        for name in names {
-            let (dtype, shape, b) = self.read(name)?;
-            let [rows, cols] = shape.as_slice() else { return Err(bad(format!("{name}: shape {shape:?}"))) };
-            if dtype != "BF16" || (k != 0 && k != *cols) || *cols == 0 || !cols.is_multiple_of(32) || rows.checked_mul(*cols).and_then(|v| v.checked_mul(2)) != Some(b.len() as u64) {
-                return Err(bad(format!("{name}: {dtype} {shape:?}, {} bytes (expected BF16 with {k} columns, a multiple of 32)", b.len())));
-            }
-            k = *cols;
-            n = n.checked_add(*rows).ok_or_else(|| bad(format!("{name}: stacked row count overflows")))?;
-            let cols = usize::try_from(k).map_err(|_| bad(format!("{name}: row width {k} overflows")))?;
-            let (q0, s0) = (qs.len(), sc.len());
-            qs.resize(q0 + b.len() / 2, 0);
-            sc.resize(s0 + b.len() / 32, 0);
-            astral_quant::quantize_bf16_q8_0_planes_into(&b, cols, max, threads, &mut qs[q0..], &mut sc[s0..])?;
-        }
-        let n = u32::try_from(n).map_err(|_| bad(format!("Q8 stack: row count {n} overflows")))?;
-        let k = u32::try_from(k).map_err(|_| bad(format!("Q8 stack: row width {k} overflows")))?;
+        let stacked = stack_bf16_quant_planes(|name| self.read(name), names, max, pack_q6, threads)?;
         let m = if pack_q6 {
-            let packed = astral_quant::pack_q6_rows_parallel(&qs, n as usize, k as usize, threads)?;
-            self.q6_max = self.q6_max.max(qs.len());
-            GemvMatrix::upload_q6(self.ctx, n, k, &packed, &sc)?
+            self.q6_max = self.q6_max.max(stacked.q6_elems);
+            GemvMatrix::upload_q6(self.ctx, stacked.n, stacked.k, &stacked.vals, &stacked.sc)?
         } else {
-            GemvMatrix::upload(self.ctx, GemvType::Q8_0, n, k, 1, &qs, &sc, None)?
+            GemvMatrix::upload(self.ctx, GemvType::Q8_0, stacked.n, stacked.k, 1, &stacked.vals, &stacked.sc, None)?
         };
         self.bytes += m.bytes();
         Ok(m)

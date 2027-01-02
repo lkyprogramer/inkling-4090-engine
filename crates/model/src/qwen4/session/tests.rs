@@ -111,6 +111,56 @@ fn parallel_split_plane_q8_0_matches_reference_across_modes_and_threads() {
     assert_eq!((qs, sc), (want_qs, want_sc));
 }
 
+#[test]
+fn stacked_q6_loading_matches_two_pass_and_preserves_q6_max() {
+    let k = 128usize;
+    let row_counts = [5usize, 9, 7];
+    let total_n: usize = row_counts.iter().sum();
+    let tensors: Vec<(String, Vec<u8>)> = row_counts
+        .iter()
+        .enumerate()
+        .map(|(ti, &rows)| {
+            let raw: Vec<u8> = (0..rows)
+                .flat_map(|r| {
+                    let row: Vec<f32> = (0..k).map(|c| if ti == 1 && r == 3 && c < 32 { 0.0 } else { ((c * 17 + r * 31 + ti * 13) % 67) as f32 * 0.21 - 6.8 }).collect();
+                    bf16(&row)
+                })
+                .collect();
+            (format!("t{ti}.weight"), raw)
+        })
+        .collect();
+    let names: Vec<String> = tensors.iter().map(|(name, _)| name.clone()).collect();
+    let all_raw: Vec<u8> = tensors.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+
+    let read = |name: &str| {
+        let idx = names.iter().position(|n| n == name).unwrap();
+        Ok(("BF16".to_string(), vec![row_counts[idx] as u64, k as u64], tensors[idx].1.clone()))
+    };
+
+    for max in [31u8, 15] {
+        // Two-pass baseline: quantize_bf16_q8_0_planes + pack_q6_rows_parallel.
+        let (want_qs, want_sc) = astral_quant::quantize_bf16_q8_0_planes(&all_raw, k, max, 1).unwrap();
+        let want_packed = astral_quant::pack_q6_rows_parallel(&want_qs, total_n, k, 1).unwrap();
+
+        for threads in [1usize, 4, 7] {
+            let stacked = super::stack_bf16_quant_planes(read, &names, max, true, threads).unwrap();
+            assert_eq!(stacked.n, total_n as u32);
+            assert_eq!(stacked.k, k as u32);
+            assert_eq!(stacked.vals, want_packed, "packed max={max} threads={threads}");
+            assert_eq!(stacked.sc, want_sc, "sc max={max} threads={threads}");
+            // q6_elems must track unpacked n * k (not packed.len() = 3 * n * k / 4) for reserve_q6_workspace.
+            assert_eq!(stacked.q6_elems, total_n * k);
+            assert_ne!(stacked.q6_elems, stacked.vals.len());
+        }
+
+        // Unpacked Q8_0 mode (pack_q6 == false) remains bit-exact and reports q6_elems == 0.
+        let unpacked = super::stack_bf16_quant_planes(read, &names, max, false, 4).unwrap();
+        assert_eq!(unpacked.vals, want_qs);
+        assert_eq!(unpacked.sc, want_sc);
+        assert_eq!(unpacked.q6_elems, 0);
+    }
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {

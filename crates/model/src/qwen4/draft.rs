@@ -323,8 +323,7 @@ impl GpuDraft {
                 let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 127, threads)?;
                 GemvMatrix::upload(ctx, GemvType::Q8_0, n as u32, k as u32, 1, &qs, &sc, None)?
             } else if dense == "q6" {
-                let (qs, sc) = astral_quant::quantize_bf16_q8_0_planes(&b, k, 31, threads)?;
-                let packed = astral_quant::pack_q6_rows_parallel(&qs, n, k, threads)?;
+                let (packed, sc) = astral_quant::quantize_bf16_q6_planes(&b, k, 31, threads)?;
                 GemvMatrix::upload_q6(ctx, n as u32, k as u32, &packed, &sc)?
             } else {
                 GemvMatrix::upload(ctx, GemvType::Bf16, n as u32, k as u32, 1, &b, &[], None)?

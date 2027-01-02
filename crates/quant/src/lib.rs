@@ -1691,6 +1691,122 @@ pub fn quantize_bf16_q8_0_planes(b: &[u8], k: usize, max: u8, threads: usize) ->
     Ok((qs, sc))
 }
 
+fn bf16_q6_rows(b: &[u8], k: usize, max: u8) -> Result<usize> {
+    let row_bytes = k.checked_mul(2).ok_or_else(|| AstralError::Invalid(format!("bf16 q6: row width {k} overflows")))?;
+    if k == 0 || !k.is_multiple_of(32) || !b.len().is_multiple_of(row_bytes) || !(1..=31).contains(&max) {
+        return Err(AstralError::Invalid(format!("bf16 q6 (max {max}): {} bytes are not BF16 rows of {k} values (a multiple of 32, max 1..=31)", b.len())));
+    }
+    Ok(b.len() / row_bytes)
+}
+
+/// Quantizes BF16 rows `[n][k]` (little-endian bytes, `k > 0`, `k % 32 == 0`) directly into packed
+/// six-bit rows (`packed`: `[n][3 * k / 4]`, layout as [`pack_q6_rows`]) and f16 block scales
+/// (`sc`: `[n][k / 32]` f16 scales), limiting quantized values to ±`max` (`1..=31`), in a single
+/// parallel pass across up to `threads` workers. Output bytes do not depend on `threads` and match
+/// [`quantize_bf16_q8_0_planes_into`] followed by [`pack_q6_rows_parallel`] bit for bit.
+pub fn quantize_bf16_q6_planes_into(b: &[u8], k: usize, max: u8, threads: usize, packed: &mut [u8], sc: &mut [u8]) -> Result<()> {
+    let n = bf16_q6_rows(b, k, max)?;
+    let packed_row = k / 4 * 3;
+    let sc_row = k / 16;
+    if packed.len() != n * packed_row || sc.len() != n * sc_row {
+        return Err(AstralError::Invalid(format!("bf16 q6 (max {max}): plane sizes ({}, {}) do not match [{n}][{k}] (expected {}, {})", packed.len(), sc.len(), n * packed_row, n * sc_row)));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let bpr = k / 32;
+    let half_k = k / 2;
+    let m = f32::from(max);
+    let quant_chunk = |r0: usize, src_chunk: &[u8], packed_chunk: &mut [u8], sc_chunk: &mut [u8]| -> Result<()> {
+        for (local_r, ((src_row, packed_dst), sc_dst)) in src_chunk.chunks_exact(2 * k).zip(packed_chunk.chunks_exact_mut(packed_row)).zip(sc_chunk.chunks_exact_mut(sc_row)).enumerate() {
+            let base_block = (r0 + local_r) * bpr;
+            let (lo, hi) = packed_dst.split_at_mut(half_k);
+            for (local_bi, (((src_blk, sc_blk), lo_blk), hi_blk)) in
+                src_row.as_chunks::<64>().0.iter().zip(sc_dst.as_chunks_mut::<2>().0).zip(lo.as_chunks_mut::<16>().0).zip(hi.as_chunks_mut::<8>().0).enumerate()
+            {
+                let bi = base_block + local_bi;
+                let mut g = [0f32; 32];
+                let mut amax = 0f32;
+                let mut any_non_finite = false;
+                for (v, c) in g.iter_mut().zip(src_blk.as_chunks::<2>().0) {
+                    let bits = u16::from_le_bytes(*c);
+                    any_non_finite |= (bits & 0x7f80) == 0x7f80;
+                    let val = f32::from_bits(u32::from(bits) << 16);
+                    *v = val;
+                    amax = amax.max(val.abs());
+                }
+                if any_non_finite {
+                    let lane = src_blk.as_chunks::<2>().0.iter().position(|c| (u16::from_le_bytes(*c) & 0x7f80) == 0x7f80).unwrap_or(0);
+                    return Err(AstralError::Invalid(format!("bf16 q6 (max {max}): non-finite input at block {bi}, lane {lane}")));
+                }
+                let d = amax / m;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                let dh = f32_to_f16(d);
+                if dh == 0x7c00 || !id.is_finite() {
+                    return Err(AstralError::Invalid(format!("bf16 q6 (max {max}): non-finite scale or inverse at block {bi}")));
+                }
+                *sc_blk = dh.to_le_bytes();
+                let mut q = [0u8; 32];
+                for (dst, &v) in q.iter_mut().zip(&g) {
+                    *dst = (((v * id).round().clamp(-m, m) as i8) as u8) & 0x3f;
+                }
+                for ((qg, lo4), hi2) in q.as_chunks::<8>().0.iter().zip(lo_blk.as_chunks_mut::<4>().0).zip(hi_blk.as_chunks_mut::<2>().0) {
+                    lo4[0] = (qg[0] & 0xf) | ((qg[1] & 0xf) << 4);
+                    lo4[1] = (qg[2] & 0xf) | ((qg[3] & 0xf) << 4);
+                    lo4[2] = (qg[4] & 0xf) | ((qg[5] & 0xf) << 4);
+                    lo4[3] = (qg[6] & 0xf) | ((qg[7] & 0xf) << 4);
+                    let h = u16::from(qg[0] >> 4)
+                        | (u16::from(qg[1] >> 4) << 2)
+                        | (u16::from(qg[2] >> 4) << 4)
+                        | (u16::from(qg[3] >> 4) << 6)
+                        | (u16::from(qg[4] >> 4) << 8)
+                        | (u16::from(qg[5] >> 4) << 10)
+                        | (u16::from(qg[6] >> 4) << 12)
+                        | (u16::from(qg[7] >> 4) << 14);
+                    *hi2 = h.to_le_bytes();
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let workers = threads.clamp(1, 16).min(n);
+    if workers == 1 {
+        return quant_chunk(0, b, packed, sc);
+    }
+    let chunk_rows = n.div_ceil(workers);
+    let lost = || AstralError::Invalid("bf16 q6 quantise: a worker panicked".into());
+    let results: Vec<Result<()>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut packed_rest = packed;
+        let mut sc_rest = sc;
+        for r0 in (0..n).step_by(chunk_rows) {
+            let count = (n - r0).min(chunk_rows);
+            let src_chunk = &b[r0 * 2 * k..(r0 + count) * 2 * k];
+            let (packed_chunk, pr) = packed_rest.split_at_mut(count * packed_row);
+            packed_rest = pr;
+            let (sc_chunk, sr) = sc_rest.split_at_mut(count * sc_row);
+            sc_rest = sr;
+            handles.push(s.spawn(move || quant_chunk(r0, src_chunk, packed_chunk, sc_chunk)));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(lost()))).collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+/// Allocates and fills packed Q6 planes `(packed, sc)` directly from BF16 rows `[n][k]` across up
+/// to `threads` workers (see [`quantize_bf16_q6_planes_into`]).
+pub fn quantize_bf16_q6_planes(b: &[u8], k: usize, max: u8, threads: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let n = bf16_q6_rows(b, k, max)?;
+    let mut packed = vec![0u8; n * (k / 4 * 3)];
+    let mut sc = vec![0u8; n * (k / 16)];
+    quantize_bf16_q6_planes_into(b, k, max, threads, &mut packed, &mut sc)?;
+    Ok((packed, sc))
+}
+
 /// L4 (v3.0.435): Astral's repacked Q8_0 values plane (`qs` [n][k] int8, every value in -32..=31) as six-bit rows of
 /// `3 k / 4` bytes: `k / 2` bytes of low nibbles (byte b: value 2 b low, 2 b + 1 high) then `k / 4` bytes of high bit pairs
 /// (u16 i, little-endian: value 8 i + j in bits 2 j and 2 j + 1); a value is its six-bit two's complement. k % 32 == 0.
@@ -1911,9 +2027,80 @@ mod nvfp4_encode_tests {
         let width = usize::MAX / 2 + 1;
         assert!(quantize_bf16_q8_0_planes(&[], width, 127, 1).is_err());
         assert!(quantize_bf16_q8_0_planes_into(&[], width, 127, 1, &mut [], &mut []).is_err());
+        assert!(quantize_bf16_q6_planes(&[], width, 31, 1).is_err());
+        assert!(quantize_bf16_q6_planes_into(&[], width, 31, 1, &mut [], &mut []).is_err());
         assert!(pack_q6_rows_parallel(&[], 2, width, 1).is_err());
         assert!(quantize_modelopt_nvfp4(&[], 2, width, 1.0).is_err());
         assert!(quantize_bf16_nvfp4(&[], 1, width, 1).is_err());
+    }
+
+    #[test]
+    fn bf16_q6_planes_match_two_pass_across_threads_and_max_values() {
+        let (n, k) = (23usize, 96usize);
+        let raw: Vec<u8> = (0..n * k)
+            .flat_map(|i| {
+                // Include zeros, negatives, varied magnitudes, and an all-zero block.
+                let v = if i / 32 == 5 || i / 32 == 41 { 0.0f32 } else { ((i * 7919 % 2003) as f32 - 1001.0) * 1.37e-2 };
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+
+        // Check every valid max in 1..=31 for bit-exact parity against two-pass q8_0 + pack_q6_rows_parallel.
+        for max in 1u8..=31 {
+            let (want_qs, want_sc) = quantize_bf16_q8_0_planes(&raw, k, max, 1).unwrap();
+            let want_packed = pack_q6_rows_parallel(&want_qs, n, k, 1).unwrap();
+            let thread_counts: &[usize] = if matches!(max, 1 | 15 | 31) { &[1, 2, 4, 7] } else { &[1, 4] };
+            for &threads in thread_counts {
+                let (packed, sc) = quantize_bf16_q6_planes(&raw, k, max, threads).unwrap();
+                assert_eq!((&packed, &sc), (&want_packed, &want_sc), "alloc max={max} threads={threads}");
+
+                // _into must overwrite pre-filled non-zero buffers bit-for-bit.
+                let mut packed_into = vec![0xaau8; n * (k / 4 * 3)];
+                let mut sc_into = vec![0x55u8; n * (k / 16)];
+                quantize_bf16_q6_planes_into(&raw, k, max, threads, &mut packed_into, &mut sc_into).unwrap();
+                assert_eq!((&packed_into, &sc_into), (&want_packed, &want_sc), "into max={max} threads={threads}");
+            }
+        }
+
+        // Empty input succeeds without spawning workers.
+        let (empty_p, empty_s) = quantize_bf16_q6_planes(&[], 64, 31, 4).unwrap();
+        assert!(empty_p.is_empty() && empty_s.is_empty());
+        quantize_bf16_q6_planes_into(&[], 64, 31, 4, &mut [], &mut []).unwrap();
+    }
+
+    #[test]
+    fn bf16_q6_planes_reject_invalid_inputs() {
+        let valid = vec![0u8; 2 * 64 * 2];
+        // Invalid widths, misaligned byte lengths, and out-of-range max (0 and 32).
+        assert!(quantize_bf16_q6_planes(&[], 0, 31, 4).is_err());
+        assert!(quantize_bf16_q6_planes(&[0u8; 96], 48, 31, 4).is_err());
+        assert!(quantize_bf16_q6_planes(&[0u8; 130], 64, 31, 4).is_err());
+        assert!(quantize_bf16_q6_planes(&valid, 64, 0, 4).is_err());
+        assert!(quantize_bf16_q6_planes(&valid, 64, 32, 4).is_err());
+
+        // Mismatched destination slice lengths in _into.
+        let (mut packed, mut sc) = (vec![0u8; 2 * 48], vec![0u8; 2 * 4]);
+        assert!(quantize_bf16_q6_planes_into(&valid, 64, 31, 4, &mut packed[..48], &mut sc).is_err());
+        assert!(quantize_bf16_q6_planes_into(&valid, 64, 31, 4, &mut packed, &mut sc[..4]).is_err());
+        assert!(quantize_bf16_q6_planes_into(&[], 64, 31, 4, &mut packed[..48], &mut []).is_err());
+
+        // Non-finite BF16 inputs (NaN, +Inf, -Inf) at block 3, lane 6 across multiple threads.
+        for bad_bits in [0x7fc0u16, 0x7f80, 0xff80] {
+            let mut b = vec![0u8; 4 * 64 * 2];
+            let idx = (3 * 32 + 6) * 2;
+            b[idx..idx + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            let err = quantize_bf16_q6_planes(&b, 64, 31, 4).unwrap_err().to_string();
+            assert!(err.contains("non-finite input at block 3, lane 6"), "{err}");
+        }
+
+        // Non-finite scale (f16 overflow from large finite BF16) and non-finite inverse (subnormal BF16).
+        for bad_bits in [0x7f7fu16, 0x0001] {
+            let mut b = vec![0u8; 2 * 64 * 2];
+            let idx = (2 * 32) * 2;
+            b[idx..idx + 2].copy_from_slice(&bad_bits.to_le_bytes());
+            let err = quantize_bf16_q6_planes(&b, 64, 31, 4).unwrap_err().to_string();
+            assert!(err.contains("non-finite scale or inverse at block 2"), "{err}");
+        }
     }
 
     #[test]
