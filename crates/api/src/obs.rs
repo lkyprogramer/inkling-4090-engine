@@ -397,7 +397,11 @@ mod tests {
         m.record_http_request(Route::from_path("/v1/completions"), 503);
         m.record_http_request(Route::Unknown, 404);
         m.record_http_request(Route::from_path("/v1/models/a%2Fb"), 200);
-        assert_eq!(Route::from_path("/v1/models/a/b"), Route::Unknown);
+        m.record_http_request(Route::from_path("/v1/models/a/b"), 200);
+        assert_eq!(Route::from_path("/v1/models/a/b").as_str(), "/v1/models/{id}");
+        assert_eq!(Route::from_path("/v1/models/"), Route::Unknown);
+        assert_eq!(Route::from_path("/v1/models/a/b/"), Route::Unknown);
+        assert_eq!(Route::from_path("/v1/models/a//b"), Route::Unknown);
         m.open_connections.store(3, Ordering::Relaxed);
         m.fast_connections.store(1, Ordering::Relaxed);
         m.add_prompt_tokens(12);
@@ -419,8 +423,9 @@ mod tests {
         assert!(text.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"2xx\"} 1\n"), "{text}");
         assert!(text.contains("astral_http_requests_total{route=\"/v1/completions\",status_class=\"5xx\"} 1\n"), "{text}");
         assert!(text.contains("astral_http_requests_total{route=\"unknown\",status_class=\"4xx\"} 1\n"), "{text}");
-        assert!(text.contains("astral_http_requests_total{route=\"/v1/models/{id}\",status_class=\"2xx\"} 1\n"), "{text}");
+        assert!(text.contains("astral_http_requests_total{route=\"/v1/models/{id}\",status_class=\"2xx\"} 2\n"), "{text}");
         assert!(!text.contains("a%2Fb"));
+        assert!(!text.contains("a/b"));
         assert!(text.contains("astral_http_open_connections 4\n"), "{text}");
         assert!(text.contains("# TYPE astral_stream_outcomes_total counter\n"), "{text}");
         assert!(!text.contains("astral_stream_outcomes_total{"), "{text}");

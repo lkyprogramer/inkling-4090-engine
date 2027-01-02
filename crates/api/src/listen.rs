@@ -473,6 +473,18 @@ pub(super) fn dispatch_request(app: &App, stream: &mut TcpStream, req: &mut http
             http::respond_method_not_allowed(stream, allow, cors, req.method == "HEAD")?;
             return Ok(RequestOutcome::error(405, "method_not_allowed", None));
         }
+        Resolution::Disabled(gate) => {
+            let msg = match gate {
+                Gate::Responses => "endpoint /v1/responses is disabled (enable with ASTRAL_RESPONSES=1)",
+                Gate::CodexCatalog => "endpoint /v1/codex/models is disabled (enable with ASTRAL_RESPONSES=1 and ASTRAL_CODEX_CATALOG)",
+                Gate::Always | Gate::DrainLoopback => {
+                    http::respond_error_with_cors(stream, 404, "not found", cors)?;
+                    return Ok(RequestOutcome::error(404, "not_found", None));
+                }
+            };
+            http::respond_error_typed(stream, 404, "endpoint_disabled", msg, cors, None)?;
+            return Ok(RequestOutcome::error(404, "endpoint_disabled", None));
+        }
         Resolution::NotFound => {
             http::respond_error_with_cors(stream, 404, "not found", cors)?;
             return Ok(RequestOutcome::error(404, "not_found", None));

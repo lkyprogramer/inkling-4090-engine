@@ -27,7 +27,7 @@ pub(crate) enum RouteId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathPattern {
     Exact(&'static str),
-    /// Matches `<prefix><segment>` where `<segment>` is non-empty and contains no `/`.
+    /// Matches `<prefix><tail>` where `<tail>` consists of one or more non-empty `/`-separated segments.
     PrefixSegment(&'static str),
 }
 
@@ -37,7 +37,7 @@ impl PathPattern {
             Self::Exact(exact) => (path == exact).then_some(None),
             Self::PrefixSegment(prefix) => {
                 let segment = path.strip_prefix(prefix)?;
-                (!segment.is_empty() && !segment.contains('/')).then_some(Some(segment))
+                (!segment.is_empty() && segment.split('/').all(|part| !part.is_empty())).then_some(Some(segment))
             }
         }
     }
@@ -85,14 +85,22 @@ pub(crate) const ROUTES: &[RouteSpec] = &[
 pub(crate) enum Resolution<'a> {
     Matched { spec: &'static RouteSpec, param: Option<&'a str> },
     MethodNotAllowed(&'static [&'static str]),
+    Disabled(Gate),
     NotFound,
 }
 
-/// Resolves an incoming HTTP method and path against [`ROUTES`], skipping inactive gated routes.
+/// Resolves an incoming HTTP method and path against [`ROUTES`].
+///
+/// Inactive public feature-gated routes (`Gate::Responses`, `Gate::CodexCatalog`) return
+/// [`Resolution::Disabled`], while inactive hidden routes (`Gate::DrainLoopback`) return
+/// [`Resolution::NotFound`].
 pub(crate) fn resolve<'a>(method: &str, path: &'a str, active: impl Fn(Gate) -> bool) -> Resolution<'a> {
     for spec in ROUTES {
         let Some(param) = spec.pattern.match_path(path) else { continue };
         if spec.gate != Gate::Always && !active(spec.gate) {
+            if matches!(spec.gate, Gate::Responses | Gate::CodexCatalog) {
+                return Resolution::Disabled(spec.gate);
+            }
             continue;
         }
         if spec.methods.contains(&method) {
@@ -152,15 +160,22 @@ mod tests {
         assert!(matches!(resolve("HEAD", "/ready", all_off), Resolution::Matched { spec, param: None } if spec.id == RouteId::Ready && spec.fast_probe));
         assert!(matches!(resolve("GET", "/v1/models", all_off), Resolution::Matched { spec, param: None } if spec.id == RouteId::Models));
         assert!(matches!(resolve("GET", "/v1/models/org%2Fmodel", all_off), Resolution::Matched { spec, param: Some("org%2Fmodel") } if spec.id == RouteId::ModelById));
+        assert!(matches!(resolve("GET", "/v1/models/org/model", all_off), Resolution::Matched { spec, param: Some("org/model") } if spec.id == RouteId::ModelById));
+        assert!(matches!(resolve("GET", "/v1/models/a/b/c", all_off), Resolution::Matched { spec, param: Some("a/b/c") } if spec.id == RouteId::ModelById));
         assert!(matches!(resolve("HEAD", "/v1/models/fixture", all_off), Resolution::Matched { spec, param: Some("fixture") } if spec.id == RouteId::ModelById));
         assert_eq!(resolve("GET", "/v1/models/", all_off), Resolution::NotFound);
-        assert_eq!(resolve("GET", "/v1/models/a/b", all_off), Resolution::NotFound);
+        assert_eq!(resolve("GET", "/v1/models//a", all_off), Resolution::NotFound);
+        assert_eq!(resolve("GET", "/v1/models/a/", all_off), Resolution::NotFound);
+        assert_eq!(resolve("GET", "/v1/models/a/b/", all_off), Resolution::NotFound);
+        assert_eq!(resolve("GET", "/v1/models/a//b", all_off), Resolution::NotFound);
         assert_eq!(resolve("DELETE", "/v1/models/fixture", all_off), Resolution::MethodNotAllowed(GET_HEAD));
+        assert_eq!(resolve("DELETE", "/v1/models/org/model", all_off), Resolution::MethodNotAllowed(GET_HEAD));
         assert_eq!(resolve("GET", "/v1/completions", all_off), Resolution::MethodNotAllowed(POST_ONLY));
         assert_eq!(resolve("HEAD", "/v1/completions", all_off), Resolution::MethodNotAllowed(POST_ONLY));
-        assert_eq!(resolve("GET", "/v1/responses", all_off), Resolution::NotFound);
-        assert_eq!(resolve("POST", "/v1/responses", all_off), Resolution::NotFound);
-        assert_eq!(resolve("GET", "/v1/codex/models", all_off), Resolution::NotFound);
+        assert_eq!(resolve("GET", "/v1/responses", all_off), Resolution::Disabled(Gate::Responses));
+        assert_eq!(resolve("POST", "/v1/responses", all_off), Resolution::Disabled(Gate::Responses));
+        assert_eq!(resolve("GET", "/v1/codex/models", all_off), Resolution::Disabled(Gate::CodexCatalog));
+        assert_eq!(resolve("POST", "/v1/codex/models", all_off), Resolution::Disabled(Gate::CodexCatalog));
         assert_eq!(resolve("GET", "/drained", all_off), Resolution::NotFound);
     }
 
