@@ -1033,20 +1033,152 @@ fn quantize_nvfp4_block(blk: &[f32; 16], s2: f32) -> (u8, [u8; 16]) {
     (code, qs)
 }
 
+/// O(1) mapping from a non-negative `f32` scale target to the nearest positive OCP E4M3 code (`0..=126`,
+/// ties to the lower code, saturating at `448.0` -> `0x7e`), matching `E4M3_POS_SCALES.partition_point`.
+#[inline(always)]
+fn e4m3_scale_code_fast(want: f32) -> u8 {
+    if want <= 0.0 {
+        return 0;
+    }
+    if want >= 448.0 {
+        return 126;
+    }
+    // Subnormal E4M3 codes 0..=7 and normal code 8 (2^-6 = 0.015625) are uniformly spaced by 2^-9 = 1/512.
+    if want < f32::from_bits(0x3c80_0000) {
+        let s = want * 512.0;
+        let k = s as u8;
+        return k + u8::from(s - (k as f32) > 0.5);
+    }
+    // Normal E4M3 (2^-6 <= want < 448.0): f32 exponent bias 127 vs E4M3 bias 7 -> offset 120.
+    // Adding 0x0007_ffff rounds exact midpoints (frac == 0x0008_0000) to the lower code and carries
+    // frac > 0x0008_0000 across both mantissa steps and binade boundaries.
+    let rounded = want.to_bits() + 0x0007_ffff;
+    ((rounded >> 20) - (120 << 3)) as u8
+}
+
+/// Computes `e4m3_scale_code_fast((amax / 6.0) / s2)` using `amax * inv_6_s2` on the fast path,
+/// falling back to `(amax / 6.0) / s2` only when `want` is subnormal, `inv_6_s2` is unusable, or
+/// `want` lies within +/-16 f32 ULPs of an E4M3 midpoint where 1-3 ULP rounding differences could
+/// cross a tie-breaking boundary.
+#[inline(always)]
+fn e4m3_scale_code_bf16(amax: f32, s2: f32, inv_6_s2: f32, use_inv: bool) -> u8 {
+    if use_inv {
+        let want = amax * inv_6_s2;
+        if want >= 448.0 {
+            return 126;
+        }
+        if want >= f32::from_bits(0x3c80_0000) {
+            let bits = want.to_bits();
+            if ((bits.wrapping_sub(0x0007_fff0)) & 0x000f_ffff) > 32 {
+                let rounded = bits + 0x0007_ffff;
+                return ((rounded >> 20) - (120 << 3)) as u8;
+            }
+        }
+    }
+    e4m3_scale_code_fast((amax / 6.0) / s2)
+}
+
+const BF16_MAX_FINITE_BITS: u16 = 0x7f7f;
+
+/// Smallest finite BF16 magnitude `u16` strictly greater than `bound` (`bound > 0.0`), or `u16::MAX` if none.
+fn bf16_threshold_gt(bound: f64) -> u16 {
+    if bound >= bf16_to_f32(BF16_MAX_FINITE_BITS) as f64 {
+        return u16::MAX;
+    }
+    let f = bound as f32;
+    let f_floor = if (f as f64) > bound { f.next_down() } else { f };
+    ((f_floor.to_bits() >> 16) as u16) + 1
+}
+
+/// Smallest finite BF16 magnitude `u16` greater than or equal to `bound` (`bound > 0.0`), or `u16::MAX` if none.
+fn bf16_threshold_ge(bound: f64) -> u16 {
+    if bound > bf16_to_f32(BF16_MAX_FINITE_BITS) as f64 {
+        return u16::MAX;
+    }
+    let f = bound as f32;
+    let f_ceil = if (f as f64) < bound { f.next_up() } else { f };
+    let bits = f_ceil.to_bits();
+    ((bits >> 16) + u32::from(bits & 0xffff != 0)) as u16
+}
+
+/// Precomputed BF16 `u16` magnitude thresholds for all 127 positive OCP E4M3 block scales at a fixed `s2`.
+///
+/// For each E4M3 code `c`, `d = E4M3_POS_SCALES[c] * s2`, and for any finite BF16 magnitude `mag = b & 0x7fff`,
+/// `quantize_e2m1_mag(bf16_to_f32(mag) / d)` equals `sum_k u8::from(mag >= t_bf16[c][k])` bit-for-bit.
+struct Bf16ScaleTable {
+    t_bf16: [[u16; 7]; 127],
+    s2: f32,
+    inv_6_s2: f32,
+}
+
+impl Bf16ScaleTable {
+    fn new(s2: f32) -> Self {
+        // Exact f64 midpoint bounds in `t = |v| / d` for IEEE-754 f32 round-to-nearest-even.
+        // All 7 E2M1 midpoints have even f32 LSB:
+        // - strict `>` thresholds (`0.25, 1.25, 2.5, 5.0`) require `|v| / d > c + 0.5 * ulp_up(c)`
+        // - non-strict `>=` thresholds (`0.75, 1.75, 3.5`) require `|v| / d >= c - 0.5 * ulp_down(c)`
+        const STRICT_C: [f32; 4] = [0.25, 1.25, 2.5, 5.0];
+        const NON_STRICT_C: [f32; 3] = [0.75, 1.75, 3.5];
+        let gt_m: [f64; 4] = STRICT_C.map(|c| (c as f64) + 0.5 * ((c.next_up() - c) as f64));
+        let ge_m: [f64; 3] = NON_STRICT_C.map(|c| (c as f64) - 0.5 * ((c - c.next_down()) as f64));
+
+        let mut t_bf16 = [[u16::MAX; 7]; 127];
+        for (code, slot) in t_bf16.iter_mut().enumerate().skip(1) {
+            let d = E4M3_POS_SCALES[code] * s2;
+            if d > 0.0 {
+                let d64 = d as f64;
+                *slot = [
+                    bf16_threshold_gt(gt_m[0] * d64),
+                    bf16_threshold_ge(ge_m[0] * d64),
+                    bf16_threshold_gt(gt_m[1] * d64),
+                    bf16_threshold_ge(ge_m[1] * d64),
+                    bf16_threshold_gt(gt_m[2] * d64),
+                    bf16_threshold_ge(ge_m[2] * d64),
+                    bf16_threshold_gt(gt_m[3] * d64),
+                ];
+            }
+        }
+        Self { t_bf16, s2, inv_6_s2: 1.0 / (6.0 * s2) }
+    }
+}
+
 fn amax_bf16_bits(chunk: &[u8]) -> u16 {
     chunk.as_chunks::<2>().0.iter().fold(0u16, |m, c| m.max(u16::from_le_bytes(*c) & 0x7fff))
 }
 
-fn quantize_bf16_rows(b_rows: &[u8], qs_rows: &mut [u8], aux_rows: &mut [u8], s2: f32) {
+#[inline(always)]
+fn quantize_bf16_mag(mag: u16, t: &[u16; 7]) -> u8 {
+    u8::from(mag >= t[0]) + u8::from(mag >= t[1]) + u8::from(mag >= t[2]) + u8::from(mag >= t[3]) + u8::from(mag >= t[4]) + u8::from(mag >= t[5]) + u8::from(mag >= t[6])
+}
+
+fn quantize_bf16_rows(b_rows: &[u8], qs_rows: &mut [u8], aux_rows: &mut [u8], table: &Bf16ScaleTable) {
+    let s2 = table.s2;
+    let inv_6_s2 = table.inv_6_s2;
+    let use_inv = inv_6_s2.is_finite() && inv_6_s2 > 0.0;
     for ((src, dst), aux) in b_rows.as_chunks::<32>().0.iter().zip(qs_rows.as_chunks_mut::<8>().0.iter_mut()).zip(aux_rows.iter_mut()) {
-        let mut blk = [0f32; 16];
-        for (v, c) in blk.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
-            *v = bf16_to_f32(u16::from_le_bytes(*c));
+        let mut raw = [0u16; 16];
+        let mut max_mag = 0u16;
+        for (r, c) in raw.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+            let bits = u16::from_le_bytes(*c);
+            *r = bits;
+            max_mag = max_mag.max(bits & 0x7fff);
         }
-        let (code, qs) = quantize_nvfp4_block(&blk, s2);
+        if max_mag == 0 {
+            *aux = 0;
+            *dst = [0u8; 8];
+            continue;
+        }
+        let amax = bf16_to_f32(max_mag);
+        let code = e4m3_scale_code_bf16(amax, s2, inv_6_s2, use_inv);
         *aux = code;
-        for j in 0..8 {
-            dst[j] = qs[j] | (qs[j + 8] << 4);
+        let t = &table.t_bf16[code as usize];
+        let mut qs = [0u8; 16];
+        for (q, &b) in qs.iter_mut().zip(raw.iter()) {
+            let lv = quantize_bf16_mag(b & 0x7fff, t);
+            *q = if lv != 0 && (b & 0x8000) != 0 { lv | 8 } else { lv };
+        }
+        for (j, byte) in dst.iter_mut().enumerate() {
+            *byte = qs[j] | (qs[j + 8] << 4);
         }
     }
 }
@@ -1105,17 +1237,19 @@ pub fn quantize_bf16_nvfp4(b: &[u8], n: usize, k: usize, threads: usize) -> Resu
         return Err(AstralError::Invalid(format!("bf16 nvfp4 quantise: largest magnitude {amax}")));
     }
     let s2 = modelopt_nvfp4_scale2(amax);
+    let table = Bf16ScaleTable::new(s2);
     let mut qs = vec![0u8; n * k / 2];
     let mut aux = vec![0u8; n * k / 16];
     if rows >= n {
-        quantize_bf16_rows(b, &mut qs, &mut aux, s2);
+        quantize_bf16_rows(b, &mut qs, &mut aux, &table);
     } else {
+        let table = &table;
         std::thread::scope(|s| -> Result<()> {
             let hs: Vec<_> = b
                 .chunks(rows * k * 2)
                 .zip(qs.chunks_mut(rows * k / 2))
                 .zip(aux.chunks_mut(rows * k / 16))
-                .map(|((b_rows, qs_rows), aux_rows)| s.spawn(move || quantize_bf16_rows(b_rows, qs_rows, aux_rows, s2)))
+                .map(|((b_rows, qs_rows), aux_rows)| s.spawn(move || quantize_bf16_rows(b_rows, qs_rows, aux_rows, table)))
                 .collect();
             for h in hs {
                 h.join().map_err(|_| lost())?;
@@ -1467,6 +1601,107 @@ mod modelopt_tests {
         let mut with_nan = bf16_bytes.clone();
         with_nan[10..12].copy_from_slice(&0x7fc0u16.to_le_bytes());
         assert!(quantize_bf16_nvfp4(&with_nan, n, k, 4).is_err());
+    }
+
+    #[test]
+    fn e4m3_scale_code_fast_matches_binary_search_everywhere() {
+        let reference = |want: f32| -> u8 {
+            let i = E4M3_POS_SCALES.partition_point(|&val| val < want).min(E4M3_POS_SCALES.len() - 1);
+            if i > 0 && (want - E4M3_POS_SCALES[i - 1]) <= (E4M3_POS_SCALES[i] - want) {
+                (i - 1) as u8
+            } else {
+                i as u8
+            }
+        };
+
+        let mut probes = vec![0.0f32, -0.0f32, f32::from_bits(1), f32::MIN_POSITIVE, 448.0, 448.0f32.next_up(), 1e6, f32::MAX, f32::INFINITY];
+        for (idx, &v) in E4M3_POS_SCALES.iter().enumerate() {
+            probes.push(v);
+            if v > 0.0 {
+                probes.push(v.next_down());
+            }
+            probes.push(v.next_up());
+            if idx + 1 < E4M3_POS_SCALES.len() {
+                let mid = 0.5 * (v + E4M3_POS_SCALES[idx + 1]);
+                probes.push(mid.next_down());
+                probes.push(mid);
+                probes.push(mid.next_up());
+            }
+        }
+        for want in probes {
+            assert_eq!(e4m3_scale_code_fast(want), reference(want), "want={want} (0x{:08x})", want.to_bits());
+        }
+
+        // Verify e4m3_scale_code_bf16 matches exact `(amax / 6.0) / s2` across every positive finite BF16
+        // magnitude (0x0001..=0x7f7f), including exact E4M3 midpoints such as amax = 6.375 at s2 = 1.0.
+        for cap in [0x0008u16, 0x0080, 0x3c00, 0x3f80, 0x4528, 0x7f7f] {
+            let s2 = modelopt_nvfp4_scale2(bf16_to_f32(cap));
+            let inv_6_s2 = 1.0 / (6.0 * s2);
+            let use_inv = inv_6_s2.is_finite() && inv_6_s2 > 0.0;
+            for mag in 0x0001u16..=cap {
+                let amax = bf16_to_f32(mag);
+                let got = e4m3_scale_code_bf16(amax, s2, inv_6_s2, use_inv);
+                let want = reference((amax / 6.0) / s2);
+                assert_eq!(got, want, "cap=0x{cap:04x}, mag=0x{mag:04x}, amax={amax}, s2={s2}");
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_quantise_bit_exact_across_all_finite_bf16_and_scale_caps() {
+        // Every finite BF16 value: 0x0000..=0x7f7f (positive) and 0x8000..=0xff7f (negative) -> 65,280 values.
+        let all_finite: Vec<u16> = (0x0000u16..=0x7f7f).chain(0x8000u16..=0xff7f).collect();
+        assert_eq!(all_finite.len(), 65_280);
+        assert_eq!(all_finite.len() % 16, 0);
+
+        // Scale caps spanning subnormal s2, small normal, unity s2 (2688.0 -> s2 = 1.0), and large values.
+        let caps: [u16; 6] = [
+            0x0008, // tiny subnormal cap -> subnormal s2 where small E4M3 * s2 underflows to 0.0
+            0x0080, // smallest normal BF16 -> subnormal s2
+            0x3c00, // 0.0078125
+            0x3f80, // 1.0
+            0x4528, // 2688.0 -> exact s2 = 1.0 (hits exact E4M3 midpoints like amax = 6.375)
+            0x7f7f, // max finite BF16
+        ];
+
+        for cap in caps {
+            let cap_f32 = bf16_to_f32(cap);
+            // Build matrix: all 65,280 finite BF16 values clamped in magnitude to `cap`, plus an all-zero block
+            // and a block holding `cap` so `modelopt_nvfp4_scale2` sees exact `cap_f32`.
+            let n_blocks = all_finite.len() / 16 + 2;
+            let mut bf16_bytes = Vec::with_capacity(n_blocks * 16 * 2);
+            let mut f32_vals = Vec::with_capacity(n_blocks * 16);
+
+            // Block 0: all zeros.
+            bf16_bytes.resize(32, 0);
+            f32_vals.resize(16, 0.0);
+            // Block 1: cap block (plus -0.0 and -cap).
+            for j in 0..16 {
+                let bits = match j {
+                    0 => cap,
+                    1 => cap | 0x8000,
+                    2 => 0x8000,
+                    _ => 0,
+                };
+                bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+                f32_vals.push(bf16_to_f32(bits));
+            }
+            // Remaining blocks: all 65,280 finite BF16 values with magnitude clamped to `cap`.
+            for &b in &all_finite {
+                let mag = (b & 0x7fff).min(cap);
+                let bits = (b & 0x8000) | mag;
+                bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+                f32_vals.push(bf16_to_f32(bits));
+            }
+
+            let s2 = modelopt_nvfp4_scale2(cap_f32);
+            let (w, sc) = quantize_modelopt_nvfp4(&f32_vals, n_blocks, 16, s2).unwrap();
+            let expected = modelopt_nvfp4_to_planes(&w, &sc, s2, n_blocks, 16).unwrap();
+            let got = quantize_bf16_nvfp4(&bf16_bytes, n_blocks, 16, 4).unwrap();
+            assert_eq!(got.mat_scale.to_bits(), expected.mat_scale.to_bits(), "cap=0x{cap:04x}");
+            assert_eq!(got.aux, expected.aux, "aux mismatch for cap=0x{cap:04x}");
+            assert_eq!(got.qs, expected.qs, "qs mismatch for cap=0x{cap:04x}");
+        }
     }
 
     #[test]
