@@ -278,8 +278,10 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     let mut completion_tokens = 0;
     let mut reasoning_tokens = 0usize;
     let mut finish = "length";
+    let mut stop_matched = false;
     let mut cached = 0usize;
-    let mut sent = 0usize;
+    let mut sent_content = 0usize;
+    let mut sent_reasoning = 0usize;
     let mut checked = Instant::now();
     let mut last_sent = Instant::now();
     let mut first_token_at: Option<Instant> = None;
@@ -368,29 +370,41 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
             text.map(|text| (Part::Content, text))
         };
         if let Some((part, delta)) = delta {
-            if part == Part::Content {
-                let full = if chat_req {
-                    parser.content_mut()
+            if matches!(part, Part::Content | Part::Reasoning) {
+                if chat_req && part == Part::Content && sent_reasoning < parser.reasoning().len() {
+                    let r = parser.reasoning();
+                    if send_delta(&mut live, &mut last_sent, Part::Reasoning, &r[sent_reasoning..]).is_err() {
+                        return Ok(RequestOutcome::disconnected(streaming, Some(id)));
+                    }
+                    sent_reasoning = r.len();
+                }
+                let (full, sent) = if part == Part::Reasoning {
+                    (parser.reasoning_mut(), &mut sent_reasoning)
+                } else if chat_req {
+                    (parser.content_mut(), &mut sent_content)
                 } else {
                     completion.push_str(&delta);
-                    &mut completion
+                    (&mut completion, &mut sent_content)
                 };
                 // Previously released bytes cannot start a stop string. Search just the
                 // pending suffix and this delta, and keep any new partial match for later.
-                let (size, stopped) = shown(&full[sent..], &stops);
-                let end = sent + size;
-                if send_delta(&mut live, &mut last_sent, part, &full[sent..end]).is_err() {
+                let (size, stopped) = shown(&full[*sent..], &stops);
+                let end = *sent + size;
+                if send_delta(&mut live, &mut last_sent, part, &full[*sent..end]).is_err() {
                     // Client gone: dropping rx cancels the request.
                     return Ok(RequestOutcome::disconnected(streaming, Some(id)));
                 }
-                sent = end;
+                *sent = end;
                 if stopped {
                     full.truncate(end);
+                    stop_matched = true;
                     finish = "stop";
-                    halt.store(true, Ordering::Relaxed);
-                    let clock = live.clock;
-                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::disconnected(streaming, Some(id))) };
-                    cached = c.min(prompt.len());
+                    if token.is_some() {
+                        halt.store(true, Ordering::Relaxed);
+                        let clock = live.clock;
+                        let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::disconnected(streaming, Some(id))) };
+                        cached = c.min(prompt.len());
+                    }
                     break;
                 }
             } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
@@ -412,7 +426,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         err.respond_pending(&pending, live.raw)?;
         return Ok(RequestOutcome::from_api_err(&err, Some(id)));
     }
-    let tool_calls = if chat_req && finish == "stop" {
+    let tool_calls = if chat_req && finish == "stop" && !stop_matched {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
             Ok(calls) => calls,
             Err(message) => {
@@ -428,7 +442,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
             }
         }
     } else {
-        // A length-limited answer may end before the model finishes the batch.
+        // A length-limited or stop-sequence-halted answer may end before the model finishes a tool call.
         Vec::new()
     };
     if !tool_calls.is_empty() {
@@ -444,9 +458,12 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
         usage["completion_tokens_details"] = json!({ "reasoning_tokens": reasoning_tokens });
     }
     if streaming {
-        // Release the pending suffix once generation ends without completing a stop string.
+        // Release any pending suffixes once generation ends without completing a stop string.
+        if chat_req && sent_reasoning < parser.reasoning().len() && send_delta(&mut live, &mut last_sent, Part::Reasoning, &parser.reasoning()[sent_reasoning..]).is_err() {
+            return Ok(RequestOutcome::disconnected(streaming, Some(id)));
+        }
         let full: &str = if chat_req { parser.content() } else { &completion };
-        if send_delta(&mut live, &mut last_sent, Part::Content, &full[sent..]).is_err() {
+        if send_delta(&mut live, &mut last_sent, Part::Content, &full[sent_content..]).is_err() {
             return Ok(RequestOutcome::disconnected(streaming, Some(id)));
         }
         if chat_req && !tool_calls.is_empty() {

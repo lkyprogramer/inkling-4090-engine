@@ -219,16 +219,29 @@ fn incremental_decode_http_and_sse() {
     assert_eq!(tok.decode(&[content.clone(), stop.clone()].concat(), true).unwrap(), "答案 🦀停止");
     let trailing = [content.clone(), crab[..1].to_vec()].concat();
     let partial_stop = [content.clone(), ids("停")].concat();
-    let reasoning = [ids("分析 停止 "), crab.to_vec(), ids("�")].concat();
+    let reasoning = [ids("分析 停 "), crab.to_vec(), ids("�")].concat();
     let both = |text: Vec<u32>| [vec![sp.message_model, sp.content_thinking], reasoning.clone(), vec![sp.end_message, sp.message_model, sp.content_text], text].concat();
+    let reasoning_prefix = [vec![sp.message_model, sp.content_thinking], ids("分析 ")].concat();
+    let reasoning_stop = [reasoning_prefix.clone(), stop.clone(), ids("hidden"), vec![sp.end_message, sp.message_model, sp.content_text], content.clone()].concat();
 
-    for (name, chat, tokens, raw_finish, stops, answer, expected_finish, consumed) in [
-        ("completions split stop", false, [content.clone(), stop.clone(), ids("hidden")].concat(), "length", json!(["停止", "END"]), "答案 🦀", "stop", Some(content.len() + stop.len())),
-        ("completions unfinished UTF-8", false, trailing.clone(), "length", Value::Null, "答案 🦀�", "length", None),
-        ("completions unfinished stop", false, partial_stop.clone(), "length", json!("停止"), "答案 🦀停", "length", None),
-        ("chat split stop", true, both([content.clone(), stop.clone(), ids("hidden")].concat()), "length", json!("停止"), "答案 🦀", "stop", Some(both([content.clone(), stop].concat()).len())),
-        ("chat unfinished UTF-8", true, both(trailing), "length", Value::Null, "答案 🦀�", "length", None),
-        ("chat unfinished stop", true, both(partial_stop), "stop", json!("停止"), "答案 🦀停", "stop", None),
+    for (name, chat, tokens, raw_finish, stops, answer, expected_reasoning, expected_finish, consumed) in [
+        ("completions split stop", false, [content.clone(), stop.clone(), ids("hidden")].concat(), "length", json!(["停止", "END"]), "答案 🦀", "", "stop", Some(content.len() + stop.len())),
+        ("completions unfinished UTF-8", false, trailing.clone(), "length", Value::Null, "答案 🦀�", "", "length", None),
+        ("completions unfinished stop", false, partial_stop.clone(), "length", json!("停止"), "答案 🦀停", "", "length", None),
+        (
+            "chat split stop",
+            true,
+            both([content.clone(), stop.clone(), ids("hidden")].concat()),
+            "length",
+            json!("停止"),
+            "答案 🦀",
+            "分析 停 🦀�",
+            "stop",
+            Some(both([content.clone(), stop.clone()].concat()).len()),
+        ),
+        ("chat reasoning split stop", true, reasoning_stop, "length", json!("停止"), "", "分析 ", "stop", Some(reasoning_prefix.len() + stop.len())),
+        ("chat unfinished UTF-8", true, both(trailing), "length", Value::Null, "答案 🦀�", "分析 停 🦀�", "length", None),
+        ("chat unfinished stop", true, both(partial_stop), "stop", json!("停止"), "答案 🦀停", "分析 停 🦀�", "stop", None),
     ] {
         for stream in [false, true] {
             let body = json!({
@@ -255,7 +268,7 @@ fn incremental_decode_http_and_sse() {
                 actual_text.push_str(if chat { &rendered["content"] } else { &choice["text"] }.as_str().unwrap_or_default());
             }
             assert_eq!(actual_text, answer, "{name}, stream={stream}");
-            assert_eq!(actual_reasoning, if chat { "分析 停止 🦀�" } else { "" }, "{name}, stream={stream}");
+            assert_eq!(actual_reasoning, expected_reasoning, "{name}, stream={stream}");
             assert_eq!(finish, Some(expected_finish), "{name}, stream={stream}");
             assert_eq!(events.last().unwrap()["usage"]["completion_tokens"], consumed.unwrap_or(tokens.len()), "{name}, stream={stream}");
         }
@@ -3372,5 +3385,272 @@ fn qwen4_chat_completions_reads_bare_tool_names_and_passes_unknown_ones_on() {
         let resp: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls", "{resp}");
         assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "hallucinated", "{resp}");
+    }
+}
+
+fn parse_http_events(wire: &str, stream: bool) -> (String, Vec<Value>) {
+    let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+    let events = if stream {
+        let (data, done) = data.rsplit_once("data: ").unwrap();
+        assert_eq!(done, "[DONE]\n\n");
+        data.lines().filter_map(|line| line.strip_prefix("data: ")).map(|event| serde_json::from_str(event).unwrap()).collect()
+    } else {
+        vec![serde_json::from_str(data).unwrap()]
+    };
+    (head.lines().next().unwrap().to_string(), events)
+}
+
+fn collect_chat_output(events: &[Value], stream: bool) -> (String, String, Option<String>, Vec<Value>) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut finish = None;
+    let mut tool_calls = Vec::new();
+    for event in events {
+        assert!(event["error"].is_null(), "unexpected error event: {event:?}");
+        let choice = &event["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            assert!(finish.replace(reason.to_string()).is_none(), "duplicate finish_reason: {events:?}");
+        }
+        let field = &choice[if stream { "delta" } else { "message" }];
+        if let Some(r) = field["reasoning_content"].as_str() {
+            reasoning.push_str(r);
+        }
+        if let Some(c) = field["content"].as_str() {
+            content.push_str(c);
+        }
+        if let Some(calls) = field["tool_calls"].as_array() {
+            tool_calls.extend(calls.iter().cloned());
+        }
+    }
+    (reasoning, content, finish, tool_calls)
+}
+
+fn run_qwen4_chat(q: crate::qwen4chat::Qwen4Chat, tokens: Vec<u32>, raw_finish: &'static str, body: Value) -> (String, Vec<Value>, bool) {
+    let stream = body["stream"] == true;
+    let (engine, jobs) = super::Engine::test_engine();
+    let app = super::Arc::new(super::App {
+        engine,
+        tok: q.tok.clone(),
+        proto: super::Proto::Qwen4(Box::new(q)),
+        model: "qwen4".into(),
+        next_id: Default::default(),
+        boot: 0xab,
+        responses: None,
+        cors_allowed_origins: Vec::new(),
+        hosts: crate::Hosts::any(),
+        keepalive: super::http::SSE_KEEPALIVE,
+        limits: Limits::default(),
+        metrics: Default::default(),
+        logger: Default::default(),
+    });
+    let raw = body.to_string();
+    std::thread::scope(|s| {
+        let req = s.spawn(|| post(&app, "/v1/chat/completions", &raw));
+        let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+        for t in tokens {
+            if job.halt.load(super::Ordering::Relaxed) || job.tx.send(super::Event::Token(t)).is_err() {
+                break;
+            }
+        }
+        let halted = job.halt.load(super::Ordering::Relaxed);
+        let _ = job.tx.send(super::Event::Done { finish: raw_finish, cached: 0 });
+        let wire = req.join().unwrap();
+        let (status, events) = parse_http_events(&wire, stream);
+        (status, events, halted)
+    })
+}
+
+#[test]
+fn chat_stop_in_reasoning_and_partial_prefix_flush() {
+    let ic = crate::chat::toy();
+    let sp = ic.sp.clone();
+    let ids = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+
+    // 1. Inkling: stop sequence inside Part::Reasoning halts immediately and truncates identical text in streaming & non-streaming.
+    let reasoning_stop_tokens = [vec![sp.message_model, sp.content_thinking], ids("plan STOP ignored"), vec![sp.end_message, sp.message_model, sp.content_text], ids("never reached")].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "fixture", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = generated_response_with(crate::chat::toy(), reasoning_stop_tokens.clone(), "length", true, body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "plan ", "inkling reasoning stop, stream={stream}");
+        assert_eq!(content, "", "inkling reasoning stop, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"), "inkling reasoning stop, stream={stream}");
+        assert!(tool_calls.is_empty(), "inkling reasoning stop, stream={stream}");
+    }
+
+    // 2. Inkling: partial stop prefix at end of Part::Reasoning flushes completely before Part::Content streams.
+    let partial_to_content = [vec![sp.message_model, sp.content_thinking], ids("think ST"), vec![sp.end_message, sp.message_model, sp.content_text], ids("OP answer")].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "fixture", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = generated_response_with(crate::chat::toy(), partial_to_content.clone(), "stop", true, body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "think ST", "inkling partial reasoning prefix, stream={stream}");
+        assert_eq!(content, "OP answer", "inkling partial reasoning prefix, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(tool_calls.is_empty());
+        if stream {
+            let last_reasoning_idx = events.iter().rposition(|e| e["choices"][0]["delta"]["reasoning_content"].as_str().is_some_and(|s| !s.is_empty())).unwrap();
+            let first_content_idx = events.iter().position(|e| e["choices"][0]["delta"]["content"].as_str().is_some_and(|s| !s.is_empty())).unwrap();
+            assert!(last_reasoning_idx < first_content_idx, "held reasoning prefix must flush before content streams: {events:?}");
+        }
+    }
+
+    // 3. Inkling: partial stop prefix at end of Part::Reasoning with no following content flushes before stream completion.
+    let partial_end = [vec![sp.message_model, sp.content_thinking], ids("think ST"), vec![sp.end_message]].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "fixture", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = generated_response_with(crate::chat::toy(), partial_end.clone(), "stop", true, body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "think ST", "inkling partial reasoning at end, stream={stream}");
+        assert_eq!(content, "");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(tool_calls.is_empty());
+    }
+
+    // 4. Qwen4: stop sequence inside Part::Reasoning halts and truncates identically in streaming & non-streaming.
+    let q = crate::qwen4chat::toy();
+    let c = q.c;
+    let q4_reasoning_stop = [ids("plan STOP ignored"), vec![c.think_close], ids("answer")].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(crate::qwen4chat::toy(), q4_reasoning_stop.clone(), "length", body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "plan ", "qwen4 reasoning stop, stream={stream}");
+        assert_eq!(content, "", "qwen4 reasoning stop, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(tool_calls.is_empty());
+    }
+
+    // 5. Qwen4: partial stop prefix at end of Part::Reasoning flushes before Part::Content streams.
+    let q4_partial = [ids("think ST"), vec![c.think_close], ids("OP answer")].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(crate::qwen4chat::toy(), q4_partial.clone(), "stop", body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "think ST", "qwen4 partial reasoning prefix, stream={stream}");
+        assert_eq!(content, "OP answer", "qwen4 partial reasoning prefix, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(tool_calls.is_empty());
+        if stream {
+            let last_reasoning_idx = events.iter().rposition(|e| e["choices"][0]["delta"]["reasoning_content"].as_str().is_some_and(|s| !s.is_empty())).unwrap();
+            let first_content_idx = events.iter().position(|e| e["choices"][0]["delta"]["content"].as_str().is_some_and(|s| !s.is_empty())).unwrap();
+            assert!(last_reasoning_idx < first_content_idx, "held reasoning prefix must flush before content streams: {events:?}");
+        }
+    }
+}
+
+/// Builds a byte-level wordlevel tokenizer where `"ð"` (UTF-8 lead byte 0xF0) is held by `TokenDecoder`
+/// until flushed as `` at a segment boundary (such as a tool-call transition).
+fn byte_level_tokenizer(specials: &[&str]) -> tokenizers::Tokenizer {
+    let mut vocab: std::collections::HashMap<String, u32> = (0u8..128).map(|b| ((b as char).to_string(), u32::from(b))).collect();
+    vocab.insert("ð".into(), 200);
+    vocab.insert("[UNK]".into(), 500);
+    let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab.into_iter().collect()).unk_token("[UNK]".into()).build().unwrap();
+    let mut t = tokenizers::Tokenizer::new(model);
+    let split = tokenizers::pre_tokenizers::split::Split::new(tokenizers::pre_tokenizers::split::SplitPattern::Regex(r"[\s\S]".into()), tokenizers::SplitDelimiterBehavior::Isolated, false).unwrap();
+    t.with_pre_tokenizer(Some(split));
+    t.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    t.add_special_tokens(&specials.iter().map(|s| tokenizers::AddedToken::from((*s).to_string(), true)).collect::<Vec<_>>());
+    t
+}
+
+#[test]
+fn chat_stop_at_tool_boundary_skips_tool_calls_without_error() {
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    let ascii = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+    let bad_utf8_lead = 200u32; // "ð" -> held in TokenDecoder, flushes as "" on part transition
+
+    // 1. Inkling: flushed content tail matches stop on <|content_invoke_tool_json|> (unclosed ToolFrame pushed).
+    let ink_specials = [
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_xml|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "<|content_invoke_tool_json|>",
+        "<|endoftext|>",
+    ];
+    let ink_tok = byte_level_tokenizer(&ink_specials);
+    let ink_sp = crate::chat::Specials::from_tokenizer(&ink_tok).unwrap();
+    let ink_boundary_tokens = [vec![ink_sp.message_model, ink_sp.content_text], ascii("ok"), vec![bad_utf8_lead, ink_sp.invoke_tool_json.unwrap()]].concat();
+    for stream in [false, true] {
+        let ic = crate::chat::InklingChat::with(ink_tok.clone(), ink_tok.clone()).unwrap();
+        let body = json!({ "model": "fixture", "stream": stream, "stop": "\u{FFFD}", "messages": msgs });
+        let (status, events, _) = generated_response_with(ic, ink_boundary_tokens.clone(), "stop", true, body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "inkling tool boundary, stream={stream}: {events:?}");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "");
+        assert_eq!(content, "ok", "inkling tool boundary, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"), "inkling tool boundary, stream={stream}");
+        assert!(tool_calls.is_empty(), "inkling tool boundary, stream={stream}");
+    }
+
+    // 2. Qwen4: flushed content tail matches stop on <tool_call> (empty unclosed call entry pushed).
+    let q4_specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+    let q4_tok = byte_level_tokenizer(&q4_specials);
+    let q4_template = crate::qwen4chat::Qwen4Chat::with(q4_tok.clone(), q4_tok.clone()).unwrap();
+    let c = q4_template.c;
+    let q4_content_boundary = [vec![c.think_close], ascii("ok"), vec![bad_utf8_lead, c.tool_open]].concat();
+    for stream in [false, true] {
+        let q = crate::qwen4chat::Qwen4Chat::with(q4_tok.clone(), q4_tok.clone()).unwrap();
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "\u{FFFD}", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(q, q4_content_boundary.clone(), "stop", body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "qwen4 content tool boundary, stream={stream}: {events:?}");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "");
+        assert_eq!(content, "ok", "qwen4 content tool boundary, stream={stream}");
+        assert_eq!(finish.as_deref(), Some("stop"), "qwen4 content tool boundary, stream={stream}");
+        assert!(tool_calls.is_empty(), "qwen4 content tool boundary, stream={stream}");
+    }
+
+    // 3. Qwen4: flushed reasoning tail matches stop on <tool_call> (empty unclosed call entry pushed).
+    let q4_reasoning_boundary = [ascii("plan"), vec![bad_utf8_lead, c.tool_open]].concat();
+    for stream in [false, true] {
+        let q = crate::qwen4chat::Qwen4Chat::with(q4_tok.clone(), q4_tok.clone()).unwrap();
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "\u{FFFD}", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(q, q4_reasoning_boundary.clone(), "stop", body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "qwen4 reasoning tool boundary, stream={stream}: {events:?}");
+        let (reasoning, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(reasoning, "plan", "qwen4 reasoning tool boundary, stream={stream}");
+        assert_eq!(content, "");
+        assert_eq!(finish.as_deref(), Some("stop"), "qwen4 reasoning tool boundary, stream={stream}");
+        assert!(tool_calls.is_empty(), "qwen4 reasoning tool boundary, stream={stream}");
+    }
+
+    // 4. Buffered valid tool call followed by a content stop match skips tool_calls and preserves finish_reason: "stop".
+    let q4_toy = crate::qwen4chat::toy();
+    let qc = q4_toy.c;
+    let call_then_stop = [vec![qc.think_close, qc.tool_open], ascii("\n<function=noop>\n<parameter=x>\n1\n</parameter>\n</function>\n"), vec![qc.tool_close], ascii("done STOP tail")].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(crate::qwen4chat::toy(), call_then_stop.clone(), "stop", body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (_, content, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(content, "done ");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(tool_calls.is_empty(), "stop match must not emit buffered tool_calls: {events:?}");
+    }
+
+    // 5. Natural EOS with a configured stop string (even appearing inside tool-call args) still parses tool_calls.
+    let call_with_stop_in_args = [vec![qc.think_close, qc.tool_open], ascii("\n<function=noop>\n<parameter=x>\nSTOP\n</parameter>\n</function>\n"), vec![qc.tool_close]].concat();
+    for stream in [false, true] {
+        let body = json!({ "model": "qwen4", "stream": stream, "stop": "STOP", "messages": msgs });
+        let (status, events, _) = run_qwen4_chat(crate::qwen4chat::toy(), call_with_stop_in_args.clone(), "stop", body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let (_, _, finish, tool_calls) = collect_chat_output(&events, stream);
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["function"]["name"], "noop");
+        assert_eq!(tool_calls[0]["function"]["arguments"], r#"{"x":"STOP"}"#);
     }
 }

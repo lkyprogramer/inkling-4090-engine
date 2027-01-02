@@ -130,6 +130,13 @@ impl Parser {
         }
     }
 
+    fn reasoning_mut(&mut self) -> &mut String {
+        match self {
+            Self::Inkling(p) => &mut p.reasoning,
+            Self::Qwen4(p) => &mut p.reasoning,
+        }
+    }
+
     /// Whether `t`, the next token to push, is a token of the reasoning (the marker that ends it is not).
     fn in_reasoning(&self, t: u32) -> bool {
         match self {
