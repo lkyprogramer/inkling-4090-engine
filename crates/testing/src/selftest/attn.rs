@@ -316,6 +316,83 @@ pub(super) fn q4_draft_attn2_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>
     q4.draft_remap(&stream, &mut di, &dm, ids.len() as u32)?;
     stream.synchronize()?;
     out.push(exact("astral_q4d_remap", "112 ids over a map of 1000, two outside it".into(), di.to_vec()? == want, None));
+
+    // GPU parity for astral_q4d_q8_to_q6 against CPU q8_rows_max31 + pack_q6_rows across zero blocks,
+    // max-magnitude blocks (-128/+127 and .5 ties), subnormal/zero/negative f16 scales, and random Q8_0 rows.
+    let q8_rows_max31 = |qs: &[u8], sc: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        let (mut q, mut s) = (Vec::with_capacity(qs.len()), Vec::with_capacity(sc.len()));
+        for (b, d) in qs.as_chunks::<32>().0.iter().zip(sc.as_chunks::<2>().0) {
+            let amax = b.iter().map(|v| (*v as i8).unsigned_abs()).max().unwrap_or(0);
+            let x = 31.0 / f32::from(amax.max(1));
+            q.extend(b.iter().map(|v| (f32::from(*v as i8) * x).round() as i8 as u8));
+            s.extend_from_slice(&astral_quant::f32_to_f16(astral_quant::f16_to_f32(u16::from_le_bytes(*d)) / x).to_le_bytes());
+        }
+        (q, s)
+    };
+    for (n, k) in [(3usize, 32usize), (17, 256)] {
+        let nblk = n * (k / 32);
+        let mut qs = vec![0u8; n * k];
+        let mut sc = vec![0u8; nblk * 2];
+        for b in 0..nblk {
+            let blk = &mut qs[b * 32..(b + 1) * 32];
+            let scale_bits: u16 = match b {
+                // Zero block with zero scale
+                0 => 0x0000,
+                // Max-magnitude block with -128, +127, and subnormal scale
+                1 => {
+                    for (j, slot) in blk.iter_mut().enumerate() {
+                        *slot = match j {
+                            0 => (-128i8) as u8,
+                            1 => 127i8 as u8,
+                            2 => (-127i8) as u8,
+                            _ => (((j as i32 * 37) % 255) - 127) as i8 as u8,
+                        };
+                    }
+                    0x0001
+                }
+                // Halfway (.5) tie block (amax = 62 -> x = 0.5) with negative f16 scale
+                2 => {
+                    for (j, slot) in blk.iter_mut().enumerate() {
+                        *slot = match j {
+                            0 => 62i8 as u8,
+                            1 => (-62i8) as u8,
+                            2 => 1i8 as u8,
+                            3 => (-1i8) as u8,
+                            4 => 3i8 as u8,
+                            5 => (-3i8) as u8,
+                            _ => ((j as i8).wrapping_mul(5).wrapping_sub(61)) as u8,
+                        };
+                    }
+                    astral_quant::f32_to_f16(-0.0123)
+                }
+                // Zero block with largest subnormal scale and -0.0
+                3 => 0x03ff,
+                4 => 0x8000,
+                // Random Q8_0 blocks
+                _ => {
+                    for (j, slot) in blk.iter_mut().enumerate() {
+                        *slot = (rng.next_u64() & 0xff) as u8;
+                        if b == 5 && j == 0 {
+                            *slot = (-128i8) as u8;
+                        }
+                    }
+                    astral_quant::f32_to_f16(rng.unit_f32() * 0.05)
+                }
+            };
+            sc[b * 2..b * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+        let (q_ref, s_ref) = q8_rows_max31(&qs, &sc);
+        let packed_ref = astral_quant::pack_q6_rows(&q_ref, n, k)?;
+        let (d_qs, d_sc) = (DeviceBuffer::from_slice(ctx, &qs)?, DeviceBuffer::from_slice(ctx, &sc)?);
+        let mut out_qs = DeviceBuffer::<u8>::zeroed(ctx, n * (3 * k / 4))?;
+        let mut out_aux = DeviceBuffer::<u8>::zeroed(ctx, nblk * 2)?;
+        q4.draft_q8_to_q6(&stream, &d_qs, &d_sc, &mut out_qs, &mut out_aux, n as u32, k as u32)?;
+        stream.synchronize()?;
+        let (got_qs, got_aux) = (out_qs.to_vec()?, out_aux.to_vec()?);
+        let m = astral_kernels::ops::GemvMatrix::from_device_q6(n as u32, k as u32, out_qs, out_aux)?;
+        let pass = got_qs == packed_ref && got_aux == s_ref && m.q6 && m.n == n as u32 && m.k == k as u32;
+        out.push(exact("astral_q4d_q8_to_q6", format!("{n} x {k}: zero, -128/+127, .5-tie, subnormal/neg scales, and random Q8_0 rows byte-exact"), pass, None));
+    }
     Ok(())
 }
 

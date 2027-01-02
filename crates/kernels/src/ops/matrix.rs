@@ -176,21 +176,27 @@ impl GemvMatrix {
         if n == 0 || k == 0 || !k.is_multiple_of(32) || packed.len() != rows * (3 * kk / 4) || aux.len() != rows * (kk / 32 * 2) {
             return Err(invalid(format!("gemv q6 matrix n{n} k{k}: planes {} / {} bytes", packed.len(), aux.len())));
         }
-        Ok(Self {
-            ty: GemvType::Q8_0,
-            n,
-            k,
-            n_mats: 1,
-            qs: DeviceBuffer::from_slice(ctx, packed)?,
-            aux: DeviceBuffer::from_slice(ctx, aux)?,
-            mat_scale: None,
-            frag: None,
-            mx_scale: None,
-            mx_values: None,
-            tc_head: false,
-            split: None,
-            q6: true,
-        })
+        Self::from_device_q6(n, k, DeviceBuffer::from_slice(ctx, packed)?, DeviceBuffer::from_slice(ctx, aux)?)
+    }
+
+    /// Wraps device-resident packed six-bit planes (`qs` [n][3 k / 4] as [`astral_quant::pack_q6_rows`] writes it,
+    /// `aux` [n][k / 32] f16 block scales; k % 32 == 0).
+    pub fn from_device_q6(n: u32, k: u32, qs: DeviceBuffer<u8>, aux: DeviceBuffer<u8>) -> Result<Self> {
+        let (rows, kk) = (n as usize, k as usize);
+        if n == 0 || k == 0 || !k.is_multiple_of(32) || qs.len() != rows * (3 * kk / 4) || aux.len() != rows * (kk / 32 * 2) {
+            return Err(invalid(format!("gemv q6 matrix n{n} k{k}: planes {} / {} bytes", qs.len(), aux.len())));
+        }
+        Ok(Self { ty: GemvType::Q8_0, n, k, n_mats: 1, qs, aux, mat_scale: None, frag: None, mx_scale: None, mx_values: None, tc_head: false, split: None, q6: true })
+    }
+
+    /// Wraps device-resident repacked Q8_0 planes (`qs` [n][k], `aux` [n][k / 32 * 2]; k % 32 == 0).
+    pub fn from_device_q8(n: u32, k: u32, qs: DeviceBuffer<u8>, aux: DeviceBuffer<u8>) -> Result<Self> {
+        let (rq, ra) = GemvType::Q8_0.row_bytes(k);
+        let rows = n as usize;
+        if n == 0 || k == 0 || !k.is_multiple_of(GemvType::Q8_0.k_multiple()) || qs.len() != rows * rq || aux.len() != rows * ra {
+            return Err(invalid(format!("gemv Q8_0 matrix n{n} k{k}: planes {} / {} bytes", qs.len(), aux.len())));
+        }
+        Ok(Self { ty: GemvType::Q8_0, n, k, n_mats: 1, qs, aux, mat_scale: None, frag: None, mx_scale: None, mx_values: None, tc_head: false, split: None, q6: false })
     }
 
     /// L1 (v3.0.427, `ASTRAL_Q4_HEAD=nvfp4`): NVFP4 planes (`qs` [n][k / 2], `aux` [n][k / 16] as [`GemvMatrix::upload`] takes

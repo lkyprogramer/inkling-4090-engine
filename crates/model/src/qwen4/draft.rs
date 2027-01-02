@@ -46,6 +46,7 @@ fn gv(gemv: &Gemv, st: &Stream, m: &GemvMatrix, x: &impl Dev<f32>, x_stride: u32
 }
 
 /// Q8_0 rows (values, f16 scales of blocks of 32) with values of at most 31: `d = amax / 31` of each block, rounded to nearest.
+#[cfg(test)]
 fn q8_rows_max31(qs: &[u8], sc: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let (mut q, mut s) = (Vec::with_capacity(qs.len()), Vec::with_capacity(sc.len()));
     for (b, d) in qs.as_chunks::<32>().0.iter().zip(sc.as_chunks::<2>().0) {
@@ -805,13 +806,23 @@ impl GpuDraft {
             if sp.rows != ids {
                 return Err(bad(format!("draft vocabulary of {} ids is not the split head's {} Q8_0 rows", ids.len(), sp.rows.len())));
             }
-            let (qs, sc) = (sp.q8.qs.to_vec()?, sp.q8.aux.to_vec()?);
+            let stream = Stream::new(ctx)?;
             if self.dense == "q6" {
-                let (q, s) = q8_rows_max31(&qs, &sc);
-                let m = GemvMatrix::upload_q6(ctx, sp.q8.n, sp.q8.k, &astral_quant::pack_q6_rows(&q, sp.q8.n as usize, sp.q8.k as usize)?, &s)?;
+                let (n, k) = (sp.q8.n, sp.q8.k);
+                let (rows, kk) = (n as usize, k as usize);
+                let mut qs = DeviceBuffer::<u8>::zeroed(ctx, rows * (3 * kk / 4))?;
+                let mut aux = DeviceBuffer::<u8>::zeroed(ctx, rows * (kk / 32 * 2))?;
+                self.q4.draft_q8_to_q6(&stream, &sp.q8.qs, &sp.q8.aux, &mut qs, &mut aux, n, k)?;
+                stream.synchronize()?;
+                let m = GemvMatrix::from_device_q6(n, k, qs, aux)?;
                 return self.set_vocab_rows(ctx, m, &ids);
             }
-            let m = GemvMatrix::upload(ctx, GemvType::Q8_0, sp.q8.n, sp.q8.k, 1, &qs, &sc, None)?;
+            let mut qs = DeviceBuffer::<u8>::zeroed(ctx, sp.q8.qs.len())?;
+            let mut aux = DeviceBuffer::<u8>::zeroed(ctx, sp.q8.aux.len())?;
+            qs.copy_from_device_async(&sp.q8.qs, &stream)?;
+            aux.copy_from_device_async(&sp.q8.aux, &stream)?;
+            stream.synchronize()?;
+            let m = GemvMatrix::from_device_q8(sp.q8.n, sp.q8.k, qs, aux)?;
             return self.set_vocab_rows(ctx, m, &ids);
         }
         let (rq, ra) = lm_head.ty.row_bytes(lm_head.k);
@@ -1080,5 +1091,113 @@ mod tests {
             }
         }
         assert!(astral_quant::pack_q6_rows(&a, 3, 32).is_ok());
+    }
+
+    /// Mirrors `astral_q4d_q8_to_q6` (4 lanes per 32-weight block) on the host and checks byte-for-byte
+    /// parity with `q8_rows_max31` + `astral_quant::pack_q6_rows` across zero, -128/+127, .5-tie,
+    /// subnormal/negative-scale, and pseudo-random Q8_0 blocks.
+    #[test]
+    fn q8_to_q6_four_lane_pack_matches_cpu_reference() {
+        for (n, k) in [(3usize, 32usize), (17, 256)] {
+            let nblk = n * (k / 32);
+            let mut qs = vec![0u8; n * k];
+            let mut sc = vec![0u8; nblk * 2];
+            let mut state = 0x1234_5678_9abc_def0u64;
+            let mut next_u32 = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 32) as u32
+            };
+            for b in 0..nblk {
+                let blk = &mut qs[b * 32..(b + 1) * 32];
+                let scale_bits: u16 = match b {
+                    0 => 0x0000,
+                    1 => {
+                        for (j, slot) in blk.iter_mut().enumerate() {
+                            *slot = match j {
+                                0 => (-128i8) as u8,
+                                1 => 127i8 as u8,
+                                2 => (-127i8) as u8,
+                                _ => (((j as i32 * 37) % 255) - 127) as i8 as u8,
+                            };
+                        }
+                        0x0001
+                    }
+                    2 => {
+                        for (j, slot) in blk.iter_mut().enumerate() {
+                            *slot = match j {
+                                0 => 62i8 as u8,
+                                1 => (-62i8) as u8,
+                                2 => 1i8 as u8,
+                                3 => (-1i8) as u8,
+                                4 => 3i8 as u8,
+                                5 => (-3i8) as u8,
+                                _ => ((j as i8).wrapping_mul(5).wrapping_sub(61)) as u8,
+                            };
+                        }
+                        astral_quant::f32_to_f16(-0.0123)
+                    }
+                    3 => 0x03ff,
+                    4 => 0x8000,
+                    _ => {
+                        for slot in blk.iter_mut() {
+                            *slot = (next_u32() & 0xff) as u8;
+                        }
+                        astral_quant::f32_to_f16(((next_u32() as f32 / u32::MAX as f32) - 0.5) * 0.1)
+                    }
+                };
+                sc[b * 2..b * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+            }
+
+            let (q_ref, s_ref) = super::q8_rows_max31(&qs, &sc);
+            let packed_ref = astral_quant::pack_q6_rows(&q_ref, n, k).unwrap();
+
+            let blocks_per_row = k / 32;
+            let mut got_qs = vec![0u8; n * (3 * k / 4)];
+            let mut got_aux = vec![0u8; nblk * 2];
+            for blk in 0..nblk {
+                let mut lane_amax = [0u32; 4];
+                for (g, dst) in lane_amax.iter_mut().enumerate() {
+                    let base = blk * 32 + g * 8;
+                    let wx = u32::from_le_bytes(qs[base..base + 4].try_into().unwrap());
+                    let wy = u32::from_le_bytes(qs[base + 4..base + 8].try_into().unwrap());
+                    let mut amax = 0u32;
+                    for j in 0..8 {
+                        let byte = (if j < 4 { wx >> (8 * j) } else { wy >> (8 * (j - 4)) }) & 0xff;
+                        let iv = byte as u8 as i8 as i32;
+                        let av = iv.unsigned_abs();
+                        amax = amax.max(av);
+                    }
+                    *dst = amax;
+                }
+                let amax = lane_amax.into_iter().max().unwrap();
+                let x = 31.0f32 / (amax.max(1) as f32);
+                let row = blk / blocks_per_row;
+                let col_blk = blk - row * blocks_per_row;
+                let row_out = row * (3 * k / 4);
+                for g in 0..4 {
+                    let base = blk * 32 + g * 8;
+                    let wx = u32::from_le_bytes(qs[base..base + 4].try_into().unwrap());
+                    let wy = u32::from_le_bytes(qs[base + 4..base + 8].try_into().unwrap());
+                    let mut lo32 = 0u32;
+                    let mut hi16 = 0u32;
+                    for j in 0..8 {
+                        let byte = (if j < 4 { wx >> (8 * j) } else { wy >> (8 * (j - 4)) }) & 0xff;
+                        let iv = byte as u8 as i8 as i32;
+                        let qv = ((iv as f32) * x).round() as i32;
+                        let u = (qv as u32) & 0x3f;
+                        lo32 |= (u & 0xf) << (4 * j);
+                        hi16 |= (u >> 4) << (2 * j);
+                    }
+                    let lo_off = row_out + (4 * col_blk + g) * 4;
+                    got_qs[lo_off..lo_off + 4].copy_from_slice(&lo32.to_le_bytes());
+                    let hi_off = row_out + (k / 2) + (4 * col_blk + g) * 2;
+                    got_qs[hi_off..hi_off + 2].copy_from_slice(&(hi16 as u16).to_le_bytes());
+                }
+                let d = astral_quant::f16_to_f32(u16::from_le_bytes(sc[blk * 2..blk * 2 + 2].try_into().unwrap()));
+                got_aux[blk * 2..blk * 2 + 2].copy_from_slice(&astral_quant::f32_to_f16(d / x).to_le_bytes());
+            }
+            assert_eq!(got_qs, packed_ref, "packed Q6 mismatch for {n}x{k}");
+            assert_eq!(got_aux, s_ref, "f16 scale mismatch for {n}x{k}");
+        }
     }
 }

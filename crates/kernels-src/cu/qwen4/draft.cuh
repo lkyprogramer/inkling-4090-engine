@@ -245,6 +245,54 @@ extern "C" __global__ void astral_q4d_remap(int* __restrict__ ids, const int* __
     if (v >= 0 && (unsigned)v < m) ids[i] = map[v];
 }
 
+// Requantise Q8_0 rows ([n][k] int8 values, [n][k / 32] f16 scales; k % 32 == 0) to six-bit two's complement
+// ([n][3 k / 4]: k / 2 bytes of low nibbles then k / 4 bytes of high bit pairs, matching astral_quant::pack_q6_rows)
+// and updated f16 scales. Four consecutive lanes handle one 32-weight block (8 weights per lane).
+extern "C" __global__ void __launch_bounds__(256) astral_q4d_q8_to_q6(const u8* __restrict__ in_qs, const __half* __restrict__ in_aux,
+                                                                     u8* __restrict__ out_qs, __half* __restrict__ out_aux,
+                                                                     unsigned n, unsigned k) { PDL_WAIT();
+    const u64 blocks_per_row = (u64)(k >> 5);
+    const u64 total_blocks = (u64)n * blocks_per_row;
+    const u64 tid = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    const u64 blk = tid >> 2;
+    const unsigned g = (unsigned)(tid & 3u);
+    uint2 w = make_uint2(0u, 0u);
+    unsigned amax = 0u;
+    if (blk < total_blocks) {
+        w = *reinterpret_cast<const uint2*>(in_qs + blk * 32u + g * 8u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned byte = (j < 4 ? (w.x >> (8 * j)) : (w.y >> (8 * (j - 4)))) & 0xffu;
+            const int iv = (int)(signed char)byte;
+            const unsigned av = (unsigned)(iv < 0 ? -iv : iv);
+            amax = amax > av ? amax : av;
+        }
+    }
+    amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    if (blk >= total_blocks) return;
+    const float x = __fdiv_rn(31.0f, (float)(amax > 1u ? amax : 1u));
+    unsigned lo32 = 0u;
+    unsigned hi16 = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned byte = (j < 4 ? (w.x >> (8 * j)) : (w.y >> (8 * (j - 4)))) & 0xffu;
+        const int iv = (int)(signed char)byte;
+        const int qv = (int)roundf(__fmul_rn((float)iv, x));
+        const unsigned u = (unsigned)qv & 0x3fu;
+        lo32 |= (u & 0xfu) << (4 * j);
+        hi16 |= (u >> 4) << (2 * j);
+    }
+    const u64 row = blk / blocks_per_row;
+    const unsigned col_blk = (unsigned)(blk - row * blocks_per_row);
+    u8* row_out = out_qs + row * ((u64)(k >> 2) * 3u);
+    reinterpret_cast<unsigned*>(row_out)[4u * col_blk + g] = lo32;
+    reinterpret_cast<u16*>(row_out + (k >> 1))[4u * col_blk + g] = (u16)hi16;
+    if (g == 0u) {
+        out_aux[blk] = __float2half_rn(__fdiv_rn(__half2float(in_aux[blk]), x));
+    }
+}
+
 // Q4-17R: L2 weight read-ahead (after NInfer's weight_read_ahead). A side stream reads the given
 // spans of 128-byte lines through L2 only (one word of every 32-byte sector), so the kernels that
 // come to them find them in L2. Launches alternate between two lanes and take turns by `turn`:

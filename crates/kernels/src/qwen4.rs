@@ -251,6 +251,7 @@ pub struct Qwen4Ops {
     draft_attn_part: Function,
     draft_attn_merge: Function,
     draft_remap: Function,
+    draft_q8_to_q6: Function,
     draft_attn2: bool,
     argmax_rows: Function,
     /// Q4-21 (`ASTRAL_Q4_ARGMAX_MB=1`): `astral_q4_argmax_part` + `_fin`, the greedy choice over ARGMAX_MB_P blocks per row
@@ -426,6 +427,7 @@ impl Qwen4Ops {
             draft_attn_part: f("astral_q4d_attn_part")?,
             draft_attn_merge: f("astral_q4d_attn_merge")?,
             draft_remap: f("astral_q4d_remap")?,
+            draft_q8_to_q6: f("astral_q4d_q8_to_q6")?,
             draft_attn2: matches!(astral_core::settings::var("ASTRAL_Q4_DRAFT_ATTN2").as_deref(), Ok("1")),
             argmax_rows: f("astral_q4_argmax_rows")?,
             argmax_part: f("astral_q4_argmax_part")?,
@@ -2044,5 +2046,24 @@ impl Qwen4Ops {
         let (mut pi, mut pm, mut nn, mut mm) = (ids.dptr(), map.dptr(), n, map.dlen() as u32);
         let mut p = [param(&mut pi), param(&mut pm), param(&mut nn), param(&mut mm)];
         Self::go(&self.draft_remap, s, Self::cfg((n.div_ceil(128), 1, 1), 128, 0), &mut p)
+    }
+
+    /// Requantises Q8_0 rows (`in_qs` [n][k], `in_aux` [n][k / 32] f16 scales) to six-bit two's complement
+    /// (`out_qs` [n][3 k / 4] as [`astral_quant::pack_q6_rows`], `out_aux` [n][k / 32] f16 scales; k % 32 == 0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_q8_to_q6(&self, s: &Stream, in_qs: &impl Dev<u8>, in_aux: &impl Dev<u8>, out_qs: &mut impl DevMut<u8>, out_aux: &mut impl DevMut<u8>, n: u32, k: u32) -> Result<()> {
+        if n == 0 || k == 0 || !k.is_multiple_of(32) {
+            return Err(invalid(format!("qwen4 draft_q8_to_q6: n {n}, k {k} (need positive n and k % 32 == 0)")));
+        }
+        let (rows, kk) = (n as usize, k as usize);
+        need("draft_q8_to_q6 in_qs", in_qs.dlen(), rows * kk)?;
+        need("draft_q8_to_q6 in_aux", in_aux.dlen(), rows * (kk / 32 * 2))?;
+        need("draft_q8_to_q6 out_qs", out_qs.dlen(), rows * (3 * kk / 4))?;
+        need("draft_q8_to_q6 out_aux", out_aux.dlen(), rows * (kk / 32 * 2))?;
+        let total_blocks = (n as u64) * ((k / 32) as u64);
+        let grid_x = u32::try_from((total_blocks * 4).div_ceil(256)).map_err(|_| invalid(format!("qwen4 draft_q8_to_q6: grid overflow for n {n}, k {k}")))?;
+        let (mut piq, mut pia, mut poq, mut poa, mut nn, mut kk_arg) = (in_qs.dptr(), in_aux.dptr(), out_qs.dptr(), out_aux.dptr(), n, k);
+        let mut p = [param(&mut piq), param(&mut pia), param(&mut poq), param(&mut poa), param(&mut nn), param(&mut kk_arg)];
+        Self::go(&self.draft_q8_to_q6, s, Self::cfg((grid_x, 1, 1), 256, 0), &mut p)
     }
 }
