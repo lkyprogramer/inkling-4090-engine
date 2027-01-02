@@ -610,12 +610,13 @@ extern "C" __global__ void astral_q4_router(const float* __restrict__ logits, un
                                             float* __restrict__ w) { PDL_WAIT();
     const unsigned t = blockIdx.x, lane = threadIdx.x;
     const float* l = logits + (u64)t * E;
-    float mx = -INFINITY;
-    for (unsigned e = lane; e < E; e += 32u) mx = fmaxf(mx, l[e]);
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    float z = 0.0f;
-    for (unsigned e = lane; e < E; e += 32u) z += expf(l[e] - mx);
-    z = warp_sum(z);
+    float mx = -INFINITY, z = 0.0f;
+    if (!norm) {
+        for (unsigned e = lane; e < E; e += 32u) mx = fmaxf(mx, l[e]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        for (unsigned e = lane; e < E; e += 32u) z += expf(l[e] - mx);
+        z = warp_sum(z);
+    }
     unsigned taken = 0u;   // bit j: this lane's expert lane + 32 j is already picked (E <= 1024)
     float wsum = 0.0f, wv[16];
     int iv[16];
@@ -633,15 +634,19 @@ extern "C" __global__ void astral_q4_router(const float* __restrict__ logits, un
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
-        const float p = expf(bv - mx) / z;
-        wv[r] = p;
-        iv[r] = bi;
-        wsum += p;
+        if (lane == 0) {
+            if (norm && r == 0) mx = bv;
+            const float p = norm ? expf(bv - mx) : expf(bv - mx) / z;
+            wv[r] = p;
+            iv[r] = bi;
+            wsum += p;
+        }
     }
     if (lane == 0) {
+        const float inv = norm ? 1.0f / wsum : 1.0f;
         for (unsigned r = 0; r < k && r < 16u; ++r) {
             ids[(u64)t * k + r] = iv[r];
-            w[(u64)t * k + r] = norm ? wv[r] / wsum : wv[r];
+            w[(u64)t * k + r] = norm ? wv[r] * inv : wv[r];
         }
     }
 }

@@ -744,5 +744,70 @@ pub(super) fn router_fused_cases(ctx: &Arc<Context>, out: &mut Vec<CaseResult>) 
             ));
         }
     }
+    // Check both norm = true and norm = false across router_reg, fallback astral_q4_router, router_fused (SEL=false),
+    // and router_fused (SEL=true), and verify weights against the FP64 reference (model_ref::Moe::route) within 1e-6.
+    {
+        let (e, nt) = (256usize, 4usize);
+        let raw = random_ggml(&mut rng, GemvType::Bf16, 1, e, kd);
+        let m = GemvMatrix::upload(ctx, GemvType::Bf16, e as u32, kd as u32, 1, &raw, &[], None)?;
+        let dx = DeviceBuffer::from_slice(ctx, &rng.vec_f32(nt * kd, 1.0))?;
+        let zid = DeviceBuffer::<i32>::zeroed(ctx, nt)?;
+        let mut cnt = DeviceBuffer::<u32>::zeroed(ctx, 1)?;
+        let mut la = DeviceBuffer::<f32>::zeroed(ctx, nt * e)?;
+        g.launch_ids(&stream, &m, &dx, kd as u32, &mut la, &zid)?;
+        stream.synchronize()?;
+        let logits_h = la.to_vec()?;
+        for norm in [true, false] {
+            let (mut ia, mut wa) = (DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut ifb, mut wfb) = (DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut lb, mut ib, mut wb) = (DeviceBuffer::<f32>::zeroed(ctx, nt * e)?, DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            let (mut lc, mut ic, mut wc) = (DeviceBuffer::<f32>::zeroed(ctx, nt * e)?, DeviceBuffer::<i32>::zeroed(ctx, nt * top)?, DeviceBuffer::<f32>::zeroed(ctx, nt * top)?);
+            q4.set_fast_small(true);
+            q4.router(&stream, &la, e as u32, top as u32, norm, &mut ia, &mut wa, nt as u32)?;
+            q4.set_fast_small(false);
+            q4.router(&stream, &la, e as u32, top as u32, norm, &mut ifb, &mut wfb, nt as u32)?;
+            q4.set_fast_small(true);
+            q4.set_router_sel(false);
+            q4.router_fused(&stream, &m, &dx, &mut lb, top as u32, norm, &mut ib, &mut wb, nt as u32, &mut cnt, None)?;
+            q4.set_router_sel(true);
+            q4.router_fused(&stream, &m, &dx, &mut lc, top as u32, norm, &mut ic, &mut wc, nt as u32, &mut cnt, None)?;
+            q4.set_router_sel(false);
+            stream.synchronize()?;
+            let (ia_h, wa_h) = (ia.to_vec()?, wa.to_vec()?);
+            let (ifb_h, wfb_h) = (ifb.to_vec()?, wfb.to_vec()?);
+            let (ib_h, wb_h) = (ib.to_vec()?, wb.to_vec()?);
+            let (ic_h, wc_h) = (ic.to_vec()?, wc.to_vec()?);
+            let parity = ia_h == ifb_h && bits(&wa_h, &wfb_h) && ia_h == ib_h && bits(&wa_h, &wb_h) && ia_h == ic_h && bits(&wa_h, &wc_h);
+            let mut ref_ids_ok = true;
+            let mut max_err = 0.0f64;
+            for t in 0..nt {
+                let row = &logits_h[t * e..(t + 1) * e];
+                let mx = row.iter().map(|&v| f64::from(v)).fold(f64::NEG_INFINITY, f64::max);
+                let ex: Vec<f64> = row.iter().map(|&v| (f64::from(v) - mx).exp()).collect();
+                let z: f64 = ex.iter().sum();
+                let mut idx: Vec<usize> = (0..e).collect();
+                idx.sort_by(|&a, &b| ex[b].total_cmp(&ex[a]).then(a.cmp(&b)));
+                let mut top_w: Vec<f64> = idx[..top].iter().map(|&i| ex[i] / z).collect();
+                if norm {
+                    let s: f64 = top_w.iter().sum();
+                    for w in &mut top_w {
+                        *w /= s;
+                    }
+                }
+                for r in 0..top {
+                    if ia_h[t * top + r] != idx[r] as i32 {
+                        ref_ids_ok = false;
+                    }
+                    max_err = max_err.max((f64::from(wa_h[t * top + r]) - top_w[r]).abs());
+                }
+            }
+            out.push(exact(
+                "astral_q4_router_ref",
+                format!("{e} experts x {kd}, top {top}, {nt} tokens, norm={norm}: bit-exact parity across router variants and <= 1e-6 vs FP64 ref"),
+                parity && ref_ids_ok && max_err <= 1e-6 && cnt.to_vec()?[0] == 0,
+                Some(format!("parity {parity}, ref_ids {ref_ids_ok}, max_abs_err {max_err:.3e}")),
+            ));
+        }
+    }
     Ok(())
 }

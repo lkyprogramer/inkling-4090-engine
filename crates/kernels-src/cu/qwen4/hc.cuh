@@ -265,14 +265,15 @@ __device__ __forceinline__ void router_reg(const float* __restrict__ logits, uns
     float lv[J];
 #pragma unroll
     for (unsigned j = 0; j < J; ++j) lv[j] = CG ? __ldcg(l + lane + 32u * j) : l[lane + 32u * j];
-    float mx = -INFINITY;
+    float mx = -INFINITY, z = 0.0f;
+    if (!norm) {
 #pragma unroll
-    for (unsigned j = 0; j < J; ++j) mx = fmaxf(mx, lv[j]);
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    float z = 0.0f;
+        for (unsigned j = 0; j < J; ++j) mx = fmaxf(mx, lv[j]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
 #pragma unroll
-    for (unsigned j = 0; j < J; ++j) z += expf(lv[j] - mx);
-    z = warp_sum(z);
+        for (unsigned j = 0; j < J; ++j) z += expf(lv[j] - mx);
+        z = warp_sum(z);
+    }
     float wsum = 0.0f, wv[16];
     int iv[16];
     if constexpr (SEL) {
@@ -301,10 +302,13 @@ __device__ __forceinline__ void router_reg(const float* __restrict__ logits, uns
 #pragma unroll
                 for (unsigned j = 0; j < J; ++j) if ((me & 31u) == lane && (me >> 5) == j) key[j] = 0u;
             }
-            const float p = expf(bv - mx) / z;
-            wv[r] = p;
-            iv[r] = bi;
-            wsum += p;
+            if (lane == 0) {
+                if (norm && r == 0) mx = bv;
+                const float p = norm ? expf(bv - mx) : expf(bv - mx) / z;
+                wv[r] = p;
+                iv[r] = bi;
+                wsum += p;
+            }
         }
     } else {
         unsigned taken = 0u;
@@ -324,16 +328,20 @@ __device__ __forceinline__ void router_reg(const float* __restrict__ logits, uns
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             if ((unsigned)bi % 32u == lane) taken |= 1u << ((unsigned)bi / 32u);
-            const float p = expf(bv - mx) / z;
-            wv[r] = p;
-            iv[r] = bi;
-            wsum += p;
+            if (lane == 0) {
+                if (norm && r == 0) mx = bv;
+                const float p = norm ? expf(bv - mx) : expf(bv - mx) / z;
+                wv[r] = p;
+                iv[r] = bi;
+                wsum += p;
+            }
         }
     }
     if (lane == 0) {
+        const float inv = norm ? 1.0f / wsum : 1.0f;
         for (unsigned r = 0; r < k && r < 16u; ++r) {
             ids[(u64)t * k + r] = iv[r];
-            w[(u64)t * k + r] = norm ? wv[r] / wsum : wv[r];
+            w[(u64)t * k + r] = norm ? wv[r] * inv : wv[r];
         }
     }
 }
