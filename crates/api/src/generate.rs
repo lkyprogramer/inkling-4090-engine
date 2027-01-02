@@ -192,7 +192,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     };
     // ASTRAL_CLAMP_MAX_TOKENS=1: an output budget past the room is cut to it (the answer may end with "length").
     let clamp = astral_core::settings::var_os("ASTRAL_CLAMP_MAX_TOKENS").is_some_and(|v| v == "1");
-    let max_tokens = match fit_budget(asked.map(|(_, m)| m), room, chat_req, clamp, prompt.len()) {
+    let max_tokens = match fit_budget(asked, room, chat_req, clamp, prompt.len()) {
         Ok(m) => m.min(app.limits.max_output),
         Err(e) => return fail_api(stream, ApiErr::new(400, "context_length_exceeded", Some(asked.map_or("max_tokens", |(k, _)| k)), e), None),
     };
@@ -278,6 +278,7 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     let mut completion_tokens = 0;
     let mut reasoning_tokens = 0usize;
     let mut finish = "length";
+    let mut stop_matched = false;
     let mut cached = 0usize;
     let mut sent = 0usize;
     let mut checked = Instant::now();
@@ -387,10 +388,14 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
                 if stopped {
                     full.truncate(end);
                     finish = "stop";
-                    halt.store(true, Ordering::Relaxed);
-                    let clock = live.clock;
-                    let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::disconnected(streaming, Some(id))) };
-                    cached = c.min(prompt.len());
+                    stop_matched = true;
+                    // A match in the text flushed at the end: Done has been read, with its cached tokens.
+                    if token.is_some() {
+                        halt.store(true, Ordering::Relaxed);
+                        let clock = live.clock;
+                        let Some(c) = halted(&rx, &clock, || live.disconnected(&mut pending)) else { return Ok(RequestOutcome::disconnected(streaming, Some(id))) };
+                        cached = c.min(prompt.len());
+                    }
                     break;
                 }
             } else if send_delta(&mut live, &mut last_sent, part, &delta).is_err() {
@@ -415,6 +420,8 @@ pub(super) fn generate(app: &App, stream: &mut TcpStream, whole: Body, chat_req:
     let tool_calls = if chat_req && finish == "stop" {
         match parser.tool_calls(&format!("{:x}_{n}", app.boot)) {
             Ok(calls) => calls,
+            // The stop string cut the answer inside a call: the client ended it, the model did not fail.
+            Err(_) if stop_matched => Vec::new(),
             Err(message) => {
                 let error = ApiErr::new(500, "invalid_tool_call", None, malformed_call(&message)).body();
                 if streaming {

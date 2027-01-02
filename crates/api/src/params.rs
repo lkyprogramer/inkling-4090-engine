@@ -238,10 +238,10 @@ pub(super) fn shown(text: &str, stops: &[String]) -> (usize, bool) {
 
 /// The output budget a request runs with: the one asked for (cut to `room` when `clamp`; an error past it otherwise, worded as a
 /// context overflow so that clients compact and retry), else the room (chat) or 16 (completions).
-pub(super) fn fit_budget(asked: Option<usize>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
+pub(super) fn fit_budget(asked: Option<(&str, usize)>, room: usize, chat_req: bool, clamp: bool, prompt: usize) -> std::result::Result<usize, String> {
     match asked {
-        Some(m) if m > room && !clamp => Err(format!("max_tokens {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
-        Some(m) => Ok(m.min(room)),
+        Some((name, m)) if m > room && !clamp => Err(format!("{name} {m} exceeds the context window: {room} tokens left after a {prompt}-token prompt")),
+        Some((_, m)) => Ok(m.min(room)),
         None => Ok(if chat_req { room } else { 16.min(room) }),
     }
 }

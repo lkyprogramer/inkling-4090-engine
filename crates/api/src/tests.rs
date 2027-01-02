@@ -303,9 +303,11 @@ fn output_budget() {
     assert_eq!(budget(&json!({"max_completion_tokens": null, "max_tokens": 7})), Ok(Some(7)));
     assert_eq!(budget(&json!({"max_completion_tokens": 5, "max_tokens": 7})), Ok(Some(5)));
     // Q4-23: past the room, an overflow error clients recognise, or the room with the clamp.
-    assert!(fit_budget(Some(10), 9, true, false, 100).unwrap_err().contains("exceeds the context window"));
-    assert_eq!(fit_budget(Some(10), 9, true, true, 100), Ok(9));
-    assert_eq!(fit_budget(Some(5), 9, true, false, 100), Ok(5));
+    for name in ["max_tokens", "max_completion_tokens"] {
+        assert!(fit_budget(Some((name, 10)), 9, true, false, 100).unwrap_err().starts_with(&format!("{name} 10 exceeds the context window")));
+    }
+    assert_eq!(fit_budget(Some(("max_tokens", 10)), 9, true, true, 100), Ok(9));
+    assert_eq!(fit_budget(Some(("max_tokens", 5)), 9, true, false, 100), Ok(5));
     assert_eq!(fit_budget(None, 9, true, false, 100), Ok(9));
     assert_eq!(fit_budget(None, 40, false, false, 100), Ok(16));
     for bad in [json!(0), json!(-1), json!(1.5), json!("8"), json!(true)] {
@@ -3398,5 +3400,119 @@ fn qwen4_chat_completions_reads_bare_tool_names_and_passes_unknown_ones_on() {
         let resp: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls", "{resp}");
         assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "hallucinated", "{resp}");
+    }
+}
+
+fn parse_http_events(wire: &str, stream: bool) -> (String, Vec<Value>) {
+    let (head, data) = wire.split_once("\r\n\r\n").unwrap();
+    let events = if stream {
+        let (data, done) = data.rsplit_once("data: ").unwrap();
+        assert_eq!(done, "[DONE]\n\n");
+        data.lines().filter_map(|line| line.strip_prefix("data: ")).map(|event| serde_json::from_str(event).unwrap()).collect()
+    } else {
+        vec![serde_json::from_str(data).unwrap()]
+    };
+    (head.lines().next().unwrap().to_string(), events)
+}
+
+fn collect_chat_output(events: &[Value], stream: bool) -> (String, String, Option<String>, Vec<Value>) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut finish = None;
+    let mut tool_calls = Vec::new();
+    for event in events {
+        assert!(event["error"].is_null(), "unexpected error event: {event:?}");
+        let choice = &event["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            assert!(finish.replace(reason.to_string()).is_none(), "duplicate finish_reason: {events:?}");
+        }
+        let field = &choice[if stream { "delta" } else { "message" }];
+        if let Some(r) = field["reasoning_content"].as_str() {
+            reasoning.push_str(r);
+        }
+        if let Some(c) = field["content"].as_str() {
+            content.push_str(c);
+        }
+        if let Some(calls) = field["tool_calls"].as_array() {
+            tool_calls.extend(calls.iter().cloned());
+        }
+    }
+    (reasoning, content, finish, tool_calls)
+}
+
+fn run_qwen4_chat(q: crate::qwen4chat::Qwen4Chat, tokens: Vec<u32>, raw_finish: &'static str, body: Value) -> (String, Vec<Value>, bool) {
+    let stream = body["stream"] == true;
+    let (engine, jobs) = super::Engine::test_engine();
+    let app = super::Arc::new(super::App {
+        engine,
+        tok: q.tok.clone(),
+        proto: super::Proto::Qwen4(Box::new(q)),
+        model: "qwen4".into(),
+        next_id: Default::default(),
+        boot: 0xab,
+        responses: None,
+        cors_allowed_origins: Vec::new(),
+        hosts: crate::Hosts::any(),
+        keepalive: super::http::SSE_KEEPALIVE,
+        limits: Limits::default(),
+        metrics: Default::default(),
+        logger: Default::default(),
+    });
+    let raw = body.to_string();
+    std::thread::scope(|s| {
+        let req = s.spawn(|| post(&app, "/v1/chat/completions", &raw));
+        let job = jobs.recv_timeout(super::Duration::from_secs(2)).unwrap().unwrap();
+        for t in tokens {
+            if job.halt.load(super::Ordering::Relaxed) || job.tx.send(super::Event::Token(t)).is_err() {
+                break;
+            }
+        }
+        let halted = job.halt.load(super::Ordering::Relaxed);
+        let _ = job.tx.send(super::Event::Done { finish: raw_finish, cached: 1 });
+        let wire = req.join().unwrap();
+        let (status, events) = parse_http_events(&wire, stream);
+        (status, events, halted)
+    })
+}
+
+/// A byte-level tokenizer in which id 200 is an unfinished UTF-8 character, held until the text ends and then decoded as U+FFFD.
+fn byte_level_tokenizer(specials: &[&str]) -> tokenizers::Tokenizer {
+    let mut vocab: std::collections::HashMap<String, u32> = (0u8..128).map(|b| ((b as char).to_string(), u32::from(b))).collect();
+    vocab.insert("ð".into(), 200);
+    vocab.insert("[UNK]".into(), 500);
+    let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab.into_iter().collect()).unk_token("[UNK]".into()).build().unwrap();
+    let mut t = tokenizers::Tokenizer::new(model);
+    let split = tokenizers::pre_tokenizers::split::Split::new(tokenizers::pre_tokenizers::split::SplitPattern::Regex(r"[\s\S]".into()), tokenizers::SplitDelimiterBehavior::Isolated, false).unwrap();
+    t.with_pre_tokenizer(Some(split));
+    t.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    t.add_special_tokens(&specials.iter().map(|s| tokenizers::AddedToken::from((*s).to_string(), true)).collect::<Vec<_>>());
+    t
+}
+
+#[test]
+fn a_stop_string_beside_a_tool_call_is_no_server_error() {
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    let ascii = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+    let lead = 200u32; // an unfinished character: decoded only when the text ends
+    let tok = byte_level_tokenizer(&["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]);
+    let chat = || crate::qwen4chat::Qwen4Chat::with(tok.clone(), tok.clone()).unwrap();
+    let c = chat().c;
+    let noop = ascii("\n<function=noop>\n<parameter=x>\n1\n</parameter>\n</function>\n");
+    for stream in [false, true] {
+        // The opening marker flushes the text in which the stop string is: the call has no body.
+        let tokens = [vec![c.think_close], ascii("ok"), vec![lead, c.tool_open]].concat();
+        let (status, events, _) = run_qwen4_chat(chat(), tokens, "stop", json!({ "model": "qwen4", "stream": stream, "stop": "\u{FFFD}", "messages": msgs }));
+        let (_, content, finish, calls) = collect_chat_output(&events, stream);
+        assert_eq!((status.as_str(), content.as_str(), finish.as_deref(), calls.len()), ("HTTP/1.1 200 OK", "ok", Some("stop"), 0), "{events:?}");
+        // A call finished before the stop string is still a call.
+        let tokens = [vec![c.think_close, c.tool_open], noop.clone(), vec![c.tool_close], ascii("done STOP tail")].concat();
+        let (_, events, _) = run_qwen4_chat(chat(), tokens, "stop", json!({ "model": "qwen4", "stream": stream, "stop": "STOP", "messages": msgs }));
+        let (_, content, finish, calls) = collect_chat_output(&events, stream);
+        assert_eq!((content.as_str(), finish.as_deref(), calls.len()), ("done ", Some("tool_calls"), 1), "{events:?}");
+        // The stop string ends in the text flushed after the last token: the cached tokens of Done are kept.
+        let tokens = [vec![c.think_close], ascii("ok"), vec![lead]].concat();
+        let body = json!({ "model": "qwen4", "stream": stream, "stream_options": { "include_usage": true }, "stop": "\u{FFFD}", "messages": msgs });
+        let (_, events, _) = run_qwen4_chat(chat(), tokens, "length", body);
+        assert_eq!(events.last().unwrap()["usage"]["prompt_tokens_details"]["cached_tokens"], 1, "{events:?}");
     }
 }
