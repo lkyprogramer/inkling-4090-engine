@@ -257,10 +257,18 @@ fn boot_id() -> u64 {
 
 /// Serves until the supplied shutdown handle is triggered, then drains pending requests.
 pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
+    serve_with_shutdown_with(cfg, shutdown, shutdown_timeout, Engine::start)
+}
+
+fn serve_with_shutdown_with(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_timeout: Duration, start_engine: impl FnOnce(EngineConfig) -> Result<Arc<Engine>>) -> Result<()> {
     let shutdown_timeout = resolve_shutdown_timeout(Some(shutdown_timeout))?;
     let mut ic = InklingChat::from_file(&cfg.tokenizer_dir.join("tokenizer.json")).map_err(AstralError::Invalid)?;
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
-    let engine = Engine::start(cfg.engine.clone())?;
+    let (listener, bound) = bind_listener(&cfg.host, cfg.port)?;
+    if shutdown.is_requested() {
+        return Ok(());
+    }
+    let engine = start_engine(cfg.engine.clone())?;
     ic.cap = Cap::new(&ic.tok, engine.capacity as usize);
     let what = if engine.draft { format!("draft k = {}", engine.k) } else { "no draft".into() };
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
@@ -279,7 +287,7 @@ pub fn serve_with_shutdown(cfg: ServerConfig, shutdown: Arc<Shutdown>, shutdown_
         metrics: Arc::new(obs::Metrics::new()),
         logger: obs::HttpLogger::default(),
     };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what, shutdown, shutdown_timeout)
+    listen(app, listener, bound, cfg.engine.queue, &what, shutdown, shutdown_timeout)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,26 +304,51 @@ pub struct Qwen4ServerConfig {
     pub allowed_hosts: Vec<String>,
 }
 
+fn validate_thinking_budget_with(mut get_os: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Result<Option<usize>> {
+    let Some(raw) = get_os("ASTRAL_Q4_THINKING_BUDGET") else {
+        return Ok(None);
+    };
+    let Ok(v) = raw.into_string() else {
+        return Ok(None);
+    };
+    match v.parse::<usize>().ok().filter(|&n| n >= 1) {
+        Some(n) => Ok(Some(n)),
+        None => Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
+    }
+}
+
 /// Serves until the supplied shutdown handle is triggered, then drains pending requests.
 pub fn serve_qwen4_with_shutdown(cfg: Qwen4ServerConfig, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
+    serve_qwen4_with_shutdown_with(cfg, shutdown, shutdown_timeout, astral_core::settings::var_os, qwen4engine::start)
+}
+
+fn serve_qwen4_with_shutdown_with(
+    cfg: Qwen4ServerConfig,
+    shutdown: Arc<Shutdown>,
+    shutdown_timeout: Duration,
+    mut get_os: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    start_engine: impl FnOnce(qwen4engine::Qwen4Config) -> Result<Arc<Engine>>,
+) -> Result<()> {
     let shutdown_timeout = resolve_shutdown_timeout(Some(shutdown_timeout))?;
     let mut q = Qwen4Chat::from_file(&cfg.tokenizer).map_err(AstralError::Invalid)?;
     let limits = Limits::from_env().map_err(AstralError::Invalid)?;
-    let engine = qwen4engine::start(cfg.engine.clone())?;
+    let responses = responses::Responses::from_env_with(&cfg.model_name, &mut get_os).map_err(AstralError::Invalid)?;
+    let think_budget = validate_thinking_budget_with(&mut get_os)?;
+    let (listener, bound) = bind_listener(&cfg.host, cfg.port)?;
+    if shutdown.is_requested() {
+        return Ok(());
+    }
+    let engine = start_engine(cfg.engine.clone())?;
     q.cap = Cap::new(&q.tok, engine.capacity as usize);
     let what = if engine.draft { format!("DFlash2 draft, block {}", engine.k + 1) } else { "no draft".into() };
-    let responses = responses::Responses::from_env(&cfg.model_name).map_err(AstralError::Invalid)?;
     if let Some(r) = &responses {
         eprintln!("astral: POST /v1/responses on{}", if r.catalog.is_some() { ", Codex model catalog at GET /v1/codex/models" } else { "" });
     }
     if default_sampling() {
         eprintln!("astral: chat requests without sampling fields use the release's (temperature 1.0, top_p 0.95, top_k 20)");
     }
-    if let Ok(v) = astral_core::settings::var("ASTRAL_Q4_THINKING_BUDGET") {
-        match default_think_budget() {
-            Some(n) => eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)"),
-            None => return Err(AstralError::Invalid(format!("ASTRAL_Q4_THINKING_BUDGET={v}: a positive integer"))),
-        }
+    if let Some(n) = think_budget {
+        eprintln!("astral: thinking budget {n} tokens for requests without one (then the reasoning is closed for them)");
     }
     let cors_allowed_origins = cors_allowed_origins_from_env(&cfg.cors_allowed_origins);
     let app = App {
@@ -333,7 +366,7 @@ pub fn serve_qwen4_with_shutdown(cfg: Qwen4ServerConfig, shutdown: Arc<Shutdown>
         metrics: Arc::new(obs::Metrics::new()),
         logger: obs::HttpLogger::default(),
     };
-    listen(app, &cfg.host, cfg.port, cfg.engine.queue, &what, shutdown, shutdown_timeout)
+    listen(app, listener, bound, cfg.engine.queue, &what, shutdown, shutdown_timeout)
 }
 
 /// The message for an answer whose tool call cannot be used. The words "server error" make clients such as pi send the request again.

@@ -207,10 +207,23 @@ pub(super) fn serve_listener_with_timeout(app: Arc<App>, listener: TcpListener, 
     deadline
 }
 
+fn normalize_bind_host(host: &str) -> &str {
+    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).filter(|h| h.contains(':')).unwrap_or(host)
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(super) fn bind_listener(host: &str, port: u16) -> Result<(TcpListener, SocketAddr)> {
-    let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr).map_err(|e| AstralError::Invalid(format!("bind {addr}: {e}")))?;
-    let bound = listener.local_addr().map_err(|e| AstralError::Invalid(format!("local_addr {addr}: {e}")))?;
+    let bind_host = normalize_bind_host(host);
+    let display_addr = format_bind_addr(bind_host, port);
+    let listener = TcpListener::bind((bind_host, port)).map_err(|e| AstralError::Invalid(format!("bind {display_addr}: {e}")))?;
+    let bound = listener.local_addr().map_err(|e| AstralError::Invalid(format!("local_addr {display_addr}: {e}")))?;
     Ok((listener, bound))
 }
 
@@ -231,16 +244,16 @@ pub(super) fn non_loopback_warnings(addr: &str, local: std::io::Result<std::net:
     warnings
 }
 
-pub(super) fn listen(app: App, host: &str, port: u16, queue: usize, what: &str, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
+pub(super) fn listen(app: App, listener: TcpListener, bound: SocketAddr, queue: usize, what: &str, shutdown: Arc<Shutdown>, shutdown_timeout: Duration) -> Result<()> {
     let app = Arc::new(app);
     if shutdown.is_requested() {
+        drop(listener);
         app.engine.begin_drain();
         let deadline = Instant::now() + shutdown_timeout;
         app.engine.set_shutdown_deadline(deadline);
         app.engine.shutdown(deadline);
         return Ok(());
     }
-    let (listener, bound) = bind_listener(host, port)?;
     eprintln!("astral: serving {} on {} (context {}, {what})", app.model, startup_url(bound), app.engine.capacity);
     for warning in non_loopback_warnings(&bound.to_string(), Ok(bound), app.limits.trust_auth_client_key) {
         eprintln!("{warning}");

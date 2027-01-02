@@ -78,15 +78,15 @@ pub(crate) struct Responses {
 
 impl Responses {
     /// None unless ASTRAL_RESPONSES=1.
-    pub(crate) fn from_env(model: &str) -> Result<Option<Self>, String> {
-        if !astral_core::settings::var_os("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
+    pub(crate) fn from_env_with(model: &str, mut get_os: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Result<Option<Self>, String> {
+        if !get_os("ASTRAL_RESPONSES").is_some_and(|v| v == "1") {
             return Ok(None);
         }
-        let max_output = match astral_core::settings::var("ASTRAL_RESPONSES_MAX_OUTPUT") {
-            Ok(v) => v.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| format!("ASTRAL_RESPONSES_MAX_OUTPUT must be a positive integer, got {v:?}"))?,
-            Err(_) => DEFAULT_MAX_OUTPUT,
+        let max_output = match get_os("ASTRAL_RESPONSES_MAX_OUTPUT").and_then(|v| v.into_string().ok()) {
+            Some(v) => v.parse::<usize>().ok().filter(|&m| m >= 1).ok_or_else(|| format!("ASTRAL_RESPONSES_MAX_OUTPUT must be a positive integer, got {v:?}"))?,
+            None => DEFAULT_MAX_OUTPUT,
         };
-        let catalog = astral_core::settings::var_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
+        let catalog = get_os("ASTRAL_CODEX_CATALOG").map(|p| load_catalog(Path::new(&p), model)).transpose()?;
         Ok(Some(Self { max_output, catalog }))
     }
 

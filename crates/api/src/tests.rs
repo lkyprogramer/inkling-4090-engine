@@ -1906,6 +1906,179 @@ fn bind_listener_ephemeral_port_zero_reports_actual_bound_port() {
     assert_eq!(peer, client.local_addr().unwrap());
 }
 
+#[test]
+fn bind_listener_accepts_ipv4_bare_and_bracketed_ipv6_and_rejects_occupied_port() {
+    let (v4_listener, v4_bound) = super::bind_listener("127.0.0.1", 0).unwrap();
+    assert!(v4_bound.is_ipv4());
+    let err = super::bind_listener("127.0.0.1", v4_bound.port()).unwrap_err().to_string();
+    assert!(err.contains(&format!("bind 127.0.0.1:{}", v4_bound.port())), "{err}");
+    drop(v4_listener);
+
+    let (v6_bare, v6_bare_bound) = super::bind_listener("::1", 0).unwrap();
+    assert!(v6_bare_bound.is_ipv6());
+    assert_eq!(v6_bare_bound.ip(), super::IpAddr::V6(super::Ipv6Addr::LOCALHOST));
+    assert_eq!(super::startup_url(v6_bare_bound), format!("http://[::1]:{}", v6_bare_bound.port()));
+    assert_eq!(super::wake_addr(v6_bare_bound), v6_bare_bound);
+
+    let err_bare = super::bind_listener("::1", v6_bare_bound.port()).unwrap_err().to_string();
+    assert!(err_bare.contains(&format!("bind [::1]:{}", v6_bare_bound.port())), "{err_bare}");
+    let err_bracketed = super::bind_listener("[::1]", v6_bare_bound.port()).unwrap_err().to_string();
+    assert!(err_bracketed.contains(&format!("bind [::1]:{}", v6_bare_bound.port())), "{err_bracketed}");
+    drop(v6_bare);
+
+    let (_v6_bracketed, v6_bracketed_bound) = super::bind_listener("[::1]", 0).unwrap();
+    assert!(v6_bracketed_bound.is_ipv6());
+    assert_eq!(v6_bracketed_bound.ip(), super::IpAddr::V6(super::Ipv6Addr::LOCALHOST));
+    assert_eq!(super::startup_url(v6_bracketed_bound), format!("http://[::1]:{}", v6_bracketed_bound.port()));
+}
+
+fn write_test_tokenizer(path: &std::path::Path, tokens: &[&str]) {
+    let vocab = tokens.iter().enumerate().map(|(id, text)| ((*text).to_string(), id as u32)).collect();
+    let tok = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::builder().unk_token("[UNK]".into()).vocab(vocab).build().unwrap());
+    tok.save(path, false).unwrap();
+}
+
+fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("astral-api-preflight-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn serve_with_shutdown_binds_and_checks_shutdown_before_gpu_start() {
+    let dir = temp_test_dir("inkling");
+    write_test_tokenizer(
+        &dir.join("tokenizer.json"),
+        &["[UNK]", "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>", "<|endoftext|>"],
+    );
+    let (occupied, bound) = super::bind_listener("127.0.0.1", 0).unwrap();
+    let make_cfg = |port: u16| super::ServerConfig {
+        engine: super::EngineConfig { gguf: dir.join("missing.gguf"), draft: None, draft_alt: None, k: 4, ctx: 128, queue: 4 },
+        tokenizer_dir: dir.clone(),
+        host: "127.0.0.1".into(),
+        port,
+        model_name: "inkling-test".into(),
+        cors_allowed_origins: Vec::new(),
+        allowed_hosts: Vec::new(),
+    };
+
+    let err = super::serve_with_shutdown(make_cfg(bound.port()), super::Shutdown::new(), super::Duration::from_secs(1)).unwrap_err().to_string();
+    assert!(err.contains(&format!("bind 127.0.0.1:{}", bound.port())), "{err}");
+
+    let err = super::serve_with_shutdown_with(make_cfg(bound.port()), super::Shutdown::new(), super::Duration::from_secs(1), |_| panic!("GPU engine startup must not run")).unwrap_err().to_string();
+    assert!(err.contains(&format!("bind 127.0.0.1:{}", bound.port())), "{err}");
+    drop(occupied);
+
+    let shutdown = super::Shutdown::new();
+    shutdown.trigger();
+    super::serve_with_shutdown_with(make_cfg(0), shutdown, super::Duration::from_secs(1), |_| panic!("GPU engine startup must not run on early shutdown")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_qwen4_with_shutdown_validates_responses_budget_bind_and_shutdown_before_gpu_start() {
+    let dir = temp_test_dir("qwen4");
+    let tok_path = dir.join("tokenizer.json");
+    write_test_tokenizer(&tok_path, &["[UNK]", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|endoftext|>"]);
+    let (occupied, bound) = super::bind_listener("127.0.0.1", 0).unwrap();
+    let make_cfg = |port: u16| super::Qwen4ServerConfig {
+        engine: super::qwen4engine::Qwen4Config { dir: dir.join("missing-model"), draft: None, ctx: 128, tmax: 64, queue: 4, looped: None },
+        tokenizer: tok_path.clone(),
+        host: "127.0.0.1".into(),
+        port,
+        model_name: "qwen4-test".into(),
+        cors_allowed_origins: Vec::new(),
+        allowed_hosts: Vec::new(),
+    };
+    let env_from = |pairs: &[(&str, &str)]| {
+        let map: std::collections::HashMap<String, std::ffi::OsString> = pairs.iter().map(|(k, v)| ((*k).to_string(), std::ffi::OsString::from(v))).collect();
+        move |k: &str| map.get(k).cloned()
+    };
+
+    // Real entrypoint rejects an occupied port before touching qwen4engine::start.
+    let err = super::serve_qwen4_with_shutdown(make_cfg(bound.port()), super::Shutdown::new(), super::Duration::from_secs(1)).unwrap_err().to_string();
+    assert!(err.contains(&format!("bind 127.0.0.1:{}", bound.port())), "{err}");
+
+    // Missing Codex catalog fails before GPU start.
+    let missing_catalog = dir.join("missing-catalog.json");
+    let missing_str = missing_catalog.to_string_lossy().into_owned();
+    let err = super::serve_qwen4_with_shutdown_with(
+        make_cfg(0),
+        super::Shutdown::new(),
+        super::Duration::from_secs(1),
+        env_from(&[("ASTRAL_RESPONSES", "1"), ("ASTRAL_CODEX_CATALOG", &missing_str)]),
+        |_| panic!("GPU engine startup must not run"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ASTRAL_CODEX_CATALOG"), "{err}");
+
+    // Catalog slug mismatch fails before GPU start.
+    let bad_catalog = dir.join("bad-catalog.json");
+    std::fs::write(&bad_catalog, r#"{"models":[{"slug":"other-model"}]}"#).unwrap();
+    let bad_catalog_str = bad_catalog.to_string_lossy().into_owned();
+    let err = super::serve_qwen4_with_shutdown_with(
+        make_cfg(0),
+        super::Shutdown::new(),
+        super::Duration::from_secs(1),
+        env_from(&[("ASTRAL_RESPONSES", "1"), ("ASTRAL_CODEX_CATALOG", &bad_catalog_str)]),
+        |_| panic!("GPU engine startup must not run"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no model has the slug"), "{err}");
+
+    // Invalid ASTRAL_RESPONSES_MAX_OUTPUT fails before GPU start.
+    let err =
+        super::serve_qwen4_with_shutdown_with(make_cfg(0), super::Shutdown::new(), super::Duration::from_secs(1), env_from(&[("ASTRAL_RESPONSES", "1"), ("ASTRAL_RESPONSES_MAX_OUTPUT", "0")]), |_| {
+            panic!("GPU engine startup must not run")
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ASTRAL_RESPONSES_MAX_OUTPUT"), "{err}");
+
+    // Invalid ASTRAL_Q4_THINKING_BUDGET fails before GPU start.
+    for bad in ["0", "not-a-number"] {
+        let err = super::serve_qwen4_with_shutdown_with(make_cfg(0), super::Shutdown::new(), super::Duration::from_secs(1), env_from(&[("ASTRAL_Q4_THINKING_BUDGET", bad)]), |_| {
+            panic!("GPU engine startup must not run")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ASTRAL_Q4_THINKING_BUDGET"), "{bad}: {err}");
+    }
+
+    // Valid Responses + thinking budget still fails fast on occupied port before GPU start.
+    let good_catalog = dir.join("good-catalog.json");
+    std::fs::write(&good_catalog, r#"{"models":[{"slug":"qwen4-test"}]}"#).unwrap();
+    let good_catalog_str = good_catalog.to_string_lossy().into_owned();
+    let err = super::serve_qwen4_with_shutdown_with(
+        make_cfg(bound.port()),
+        super::Shutdown::new(),
+        super::Duration::from_secs(1),
+        env_from(&[("ASTRAL_RESPONSES", "1"), ("ASTRAL_CODEX_CATALOG", &good_catalog_str), ("ASTRAL_Q4_THINKING_BUDGET", "512")]),
+        |_| panic!("GPU engine startup must not run"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(&format!("bind 127.0.0.1:{}", bound.port())), "{err}");
+    drop(occupied);
+
+    // Early shutdown exits cleanly before GPU start and drops the bound listener.
+    let shutdown = super::Shutdown::new();
+    shutdown.trigger();
+    super::serve_qwen4_with_shutdown_with(
+        make_cfg(0),
+        shutdown,
+        super::Duration::from_secs(1),
+        env_from(&[("ASTRAL_RESPONSES", "1"), ("ASTRAL_CODEX_CATALOG", &good_catalog_str), ("ASTRAL_Q4_THINKING_BUDGET", "512")]),
+        |_| panic!("GPU engine startup must not run on early shutdown"),
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn send_on_lane(app: &super::App, method: &str, path: &str, fast_only: bool) -> (String, String) {
     use std::io::{Read, Write};
     let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
