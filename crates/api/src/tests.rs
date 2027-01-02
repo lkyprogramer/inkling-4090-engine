@@ -1971,17 +1971,32 @@ fn model_by_id_get_head_percent_decoding_and_errors() {
     assert_eq!(header_value(&head_one, "content-length"), Some(get_body.len().to_string().as_str()));
     assert!(head_one_body.is_empty(), "{head_one_body}");
 
-    // Unknown model -> 404 model_not_found with param "model".
-    let (miss_head, miss_body) = send_on_lane(&app, "GET", "/v1/models/unknown", false);
-    assert!(miss_head.starts_with("HTTP/1.1 404 Not Found"), "{miss_head}");
-    let miss_json: Value = serde_json::from_str(&miss_body).unwrap();
-    assert_eq!(miss_json["error"]["code"], "model_not_found");
-    assert_eq!(miss_json["error"]["param"], "model");
+    // Unencoded slash-separated org/model paths match ModelById for both GET and HEAD.
+    let (slash_head, slash_body) = send_on_lane(&app, "GET", "/v1/models/org/model-1", false);
+    assert!(slash_head.starts_with("HTTP/1.1 200 OK"), "{slash_head}");
+    let slash_json: Value = serde_json::from_str(&slash_body).unwrap();
+    assert_eq!(slash_json["id"], "org/model-1");
+    assert_eq!(slash_json["object"], list_entry["object"]);
 
-    let (head_miss, head_miss_body) = send_on_lane(&app, "HEAD", "/v1/models/unknown", false);
-    assert!(head_miss.starts_with("HTTP/1.1 404 Not Found"), "{head_miss}");
-    assert_eq!(header_value(&head_miss, "content-length"), Some(miss_body.len().to_string().as_str()));
-    assert!(head_miss_body.is_empty(), "{head_miss_body}");
+    let (head_slash, head_slash_body) = send_on_lane(&app, "HEAD", "/v1/models/org/model-1", false);
+    assert!(head_slash.starts_with("HTTP/1.1 200 OK"), "{head_slash}");
+    assert_eq!(header_value(&head_slash, "content-type"), Some("application/json"));
+    assert_eq!(header_value(&head_slash, "content-length"), Some(slash_body.len().to_string().as_str()));
+    assert!(head_slash_body.is_empty(), "{head_slash_body}");
+
+    // Unknown model (single-segment or slash-separated) -> 404 model_not_found with param "model".
+    for unknown in ["/v1/models/unknown", "/v1/models/org/other-model"] {
+        let (miss_head, miss_body) = send_on_lane(&app, "GET", unknown, false);
+        assert!(miss_head.starts_with("HTTP/1.1 404 Not Found"), "{unknown}: {miss_head}");
+        let miss_json: Value = serde_json::from_str(&miss_body).unwrap();
+        assert_eq!(miss_json["error"]["code"], "model_not_found", "{unknown}: {miss_json}");
+        assert_eq!(miss_json["error"]["param"], "model", "{unknown}: {miss_json}");
+
+        let (head_miss, head_miss_body) = send_on_lane(&app, "HEAD", unknown, false);
+        assert!(head_miss.starts_with("HTTP/1.1 404 Not Found"), "{unknown}: {head_miss}");
+        assert_eq!(header_value(&head_miss, "content-length"), Some(miss_body.len().to_string().as_str()), "{unknown}");
+        assert!(head_miss_body.is_empty(), "{unknown}: {head_miss_body}");
+    }
 
     // Malformed percent-encoding -> 400 without panicking.
     for bad in ["/v1/models/%ZZ", "/v1/models/abc%2", "/v1/models/%FF"] {
@@ -1991,8 +2006,8 @@ fn model_by_id_get_head_percent_decoding_and_errors() {
         assert_eq!(bad_json["error"]["code"], "invalid_value", "{bad}: {bad_json}");
     }
 
-    // Trailing slash or extra path segment -> 404 not_found.
-    for other in ["/v1/models/", "/v1/models/org/model-1"] {
+    // Empty suffix, leading slash, trailing slash, or empty segment -> 404 not_found.
+    for other in ["/v1/models/", "/v1/models/org/model-1/", "/v1/models/org//model-1", "/v1/models//org/model-1"] {
         let (h, b) = send_on_lane(&app, "GET", other, false);
         assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{other}: {h}");
         let v: Value = serde_json::from_str(&b).unwrap();
@@ -2076,22 +2091,33 @@ fn head_probes_match_get_in_normal_and_fast_only_modes() {
 #[test]
 fn method_not_allowed_emits_allow_header_and_respects_feature_gates() {
     // 1. Feature-gated routes disabled: any method returns 404 without Allow.
+    // Public feature-gated routes return actionable endpoint_disabled hints; /drained stays generic not_found.
     let (app, _jobs) = test_app();
-    for (method, path) in [
-        ("GET", "/v1/responses"),
-        ("POST", "/v1/responses"),
-        ("HEAD", "/v1/responses"),
-        ("GET", "/v1/codex/models"),
-        ("POST", "/v1/codex/models"),
-        ("HEAD", "/v1/codex/models"),
-        ("GET", "/drained"),
-        ("POST", "/drained"),
+    for (method, path, expected_code, expected_hints) in [
+        ("GET", "/v1/responses", "endpoint_disabled", &["ASTRAL_RESPONSES=1"][..]),
+        ("POST", "/v1/responses", "endpoint_disabled", &["ASTRAL_RESPONSES=1"][..]),
+        ("HEAD", "/v1/responses", "endpoint_disabled", &["ASTRAL_RESPONSES=1"][..]),
+        ("GET", "/v1/codex/models", "endpoint_disabled", &["ASTRAL_RESPONSES=1", "ASTRAL_CODEX_CATALOG"][..]),
+        ("POST", "/v1/codex/models", "endpoint_disabled", &["ASTRAL_RESPONSES=1", "ASTRAL_CODEX_CATALOG"][..]),
+        ("HEAD", "/v1/codex/models", "endpoint_disabled", &["ASTRAL_RESPONSES=1", "ASTRAL_CODEX_CATALOG"][..]),
+        ("GET", "/drained", "not_found", &[][..]),
+        ("POST", "/drained", "not_found", &[][..]),
     ] {
         let (head, body) = send_on_lane(&app, method, path, false);
         assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{method} {path}: {head}");
         assert_eq!(header_value(&head, "allow"), None, "{method} {path}: {head}");
         if method == "HEAD" {
             assert!(body.is_empty(), "{method} {path}: {body}");
+        } else {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["error"]["code"], expected_code, "{method} {path}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap();
+            for hint in expected_hints {
+                assert!(msg.contains(hint), "{method} {path}: expected {hint:?} in {msg:?}");
+            }
+            if path == "/drained" {
+                assert_eq!(msg, "not found", "{method} {path}: {v}");
+            }
         }
     }
 
