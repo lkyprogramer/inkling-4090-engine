@@ -801,23 +801,14 @@ impl Gemv {
             && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok)
     }
 
-    /// [`Gemv::launch_q_multi_t`] on int8 tensor cores (`mma.sync m16n8k32`), for 1..=8 tokens:
-    /// 16 weight rows per block of 4 warps (K split 4 ways). Used for verify passes and the
-    /// draft unless `ASTRAL_SMALL_DP4A=1`.
-    pub fn launch_q_multi_mma(&self, stream: &Stream, items: &mut [MultiItem], ntok: u32) -> Result<()> {
-        let k = items.first().map_or(0, |it| it.m.k);
-        let ok = (1..=8).contains(&ntok)
-            && (1..=8).contains(&items.len())
-            && k.is_multiple_of(128)
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots >= ntok);
-        if !ok {
-            return Err(invalid(format!("launch_q_multi_mma: {} products for {ntok} tokens do not qualify", items.len())));
-        }
+    fn pack_multi_q8(what: &str, items: &[MultiItem], ntok: u32, rows_per_block: u32) -> Result<(MultiQ8, u32)> {
         let mut d = MultiQ8 { qs: [0; 8], aux: [0; 8], xq: [0; 8], xd: [0; 8], y: [0; 8], n: [0; 8], start: [0; 9], count: items.len() as u32 };
         let mut blocks = 0u32;
         for (i, it) in items.iter().enumerate() {
-            if it.y.dlen() < (ntok * it.m.n) as usize {
-                return Err(invalid(format!("launch_q_multi_mma: y {} has {} values, need {}", i, it.y.dlen(), ntok * it.m.n)));
+            let need = ntok * it.m.n;
+            let len = it.y.dlen();
+            if len < need as usize {
+                return Err(invalid(format!("{what}: y {i} has {len} values, need {need}")));
             }
             d.qs[i] = it.m.qs.device_ptr();
             d.aux[i] = it.m.aux.device_ptr();
@@ -826,10 +817,22 @@ impl Gemv {
             d.y[i] = it.y.dptr();
             d.n[i] = it.m.n;
             d.start[i] = blocks;
-            blocks += it.m.n.div_ceil(16);
+            blocks += it.m.n.div_ceil(rows_per_block);
         }
         d.start[items.len()] = blocks;
-        let (mut kk, mut t) = (k, ntok);
+        Ok((d, blocks))
+    }
+
+    /// [`Gemv::launch_q_multi_t`] on int8 tensor cores (`mma.sync m16n8k32`), for 1..=8 tokens:
+    /// 16 weight rows per block of 4 warps (K split 4 ways). Used for verify passes and the
+    /// draft unless `ASTRAL_SMALL_DP4A=1`.
+    pub fn launch_q_multi_mma(&self, stream: &Stream, items: &mut [MultiItem], ntok: u32) -> Result<()> {
+        let ok = Self::multi_t_ok(items, ntok) && items[0].m.k.is_multiple_of(128);
+        if !ok {
+            return Err(invalid(format!("launch_q_multi_mma: {} products for {ntok} tokens do not qualify", items.len())));
+        }
+        let (mut d, blocks) = Self::pack_multi_q8("launch_q_multi_mma", items, ntok, 16)?;
+        let (mut kk, mut t) = (items[0].m.k, ntok);
         let mut params = [param(&mut d), param(&mut kk), param(&mut t)];
         let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (128, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: MultiQ8 mirrors gemv.cu; planes validated at upload, activations hold >= ntok
@@ -860,22 +863,7 @@ impl Gemv {
         if self.small_mma && k.is_multiple_of(128) {
             return self.launch_q_multi_mma(stream, items, ntok);
         }
-        let mut d = MultiQ8 { qs: [0; 8], aux: [0; 8], xq: [0; 8], xd: [0; 8], y: [0; 8], n: [0; 8], start: [0; 9], count: items.len() as u32 };
-        let mut blocks = 0u32;
-        for (i, it) in items.iter().enumerate() {
-            if it.y.dlen() < (ntok * it.m.n) as usize {
-                return Err(invalid(format!("launch_q_multi_t: y {} has {} values, need {}", i, it.y.dlen(), ntok * it.m.n)));
-            }
-            d.qs[i] = it.m.qs.device_ptr();
-            d.aux[i] = it.m.aux.device_ptr();
-            d.xq[i] = it.x.q.device_ptr();
-            d.xd[i] = it.x.d.device_ptr();
-            d.y[i] = it.y.dptr();
-            d.n[i] = it.m.n;
-            d.start[i] = blocks;
-            blocks += it.m.n.div_ceil(Self::ROWS_PER_BLOCK);
-        }
-        d.start[items.len()] = blocks;
+        let (mut d, blocks) = Self::pack_multi_q8("launch_q_multi_t", items, ntok, Self::ROWS_PER_BLOCK)?;
         let mut kk = k;
         let mut params = [param(&mut d), param(&mut kk)];
         let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
@@ -885,32 +873,15 @@ impl Gemv {
     }
 
     pub fn launch_q_multi(&self, stream: &Stream, items: &mut [MultiItem]) -> Result<()> {
-        let k = items.first().map_or(0, |it| it.m.k);
-        let fused = (1..=8).contains(&items.len())
-            && items.iter().all(|it| it.m.ty == GemvType::Q8_0 && !it.m.q6 && it.m.plain_rows() && it.m.n_mats == 1 && it.m.mat_scale.is_none() && it.m.k == k && it.x.k == k && it.x.slots == 1);
+        let fused = Self::multi_t_ok(items, 1) && items.iter().all(|it| it.x.slots == 1);
         if !fused {
             for it in items.iter_mut() {
                 self.launch_q(stream, it.m, it.x, &mut *it.y, None)?;
             }
             return Ok(());
         }
-        let mut d = MultiQ8 { qs: [0; 8], aux: [0; 8], xq: [0; 8], xd: [0; 8], y: [0; 8], n: [0; 8], start: [0; 9], count: items.len() as u32 };
-        let mut blocks = 0u32;
-        for (i, it) in items.iter().enumerate() {
-            if it.y.dlen() < it.m.n as usize {
-                return Err(invalid(format!("launch_q_multi: y {} has {} values, need {}", i, it.y.dlen(), it.m.n)));
-            }
-            d.qs[i] = it.m.qs.device_ptr();
-            d.aux[i] = it.m.aux.device_ptr();
-            d.xq[i] = it.x.q.device_ptr();
-            d.xd[i] = it.x.d.device_ptr();
-            d.y[i] = it.y.dptr();
-            d.n[i] = it.m.n;
-            d.start[i] = blocks;
-            blocks += it.m.n.div_ceil(Self::ROWS_PER_BLOCK * Self::q_rows_per_warp(GemvType::Q8_0));
-        }
-        d.start[items.len()] = blocks;
-        let mut kk = k;
+        let (mut d, blocks) = Self::pack_multi_q8("launch_q_multi", items, 1, Self::ROWS_PER_BLOCK * Self::q_rows_per_warp(GemvType::Q8_0))?;
+        let mut kk = items[0].m.k;
         let mut params = [param(&mut d), param(&mut kk)];
         let cfg = LaunchConfig { grid: (blocks, 1, 1), block: (32 * Self::ROWS_PER_BLOCK, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: MultiQ8 mirrors gemv.cu; every plane was validated at upload (n rows of k),
