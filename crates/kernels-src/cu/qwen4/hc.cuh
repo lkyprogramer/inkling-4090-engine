@@ -6,27 +6,6 @@
 // Q4-19 (ASTRAL_Q4_FAST_SMALL=1): small decode kernels with their loads issued ahead. Each computes every value
 // with the same operations in the same order as the kernel it replaces, so the outputs are the same bits.
 
-// astral_q4_rms_groups for group == 2048 and 256 threads: each thread's 8 values (i = tid + 256 j) and weights are
-// loaded once into registers; ss sums them in the same order (j = 0..7), y the same products.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_rms_groups_2048(const float* __restrict__ x, unsigned x_stride, const float* __restrict__ w,
-                                                                            unsigned w_period, float* __restrict__ y, unsigned y_stride,
-                                                                            unsigned group, float eps) { PDL_WAIT();
-    const unsigned g = blockIdx.x, t = blockIdx.y;
-    const float* xr = x + (u64)t * x_stride + (u64)g * group;
-    float v[8], wv[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) v[j] = xr[threadIdx.x + 256u * j];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) wv[j] = w[((u64)g * group + threadIdx.x + 256u * j) % w_period];
-    float ss = 0.0f;
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
-    const float inv = rsqrtf(block_sum(ss) / (float)group + eps);
-    float* yr = y + (u64)t * y_stride + (u64)g * group;
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) yr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
-}
-
 // Q4-21 (ASTRAL_Q4_HC_IRMS=1): astral_q4_hc_inject of row t (x[t][g][i] += y[t][i] inj[t][g]) and astral_q4_rms_groups_2048 of
 // the updated stream g into n in one pass: the same fmaf per value, the same sum order, so the same bits as the two launches.
 // x and n are [T][S][2048]; w period w_period. grid = (S, T), 256 threads.
@@ -53,66 +32,6 @@ extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_rms_2048(f
     float* nr = n + ((u64)t * S + g) * 2048u;
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) nr[threadIdx.x + 256u * j] = v[j] * inv * wv[j];
-}
-
-// Q4-21 (opt-in ASTRAL_Q4_HC_LAZY=1): astral_q4_hc_inject_rms_2048 without the normalised streams: it stores x and each row's
-// 1 / rms (inv[t][g], the value hc_inject_rms_2048 scales by), and the next step's consumers normalise x as they read it.
-// grid = (S, T), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_hc_inject_inv_2048(float* __restrict__ x, const float* __restrict__ y,
-                                                                               const float* __restrict__ inj, float* __restrict__ inv,
-                                                                               unsigned S, float eps) { PDL_WAIT();
-    const unsigned g = blockIdx.x, t = blockIdx.y;
-    float* xr = x + ((u64)t * S + g) * 2048u;
-    const float* yr = y + (u64)t * 2048u;
-    const float sj = inj[(u64)t * S + g];
-    float v[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) {
-        v[j] = fmaf(yr[threadIdx.x + 256u * j], sj, xr[threadIdx.x + 256u * j]);
-        xr[threadIdx.x + 256u * j] = v[j];
-    }
-    float ss = 0.0f;
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
-    const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
-    if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
-}
-
-// Q4-21 (opt-in ASTRAL_Q4_COMB_INJ=1, with HC_LAZY): astral_q4_moe_combine of row t (k routed rows in route order, then the gated
-// shared row) kept in registers, then astral_q4_hc_inject_inv_2048 of each of the S streams: the same fmaf chains and sums, so the
-// same bits, without the combined row in memory. grid = T, 256 threads.
-extern "C" __global__ void __launch_bounds__(256) astral_q4_moe_combine_inject_inv_2048(
-    float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, unsigned k, const float* __restrict__ sy,
-    const float* __restrict__ sg, unsigned sg_stride, const float* __restrict__ inj, float* __restrict__ inv, unsigned S, float eps) { PDL_WAIT();
-    const unsigned t = blockIdx.x;
-    float o[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) o[j] = 0.0f;
-    for (unsigned e = 0; e < k; ++e) {
-        const float we = w[(u64)t * k + e];
-        const float* yr = y + ((u64)t * k + e) * 2048u;
-#pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(we, yr[threadIdx.x + 256u * j], o[j]);
-    }
-    const float gs = sigm(sg[(u64)t * sg_stride]);
-    const float* sr = sy + (u64)t * 2048u;
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) o[j] = fmaf(gs, sr[threadIdx.x + 256u * j], o[j]);
-    for (unsigned g = 0; g < S; ++g) {
-        float* xr = x + ((u64)t * S + g) * 2048u;
-        const float sj = inj[(u64)t * S + g];
-        float v[8];
-#pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) {
-            v[j] = fmaf(o[j], sj, xr[threadIdx.x + 256u * j]);
-            xr[threadIdx.x + 256u * j] = v[j];
-        }
-        float ss = 0.0f;
-#pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) ss = fmaf(v[j], v[j], ss);
-        const float r = rsqrtf(block_sum(ss) / 2048.0f + eps);
-        if (threadIdx.x == 0) inv[(u64)t * S + g] = r;
-    }
 }
 
 // ASTRAL_Q4_COMB_RMS=1 (at most 8 tokens, with HC_IRMS): astral_q4_moe_combine kept in registers, then astral_q4_hc_inject_rms_2048: the same
