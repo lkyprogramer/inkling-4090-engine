@@ -40,6 +40,82 @@ __device__ __forceinline__ void mma_k16m(int (&c)[4], unsigned a0, unsigned a1, 
                  : "r"(a0), "r"(a1), "r"(b0), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC), "r"(I2F_MAGIC));
 }
 
+struct MmaWorkItem {
+    unsigned e;
+    unsigned start;
+    unsigned count;
+    unsigned ntiles;
+};
+
+__device__ __forceinline__ bool mma_decode_work_item(const unsigned* __restrict__ items, unsigned idx_len,
+                                                     unsigned n_mats, MmaWorkItem& wi) {
+    const unsigned* it = items + 3u * blockIdx.y;
+    wi.e = min(it[0], n_mats - 1u);
+    wi.start = min(it[1], idx_len);
+    wi.count = min(min(it[2], (unsigned)MMA_TOK), idx_len - wi.start);
+    if (wi.count == 0) return false;
+    wi.ntiles = (wi.count + 7u) / 8u;
+    return true;
+}
+
+__device__ __forceinline__ void mma_stage_xrow(unsigned (&xrow)[MMA_TOK], const unsigned* __restrict__ xidx,
+                                               const MmaWorkItem& wi, unsigned x_rows, unsigned tid) {
+    if (tid < MMA_TOK) xrow[tid] = min(xidx[wi.start + min(tid, wi.count - 1u)], x_rows - 1u);
+    __syncthreads();
+}
+
+struct MmaSplitK {
+    unsigned kt0;
+    unsigned KT;
+    bool split;
+    u64 y_off;
+};
+
+__device__ __forceinline__ bool mma_setup_split_k(unsigned K, unsigned kt_per_split, unsigned partial,
+                                                  unsigned y_rows, unsigned N, MmaSplitK& sk) {
+    const unsigned KT_ALL = K / 64u;
+    sk.kt0 = blockIdx.z * kt_per_split;
+    if (sk.kt0 >= KT_ALL) return false;
+    sk.KT = min(kt_per_split, KT_ALL - sk.kt0);
+    sk.split = gridDim.z > 1 && !partial;
+    sk.y_off = partial ? (u64)blockIdx.z * y_rows * N : 0u;
+    return true;
+}
+
+template <bool SPLIT_K>
+__device__ __forceinline__ void mma_scatter_epilogue(const float (&acc)[8][4], float* __restrict__ y,
+                                                     const unsigned* __restrict__ yidx, unsigned N, unsigned y_rows,
+                                                     const MmaWorkItem& wi, unsigned t, unsigned r_lo, unsigned r_hi,
+                                                     float ms, bool split = false) {
+    if constexpr (!SPLIT_K) (void)split;
+#pragma unroll
+    for (unsigned nt = 0; nt < 8; ++nt) {
+        if (nt < wi.ntiles) {
+            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
+            if (j0 < wi.count) {
+                float* yr = y + (u64)min(yidx[wi.start + j0], y_rows - 1u) * N;
+                if constexpr (SPLIT_K) {
+                    if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
+                    else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
+                } else {
+                    yr[r_lo] = acc[nt][0] * ms;
+                    yr[r_hi] = acc[nt][2] * ms;
+                }
+            }
+            if (j1 < wi.count) {
+                float* yr = y + (u64)min(yidx[wi.start + j1], y_rows - 1u) * N;
+                if constexpr (SPLIT_K) {
+                    if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
+                    else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
+                } else {
+                    yr[r_lo] = acc[nt][1] * ms;
+                    yr[r_hi] = acc[nt][3] * ms;
+                }
+            }
+        }
+    }
+}
+
 template <int WT>
 __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
                                          const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
@@ -50,20 +126,16 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
     const unsigned row0 = blockIdx.x * 128u + warp * 16u;
     if (row0 >= N) return;
     const unsigned g = lane >> 2, t = lane & 3u;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
-    if (count == 0) return;
-    const unsigned ntiles = (count + 7u) / 8u;
+    MmaWorkItem wi;
+    if (!mma_decode_work_item(items, idx_len, n_mats, wi)) return;
     // B-fragment token (column g of each n-tile) and C-fragment tokens (columns 2t, 2t+1).
     unsigned xb[8], xc0[8], xc1[8];
 #pragma unroll
     for (unsigned nt = 0; nt < 8; ++nt) {
-        const unsigned jb = min(nt * 8u + g, count - 1u), j0 = min(nt * 8u + 2u * t, count - 1u), j1 = min(nt * 8u + 2u * t + 1u, count - 1u);
-        xb[nt] = min(xidx[start + jb], x_rows - 1u);
-        xc0[nt] = min(xidx[start + j0], x_rows - 1u);
-        xc1[nt] = min(xidx[start + j1], x_rows - 1u);
+        const unsigned jb = min(nt * 8u + g, wi.count - 1u), j0 = min(nt * 8u + 2u * t, wi.count - 1u), j1 = min(nt * 8u + 2u * t + 1u, wi.count - 1u);
+        xb[nt] = min(xidx[wi.start + jb], x_rows - 1u);
+        xc0[nt] = min(xidx[wi.start + j0], x_rows - 1u);
+        xc1[nt] = min(xidx[wi.start + j1], x_rows - 1u);
     }
     float acc[8][4];
 #pragma unroll
@@ -71,8 +143,8 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
     const unsigned kb32 = K >> 5;
     const unsigned r_lo = row0 + g, r_hi = row0 + g + 8u;
     if constexpr (WT == 2) {
-        const u8* w = qs + e * mat_qs;
-        const u16* wd = reinterpret_cast<const u16*>(aux + e * mat_aux);
+        const u8* w = qs + wi.e * mat_qs;
+        const u16* wd = reinterpret_cast<const u16*>(aux + wi.e * mat_aux);
         for (unsigned kb = 0; kb < kb32; ++kb) {
             const u8* wl = w + (u64)r_lo * K + kb * 32u + 4u * t;
             const u8* wh = w + (u64)r_hi * K + kb * 32u + 4u * t;
@@ -82,7 +154,7 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
             const float d_hi = __half2float(__ushort_as_half(__ldg(wd + (u64)r_hi * kb32 + kb)));
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
-                if (nt < ntiles) {
+                if (nt < wi.ntiles) {
                     const signed char* xr = xq + (u64)xb[nt] * K + kb * 32u + 4u * t;
                     const unsigned b0 = __ldg(reinterpret_cast<const unsigned*>(xr)), b1 = __ldg(reinterpret_cast<const unsigned*>(xr + 16));
                     int c[4];
@@ -99,8 +171,8 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
         // NVFP4 rows: K/2 bytes, sub-block sb (16 values) = 8 bytes: low nibble = value j,
         // high nibble = value j + 8. A-fragment columns 4t..4t+3 of a sub-block are the low
         // (t < 2) or high (t >= 2) nibbles of the sub-block's word (t & 1).
-        const u8* w = qs + e * mat_qs;
-        const u8* wd = aux + e * mat_aux;
+        const u8* w = qs + wi.e * mat_qs;
+        const u8* wd = aux + wi.e * mat_aux;
         const unsigned ksb = K >> 4;
         for (unsigned sb = 0; sb < ksb; ++sb) {
             const unsigned wl = __ldg(reinterpret_cast<const unsigned*>(w + (u64)r_lo * (K >> 1) + sb * 8u) + (t & 1u));
@@ -113,7 +185,7 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
             const unsigned kb = sb >> 1;
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
-                if (nt < ntiles) {
+                if (nt < wi.ntiles) {
                     const unsigned b0 = __ldg(reinterpret_cast<const unsigned*>(xq + (u64)xb[nt] * K + sb * 16u + 4u * t));
                     int c[4];
                     mma_k16(c, a0, a1, b0);
@@ -128,23 +200,8 @@ __device__ __forceinline__ void gemm_mma(const u8* __restrict__ qs, const u8* __
 #pragma unroll
         for (unsigned nt = 0; nt < 8; ++nt) { acc[nt][0] *= 128.0f; acc[nt][1] *= 128.0f; acc[nt][2] *= 128.0f; acc[nt][3] *= 128.0f; }
     }
-    const float ms = mat_scale ? mat_scale[e] : 1.0f;
-#pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) {
-        if (nt < ntiles) {
-            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-            if (j0 < count) {
-                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                yr[r_lo] = acc[nt][0] * ms;
-                yr[r_hi] = acc[nt][2] * ms;
-            }
-            if (j1 < count) {
-                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                yr[r_lo] = acc[nt][1] * ms;
-                yr[r_hi] = acc[nt][3] * ms;
-            }
-        }
-    }
+    const float ms = mat_scale ? mat_scale[wi.e] : 1.0f;
+    mma_scatter_epilogue<false>(acc, y, yidx, N, y_rows, wi, t, r_lo, r_hi, ms);
 }
 
 #define GEMM_MMA_ENTRY(NAME, WT)                                                                                    \
@@ -190,6 +247,26 @@ struct G2Stage {
 };
 
 template <int WT>
+__device__ __forceinline__ void mma_load_weights_async(unsigned char* sa, unsigned char* sda,
+                                                       const u8* __restrict__ wbase, const u8* __restrict__ abase,
+                                                       unsigned row0, unsigned K, unsigned k0, unsigned tid) {
+    if constexpr (WT == 2) {
+        const unsigned kb32 = K >> 5;
+        for (unsigned c = tid; c < G2_ROWS * 4u; c += blockDim.x) {
+            const unsigned r = c >> 2, part = c & 3u;
+            cp_async16(sa + r * G2_ROWB + part * 16u, wbase + (u64)(row0 + r) * K + k0 + part * 16u);
+        }
+        if (tid < G2_ROWS) cp_async4(sda + tid * 4u, abase + ((u64)(row0 + tid) * kb32 + (k0 >> 5)) * 2u);
+    } else {
+        for (unsigned c = tid; c < G2_ROWS * 2u; c += blockDim.x) {
+            const unsigned r = c >> 1, part = c & 1u;
+            cp_async16(sa + r * G2_AROWB_FP4 + part * 16u, wbase + (u64)(row0 + r) * (K >> 1) + (k0 >> 1) + part * 16u);
+        }
+        if (tid < G2_ROWS) cp_async4(sda + tid * 4u, abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4));
+    }
+}
+
+template <int WT>
 __device__ __forceinline__ void gemm_mma2(const u8* __restrict__ qs, const u8* __restrict__ aux, const signed char* __restrict__ xq,
                                           const float* __restrict__ xd, float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs,
                                           u64 mat_aux, const unsigned* __restrict__ items, const unsigned* __restrict__ xidx,
@@ -199,35 +276,18 @@ __device__ __forceinline__ void gemm_mma2(const u8* __restrict__ qs, const u8* _
     __shared__ unsigned xrow[MMA_TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
-    if (count == 0 || row0 >= N) return;
-    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    __syncthreads();
-    const unsigned ntiles = (count + 7u) / 8u;
+    MmaWorkItem wi;
+    if (row0 >= N || !mma_decode_work_item(items, idx_len, n_mats, wi)) return;
+    mma_stage_xrow(xrow, xidx, wi, x_rows, tid);
     const unsigned kb32 = K >> 5;
-    const u8* wbase = qs + e * mat_qs;
-    const u8* abase = aux + e * mat_aux;
+    const u8* wbase = qs + wi.e * mat_qs;
+    const u8* abase = aux + wi.e * mat_aux;
     const unsigned KT = K / 64u;
 
     auto load = [&](unsigned stage, unsigned kt) {
         G2Stage<WT>& S = sm[stage];
         const unsigned k0 = kt * 64u;
-        if constexpr (WT == 2) {
-            for (unsigned c = tid; c < G2_ROWS * 4u; c += blockDim.x) {
-                const unsigned r = c >> 2, part = c & 3u;
-                cp_async16(S.a + r * G2_ROWB + part * 16u, wbase + (u64)(row0 + r) * K + k0 + part * 16u);
-            }
-            if (tid < G2_ROWS) cp_async4(S.da + tid * 4u, abase + ((u64)(row0 + tid) * kb32 + (k0 >> 5)) * 2u);
-        } else {
-            for (unsigned c = tid; c < G2_ROWS * 2u; c += blockDim.x) {
-                const unsigned r = c >> 1, part = c & 1u;
-                cp_async16(S.a + r * G2_AROWB_FP4 + part * 16u, wbase + (u64)(row0 + r) * (K >> 1) + (k0 >> 1) + part * 16u);
-            }
-            if (tid < G2_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4));
-        }
+        mma_load_weights_async<WT>(S.a, S.da, wbase, abase, row0, K, k0, tid);
         for (unsigned c = tid; c < MMA_TOK * 4u; c += blockDim.x) {
             const unsigned j = c >> 2, part = c & 3u;
             cp_async16(S.b + j * G2_ROWB + part * 16u, xq + (u64)xrow[j] * K + k0 + part * 16u);
@@ -265,7 +325,7 @@ __device__ __forceinline__ void gemm_mma2(const u8* __restrict__ qs, const u8* _
                 const float d_hi = __half2float(reinterpret_cast<const __half*>(S.da)[rh * 2u + kb]);
 #pragma unroll
                 for (unsigned nt = 0; nt < 8; ++nt) {
-                    if (nt < ntiles) {
+                    if (nt < wi.ntiles) {
                         const signed char* br = S.b + (nt * 8u + g) * G2_ROWB + kb * 32u + 4u * t;
                         int c[4];
                         mma_k32(c, a0, a1, a2, a3, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 16));
@@ -289,7 +349,7 @@ __device__ __forceinline__ void gemm_mma2(const u8* __restrict__ qs, const u8* _
                 const unsigned kb = sb >> 1;
 #pragma unroll
                 for (unsigned nt = 0; nt < 8; ++nt) {
-                    if (nt < ntiles) {
+                    if (nt < wi.ntiles) {
                         const unsigned b0 = *reinterpret_cast<const unsigned*>(S.b + (nt * 8u + g) * G2_ROWB + sb * 16u + 4u * t);
                         int c[4];
                         mma_k16(c, a0, a1, b0);
@@ -304,24 +364,8 @@ __device__ __forceinline__ void gemm_mma2(const u8* __restrict__ qs, const u8* _
         }
     }
     cp_async_wait<0>();
-    const float ms = (mat_scale ? mat_scale[e] : 1.0f) * (WT == 2 ? 1.0f : 128.0f);
-    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
-#pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) {
-        if (nt < ntiles) {
-            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-            if (j0 < count) {
-                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                yr[r_lo] = acc[nt][0] * ms;
-                yr[r_hi] = acc[nt][2] * ms;
-            }
-            if (j1 < count) {
-                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                yr[r_lo] = acc[nt][1] * ms;
-                yr[r_hi] = acc[nt][3] * ms;
-            }
-        }
-    }
+    const float ms = (mat_scale ? mat_scale[wi.e] : 1.0f) * (WT == 2 ? 1.0f : 128.0f);
+    mma_scatter_epilogue<false>(acc, y, yidx, N, y_rows, wi, t, row0 + rl, row0 + rh, ms);
 }
 
 #define GEMM_MMA2_ENTRY(NAME, WT)                                                                                   \
@@ -371,6 +415,16 @@ __device__ __forceinline__ unsigned hmul2u(unsigned a, __half2 s) {
     return *reinterpret_cast<const unsigned*>(&r);
 }
 
+__device__ __forceinline__ void mma_load_f16_x_async(__half* sb, const __half* __restrict__ xh,
+                                                     const unsigned (&xrow)[MMA_TOK], unsigned ntiles,
+                                                     unsigned K, unsigned k0, unsigned tid) {
+    // Only the tiles that are multiplied (count rounded up to 8 rows).
+    for (unsigned c = tid; c < ntiles * 64u; c += blockDim.x) {
+        const unsigned j = c >> 3, part = c & 7u;
+        cp_async16(sb + j * G3_BROWH + part * 8u, xh + (u64)xrow[j] * K + k0 + part * 8u);
+    }
+}
+
 template <int WT>
 __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* __restrict__ aux, const __half* __restrict__ xh,
                                           float* __restrict__ y, unsigned N, unsigned K, u64 mat_qs, u64 mat_aux,
@@ -386,46 +440,20 @@ __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* _
     __shared__ unsigned xrow[MMA_TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
-    if (count == 0 || row0 >= N) return;
-    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    __syncthreads();
-    const unsigned ntiles = (count + 7u) / 8u;
-    const unsigned kb32 = K >> 5;
-    const u8* wbase = qs + e * mat_qs;
-    const u8* abase = aux + e * mat_aux;
-    const unsigned KT_ALL = K / 64u;
-    const unsigned kt0 = blockIdx.z * kt_per_split;
-    if (kt0 >= KT_ALL) return;
-    const unsigned KT = min(kt_per_split, KT_ALL - kt0);
-    const bool split = gridDim.z > 1 && !partial;
-    if (partial) y += (u64)blockIdx.z * y_rows * N;
+    MmaWorkItem wi;
+    if (row0 >= N || !mma_decode_work_item(items, idx_len, n_mats, wi)) return;
+    mma_stage_xrow(xrow, xidx, wi, x_rows, tid);
+    const u8* wbase = qs + wi.e * mat_qs;
+    const u8* abase = aux + wi.e * mat_aux;
+    MmaSplitK sk;
+    if (!mma_setup_split_k(K, kt_per_split, partial, y_rows, N, sk)) return;
+    y += sk.y_off;
 
     auto load = [&](unsigned stage, unsigned ktl) {
         G3Stage<WT>& S = sm[stage];
-        const unsigned kt = kt0 + ktl;
-        const unsigned k0 = kt * 64u;
-        if constexpr (WT == 2) {
-            for (unsigned c = tid; c < G2_ROWS * 4u; c += blockDim.x) {
-                const unsigned r = c >> 2, part = c & 3u;
-                cp_async16(S.a + r * G2_ROWB + part * 16u, wbase + (u64)(row0 + r) * K + k0 + part * 16u);
-            }
-            if (tid < G2_ROWS) cp_async4(S.da + tid * 4u, abase + ((u64)(row0 + tid) * kb32 + (k0 >> 5)) * 2u);
-        } else {
-            for (unsigned c = tid; c < G2_ROWS * 2u; c += blockDim.x) {
-                const unsigned r = c >> 1, part = c & 1u;
-                cp_async16(S.a + r * G2_AROWB_FP4 + part * 16u, wbase + (u64)(row0 + r) * (K >> 1) + (k0 >> 1) + part * 16u);
-            }
-            if (tid < G2_ROWS) cp_async4(S.da + tid * 4u, abase + (u64)(row0 + tid) * (K >> 4) + (k0 >> 4));
-        }
-        // Only the tiles that are multiplied (count rounded up to 8 rows).
-        for (unsigned c = tid; c < ntiles * 64u; c += blockDim.x) {
-            const unsigned j = c >> 3, part = c & 7u;
-            cp_async16(S.b + j * G3_BROWH + part * 8u, xh + (u64)xrow[j] * K + k0 + part * 8u);
-        }
+        const unsigned k0 = (sk.kt0 + ktl) * 64u;
+        mma_load_weights_async<WT>(S.a, S.da, wbase, abase, row0, K, k0, tid);
+        mma_load_f16_x_async(S.b, xh, xrow, wi.ntiles, K, k0, tid);
     };
 
     float acc[8][4];
@@ -433,15 +461,15 @@ __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* _
     for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
 #pragma unroll
     for (unsigned s = 0; s < G3_STAGES - 1; ++s) {
-        if (s < KT) load(s, s);
+        if (s < sk.KT) load(s, s);
         cp_async_commit();
     }
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
     const __half2 k14 = __float2half2_rn(16384.0f), k8 = __float2half2_rn(256.0f);
-    for (unsigned kt = 0; kt < KT; ++kt) {
+    for (unsigned kt = 0; kt < sk.KT; ++kt) {
         cp_async_wait<G3_STAGES - 2>();
         __syncthreads();
-        if (kt + G3_STAGES - 1 < KT) load((kt + G3_STAGES - 1) % G3_STAGES, kt + G3_STAGES - 1);
+        if (kt + G3_STAGES - 1 < sk.KT) load((kt + G3_STAGES - 1) % G3_STAGES, kt + G3_STAGES - 1);
         cp_async_commit();
         const G3Stage<WT>& S = sm[kt % G3_STAGES];
 #pragma unroll
@@ -470,7 +498,7 @@ __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* _
             }
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
-                if (nt < ntiles) {
+                if (nt < wi.ntiles) {
                     const __half* br = S.b + (nt * 8u + g) * G3_BROWH + ks * 16u + 2u * t;
                     mma_f16(acc[nt], a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
                 }
@@ -478,24 +506,8 @@ __device__ __forceinline__ void gemm_mma3(const u8* __restrict__ qs, const u8* _
         }
     }
     cp_async_wait<0>();
-    const float ms = mat_scale ? mat_scale[e] : 1.0f;
-    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
-#pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) {
-        if (nt < ntiles) {
-            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-            if (j0 < count) {
-                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
-                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
-            }
-            if (j1 < count) {
-                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
-                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
-            }
-        }
-    }
+    const float ms = mat_scale ? mat_scale[wi.e] : 1.0f;
+    mma_scatter_epilogue<true>(acc, y, yidx, N, y_rows, wi, t, row0 + rl, row0 + rh, ms, sk.split);
 }
 
 extern "C" __global__ void astral_zero_f32(float* __restrict__ y, u64 n) { PDL_WAIT();
@@ -542,32 +554,21 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
     __shared__ unsigned xrow[MMA_TOK];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const unsigned row0 = blockIdx.x * G2_ROWS;
-    const unsigned* it = items + 3u * blockIdx.y;
-    const unsigned e = min(it[0], n_mats - 1u);
-    const unsigned start = min(it[1], idx_len);
-    const unsigned count = min(min(it[2], (unsigned)MMA_TOK), idx_len - start);
-    if (count == 0 || row0 >= N) return;
-    if (tid < MMA_TOK) xrow[tid] = min(xidx[start + min(tid, count - 1u)], x_rows - 1u);
-    __syncthreads();
-    const unsigned ntiles = (count + 7u) / 8u;
+    MmaWorkItem wi;
+    if (row0 >= N || !mma_decode_work_item(items, idx_len, n_mats, wi)) return;
+    mma_stage_xrow(xrow, xidx, wi, x_rows, tid);
     const unsigned bpr = K >> 8;
-    const u8* wbase = qs + e * mat_qs;
-    const unsigned KT_ALL = K / 64u;
-    const unsigned kt0 = blockIdx.z * kt_per_split;
-    if (kt0 >= KT_ALL) return;
-    const unsigned KT = min(kt_per_split, KT_ALL - kt0);
-    const bool split = gridDim.z > 1 && !partial;
-    if (partial) y += (u64)blockIdx.z * y_rows * N;
+    const u8* wbase = qs + wi.e * mat_qs;
+    MmaSplitK sk;
+    if (!mma_setup_split_k(K, kt_per_split, partial, y_rows, N, sk)) return;
+    y += sk.y_off;
     float acc[8][4];
 #pragma unroll
     for (unsigned nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     const unsigned rl = warp * 16u + g, rh = rl + 8u;
-    for (unsigned ktl = 0; ktl < KT; ++ktl) {
-        const unsigned k0 = (kt0 + ktl) * 64u;
-        for (unsigned c = tid; c < ntiles * 64u; c += blockDim.x) {
-            const unsigned j = c >> 3, part = c & 7u;
-            cp_async16(sb + j * G3_BROWH + part * 8u, xh + (u64)xrow[j] * K + k0 + part * 8u);
-        }
+    for (unsigned ktl = 0; ktl < sk.KT; ++ktl) {
+        const unsigned k0 = (sk.kt0 + ktl) * 64u;
+        mma_load_f16_x_async(sb, xh, xrow, wi.ntiles, K, k0, tid);
         cp_async_commit();
         for (unsigned c = tid; c < G2_ROWS * 4u; c += blockDim.x) {
             const unsigned r = c >> 2, uu = c & 3u, u = (k0 >> 4) + uu;
@@ -590,7 +591,7 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
             const float sl = ssc[rl * 4u + ks], sh = ssc[rh * 4u + ks];
 #pragma unroll
             for (unsigned nt = 0; nt < 8; ++nt) {
-                if (nt < ntiles) {
+                if (nt < wi.ntiles) {
                     const __half* br = sb + (nt * 8u + g) * G3_BROWH + ks * 16u + 2u * t;
                     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     mma_f16(d, a, *reinterpret_cast<const unsigned*>(br), *reinterpret_cast<const unsigned*>(br + 8));
@@ -603,22 +604,6 @@ __device__ __forceinline__ void gemm_iq_mma(const u8* __restrict__ qs, const __h
         }
         __syncthreads();
     }
-    const float ms = mat_scale ? mat_scale[e] : 1.0f;
-    const unsigned r_lo = row0 + rl, r_hi = row0 + rh;
-#pragma unroll
-    for (unsigned nt = 0; nt < 8; ++nt) {
-        if (nt < ntiles) {
-            const unsigned j0 = nt * 8u + 2u * t, j1 = j0 + 1u;
-            if (j0 < count) {
-                float* yr = y + (u64)min(yidx[start + j0], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][0] * ms); atomicAdd(yr + r_hi, acc[nt][2] * ms); }
-                else { yr[r_lo] = acc[nt][0] * ms; yr[r_hi] = acc[nt][2] * ms; }
-            }
-            if (j1 < count) {
-                float* yr = y + (u64)min(yidx[start + j1], y_rows - 1u) * N;
-                if (split) { atomicAdd(yr + r_lo, acc[nt][1] * ms); atomicAdd(yr + r_hi, acc[nt][3] * ms); }
-                else { yr[r_lo] = acc[nt][1] * ms; yr[r_hi] = acc[nt][3] * ms; }
-            }
-        }
-    }
+    const float ms = mat_scale ? mat_scale[wi.e] : 1.0f;
+    mma_scatter_epilogue<true>(acc, y, yidx, N, y_rows, wi, t, row0 + rl, row0 + rh, ms, sk.split);
 }
